@@ -5,6 +5,7 @@ vi.hoisted(() => {
   process.env.NODE_ENV = 'test';
   process.env.JWT_SECRET = 'test-jwt-secret';
   process.env.PORT = '4000';
+  process.env.REDIS_URL = 'redis://primary:6379';
   process.env.REDIS_URLS = 'redis://localhost:6379';
   process.env.GEMINI_KEYS = 'key1,key2';
   process.env.DEFAULT_MODEL = 'test-model';
@@ -23,8 +24,8 @@ describe('config', () => {
     expect(config.port).toBe(4000);
   });
 
-  it('should parse redisUrls from REDIS_URLS', () => {
-    expect(config.redisUrls).toContain('redis://localhost:6379');
+  it('uses REDIS_URL as primary and keeps REDIS_URLS as failover', () => {
+    expect(config.redisUrls).toEqual(['redis://primary:6379', 'redis://localhost:6379']);
   });
 
   it('should parse geminiKeys from GEMINI_KEYS', () => {

@@ -3,6 +3,7 @@ import { getDb } from '../../db/client.js';
 const PRODUCTS = new Set(['web', 'flow', 'interview', 'dictation']);
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const MAX_WINDOW_MS = 31 * 24 * 60 * 60 * 1000;
+const READ_OPTIONS = { maxTimeMS: 3000 };
 
 function parseDate(value, fallback) {
   if (!value) return fallback;
@@ -40,6 +41,7 @@ export async function adminGatewayUsageRoutes(fastify) {
       const col = (await getDb()).collection('gateway_usage_events');
       const [events, byProductRaw, byUserRaw] = await Promise.all([
         col.find(filter, {
+          ...READ_OPTIONS,
           projection: {
             _id: 1, request_id: 1, account_email: 1, product: 1, operation: 1,
             status: 1, occurred_at: 1, latency_ms: 1, retries: 1, usage: 1,
@@ -64,7 +66,7 @@ export async function adminGatewayUsageRoutes(fastify) {
             },
           },
           { $sort: { requests: -1 } },
-        ]).toArray(),
+        ], READ_OPTIONS).toArray(),
         col.aggregate([
           { $match: filter },
           {
@@ -85,7 +87,7 @@ export async function adminGatewayUsageRoutes(fastify) {
           },
           { $sort: { requests: -1 } },
           { $limit: 100 },
-        ]).toArray(),
+        ], READ_OPTIONS).toArray(),
       ]);
 
       const totals = byProductRaw.reduce((acc, row) => ({

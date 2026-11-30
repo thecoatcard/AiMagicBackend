@@ -64,7 +64,7 @@ export function createGeminiStreamDispatch({
         : await getActiveCredentialMaterial(credentialId);
       signal.throwIfAborted();
       if (key === null) {
-        console.warn('[gateway] stream failed: credential not active', { model: providerModel });
+        console.warn('[gateway] stream failed: credential_not_active', { requestId: context.requestId, model: providerModel });
         return { status: 'FAILED', usage: null };
       }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
@@ -82,7 +82,9 @@ export function createGeminiStreamDispatch({
       // A provider error body is never read or forwarded.
       if (result.status !== 200) {
         // Status and model only. The body may echo request content, so it is never read or logged.
-        console.warn('[gateway] stream failed: provider returned non-200', { status: result.status, model: providerModel });
+        console.warn(`[gateway] stream failed: provider_status:${result.status}`, {
+          requestId: context.requestId, model: providerModel,
+        });
         return { status: 'FAILED', usage: null };
       }
 
@@ -130,7 +132,10 @@ export function createGeminiStreamDispatch({
         if (pending.length > 0) await handleLine(pending.replace(/\r$/, ''));
       } catch (error) {
         // Our own bounds stop the upstream request and are a known failure.
-        if (OWN_STOPS.has(error?.code)) return { status: 'FAILED', usage };
+        if (OWN_STOPS.has(error?.code)) {
+          console.warn(`[gateway] stream failed: ${error.code.toLowerCase()}`, { requestId: context.requestId, model: providerModel });
+          return { status: 'FAILED', usage };
+        }
         throw error;
       }
       // An early end without a finish reason is ambiguous, never a success.

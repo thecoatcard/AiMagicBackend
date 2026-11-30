@@ -130,11 +130,12 @@ describe('gateway usage event ledger', () => {
     expect(store.findOne).not.toHaveBeenCalled();
   });
 
-  it('indexes account and product queries without adding retention', async () => {
+  it('indexes account reads and cross-app admin date windows', async () => {
     await ensureGatewayUsageEventIndexes();
 
-    expect(store.createIndex).toHaveBeenCalledExactlyOnceWith({
+    expect(store.createIndex).toHaveBeenCalledWith({
       account_email: 1, product: 1, occurred_at: -1, _id: -1,
     });
+    expect(store.createIndex).toHaveBeenCalledWith({ product: 1, occurred_at: -1, _id: -1 });
   });
 });

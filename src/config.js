@@ -51,6 +51,7 @@ function legacyQueryTokenDisabled() {
 export const config = {
   port: parseInt(process.env.PORT || '3000', 10),
   redisUrls: [
+    process.env.REDIS_URL || '',
     ...(process.env.REDIS_URLS || '').split(',').map(u => u.trim()),
     ...Object.keys(process.env)
       .filter(k => k.startsWith('REDIS_URL_'))

@@ -124,4 +124,6 @@ export async function ensureGatewayUsageEventIndexes() {
   const collection = (await getDb()).collection(COLLECTION);
   // MongoDB's built-in unique _id index enforces one final event per attempt.
   await collection.createIndex({ account_email: 1, product: 1, occurred_at: -1, _id: -1 });
+  // The retention index covers all-product date reads; this covers one product.
+  await collection.createIndex({ product: 1, occurred_at: -1, _id: -1 });
 }

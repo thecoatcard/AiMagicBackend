@@ -64,6 +64,7 @@ function serializeResult(reply, result, kind, payload) {
     case 'succeeded': {
       const output = outputFields(kind, payload, result.value);
       if (output) return { request_id: requestId, model_used: payload.model, ...output, ...(result.usage && { usage: result.usage }) };
+      console.warn(`[gateway] ${kind} failed: invalid_provider_response`, { requestId });
       return sendProblem(reply, 502, 'INVALID_PROVIDER_RESPONSE', 'Provider response could not be read', requestId);
     }
     case 'replayed':

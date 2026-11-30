@@ -69,7 +69,10 @@ export function createGeminiEmbedDispatch({ providerModel, texts, dimensions, ma
         ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
         : await getActiveCredentialMaterial(credentialId);
       signal.throwIfAborted();
-      if (key === null) return { status: 'FAILED', usage: null };
+      if (key === null) {
+        console.warn('[gateway] embed failed: credential_not_active', { requestId: context.requestId, model: providerModel });
+        return { status: 'FAILED', usage: null };
+      }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
       const transport = { signal, maxResponseBytes, outputDimensionality: dimensions };
@@ -80,7 +83,11 @@ export function createGeminiEmbedDispatch({ providerModel, texts, dimensions, ma
       const { status, data, parseError } = result;
       if (!Number.isInteger(status) || status < 100 || status > 599) throw new Error('Missing HTTP result');
       const usage = parseError ? null : observedUsage(data?.usageMetadata);
-      if (status < 200 || status >= 300) return { status: 'FAILED', usage };
+      if (status < 200 || status >= 300) {
+        // Status and model only. The provider body is never logged.
+        console.warn(`[gateway] embed failed: provider_status:${status}`, { requestId: context.requestId, model: providerModel });
+        return { status: 'FAILED', usage };
+      }
       if (parseError) throw new Error('Incomplete Gemini embedding response');
 
       return { status: 'SUCCEEDED', value: { embeddings: readVectors(data, inputs.length, dimensions) }, usage };

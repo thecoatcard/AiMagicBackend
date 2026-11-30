@@ -3,6 +3,8 @@ import { createMockRedis } from '../helpers/mocks.js';
 
 const mockRedis = createMockRedis();
 vi.mock('../../src/redis/client.js', () => ({ getRedis: () => mockRedis }));
+const mockMongo = vi.hoisted(() => ({ command: vi.fn() }));
+vi.mock('../../src/db/client.js', () => ({ getDb: async () => mockMongo }));
 
 import { healthRoutes } from '../../src/routes/health.js';
 
@@ -11,6 +13,8 @@ describe('healthRoutes', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockRedis.ping.mockResolvedValue('PONG');
+    mockMongo.command.mockResolvedValue({ ok: 1 });
     fastify = {
       get: vi.fn(),
       post: vi.fn(),
@@ -32,13 +36,13 @@ describe('healthRoutes', () => {
     expect(result).toEqual({ status: 'ok' });
   });
 
-  it('/health/deep should return ok when Redis is up', async () => {
+  it('/health/deep should return ok when MongoDB and Redis are up', async () => {
     const handler = fastify.get.mock.calls[1][1];
     mockRedis.ping.mockResolvedValue('PONG');
     const reply = { status: vi.fn().mockReturnThis() };
     const result = await handler({}, reply);
     expect(reply.status).toHaveBeenCalledWith(200);
-    expect(result.status).toBe('ok');
+    expect(result).toEqual({ status: 'ok', redis: 'ok', mongo: 'ok' });
   });
 
   it('/health/deep should return degraded when Redis is down', async () => {
@@ -47,6 +51,15 @@ describe('healthRoutes', () => {
     const reply = { status: vi.fn().mockReturnThis() };
     const result = await handler({}, reply);
     expect(reply.status).toHaveBeenCalledWith(503);
-    expect(result.status).toBe('degraded');
+    expect(result).toEqual({ status: 'degraded', redis: 'error', mongo: 'ok' });
+  });
+
+  it('/health/deep should return degraded when MongoDB is down', async () => {
+    const handler = fastify.get.mock.calls[1][1];
+    mockMongo.command.mockRejectedValue(new Error('connection refused'));
+    const reply = { status: vi.fn().mockReturnThis() };
+    const result = await handler({}, reply);
+    expect(reply.status).toHaveBeenCalledWith(503);
+    expect(result).toEqual({ status: 'degraded', redis: 'ok', mongo: 'error' });
   });
 });

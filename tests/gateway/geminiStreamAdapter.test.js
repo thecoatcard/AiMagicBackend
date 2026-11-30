@@ -150,4 +150,28 @@ describe('createGeminiStreamDispatch()', () => {
     await expect(createGeminiStreamDispatch(settings)(makeSink())({ credentialId: 'bad', signal: AbortSignal.abort() }))
       .rejects.toThrow('did not confirm');
   });
+
+  it('logs one safe reason line, with the request ID, for every known failure', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      stores.getCredential.mockResolvedValueOnce(null);
+      await run(makeSink());
+      stores.stream.mockResolvedValueOnce({ status: 403, bodyStream: new PassThrough() });
+      await run(makeSink());
+      stores.stream.mockResolvedValueOnce({ status: 200, bodyStream: upstreamWith(line(['a'])) });
+      const sink = makeSink();
+      sink.delta.mockRejectedValueOnce(Object.assign(new Error('x'), { code: 'STREAM_DRAIN_TIMEOUT' }));
+      await run(sink);
+
+      const context = { requestId, model: 'gemini-2.5-flash' };
+      expect(warn.mock.calls).toEqual([
+        ['[gateway] stream failed: credential_not_active', context],
+        ['[gateway] stream failed: provider_status:403', context],
+        ['[gateway] stream failed: stream_drain_timeout', context],
+      ]);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(secret);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });

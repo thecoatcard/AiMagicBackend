@@ -16,6 +16,17 @@ describe('Admin Routes Integration', () => {
   const adminToken = makeAdminToken();
   const ownerToken = makeOwnerToken();
 
+  it('allows only the owner to import or list shared gateway credentials', async () => {
+    const headers = { authorization: `Bearer ${adminToken}` };
+    const importResponse = await app.inject({
+      method: 'POST', url: '/v1/keys/gateway/bulk-add', headers,
+      payload: { keys: ['AIzaHealthyGatewayKey123'] },
+    });
+    const inventoryResponse = await app.inject({ method: 'GET', url: '/v1/keys/gateway', headers });
+    expect(importResponse.statusCode).toBe(403);
+    expect(inventoryResponse.statusCode).toBe(403);
+  });
+
   describe('credential test and deletion endpoints', () => {
     const masked = 'AIza…abcdef…6789';
     const auth = { authorization: `Bearer ${ownerToken}` };

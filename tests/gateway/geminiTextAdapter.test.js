@@ -84,6 +84,27 @@ describe('createGeminiTextDispatch()', () => {
     await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null });
   });
 
+  it('logs one safe reason line, with the request ID, for each known failure', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const requestId = '7eb7fae2-ad22-4106-831a-8a4945814aa2';
+    const run = () => createGeminiTextDispatch(settings)({ requestId, credentialId, signal: new AbortController().signal });
+    try {
+      stores.getCredential.mockResolvedValueOnce(null);
+      await run();
+      stores.generate.mockResolvedValueOnce({ status: 400, data: { error: { message: secret } } });
+      await run();
+
+      const context = { requestId, model: 'gemini-2.5-flash' };
+      expect(warn.mock.calls).toEqual([
+        ['[gateway] generate failed: credential_not_active', context],
+        ['[gateway] generate failed: provider_status:400', context],
+      ]);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(secret);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it.each([
     { status: 200, parseError: true, data: null },
     { status: 204, data: null },

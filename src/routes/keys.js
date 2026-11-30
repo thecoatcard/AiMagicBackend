@@ -6,11 +6,21 @@ import { recordKeyTest } from '../db/apiKeys.js';
 import { notifyAdminKeyDisabled } from '../services/notifications.js';
 import { writeAuditLog } from '../db/auditLog.js';
 import { maskKey } from '../services/orchestrator.js';
+import { createEncryptedCredential, ensureCredentialIndexes } from '../db/credentials.js';
+import { credentialFingerprint } from '../credentials/envelope.js';
+import { GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
+import { resolveAdminTextModel } from '../gateway/adminTextModel.js';
+import { GATEWAY_PRODUCTS } from '../credentials/seedGatewayCredentials.js';
 
 const MASKED_KEY_PATTERN = '^.{4}…[a-f0-9]{6}….{4}$';
 const maskedKeysSchema = { type: 'array', minItems: 1, maxItems: 100, uniqueItems: true, items: { type: 'string', pattern: MASKED_KEY_PATTERN } };
 const modelSchema = { type: 'string', minLength: 1, maxLength: 100, pattern: '^[a-zA-Z0-9._-]+$' };
 const TEST_CONCURRENCY = 8;
+const GATEWAY_IMPORT_CONCURRENCY = 4;
+const gatewayKeysSchema = {
+  type: 'array', minItems: 1, maxItems: 20, uniqueItems: true,
+  items: { type: 'string', minLength: 16, maxLength: 256, pattern: '^[A-Za-z0-9._-]+$' },
+};
 
 const displayKey = key => (key.includes('…') ? key : maskKey(key));
 
@@ -20,7 +30,7 @@ async function mapLimit(items, limit, fn) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (next < items.length) {
       const index = next++;
-      results[index] = await fn(items[index]);
+      results[index] = await fn(items[index], index);
     }
   }));
   return results;
@@ -89,6 +99,65 @@ export async function keysRoutes(fastify) {
     return { model, summary, results };
   });
 
+  // Owner-only parent route. Raw keys are used for one provider probe, then
+  // successful keys are stored only in the encrypted gateway credential store.
+  fastify.post('/v1/keys/gateway/bulk-add', {
+    bodyLimit: 8 * 1024,
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false, required: ['keys'],
+        properties: { keys: gatewayKeysSchema },
+      },
+    },
+  }, async (request, reply) => {
+    let db;
+    try {
+      await ensureCredentialIndexes();
+      db = await getDb();
+    } catch {
+      return reply.code(503).send({ code: 'CREDENTIAL_STORE_UNAVAILABLE', error: 'Credential storage is unavailable' });
+    }
+    const model = await resolveAdminTextModel(GATEWAY_CAPABILITY_PROFILES.web.web_chat.providerModels.text_fast);
+    const results = await mapLimit(request.body.keys, GATEWAY_IMPORT_CONCURRENCY, async (key, index) => {
+      const fingerprint = credentialFingerprint(key);
+      try {
+        const existing = await db.collection('credentials').findOne(
+          { 'metadata.fingerprint': fingerprint },
+          { projection: { _id: 0, state: 1, 'metadata.display_hint': 1 } },
+        );
+        if (existing) return { index: index + 1, status: 'already_exists', display_hint: existing.metadata?.display_hint ?? null };
+        const probe = await generateContent(key, model, 'Reply OK', { maxOutputTokens: 32 }, 15000);
+        if (probe.status !== 200) {
+          return { index: index + 1, status: 'rejected', provider_status: probe.status,
+            reason: classifyKeyFailure(probe) ?? 'provider_error' };
+        }
+        const record = await createEncryptedCredential({ material: key, scope: { products: [...GATEWAY_PRODUCTS] } });
+        return { index: index + 1, status: 'saved', display_hint: record.metadata.display_hint };
+      } catch (error) {
+        if (error?.code === 11000) return { index: index + 1, status: 'already_exists' };
+        return { index: index + 1, status: 'failed' };
+      }
+    });
+    const saved = results.filter(result => result.status === 'saved').length;
+    writeAuditLog({ actorEmail: request.user.email, action: 'gateway_key_bulk_add', meta: { model, submitted: results.length, saved } });
+    reply.header('Cache-Control', 'no-store');
+    return { model, saved, results };
+  });
+
+  fastify.get('/v1/keys/gateway', async (_request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const records = await (await getDb()).collection('credentials').find(
+      { owner: 'platform', kind: 'provider_api_key', 'scope.products': 'web' },
+      { projection: { _id: 0, credential_id: 1, state: 1, quarantined: 1, 'metadata.display_hint': 1, created_at: 1 } },
+    ).sort({ created_at: -1 }).limit(500).toArray();
+    return { credentials: records.map(record => ({
+      id: record.credential_id,
+      display_hint: record.metadata?.display_hint ?? 'Credential',
+      status: record.quarantined ? 'quarantined' : record.state,
+      created_at: record.created_at,
+    })) };
+  });
+
   fastify.post('/v1/keys/:key/test', {
     schema: {
       params: { type: 'object', required: ['key'], properties: { key: { type: 'string', pattern: MASKED_KEY_PATTERN } } },
@@ -112,8 +181,8 @@ export async function keysRoutes(fastify) {
     return listKeys();
   });
 
-  // Raw provider credentials must never enter through the public/browser API.
-  // Provisioning is intentionally deferred to the operator KMS workflow.
+  // The legacy pool cannot accept browser-provided credentials. The scoped
+  // gateway import above tests each key before storing it encrypted.
   fastify.post('/v1/keys', async (_request, reply) => {
     return reply.code(410).send({
       error: 'Browser credential provisioning is retired',

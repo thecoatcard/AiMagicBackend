@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { buildTestServer } from './helpers/setup.js';
+import { getDb } from '../../src/db/client.js';
 
 let app;
 
@@ -21,13 +22,12 @@ describe('Health Integration', () => {
   });
 
   describe('GET /health/deep', () => {
-    it('should return { status, redis } without auth', async () => {
+    it('should return dependency readiness without auth', async () => {
+      vi.mocked(getDb).mockResolvedValueOnce({ command: async () => ({ ok: 1 }) });
       const res = await app.inject({ method: 'GET', url: '/health/deep' });
       expect(res.statusCode).toBe(200);
       const body = res.json();
-      expect(body).toHaveProperty('status');
-      expect(body).toHaveProperty('redis');
-      expect(['ok', 'degraded']).toContain(body.status);
+      expect(body).toEqual({ status: 'ok', redis: 'ok', mongo: 'ok' });
     });
   });
 });
