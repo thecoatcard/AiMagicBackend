@@ -31,6 +31,7 @@ import { checkMaintenanceMode } from './middleware/systemChecks.js';
 import { adminSystemRoutes } from './routes/admin/system.js';
 import { adminAlertsRoutes } from './routes/admin/alerts.js';
 import { adminHealthRoutes } from './routes/admin/health.js';
+import { adminGatewayUsageRoutes } from './routes/admin/gatewayUsage.js';
 import { adminAuditRoutes } from './routes/admin/audit.js';
 import { adminToolsRoutes } from './routes/admin/tools.js';
 import { adminAnnouncementsRoutes } from './routes/admin/announcements.js';
@@ -122,6 +123,7 @@ export function buildServer({ gateway } = {}) {
       
       // Allow admins to view system health on the overview page
       admin.register(adminHealthRoutes);
+      admin.register(adminGatewayUsageRoutes);
     });
 
     // ── Owner-only endpoints (Sensitive) ─────────────────────────────────────

@@ -15,6 +15,7 @@ import { recordAuditLog } from '../db/auditLog.js';
 import jwt from 'jsonwebtoken';
 import { createInstallationSession, rotateInstallationSession } from '../auth/v2Session.js';
 import { revokeRefreshToken } from '../db/refreshTokens.js';
+import { revokeInstallation } from '../db/installations.js';
 
 
 /**
@@ -120,6 +121,110 @@ export async function authRoutes(fastify) {
     },
   }, async (request) => {
     await revokeRefreshToken(request.body.refresh_token, 'logout');
+    return { logged_out: true };
+  });
+
+  // ── Native installation auth (flow, interview, dictation) ────────────────
+  fastify.post('/auth/v2/installations/session', {
+    preHandler: [authenticate],
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['product', 'platform', 'version'],
+        properties: {
+          product: { type: 'string', enum: ['flow', 'interview', 'dictation'] },
+          platform: { type: 'string', enum: ['windows', 'macos', 'linux', 'android'] },
+          version: { type: 'string', minLength: 1, maxLength: 100 },
+          public_key: { type: 'string', minLength: 16, maxLength: 4096 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    if (request.user?.impersonated || request.user?.supportSession) {
+      return reply.status(403).send({ error: 'Support sessions cannot register installations', code: 'FORBIDDEN' });
+    }
+    try {
+      const session = await createInstallationSession({
+        accountEmail: request.user.email,
+        role: request.user.role,
+        plan: request.user.plan,
+        product: request.body.product,
+        platform: request.body.platform,
+        version: request.body.version,
+        publicKey: request.body.public_key ?? null,
+      });
+      await recordAuditLog({
+        actorEmail: request.user.email,
+        action: 'installation_login',
+        details: { product: request.body.product, platform: request.body.platform, installation_id: session.installation.installation_id },
+      }).catch(() => {});
+      return {
+        installation_id: session.installation.installation_id,
+        product: session.installation.product,
+        access_token: session.accessToken,
+        access_expires_in: session.accessExpiresIn,
+        refresh_token: session.refreshToken,
+        refresh_expires_at: session.refreshExpiresAt,
+        user: { email: session.installation.account_email, role: request.user.role, plan: request.user.plan },
+      };
+    } catch {
+      return reply.status(403).send({ error: 'Account unavailable for installation sign-in', code: 'ACCOUNT_UNAVAILABLE' });
+    }
+  });
+
+  fastify.post('/auth/v2/installations/refresh', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['refresh_token', 'installation_id'],
+        properties: {
+          refresh_token: { type: 'string', minLength: 32, maxLength: 256 },
+          installation_id: { type: 'string', minLength: 8, maxLength: 128 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const session = await rotateInstallationSession(request.body.refresh_token);
+    if (session.status !== 'rotated') {
+      return reply.status(401).send({
+        error: session.status === 'replay' ? 'Refresh token replayed' : 'Invalid refresh token',
+        code: 'UNAUTHORIZED',
+      });
+    }
+    if (session.installation.product === 'web' || session.installation.installation_id !== request.body.installation_id) {
+      await revokeRefreshToken(session.refreshToken, 'installation_mismatch').catch(() => {});
+      return reply.status(403).send({ error: 'Installation mismatch', code: 'FORBIDDEN' });
+    }
+    return {
+      installation_id: session.installation.installation_id,
+      product: session.installation.product,
+      access_token: session.accessToken,
+      access_expires_in: session.accessExpiresIn,
+      refresh_token: session.refreshToken,
+      refresh_expires_at: session.refreshExpiresAt,
+      user: session.user,
+    };
+  });
+
+  fastify.post('/auth/v2/installations/logout', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['refresh_token'],
+        properties: {
+          refresh_token: { type: 'string', minLength: 32, maxLength: 256 },
+          installation_id: { type: 'string', minLength: 8, maxLength: 128 },
+        },
+      },
+    },
+  }, async (request) => {
+    await revokeRefreshToken(request.body.refresh_token, 'logout').catch(() => {});
+    if (request.body.installation_id) {
+      await revokeInstallation(request.body.installation_id, 'logout').catch(() => {});
+    }
     return { logged_out: true };
   });
 

@@ -1,0 +1,145 @@
+import { getDb } from '../../db/client.js';
+
+const PRODUCTS = new Set(['web', 'flow', 'interview', 'dictation']);
+const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+const MAX_WINDOW_MS = 31 * 24 * 60 * 60 * 1000;
+
+function parseDate(value, fallback) {
+  if (!value) return fallback;
+  if (typeof value !== 'string' || !ISO_UTC.test(value)) return null;
+  const d = new Date(value);
+  return Number.isFinite(d.getTime()) ? d : null;
+}
+
+/**
+ * Admin-only view of durable /v1/ai/* usage across all users and products
+ * (web, flow, interview, dictation). Never exposes provider keys or credential IDs.
+ */
+export async function adminGatewayUsageRoutes(fastify) {
+  fastify.get('/v1/admin/ai/usage', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const q = request.query ?? {};
+    const now = new Date();
+    const to = parseDate(q.to, now);
+    const from = parseDate(q.from, new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000));
+    if (!from || !to || to <= from || to.getTime() - from.getTime() > MAX_WINDOW_MS) {
+      return reply.code(400).send({ code: 'INVALID_REQUEST', error: 'Invalid date window (max 31 days)' });
+    }
+    if (q.product && !PRODUCTS.has(q.product)) {
+      return reply.code(400).send({ code: 'INVALID_REQUEST', error: 'Invalid product filter' });
+    }
+    const limit = Math.min(Math.max(parseInt(q.limit ?? '50', 10) || 50, 1), 200);
+
+    const filter = { occurred_at: { $gte: from, $lt: to } };
+    if (q.product) filter.product = q.product;
+    if (typeof q.email === 'string' && q.email.trim()) {
+      filter.account_email = q.email.trim().toLowerCase();
+    }
+
+    try {
+      const col = (await getDb()).collection('gateway_usage_events');
+      const [events, byProductRaw, byUserRaw] = await Promise.all([
+        col.find(filter, {
+          projection: {
+            _id: 1, request_id: 1, account_email: 1, product: 1, operation: 1,
+            status: 1, occurred_at: 1, latency_ms: 1, retries: 1, usage: 1,
+          },
+        }).sort({ occurred_at: -1, _id: -1 }).limit(limit).toArray(),
+        col.aggregate([
+          { $match: filter },
+          {
+            $group: {
+              _id: '$product',
+              requests: { $sum: 1 },
+              succeeded: { $sum: { $cond: [{ $eq: ['$status', 'SUCCEEDED'] }, 1, 0] } },
+              failed: { $sum: { $cond: [{ $eq: ['$status', 'FAILED'] }, 1, 0] } },
+              cancelled: { $sum: { $cond: [{ $eq: ['$status', 'CANCELLED'] }, 1, 0] } },
+              unresolved: { $sum: { $cond: [{ $eq: ['$status', 'UNRESOLVED'] }, 1, 0] } },
+              observed_tokens: {
+                $sum: { $cond: [{ $eq: ['$usage.source', 'observed'] }, { $ifNull: ['$usage.total_tokens', 0] }, 0] },
+              },
+              estimated_tokens: {
+                $sum: { $cond: [{ $eq: ['$usage.source', 'estimated'] }, { $ifNull: ['$usage.total_tokens', 0] }, 0] },
+              },
+            },
+          },
+          { $sort: { requests: -1 } },
+        ]).toArray(),
+        col.aggregate([
+          { $match: filter },
+          {
+            $group: {
+              _id: '$account_email',
+              requests: { $sum: 1 },
+              succeeded: { $sum: { $cond: [{ $eq: ['$status', 'SUCCEEDED'] }, 1, 0] } },
+              failed: { $sum: { $cond: [{ $eq: ['$status', 'FAILED'] }, 1, 0] } },
+              products: { $addToSet: '$product' },
+              observed_tokens: {
+                $sum: { $cond: [{ $eq: ['$usage.source', 'observed'] }, { $ifNull: ['$usage.total_tokens', 0] }, 0] },
+              },
+              estimated_tokens: {
+                $sum: { $cond: [{ $eq: ['$usage.source', 'estimated'] }, { $ifNull: ['$usage.total_tokens', 0] }, 0] },
+              },
+              last_active: { $max: '$occurred_at' },
+            },
+          },
+          { $sort: { requests: -1 } },
+          { $limit: 100 },
+        ]).toArray(),
+      ]);
+
+      const totals = byProductRaw.reduce((acc, row) => ({
+        total_requests: acc.total_requests + row.requests,
+        succeeded: acc.succeeded + row.succeeded,
+        failed: acc.failed + row.failed,
+        cancelled: acc.cancelled + row.cancelled,
+        unresolved: acc.unresolved + row.unresolved,
+        observed_tokens: acc.observed_tokens + row.observed_tokens,
+        estimated_tokens: acc.estimated_tokens + row.estimated_tokens,
+      }), {
+        total_requests: 0, succeeded: 0, failed: 0, cancelled: 0, unresolved: 0,
+        observed_tokens: 0, estimated_tokens: 0,
+      });
+
+      return {
+        from: from.toISOString(),
+        to: to.toISOString(),
+        totals,
+        by_product: byProductRaw.map(r => ({
+          product: r._id,
+          requests: r.requests,
+          succeeded: r.succeeded,
+          failed: r.failed,
+          cancelled: r.cancelled,
+          unresolved: r.unresolved,
+          observed_tokens: r.observed_tokens,
+          estimated_tokens: r.estimated_tokens,
+        })),
+        by_user: byUserRaw.map(r => ({
+          email: r._id,
+          requests: r.requests,
+          succeeded: r.succeeded,
+          failed: r.failed,
+          products: [...(r.products ?? [])].sort(),
+          observed_tokens: r.observed_tokens,
+          estimated_tokens: r.estimated_tokens,
+          last_active: r.last_active instanceof Date ? r.last_active.toISOString() : null,
+        })),
+        recent_events: events.map(e => ({
+          event_id: e._id,
+          request_id: e.request_id,
+          email: e.account_email,
+          product: e.product,
+          operation: e.operation,
+          status: e.status,
+          occurred_at: e.occurred_at instanceof Date ? e.occurred_at.toISOString() : e.occurred_at,
+          latency_ms: e.latency_ms ?? null,
+          retries: e.retries ?? 0,
+          usage: e.usage ?? null,
+        })),
+      };
+    } catch {
+      return reply.code(503).send({ code: 'GATEWAY_UNAVAILABLE', error: 'Admin usage analytics temporarily unavailable' });
+    }
+  });
+}

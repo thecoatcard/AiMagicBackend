@@ -1,0 +1,160 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { makeAdminToken, makeToken } from './helpers/setup.js';
+import { getDb } from '../../src/db/client.js';
+
+const mocks = vi.hoisted(() => ({
+  createInstallationSession: vi.fn(),
+  rotateInstallationSession: vi.fn(),
+  revokeRefreshToken: vi.fn(),
+  revokeInstallation: vi.fn(),
+}));
+
+vi.mock('../../src/auth/v2Session.js', async importOriginal => ({
+  ...await importOriginal(),
+  createInstallationSession: mocks.createInstallationSession,
+  rotateInstallationSession: mocks.rotateInstallationSession,
+}));
+vi.mock('../../src/db/refreshTokens.js', async importOriginal => ({
+  ...await importOriginal(),
+  revokeRefreshToken: mocks.revokeRefreshToken,
+}));
+vi.mock('../../src/db/installations.js', async importOriginal => ({
+  ...await importOriginal(),
+  revokeInstallation: mocks.revokeInstallation,
+}));
+
+let app;
+
+beforeAll(async () => {
+  const { buildServer } = await import('../../src/server.js');
+  app = buildServer();
+  await app.ready();
+});
+
+afterAll(async () => {
+  await app?.close();
+});
+
+beforeEach(() => {
+  mocks.createInstallationSession.mockReset();
+  mocks.rotateInstallationSession.mockReset();
+  mocks.revokeRefreshToken.mockReset().mockResolvedValue(undefined);
+  mocks.revokeInstallation.mockReset().mockResolvedValue(undefined);
+});
+
+describe('Native installation auth & admin gateway usage analytics', () => {
+  it('registers, refreshes, and logs out a native installation session (rejecting product=web)', async () => {
+    const token = makeToken({ email: 'user@test.com', role: 'user', plan: 'pro' });
+    mocks.createInstallationSession.mockResolvedValue({
+      accessToken: 'v2-access-1',
+      accessExpiresIn: 900,
+      refreshToken: 'r'.repeat(48),
+      refreshExpiresAt: new Date('2026-12-31T00:00:00.000Z'),
+      installation: { installation_id: 'inst-flow-1', account_email: 'user@test.com', product: 'flow' },
+    });
+
+    // Reject product=web on native route
+    const bad = await app.inject({
+      method: 'POST',
+      url: '/auth/v2/installations/session',
+      headers: { authorization: `Bearer ${token}` },
+      payload: { product: 'web', platform: 'windows', version: '1.0.0' },
+    });
+    expect(bad.statusCode).toBe(400);
+
+    // Register flow installation
+    const created = await app.inject({
+      method: 'POST',
+      url: '/auth/v2/installations/session',
+      headers: { authorization: `Bearer ${token}` },
+      payload: { product: 'flow', platform: 'windows', version: '1.0.0' },
+    });
+    expect(created.statusCode).toBe(200);
+    expect(created.json()).toMatchObject({
+      installation_id: 'inst-flow-1',
+      product: 'flow',
+      access_token: 'v2-access-1',
+      access_expires_in: 900,
+    });
+
+    // Refresh
+    mocks.rotateInstallationSession.mockResolvedValue({
+      status: 'rotated',
+      accessToken: 'v2-access-2',
+      accessExpiresIn: 900,
+      refreshToken: 's'.repeat(48),
+      refreshExpiresAt: new Date('2026-12-31T00:00:00.000Z'),
+      installation: { installation_id: 'inst-flow-1', product: 'flow' },
+      user: { email: 'user@test.com', role: 'user', plan: 'pro' },
+    });
+    const refreshed = await app.inject({
+      method: 'POST',
+      url: '/auth/v2/installations/refresh',
+      payload: { refresh_token: 'r'.repeat(48), installation_id: 'inst-flow-1' },
+    });
+    expect(refreshed.statusCode).toBe(200);
+    expect(refreshed.json().access_token).toBe('v2-access-2');
+
+    // Logout
+    const out = await app.inject({
+      method: 'POST',
+      url: '/auth/v2/installations/logout',
+      payload: { refresh_token: 's'.repeat(48), installation_id: 'inst-flow-1' },
+    });
+    expect(out.statusCode).toBe(200);
+    expect(out.json()).toEqual({ logged_out: true });
+    expect(mocks.revokeInstallation).toHaveBeenCalledWith('inst-flow-1', 'logout');
+  });
+
+  it('serves GET /v1/admin/ai/usage to admins and blocks regular users', async () => {
+    const userRes = await app.inject({
+      method: 'GET',
+      url: '/v1/admin/ai/usage',
+      headers: { authorization: `Bearer ${makeToken({ role: 'user' })}` },
+    });
+    expect(userRes.statusCode).toBe(403);
+
+    const now = new Date('2026-12-01T00:00:00.000Z');
+    const aggregateResults = [
+      [{ _id: 'flow', requests: 12, succeeded: 11, failed: 1, cancelled: 0, unresolved: 0, observed_tokens: 5000, estimated_tokens: 0 }],
+      [{ _id: 'alice@test.com', requests: 12, succeeded: 11, failed: 1, products: ['flow', 'dictation'], observed_tokens: 5000, estimated_tokens: 0, last_active: now }],
+    ];
+    let aggIdx = 0;
+    vi.mocked(getDb).mockResolvedValue({
+      collection: () => ({
+        find: () => ({
+          sort: () => ({
+            limit: () => ({
+              toArray: async () => [{
+                _id: 'attempt-final:1',
+                request_id: 'req-1',
+                account_email: 'alice@test.com',
+                product: 'flow',
+                operation: 'flow_chat',
+                status: 'SUCCEEDED',
+                occurred_at: now,
+                latency_ms: 420,
+                retries: 0,
+                usage: { source: 'observed', total_tokens: 500 },
+              }],
+            }),
+          }),
+        }),
+        aggregate: () => ({ toArray: async () => aggregateResults[aggIdx++] ?? [] }),
+      }),
+    });
+
+    const adminRes = await app.inject({
+      method: 'GET',
+      url: '/v1/admin/ai/usage?product=flow',
+      headers: { authorization: `Bearer ${makeAdminToken()}` },
+    });
+    expect(adminRes.statusCode).toBe(200);
+    expect(adminRes.json()).toMatchObject({
+      totals: { total_requests: 12, succeeded: 11, failed: 1, observed_tokens: 5000 },
+      by_product: [{ product: 'flow', requests: 12 }],
+      by_user: [{ email: 'alice@test.com', requests: 12, products: ['dictation', 'flow'] }],
+      recent_events: [{ email: 'alice@test.com', product: 'flow', operation: 'flow_chat' }],
+    });
+  });
+});
