@@ -14,6 +14,7 @@ import { gatewayLiveRoutes } from './routes/gatewayLive.js';
 import { gatewayStatusRoutes } from './routes/gatewayStatus.js';
 import { gatewayCapabilitiesRoutes } from './routes/gatewayCapabilities.js';
 import { createGatewayWiring } from './gateway/gatewayWiring.js';
+import { resolveAdminTextModel } from './gateway/adminTextModel.js';
 import { createGatewayLiveWiring } from './gateway/gatewayLiveWiring.js';
 import { systemRoutes } from './routes/system.js';
 import { keysRoutes } from './routes/keys.js';
@@ -89,7 +90,7 @@ export function buildServer({ gateway } = {}) {
     // ── User + Admin endpoints ───────────────────────────────────────────────
     // generate, stream, batch — rate-limited per user (via route-level preHandler)
     instance.register(generateRoutes);
-    const httpGateway = gateway ?? (config.gatewayHttpEnabled ? createGatewayWiring() : {});
+    const httpGateway = gateway ?? (config.gatewayHttpEnabled ? createGatewayWiring({ resolveTextModel: resolveAdminTextModel }) : {});
     const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring() : {});
     instance.register(gatewayInferenceRoutes, httpGateway);
     instance.register(gatewayCapabilitiesRoutes, {

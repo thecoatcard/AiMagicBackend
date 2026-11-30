@@ -63,7 +63,10 @@ export function createGeminiStreamDispatch({
         ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
         : await getActiveCredentialMaterial(credentialId);
       signal.throwIfAborted();
-      if (key === null) return { status: 'FAILED', usage: null };
+      if (key === null) {
+        console.warn('[gateway] stream failed: credential not active', { model: providerModel });
+        return { status: 'FAILED', usage: null };
+      }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
       const result = await streamGenerateContent(key, providerModel, text, providerOptions, undefined, { signal });
@@ -77,7 +80,11 @@ export function createGeminiStreamDispatch({
         throw new Error('Missing HTTP result');
       }
       // A provider error body is never read or forwarded.
-      if (result.status !== 200) return { status: 'FAILED', usage: null };
+      if (result.status !== 200) {
+        // Status and model only. The body may echo request content, so it is never read or logged.
+        console.warn('[gateway] stream failed: provider returned non-200', { status: result.status, model: providerModel });
+        return { status: 'FAILED', usage: null };
+      }
 
       // Headers are sent only now, so earlier failures stay plain JSON.
       await sink.start(context.requestId, providerModel);

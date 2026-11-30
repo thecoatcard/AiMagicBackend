@@ -49,7 +49,11 @@ function requestExtras(input) {
  * Policy approves named tools. The adapters map each allowlisted name to the
  * provider tool config on the server; a name with no mapping is not prepared (503).
  */
-export function createGatewayWiring({ selectCredential = selectGatewayCredentialId } = {}) {
+export function createGatewayWiring({
+  selectCredential = selectGatewayCredentialId,
+  // Maps a text alias's default provider model to the model to call. Identity by default.
+  resolveTextModel = async defaultModel => defaultModel,
+} = {}) {
   async function common({ user, profile, input }) {
     if (input.tools?.some(name => !isMappedTool(name))) return null;
     const credentialId = await selectCredential({ product: user.product });
@@ -74,7 +78,7 @@ export function createGatewayWiring({ selectCredential = selectGatewayCredential
       return {
         ...base,
         dispatch: createGeminiTextDispatch({
-          providerModel: profile.providerModels[input.model],
+          providerModel: await resolveTextModel(profile.providerModels[input.model]),
           text: input.input.text,
           maxOutputTokens: profile.maxOutputTokens,
           maxResponseBytes: profile.maxResponseBytes,
@@ -107,7 +111,7 @@ export function createGatewayWiring({ selectCredential = selectGatewayCredential
         ...base,
         limits: { maxEvents, maxEventBytes, maxStreamBytes, drainTimeoutMs },
         createDispatch: createGeminiStreamDispatch({
-          providerModel: profile.providerModels[input.model],
+          providerModel: await resolveTextModel(profile.providerModels[input.model]),
           text: input.input.text,
           maxOutputTokens: profile.maxOutputTokens,
           maxUpstreamBytes,

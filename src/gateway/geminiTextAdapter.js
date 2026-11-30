@@ -69,7 +69,10 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
         ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
         : await getActiveCredentialMaterial(credentialId);
       signal.throwIfAborted();
-      if (key === null) return { status: 'FAILED', usage: null };
+      if (key === null) {
+        console.warn('[gateway] generate failed: credential not active', { model: providerModel });
+        return { status: 'FAILED', usage: null };
+      }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
       const result = await generateContent(key, providerModel, text, providerOptions, undefined, {
@@ -80,7 +83,11 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
       const { status, data, parseError } = result;
       if (!Number.isInteger(status) || status < 100 || status > 599) throw new Error('Missing HTTP result');
       const usage = parseError ? null : observedUsage(data?.usageMetadata);
-      if (status < 200 || status >= 300) return { status: 'FAILED', usage };
+      if (status < 200 || status >= 300) {
+        // Status and model only. The provider body is never logged.
+        console.warn('[gateway] generate failed: provider returned non-2xx', { status, model: providerModel });
+        return { status: 'FAILED', usage };
+      }
 
       const value = parseError ? null : firstCandidateText(data);
       if (value === null || value.includes(key)) throw new Error('Invalid Gemini text response');
