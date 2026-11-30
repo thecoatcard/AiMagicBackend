@@ -20,6 +20,18 @@ describe('Admin Routes Integration', () => {
     const masked = 'AIza…abcdef…6789';
     const auth = { authorization: `Bearer ${ownerToken}` };
 
+    it('retires raw credential ingestion and probing from the public API', async () => {
+      for (const [url, payload] of [
+        ['/v1/keys', { keys: ['raw-secret-key'] }],
+        ['/v1/debug/test-key', { key: 'raw-secret-key', model: 'test-model' }],
+      ]) {
+        const res = await app.inject({ method: 'POST', url, headers: auth, payload });
+        expect(res.statusCode).toBe(410);
+        expect(res.json()).toMatchObject({ code: 'OPERATOR_PROVISIONING_REQUIRED' });
+        expect(res.body).not.toContain('raw-secret-key');
+      }
+    });
+
     it('tests a stored masked key without returning the raw credential', async () => {
       vi.mocked(generateContent).mockResolvedValueOnce({ status: 200 });
       const res = await app.inject({ method: 'POST', url: `/v1/keys/${encodeURIComponent(masked)}/test`, headers: auth, payload: { model: 'test-model' } });

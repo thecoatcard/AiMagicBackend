@@ -1,0 +1,176 @@
+import {
+  ADMISSION_STATES as STATE,
+  claimAdmissionDispatch,
+  confirmAdmissionReservation,
+  createOrGetAdmission,
+  transitionAdmission,
+} from '../../db/admissions.js';
+import {
+  acquireGatewayCredential,
+  releaseGatewayCredential,
+} from '../../db/credentials.js';
+import { appendGatewayUsageEvent, gatewayUsageScope } from '../../db/gatewayUsageEvents.js';
+import {
+  appendLiveCheckpoint,
+  createLiveSessionRecord,
+  ensureLiveSessionIndexes,
+  finishLiveSessionRecord,
+} from '../../db/gatewayLiveSessions.js';
+import { beginProviderAttempt, finishProviderAttempt } from '../../db/providerAttempts.js';
+import { finalizeGatewayReservation, reserveGatewayQuota } from '../../redis/gatewayReservation.js';
+import { ensureGatewayExecutionIndexes } from '../executionIndexes.js';
+
+const ATTEMPT_NUMBER = 1;
+const LEASE_SLACK_MS = 30_000;
+
+const realDeps = {
+  createOrGetAdmission, confirmAdmissionReservation, claimAdmissionDispatch, transitionAdmission,
+  reserveGatewayQuota, finalizeGatewayReservation, acquireGatewayCredential, releaseGatewayCredential,
+  beginProviderAttempt, finishProviderAttempt, appendGatewayUsageEvent,
+  createLiveSessionRecord, appendLiveCheckpoint, finishLiveSessionRecord,
+  ensureIndexes: () => Promise.all([ensureGatewayExecutionIndexes(), ensureLiveSessionIndexes()]),
+};
+
+function mustTransition(result) {
+  if (result.status !== 'transitioned') throw new Error('Gateway request state changed');
+}
+
+/**
+ * Durable side of a Live session. admit() writes the admission, takes the
+ * concurrency lease and credential lease, and persists the attempt before any
+ * provider I/O. finalize() writes the one terminal event and releases both
+ * leases exactly once. Dependencies are injectable for tests.
+ */
+export function createLiveDurability(overrides = {}) {
+  const deps = { ...realDeps, ...overrides };
+  const finalizing = new Map();
+
+  async function admit({ user, operation, model, tools, idempotencyKey, prepared }) {
+    const { reservation, credentialId, limits } = prepared;
+    const leaseMs = limits.maxSessionMs + limits.ticketTtlMs + limits.upstreamCloseTimeoutMs + LEASE_SLACK_MS;
+    if (!(reservation?.leaseTtlSeconds * 1000 >= leaseMs)) {
+      throw new TypeError('reservation.leaseTtlSeconds must cover the full session lifetime');
+    }
+    const { credential_id: normalizedCredential } = gatewayUsageScope({
+      accountEmail: user.email, product: user.product, operation, credentialId,
+    });
+
+    await deps.ensureIndexes();
+    const { status, admission } = await deps.createOrGetAdmission({
+      accountEmail: user.email, installationId: user.installationId, product: user.product,
+      operation, idempotencyKey, payload: { live: true, model, tools },
+    });
+    const requestId = admission.request_id;
+    if (status === 'replayed') return { status, requestId, state: admission.state };
+    if (status === 'conflict') return { status, requestId };
+    if (status !== 'created') throw new Error('Unexpected gateway admission result');
+
+    let state = STATE.ADMITTED;
+    let reservationLease;
+    let credentialLease;
+    let handle;
+    try {
+      const scope = {
+        ...reservation,
+        accountEmail: admission.account_email,
+        installationId: admission.installation_id,
+        product: admission.product,
+        reservationId: requestId,
+      };
+      const reserved = await deps.reserveGatewayQuota(scope);
+      if (!reserved.allowed) {
+        mustTransition(await deps.transitionAdmission({ requestId, from: STATE.ADMITTED, to: STATE.CANCELLED }));
+        return { status: 'denied', requestId, reason: reserved.reason };
+      }
+      reservationLease = { ...scope, leaseToken: reserved.leaseToken };
+      mustTransition(await deps.confirmAdmissionReservation({ requestId, leaseToken: reserved.leaseToken }));
+      state = STATE.RESERVED;
+      mustTransition(await deps.claimAdmissionDispatch({ requestId, leaseToken: reserved.leaseToken }));
+      state = STATE.DISPATCHING;
+      credentialLease = await deps.acquireGatewayCredential({
+        credentialId: normalizedCredential, product: admission.product, ttlMs: leaseMs,
+      });
+      if (!credentialLease) {
+        mustTransition(await deps.transitionAdmission({ requestId, from: STATE.DISPATCHING, to: STATE.CANCELLED }));
+        await deps.finalizeGatewayReservation(reservationLease);
+        return { status: 'unavailable', requestId };
+      }
+      const attempt = await deps.beginProviderAttempt({
+        requestId, attemptNumber: ATTEMPT_NUMBER, credentialId: normalizedCredential,
+        credentialLeaseToken: credentialLease.leaseToken,
+      });
+      handle = {
+        sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: normalizedCredential,
+        accountEmail: admission.account_email, installationId: admission.installation_id,
+        product: admission.product, operation, model, tools, limits,
+        reservationLease, credentialLease,
+      };
+      await deps.createLiveSessionRecord({
+        sessionId: requestId, attemptId: attempt.attempt_id, accountEmail: admission.account_email,
+        installationId: admission.installation_id, product: admission.product, operation, model,
+      });
+      return { status: 'admitted', handle };
+    } catch (error) {
+      if (handle) {
+        await finalize(handle, { status: 'CANCELLED', reason: 'setup_failed', usage: null }).catch(() => {});
+      } else {
+        // Nothing was dispatched, so it is safe to cancel and release.
+        await deps.transitionAdmission({ requestId, from: state, to: STATE.CANCELLED }).catch(() => {});
+        await Promise.allSettled([
+          reservationLease && deps.finalizeGatewayReservation(reservationLease),
+          credentialLease && deps.releaseGatewayCredential(credentialLease),
+        ]);
+      }
+      throw error;
+    }
+  }
+
+  /** Cumulative usage checkpoint. Throws if it could not be stored. */
+  async function checkpoint(handle, sequence, usage) {
+    const result = await deps.appendLiveCheckpoint({
+      sessionId: handle.sessionId, attemptId: handle.attemptId, sequence, usage, occurredAt: new Date(),
+    });
+    return result.status;
+  }
+
+  function finalize(handle, { status, reason, usage, latencyMs = null }) {
+    let pending = finalizing.get(handle.sessionId);
+    if (!pending) {
+      pending = persistTerminal(handle, { status, reason, usage, latencyMs });
+      finalizing.set(handle.sessionId, pending);
+      // Keep the guard long enough to absorb any late duplicate call.
+      setTimeout(() => finalizing.delete(handle.sessionId), 60_000).unref();
+    }
+    return pending;
+  }
+
+  async function persistTerminal(handle, { status, reason, usage, latencyMs }) {
+    const event = await deps.appendGatewayUsageEvent({
+      attemptId: handle.attemptId,
+      requestId: handle.requestId,
+      credentialId: handle.credentialId,
+      accountEmail: handle.accountEmail,
+      product: handle.product,
+      operation: handle.operation,
+      status,
+      occurredAt: new Date(),
+      latencyMs,
+      retries: 0,
+      usage: usage ?? null,
+    });
+    if (event.status !== 'created' && event.status !== 'replayed') throw new Error('Gateway usage write conflicted');
+    const finished = await deps.finishProviderAttempt({ requestId: handle.requestId, attemptNumber: ATTEMPT_NUMBER, state: status });
+    if (finished.status !== 'finished') throw new Error('Gateway attempt state changed');
+    mustTransition(await deps.transitionAdmission({ requestId: handle.requestId, from: STATE.DISPATCHING, to: status }));
+    await deps.finishLiveSessionRecord({ sessionId: handle.sessionId, status, reason });
+    if (status === STATE.UNRESOLVED) return { status, released: false };
+    // Exact-token leases: a repeated or late release cannot free someone else's lease.
+    await Promise.all([
+      deps.finalizeGatewayReservation(handle.reservationLease),
+      deps.releaseGatewayCredential(handle.credentialLease),
+    ]);
+    return { status, released: true };
+  }
+
+  return { admit, checkpoint, finalize };
+}

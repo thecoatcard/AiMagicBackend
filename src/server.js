@@ -8,6 +8,13 @@ import { requireAdmin, requireOwner } from './auth/roles.js';
 import { authRoutes } from './routes/auth.js';
 import { healthRoutes } from './routes/health.js';
 import { generateRoutes } from './routes/generate.js';
+import { gatewayInferenceRoutes } from './routes/gatewayInference.js';
+import { gatewayUsageRoutes } from './routes/gatewayUsage.js';
+import { gatewayLiveRoutes } from './routes/gatewayLive.js';
+import { gatewayStatusRoutes } from './routes/gatewayStatus.js';
+import { gatewayCapabilitiesRoutes } from './routes/gatewayCapabilities.js';
+import { createGatewayWiring } from './gateway/gatewayWiring.js';
+import { createGatewayLiveWiring } from './gateway/gatewayLiveWiring.js';
 import { systemRoutes } from './routes/system.js';
 import { keysRoutes } from './routes/keys.js';
 import { modelsRoutes } from './routes/models.js';
@@ -29,14 +36,17 @@ import { adminToolsRoutes } from './routes/admin/tools.js';
 import { adminAnnouncementsRoutes } from './routes/admin/announcements.js';
 import { announcementsRoutes } from './routes/announcements.js';
 import { referralRoutes } from './routes/referrals.js';
+import { config } from './config.js';
+import { serializeRequestForLog } from './logging/requestSerializer.js';
 
 
-export function buildServer() {
+export function buildServer({ gateway } = {}) {
   mkdirSync('uploads/payments', { recursive: true });
   mkdirSync('uploads/tickets', { recursive: true });
 
   const fastify = Fastify({
     logger: {
+      serializers: { req: serializeRequestForLog },
       transport: {
         target: 'pino-pretty',
         options: { colorize: true },
@@ -54,11 +64,9 @@ export function buildServer() {
     },
   });
   fastify.register(cors, {
-    origin: (process.env.CORS_ORIGINS || 'http://localhost:3001')
-      .split(',')
-      .map(o => o.trim()),
+    origin: config.corsOrigins,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
     exposedHeaders: ['Content-Disposition', 'Content-Length'],
     credentials: true,
   });
@@ -80,6 +88,18 @@ export function buildServer() {
     // ── User + Admin endpoints ───────────────────────────────────────────────
     // generate, stream, batch — rate-limited per user (via route-level preHandler)
     instance.register(generateRoutes);
+    const httpGateway = gateway ?? (config.gatewayHttpEnabled ? createGatewayWiring() : {});
+    const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring() : {});
+    instance.register(gatewayInferenceRoutes, httpGateway);
+    instance.register(gatewayCapabilitiesRoutes, {
+      ...(liveGateway.profiles && { profiles: liveGateway.profiles }),
+      httpEnabled: typeof httpGateway.prepare === 'function' || typeof httpGateway.prepareStream === 'function' || typeof httpGateway.prepareEmbed === 'function',
+      liveEnabled: typeof liveGateway.prepareLive === 'function' && typeof liveGateway.createUpstream === 'function',
+    });
+    instance.register(gatewayStatusRoutes);
+    instance.register(gatewayUsageRoutes);
+    // Live stays unavailable until GATEWAY_LIVE_ENABLED=true or the server supplies prepareLive and createUpstream.
+    instance.register(gatewayLiveRoutes, liveGateway);
     instance.register(streamRoutes);
     instance.register(batchRoutes);
     // analytics — /v1/logs & /v1/usage user-filtered; /v1/errors admin-only (inline)

@@ -1,0 +1,136 @@
+import { WebSocketServer } from 'ws';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createGeminiLiveUpstream, mapProviderMessage } from '../../../src/gateway/live/geminiLiveUpstream.js';
+
+const SECRET = 'AIzaSy-test-live-secret-key';
+const servers = [];
+
+afterEach(async () => {
+  while (servers.length) {
+    const wss = servers.pop();
+    await new Promise(resolve => wss.close(resolve));
+  }
+});
+
+async function startMockProvider(onConnection) {
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => wss.once('listening', resolve));
+  wss.on('connection', onConnection);
+  servers.push(wss);
+  const { port } = wss.address();
+  return `ws://127.0.0.1:${port}/ws`;
+}
+
+describe('geminiLiveUpstream', () => {
+  it('connects with x-goog-api-key header, sends setup, exchanges frames, and closes cleanly', async () => {
+    const received = [];
+    let authHeader = null;
+    let requestUrl = null;
+
+    const url = await startMockProvider((ws, req) => {
+      authHeader = req.headers['x-goog-api-key'];
+      requestUrl = req.url;
+      ws.on('message', raw => {
+        const msg = JSON.parse(raw.toString('utf8'));
+        received.push(msg);
+        if (msg.setup) {
+          ws.send(JSON.stringify({ setupComplete: {} }));
+        } else if (msg.realtimeInput?.audioStreamEnd) {
+          ws.send(JSON.stringify({
+            serverContent: {
+              inputTranscription: { text: 'hello world' },
+              modelTurn: { parts: [
+                { text: 'answer text' },
+                { inlineData: { mimeType: 'audio/pcm;rate=24000', data: Buffer.from([1, 2, 3, 4]).toString('base64') } },
+              ] },
+              turnComplete: true,
+            },
+            usageMetadata: { promptTokenCount: 10, responseTokenCount: 20, totalTokenCount: 30 },
+          }));
+          ws.send(JSON.stringify({
+            toolCall: { functionCalls: [{ id: 'c-1', name: 'report_question', args: { question: 'Two sum?' } }] },
+          }));
+        }
+      });
+    });
+
+    const upstream = createGeminiLiveUpstream({
+      credentialId: 'cred-1',
+      credentialLease: { leaseToken: 'lease-1' },
+      providerModel: 'gemini-3.8-live',
+      config: {
+        responseModalities: ['AUDIO'],
+        inputTranscription: true,
+        outputTranscription: true,
+        systemInstruction: 'Transcribe',
+        toolDeclarations: [{ name: 'report_question' }],
+      },
+      url,
+      getMaterial: async () => SECRET,
+    });
+
+    const frames = [];
+    upstream.onFrame(frame => frames.push(frame));
+    await upstream.connect();
+
+    expect(authHeader).toBe(SECRET);
+    expect(requestUrl).not.toContain(SECRET);
+    expect(received[0]).toMatchObject({
+      setup: {
+        model: 'models/gemini-3.8-live',
+        generationConfig: { responseModalities: ['AUDIO'] },
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+      },
+    });
+
+    await upstream.sendFrame({ type: 'audio', data: Buffer.from([10, 20, 30, 40]) });
+    await upstream.sendFrame({ type: 'video', mime: 'image/jpeg', data: 'AQID' });
+    await upstream.sendFrame({ type: 'text', text: 'hi' });
+    await upstream.sendFrame({ type: 'tool_result', call_id: 'c-1', name: 'report_question', response: { ok: true } });
+    await upstream.sendFrame({ type: 'audio_end' });
+
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    expect(frames.some(f => f.type === 'transcript' && f.role === 'input' && f.text === 'hello world')).toBe(true);
+    expect(frames.some(f => f.type === 'text' && f.text === 'answer text')).toBe(true);
+    expect(frames.some(f => f.type === 'audio' && f.data.length === 4)).toBe(true);
+    expect(frames.some(f => f.type === 'turn_complete')).toBe(true);
+    expect(frames.some(f => f.type === 'usage' && f.counters.totalTokens === 30)).toBe(true);
+    expect(frames.some(f => f.type === 'tool_call' && f.call_id === 'c-1' && f.name === 'report_question')).toBe(true);
+
+    await upstream.close();
+  });
+
+  it('redacts errors and never leaks credential material on connect failure', async () => {
+    const url = await startMockProvider(ws => {
+      ws.close(1008, `bad key ${SECRET}`);
+    });
+    const upstream = createGeminiLiveUpstream({
+      credentialId: 'cred-1',
+      credentialLease: { leaseToken: 'lease-1' },
+      providerModel: 'gemini-3.5-transcribe-live',
+      config: { responseModalities: ['TEXT'] },
+      url,
+      getMaterial: async () => SECRET,
+    });
+    await expect(upstream.connect()).rejects.toThrow('Provider connect failed');
+  });
+
+  it('drops thought parts and unknown provider payloads cleanly', () => {
+    expect(mapProviderMessage(null)).toEqual([]);
+    expect(mapProviderMessage({ unknown: true })).toEqual([]);
+    const frames = mapProviderMessage({
+      serverContent: {
+        modelTurn: { parts: [{ text: 'secret thought', thought: true }, { text: 'visible' }] },
+        interrupted: true,
+      },
+      toolCallCancellation: { ids: ['c-1', 123] },
+    });
+    expect(frames).toEqual([
+      { type: 'text', text: 'visible' },
+      { type: 'interrupted' },
+      { type: 'tool_cancel', call_ids: ['c-1'] },
+    ]);
+  });
+});

@@ -1,5 +1,53 @@
 import 'dotenv/config';
 
+const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
+
+function normalizeHttpOrigin(value) {
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+const corsOrigins = [
+  frontendUrl,
+  ...(process.env.CORS_ORIGINS || 'http://localhost:3001').split(','),
+].map(normalizeHttpOrigin).filter(Boolean);
+
+function legacyCredentialMode() {
+  const mode = process.env.LEGACY_CREDENTIAL_MODE || 'plaintext';
+  if (mode !== 'plaintext' && mode !== 'encrypted') {
+    throw new Error('LEGACY_CREDENTIAL_MODE must be "plaintext" or "encrypted"');
+  }
+  return mode;
+}
+
+function gatewayHttpEnabled() {
+  const value = process.env.GATEWAY_HTTP_ENABLED || 'false';
+  if (value !== 'true' && value !== 'false') {
+    throw new Error('GATEWAY_HTTP_ENABLED must be "true" or "false"');
+  }
+  return value === 'true';
+}
+
+function gatewayLiveEnabled() {
+  const value = process.env.GATEWAY_LIVE_ENABLED || 'false';
+  if (value !== 'true' && value !== 'false') {
+    throw new Error('GATEWAY_LIVE_ENABLED must be "true" or "false"');
+  }
+  return value === 'true';
+}
+
+function legacyQueryTokenDisabled() {
+  const value = process.env.LEGACY_QUERY_TOKEN_DISABLED || 'false';
+  if (value !== 'true' && value !== 'false') {
+    throw new Error('LEGACY_QUERY_TOKEN_DISABLED must be "true" or "false"');
+  }
+  return value === 'true';
+}
+
 export const config = {
   port: parseInt(process.env.PORT || '3000', 10),
   redisUrls: [
@@ -9,6 +57,15 @@ export const config = {
       .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
       .map(k => process.env[k]),
   ].filter(Boolean),
+  // plaintext keeps the legacy raw-key pool. encrypted keeps only credential IDs
+  // in Redis and decrypts at the provider transport boundary.
+  legacyCredentialMode: legacyCredentialMode(),
+  // Turns on the new /v1/ai/generate, stream and embed wiring. Off by default.
+  gatewayHttpEnabled: gatewayHttpEnabled(),
+  // Turns on the new /v1/ai/live/sessions and /v1/ai/live/connect WSS relay. Off by default.
+  gatewayLiveEnabled: gatewayLiveEnabled(),
+  // Phase 6 cutover: globally disables ?token= auth on legacy /v1/* routes (/v1/ai/* always rejects it).
+  legacyQueryTokenDisabled: legacyQueryTokenDisabled(),
   geminiKeys: (process.env.GEMINI_KEYS || '').split(',').map(k => k.trim()).filter(Boolean),
   defaultModel: process.env.DEFAULT_MODEL || 'gemini-3.1-flash-lite-preview',
   cooldownMs: parseInt(process.env.COOLDOWN_MS || '60000', 10),
@@ -18,8 +75,17 @@ export const config = {
   streamIdleTimeoutMs: parseInt(process.env.STREAM_IDLE_TIMEOUT_MS || '30000', 10),
   mongodbUri: process.env.MONGODB_URI || 'mongodb://localhost:27017',
   mongodbName: process.env.MONGODB_NAME || 'keymanagement',
+  // No-cost self-managed KMS keyring. Secrets must be configured only in the
+  // deployment environment, never committed or exposed to clients.
+  credentialKmsActiveKeyId: process.env.CREDENTIAL_KMS_ACTIVE_KEY_ID || '',
+  credentialKmsActiveKeyBase64: process.env.CREDENTIAL_KMS_ACTIVE_KEY_BASE64 || '',
+  credentialKmsPreviousKeysJson: process.env.CREDENTIAL_KMS_PREVIOUS_KEYS_JSON || '{}',
   workerConcurrency: parseInt(process.env.WORKER_CONCURRENCY || '1', 10),
-  frontendUrl: process.env.FRONTEND_URL || 'http://localhost:3000',
+  frontendUrl,
+  corsOrigins: [...new Set(corsOrigins)],
+  // Shared only by the same-origin Next BFF and this backend. Do not expose it
+  // through NEXT_PUBLIC_* variables or browser code.
+  webBffSharedSecret: process.env.WEB_BFF_SHARED_SECRET || '',
   // Email (Now handled by Frontend)
   frontendEmailUrl: process.env.FRONTEND_URL ? `${process.env.FRONTEND_URL}/api/email/send` : 'http://localhost:3000/api/email/send',
   emailApiSecret: process.env.EMAIL_API_SECRET || '',

@@ -1,0 +1,100 @@
+import { describe, expect, it } from 'vitest';
+import { buildUsage, parseClientControlFrame, providerUsageFrom, toClientFrame } from '../../../src/gateway/live/liveFrames.js';
+import { normalizeLiveLimits, PLACEHOLDER_LIVE_LIMITS } from '../../../src/gateway/live/liveConstants.js';
+import { normalizeGatewayUsage } from '../../../src/db/gatewayUsageEvents.js';
+
+const limits = { maxMessageBytes: 4096 };
+const parse = frame => parseClientControlFrame(typeof frame === 'string' ? frame : JSON.stringify(frame), limits);
+
+describe('client control frames', () => {
+  it('accepts every allowed frame type and rebuilds it from known fields', () => {
+    const good = [
+      { type: 'hello', session_id: 's-1', installation_id: 'i-1' },
+      { type: 'audio_end' },
+      { type: 'close' },
+      { type: 'ping', id: 'p1' },
+      { type: 'video', mime: 'image/jpeg', data: 'QUJD' },
+      { type: 'text', text: 'hello' },
+      { type: 'text', text: 'look', image: { mime: 'image/png', data: 'QUJD' } },
+      { type: 'tool_result', call_id: 'c1', name: 'report_question', response: { ok: true } },
+      { type: 'reauth', access_token: 'abc.def.ghi' },
+    ];
+    for (const frame of good) expect(parse(frame)).toEqual({ ok: true, frame });
+  });
+
+  it('rejects unknown types, extra fields and wrong shapes', () => {
+    const bad = [
+      '{', 'null', '[]', '"x"', { type: 7 }, { type: 'unknown' }, { type: 'close', extra: 1 },
+      { type: 'hello', session_id: 's' }, { type: 'text', text: '   ' }, { type: 'text', text: 'x', config: {} },
+      { type: 'video', mime: 'video/mp4', data: 'QUJD' }, { type: 'video', mime: 'image/jpeg', data: 'not base64!' },
+      { type: 'tool_result', call_id: 'c1', name: 'Bad Name', response: {} },
+      { type: 'tool_result', call_id: 'c1', name: 'ok', response: [] },
+      { type: 'reauth', access_token: '' }, { type: 'ping', id: '../x' },
+    ];
+    for (const frame of bad) expect(parse(frame)).toEqual({ ok: false, code: 'INVALID_FRAME' });
+  });
+
+  it('flags oversized messages before parsing', () => {
+    expect(parse(JSON.stringify({ type: 'text', text: 'a'.repeat(5000) }))).toEqual({ ok: false, code: 'FRAME_TOO_LARGE' });
+  });
+
+  it('never throws on random input', () => {
+    const pieces = ['{', '}', '"type"', ':', '"hello"', 'null', '[', ']', ',', '"text"', '\u0000', '9e999', '"__proto__"'];
+    for (let i = 0; i < 2000; i++) {
+      const text = Array.from({ length: 1 + (i % 12) }, (_, j) => pieces[(i * 7 + j * 13) % pieces.length]).join('');
+      expect(() => parse(text)).not.toThrow();
+    }
+    expect(parse('{"type":"hello","__proto__":{"x":1},"session_id":"a","installation_id":"b"}').ok).toBe(false);
+  });
+});
+
+describe('upstream to client frames', () => {
+  const ctx = { maxMessageBytes: 4096, toolNames: new Set(['report_question']) };
+
+  it('passes only known fields and drops raw provider data', () => {
+    const out = toClientFrame({ type: 'transcript', role: 'output', text: 'hi', final: true, raw: { key: 'AIza', url: 'https://x' }, serverContent: {} }, ctx);
+    expect(out).toEqual({ json: { type: 'transcript', role: 'output', text: 'hi', final: true } });
+    expect(toClientFrame({ type: 'setupComplete', url: 'wss://generativelanguage.googleapis.com' }, ctx)).toBeNull();
+    expect(toClientFrame('raw string', ctx)).toBeNull();
+  });
+
+  it('enforces the named tool allowlist', () => {
+    expect(toClientFrame({ type: 'tool_call', call_id: 'c1', name: 'report_question', args: { q: 1 } }, ctx).json.name).toBe('report_question');
+    expect(toClientFrame({ type: 'tool_call', call_id: 'c1', name: 'delete_all', args: {} }, ctx)).toEqual({ denied: 'TOOL_NOT_ALLOWED' });
+  });
+
+  it('forwards audio as binary and ignores empty audio', () => {
+    expect(toClientFrame({ type: 'audio', data: Buffer.from([1, 2]) }, ctx)).toEqual({ binary: Buffer.from([1, 2]) });
+    expect(toClientFrame({ type: 'audio', data: Buffer.alloc(0) }, ctx)).toBeNull();
+  });
+});
+
+describe('usage', () => {
+  it('is null when nothing flowed, never a fabricated zero', () => {
+    expect(buildUsage({ inBytes: 0, outBytes: 0, provider: null })).toBeNull();
+  });
+
+  it('labels relay-measured bytes as estimated and provider counters as observed', () => {
+    const estimated = buildUsage({ inBytes: 3200, outBytes: 4800, provider: null });
+    expect(estimated).toMatchObject({ source: 'estimated', audioInputBytes: 3200, audioInputDurationMs: 100, audioOutputDurationMs: 100 });
+    const observed = buildUsage({ inBytes: 64, outBytes: 0, provider: { inputTokens: 5, outputTokens: 7 } });
+    expect(observed).toMatchObject({ source: 'observed', inputTokens: 5, outputTokens: 7 });
+    expect(() => normalizeGatewayUsage(estimated)).not.toThrow();
+    expect(() => normalizeGatewayUsage(observed)).not.toThrow();
+  });
+
+  it('reads only counters from a provider usage frame', () => {
+    expect(providerUsageFrom({ type: 'usage', counters: { inputTokens: 3, junk: 1, outputTokens: -1 } })).toEqual({ inputTokens: 3 });
+    expect(providerUsageFrom({ type: 'usage', counters: {} })).toBeNull();
+    expect(providerUsageFrom({ type: 'text' })).toBeNull();
+  });
+});
+
+describe('limits', () => {
+  it('requires every limit and never invents defaults', () => {
+    expect(normalizeLiveLimits(PLACEHOLDER_LIVE_LIMITS).maxSessionMs).toBe(PLACEHOLDER_LIVE_LIMITS.maxSessionMs);
+    expect(() => normalizeLiveLimits({})).toThrow(TypeError);
+    expect(() => normalizeLiveLimits({ ...PLACEHOLDER_LIVE_LIMITS, heartbeatMs: 0 })).toThrow(/heartbeatMs/);
+    expect(() => normalizeLiveLimits({ ...PLACEHOLDER_LIVE_LIMITS, maxMessageBytes: 2 * 1024 * 1024 })).toThrow(/ceiling/);
+  });
+});

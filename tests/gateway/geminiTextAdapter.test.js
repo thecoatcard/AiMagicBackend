@@ -1,0 +1,143 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const stores = vi.hoisted(() => ({
+  getCredential: vi.fn(),
+  generate: vi.fn(),
+}));
+
+vi.mock('../../src/db/credentials.js', () => ({ getActiveCredentialMaterial: stores.getCredential }));
+vi.mock('../../src/services/gemini.js', () => ({ generateContent: stores.generate }));
+
+import { createGeminiTextDispatch } from '../../src/gateway/geminiTextAdapter.js';
+
+const credentialId = 'eb97d533-4b5d-4111-aa80-e4b72c99360c';
+const secret = 'fixture-encrypted-credential-material';
+const settings = {
+  providerModel: 'gemini-2.5-flash',
+  text: 'Test prompt',
+  maxOutputTokens: 40,
+  maxResponseBytes: 4096,
+};
+
+const resultWithText = (text, finishReason = 'STOP') => ({
+  status: 200,
+  data: { candidates: [{ finishReason, content: { parts: [{ text }] } }] },
+});
+
+function dispatch(signal = new AbortController().signal) {
+  return createGeminiTextDispatch(settings)({ credentialId, signal });
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  stores.getCredential.mockResolvedValue(secret);
+  stores.generate.mockResolvedValue(resultWithText('Visible'));
+});
+
+describe('createGeminiTextDispatch()', () => {
+  it('uses the selected active credential and returns only first-candidate text and bounded counters', async () => {
+    const metadata = {
+      promptTokenCount: 10,
+      candidatesTokenCount: 0,
+      totalTokenCount: 20,
+      cachedContentTokenCount: -1,
+      thoughtsTokenCount: 2_147_483_648,
+      ignored: secret,
+    };
+    stores.generate.mockResolvedValue({
+      status: 200,
+      data: {
+        candidates: [
+          {
+            finishReason: 'MAX_TOKENS',
+            content: { parts: [{ text: 'Visible' }, { text: secret, thought: true }, { text: ' text' }] },
+          },
+          { finishReason: 'STOP', content: { parts: [{ text: secret }] } },
+        ],
+        usageMetadata: metadata,
+      },
+    });
+    const signal = new AbortController().signal;
+
+    await expect(dispatch(signal)).resolves.toEqual({
+      status: 'SUCCEEDED',
+      value: 'Visible text',
+      usage: { source: 'observed', inputTokens: 10, outputTokens: 0, totalTokens: 20 },
+    });
+    expect(stores.getCredential).toHaveBeenCalledExactlyOnceWith(credentialId);
+    expect(stores.generate).toHaveBeenCalledExactlyOnceWith(
+      secret, settings.providerModel, settings.text, { maxOutputTokens: settings.maxOutputTokens },
+      undefined, { signal, maxResponseBytes: settings.maxResponseBytes },
+    );
+  });
+
+  it('records confirmed HTTP failures without returning provider details', async () => {
+    stores.generate.mockResolvedValue({
+      status: 429,
+      data: { error: { message: secret }, usageMetadata: { promptTokenCount: 7, candidatesTokenCount: '3' } },
+    });
+    await expect(dispatch()).resolves.toEqual({
+      status: 'FAILED',
+      usage: { source: 'observed', inputTokens: 7 },
+    });
+    stores.generate.mockResolvedValue({ status: 503, data: null, parseError: true });
+    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null });
+  });
+
+  it.each([
+    { status: 200, parseError: true, data: null },
+    { status: 204, data: null },
+    { status: 200, data: { candidates: [] } },
+    { status: 200, data: { candidates: [{ content: { parts: [{ text: 'Partial' }] } }] } },
+    resultWithText('Blocked', 'SAFETY'),
+    resultWithText('   '),
+    resultWithText(secret),
+    {
+      status: 200,
+      data: { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: secret, thought: 'true' }] } }] },
+    },
+  ])('treats incomplete or unsafe 2xx output as ambiguous', async result => {
+    stores.generate.mockResolvedValue(result);
+    await expect(dispatch()).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
+  });
+
+  it('keeps missing credentials and storage errors from reaching the provider', async () => {
+    stores.getCredential.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error(secret));
+    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null });
+    await expect(dispatch()).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
+    expect(stores.generate).not.toHaveBeenCalled();
+  });
+
+  it('sanitizes transport errors', async () => {
+    stores.generate.mockRejectedValue(new Error(secret));
+    await expect(dispatch()).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
+  });
+
+  it('stops before transport if cancelled before or during credential lookup', async () => {
+    const alreadyAborted = new AbortController();
+    alreadyAborted.abort(new Error(secret));
+    await expect(dispatch(alreadyAborted.signal)).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
+    expect(stores.getCredential).not.toHaveBeenCalled();
+
+    const pending = new AbortController();
+    stores.getCredential.mockImplementationOnce(async () => {
+      pending.abort(new Error(secret));
+      return secret;
+    });
+    await expect(dispatch(pending.signal)).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
+    expect(stores.generate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { providerModel: 'models/gemini-2.5-flash' },
+    { providerModel: 'gemini-2.5-flash?alt=media' },
+    { providerModel: 'gemini-2.5-flash%2Fother' },
+    { text: '   ' },
+    { maxOutputTokens: 0 },
+    { maxOutputTokens: 1.5 },
+    { maxResponseBytes: 0 },
+    { maxResponseBytes: 2 * 1024 * 1024 + 1 },
+  ])('requires an exact model identifier and explicit bounds', overrides => {
+    expect(() => createGeminiTextDispatch({ ...settings, ...overrides })).toThrow(TypeError);
+  });
+});

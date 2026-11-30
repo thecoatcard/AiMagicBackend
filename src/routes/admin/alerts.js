@@ -1,4 +1,5 @@
 import { getRedis } from '../../redis/client.js';
+import { ACTIVE_LIST as KEY_ACTIVE_LIST } from '../../redis/keyPoolNames.js';
 import { getAllSystemConfig, setSystemConfig } from '../../redis/systemConfig.js';
 import { sendEmail } from '../../services/email.js';
 import { getDb } from '../../db/client.js';
@@ -149,7 +150,7 @@ async function triggerDailySummary() {
   ]).next();
 
   const [activeKeys, totalUsers, usersJoined, planChanges] = await Promise.all([
-    redis.llen('gemini_keys'),
+    redis.llen(KEY_ACTIVE_LIST),
     db.collection('users').countDocuments(),
     db.collection('users').countDocuments({ created_at: { $gte: startUtc, $lt: endUtc } }),
     db.collection('audit_log').countDocuments({

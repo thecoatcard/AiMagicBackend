@@ -1,0 +1,94 @@
+import { getActiveCredentialMaterial } from '../db/credentials.js';
+import { generateContent } from '../services/gemini.js';
+import { buildProviderOptions } from './geminiRequestOptions.js';
+
+const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_OBSERVED_TOKEN_COUNT = 2_147_483_647;
+const USAGE_NAMES = {
+  promptTokenCount: 'inputTokens',
+  candidatesTokenCount: 'outputTokens',
+  totalTokenCount: 'totalTokens',
+  cachedContentTokenCount: 'cachedInputTokens',
+  thoughtsTokenCount: 'reasoningTokens',
+};
+
+function observedUsage(metadata) {
+  if (metadata === null || typeof metadata !== 'object' || Array.isArray(metadata)) return null;
+  const counters = {};
+  for (const [providerName, ledgerName] of Object.entries(USAGE_NAMES)) {
+    if (!Object.hasOwn(metadata, providerName)) continue;
+    const count = metadata[providerName];
+    if (Number.isInteger(count) && count >= 0 && count <= MAX_OBSERVED_TOKEN_COUNT) {
+      counters[ledgerName] = count;
+    }
+  }
+  return Object.keys(counters).length > 0 ? { source: 'observed', ...counters } : null;
+}
+
+function firstCandidateText(data) {
+  const candidate = Array.isArray(data?.candidates) ? data.candidates[0] : null;
+  const parts = candidate?.content?.parts;
+  if (!['STOP', 'MAX_TOKENS'].includes(candidate?.finishReason) || !Array.isArray(parts)) return null;
+
+  const output = [];
+  for (const part of parts) {
+    if (part?.thought === true) continue;
+    if (!part || typeof part.text !== 'string' || (part.thought !== undefined && part.thought !== false)) return null;
+    output.push(part.text);
+  }
+  const text = output.join('');
+  return text.trim().length > 0 ? text : null;
+}
+
+/** Creates a dispatch callback from server-approved model and output limits. */
+export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens, maxResponseBytes, request }) {
+  if (typeof providerModel !== 'string' || !MODEL_ID.test(providerModel)) {
+    throw new TypeError('providerModel must be a Gemini model identifier');
+  }
+  if (typeof text !== 'string' || text.trim().length === 0) throw new TypeError('text is required');
+  if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1) {
+    throw new TypeError('maxOutputTokens must be a positive safe integer');
+  }
+  if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1 || maxResponseBytes > MAX_RESPONSE_BYTES) {
+    throw new TypeError('maxResponseBytes must be between 1 byte and 2 MiB');
+  }
+
+  // Built once, so an unknown tool name fails at preparation, never mid-dispatch.
+  const providerOptions = buildProviderOptions({ maxOutputTokens, request });
+
+  return async context => {
+    try {
+      const { credentialId, credentialLease, signal } = context;
+      if (typeof credentialId !== 'string' || !UUID.test(credentialId) || !(signal instanceof AbortSignal)) {
+        throw new Error('Invalid dispatch context');
+      }
+      signal.throwIfAborted();
+      const key = credentialLease
+        ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
+        : await getActiveCredentialMaterial(credentialId);
+      signal.throwIfAborted();
+      if (key === null) return { status: 'FAILED', usage: null };
+      if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
+
+      const result = await generateContent(key, providerModel, text, providerOptions, undefined, {
+        signal,
+        maxResponseBytes,
+      });
+      signal.throwIfAborted();
+      const { status, data, parseError } = result;
+      if (!Number.isInteger(status) || status < 100 || status > 599) throw new Error('Missing HTTP result');
+      const usage = parseError ? null : observedUsage(data?.usageMetadata);
+      if (status < 200 || status >= 300) return { status: 'FAILED', usage };
+
+      const value = parseError ? null : firstCandidateText(data);
+      if (value === null || value.includes(key)) throw new Error('Invalid Gemini text response');
+      return { status: 'SUCCEEDED', value, usage };
+    } catch {
+      // Provider bodies, credential material, storage errors, and abort
+      // reasons must never cross the adapter boundary.
+      throw new Error('Gemini text dispatch did not confirm an outcome');
+    }
+  };
+}

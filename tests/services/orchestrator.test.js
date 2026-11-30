@@ -16,6 +16,7 @@ vi.mock('../../src/config.js', () => ({ config: mockConfig }));
 vi.mock('../../src/redis/keyPool.js', () => ({
   getKey:            vi.fn().mockResolvedValue('test-key-1234'),
   returnKey:         vi.fn().mockResolvedValue(undefined),
+  evictUnavailableKey: vi.fn().mockResolvedValue(undefined),
   cooldownKey:       vi.fn().mockResolvedValue(undefined),
   disableKey:        vi.fn().mockResolvedValue(undefined),
   recordKeySuccess:  vi.fn().mockResolvedValue(undefined),
@@ -80,8 +81,11 @@ vi.mock('../../src/metrics/index.js', () => ({
 }));
 
 import { runGenerate, maskKey } from '../../src/services/orchestrator.js';
-import { generateContent } from '../../src/services/gemini.js';
-import { getKey } from '../../src/redis/keyPool.js';
+import { generateContent, embedContent, generateImage } from '../../src/services/gemini.js';
+import { getKey, returnKey, cooldownKey, evictUnavailableKey } from '../../src/redis/keyPool.js';
+import { recordFailure } from '../../src/redis/modelHealth.js';
+import { recordFailureRateTick } from '../../src/redis/systemConfig.js';
+import { runEmbed, runImageGeneration } from '../../src/services/orchestrator.js';
 
 const successPayload = {
   candidates: [{
@@ -215,5 +219,57 @@ describe('maskKey()', () => {
   it('preserves first 4 and last 4 chars with hash in middle', () => {
     const masked = maskKey('AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456');
     expect(masked).toMatch(/^AIza…[0-9a-f]{6}…3456$/);
+  });
+});
+
+describe('credential failures in the legacy retry loops', () => {
+  const unavailable = () => Object.assign(new Error('record gone'), { code: 'CREDENTIAL_UNAVAILABLE' });
+  const outage = () => Object.assign(new Error('kms detail'), { code: 'CREDENTIAL_KMS_UNAVAILABLE' });
+  const calls = {
+    generate: () => runGenerate({ prompt: 'hi', model: 'gemini-2.5-flash' }),
+    embed: () => runEmbed({ text: 'hi', model: 'gemini-embedding-2-preview' }),
+    image: () => runImageGeneration({ prompt: 'hi' }),
+  };
+  const providers = { generate: generateContent, embed: embedContent, image: generateImage };
+  const success = { status: 200, latencyMs: 5, data: { candidates: [{ content: { parts: [{ text: 'ok' }] } }], embedding: { values: [1] } } };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockConfig.maxRetryWallMs = 60_000;
+    for (const fn of Object.values(providers)) fn.mockReset();
+  });
+
+  for (const site of ['generate', 'embed', 'image']) {
+    it(`${site}: evicts an unavailable credential and tries the next key without penalties`, async () => {
+      getKey.mockResolvedValueOnce('cred-gone').mockResolvedValueOnce('cred-ok');
+      providers[site].mockRejectedValueOnce(unavailable()).mockResolvedValueOnce(success);
+      await calls[site]();
+      expect(evictUnavailableKey).toHaveBeenCalledWith('cred-gone');
+      expect(providers[site]).toHaveBeenCalledTimes(2);
+      expect(recordFailure).not.toHaveBeenCalled();
+      expect(recordFailureRateTick).not.toHaveBeenCalled();
+      expect(cooldownKey).not.toHaveBeenCalled();
+    });
+
+    it(`${site}: fails fast with a generic 503 on a key provider outage`, async () => {
+      getKey.mockResolvedValueOnce('cred-1');
+      providers[site].mockRejectedValueOnce(outage());
+      const result = await calls[site]();
+      expect(result).toMatchObject({ code: 'PROVIDER_CREDENTIALS_UNAVAILABLE', httpStatus: 503 });
+      expect(JSON.stringify(result)).not.toContain('kms detail');
+      expect(returnKey).toHaveBeenCalledWith('cred-1');
+      expect(evictUnavailableKey).not.toHaveBeenCalled();
+      expect(providers[site]).toHaveBeenCalledTimes(1);
+      expect(recordFailure).not.toHaveBeenCalled();
+      expect(recordFailureRateTick).not.toHaveBeenCalled();
+      expect(cooldownKey).not.toHaveBeenCalled();
+    });
+  }
+
+  it('still reports non-credential errors as upstream errors', async () => {
+    getKey.mockResolvedValueOnce('key-1');
+    generateContent.mockRejectedValueOnce(new Error('socket hang up'));
+    expect(await calls.generate()).toMatchObject({ code: 'UPSTREAM_ERROR', httpStatus: 502 });
+    expect(recordFailure).toHaveBeenCalledWith('gemini-2.5-flash', 'other');
   });
 });

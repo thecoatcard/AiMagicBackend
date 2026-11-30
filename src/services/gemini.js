@@ -1,5 +1,6 @@
 import { Pool } from 'undici';
 import { config } from '../config.js';
+import { isLegacyCredentialId, resolveLegacyProviderKey } from '../credentials/legacyProviderKey.js';
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com';
 
@@ -18,24 +19,36 @@ const pool = new Pool(GEMINI_BASE, {
  * @param {string} model   - e.g. "gemini-3.1-flash-lite-preview"
  * @param {string} prompt  - user prompt text
  * @param {object} options - optional overrides (temperature, maxOutputTokens, etc.)
+ * @param {number} [timeoutMs] - max time for the provider request
+ * @param {{signal?: AbortSignal, maxResponseBytes?: number}} [transport]
  * @returns {{ status: number, data: object, latencyMs: number }}
  * @throws {{ code: 'TIMEOUT' }} on request timeout
  */
-export async function generateContent(key, model, prompt, options = {}, timeoutMs) {
-  const body = buildRequestBody(prompt, options);
+export async function generateContent(key, model, prompt, options = {}, timeoutMs, transport) {
+  return requestGeminiJson(
+    key, `/v1beta/models/${model}:generateContent`, buildRequestBody(prompt, options), timeoutMs, transport,
+  );
+}
+
+async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxResponseBytes } = {}) {
+  if (maxResponseBytes !== undefined && (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1)) {
+    throw new TypeError('maxResponseBytes must be a positive safe integer');
+  }
   const start = Date.now();
+  const providerKey = isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
 
   let statusCode, resBody;
   try {
+    const timeout = AbortSignal.timeout(timeoutMs ?? config.requestTimeoutMs);
     ({ statusCode, body: resBody } = await pool.request({
       method: 'POST',
-      path: `/v1beta/models/${model}:generateContent`,
+      path,
       headers: {
         'content-type': 'application/json',
-        'x-goog-api-key': key
+        'x-goog-api-key': providerKey
       },
       body,
-      signal: AbortSignal.timeout(timeoutMs ?? config.requestTimeoutMs),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     }));
   } catch (err) {
     if (isTimeoutError(err)) {
@@ -44,6 +57,16 @@ export async function generateContent(key, model, prompt, options = {}, timeoutM
       throw timeoutErr;
     }
     throw err;
+  }
+
+  if (maxResponseBytes !== undefined) {
+    try {
+      const data = await readBoundedJson(resBody, maxResponseBytes);
+      return { status: statusCode, data, latencyMs: Date.now() - start };
+    } catch {
+      resBody.destroy();
+      return { status: statusCode, data: null, parseError: true, latencyMs: Date.now() - start };
+    }
   }
 
   try {
@@ -56,6 +79,18 @@ export async function generateContent(key, model, prompt, options = {}, timeoutM
   }
 }
 
+async function readBoundedJson(body, limit) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of body) {
+    size += chunk.byteLength;
+    if (size > limit) throw new Error('Upstream response exceeds its byte limit');
+    chunks.push(chunk);
+  }
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size));
+  return JSON.parse(text);
+}
+
 /**
  * Call the Gemini streamGenerateContent API.
  * Returns the raw undici body stream — caller is responsible for piping/consuming it.
@@ -63,22 +98,25 @@ export async function generateContent(key, model, prompt, options = {}, timeoutM
  * @returns {{ status: number, bodyStream: Readable }}
  * @throws {{ code: 'TIMEOUT' }} on timeout
  */
-export async function streamGenerateContent(key, model, prompt, options = {}, timeoutMs) {
+export async function streamGenerateContent(key, model, prompt, options = {}, timeoutMs, { signal } = {}) {
   const body = buildRequestBody(prompt, options);
+  const providerKey = isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
 
   let statusCode, bodyStream;
   try {
+    const timeout = AbortSignal.timeout(timeoutMs ?? config.requestTimeoutMs);
     ({ statusCode, body: bodyStream } = await pool.request({
       method: 'POST',
       path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
       headers: {
         'content-type': 'application/json',
-        'x-goog-api-key': key
+        'x-goog-api-key': providerKey
       },
       body,
-      signal: AbortSignal.timeout(timeoutMs ?? config.requestTimeoutMs),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     }));
   } catch (err) {
+    if (signal?.aborted) throw signal.reason;
     if (isTimeoutError(err)) {
       const timeoutErr = new Error('Request timed out');
       timeoutErr.code = 'TIMEOUT';
@@ -96,43 +134,17 @@ export async function streamGenerateContent(key, model, prompt, options = {}, ti
  * @param {string} key    - API key
  * @param {string} model  - e.g. "gemini-embedding-2-preview"
  * @param {string} text   - text to embed
+ * @param {number} [timeoutMs] - max time for the provider request
+ * @param {{signal?: AbortSignal, maxResponseBytes?: number, outputDimensionality?: number}} [transport]
  * @returns {{ status: number, data: object, latencyMs: number }}
  * @throws {{ code: 'TIMEOUT' }} on request timeout
  */
-export async function embedContent(key, model, text, timeoutMs) {
-  const start = Date.now();
+export async function embedContent(key, model, text, timeoutMs, transport) {
   const body = JSON.stringify({
-    content: { parts: [{ text }] }
+    content: { parts: [{ text }] },
+    outputDimensionality: transport?.outputDimensionality,
   });
-
-  let statusCode, resBody;
-  try {
-    ({ statusCode, body: resBody } = await pool.request({
-      method: 'POST',
-      path: `/v1beta/models/${model}:embedContent`,
-      headers: {
-        'content-type': 'application/json',
-        'x-goog-api-key': key
-      },
-      body,
-      signal: AbortSignal.timeout(timeoutMs ?? config.requestTimeoutMs),
-    }));
-  } catch (err) {
-    if (isTimeoutError(err)) {
-      const timeoutErr = new Error('Request timed out');
-      timeoutErr.code = 'TIMEOUT';
-      throw timeoutErr;
-    }
-    throw err;
-  }
-
-  try {
-    const rawData = await resBody.json();
-    return { status: statusCode, data: rawData, latencyMs: Date.now() - start };
-  } catch {
-    await resBody.dump().catch(() => {});
-    return { status: statusCode, data: null, parseError: true, latencyMs: Date.now() - start };
-  }
+  return requestGeminiJson(key, `/v1beta/models/${model}:embedContent`, body, timeoutMs, transport);
 }
 
 /**
@@ -141,46 +153,20 @@ export async function embedContent(key, model, text, timeoutMs) {
  * @param {string}   key    - API key
  * @param {string}   model  - e.g. "gemini-embedding-2-preview"
  * @param {string[]} texts  - array of texts to embed
+ * @param {number} [timeoutMs] - max time for the provider request
+ * @param {{signal?: AbortSignal, maxResponseBytes?: number, outputDimensionality?: number}} [transport]
  * @returns {{ status: number, data: object, latencyMs: number }}
  * @throws {{ code: 'TIMEOUT' }} on request timeout
  */
-export async function batchEmbedContents(key, model, texts, timeoutMs) {
-  const start = Date.now();
+export async function batchEmbedContents(key, model, texts, timeoutMs, transport) {
   // Note: some models require "models/" prefix in the inner request
   const requests = texts.map(text => ({
     model: model.startsWith('models/') ? model : `models/${model}`,
-    content: { parts: [{ text }] }
+    content: { parts: [{ text }] },
+    outputDimensionality: transport?.outputDimensionality,
   }));
   const body = JSON.stringify({ requests });
-
-  let statusCode, resBody;
-  try {
-    ({ statusCode, body: resBody } = await pool.request({
-      method: 'POST',
-      path: `/v1beta/models/${model}:batchEmbedContents`,
-      headers: {
-        'content-type': 'application/json',
-        'x-goog-api-key': key
-      },
-      body,
-      signal: AbortSignal.timeout(timeoutMs ?? config.requestTimeoutMs),
-    }));
-  } catch (err) {
-    if (isTimeoutError(err)) {
-      const timeoutErr = new Error('Request timed out');
-      timeoutErr.code = 'TIMEOUT';
-      throw timeoutErr;
-    }
-    throw err;
-  }
-
-  try {
-    const rawData = await resBody.json();
-    return { status: statusCode, data: rawData, latencyMs: Date.now() - start };
-  } catch {
-    await resBody.dump().catch(() => {});
-    return { status: statusCode, data: null, parseError: true, latencyMs: Date.now() - start };
-  }
+  return requestGeminiJson(key, `/v1beta/models/${model}:batchEmbedContents`, body, timeoutMs, transport);
 }
 
 /**
@@ -208,6 +194,7 @@ export async function batchEmbedContents(key, model, texts, timeoutMs) {
  */
 export async function generateImage(key, model, prompt, options = {}) {
   const start = Date.now();
+  const providerKey = isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
   const body = JSON.stringify({
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
     generationConfig: {
@@ -222,7 +209,7 @@ export async function generateImage(key, model, prompt, options = {}) {
       path: `/v1beta/models/${model}:generateContent`,
       headers: {
         'content-type': 'application/json',
-        'x-goog-api-key': key,
+        'x-goog-api-key': providerKey,
       },
       body,
       signal: AbortSignal.timeout(config.requestTimeoutMs),
@@ -245,7 +232,7 @@ export async function generateImage(key, model, prompt, options = {}) {
   }
 }
 
-function buildRequestBody(prompt, options = {}) {
+export function buildRequestBody(prompt, options = {}) {
   // ── Build the current user turn ────────────────────────────────────────────
   let parts = [];
 

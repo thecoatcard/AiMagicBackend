@@ -180,7 +180,7 @@ export async function generateRoutes(fastify) {
         required: ['text'],
         properties: {
           text: { 
-            oneOf: [
+            anyOf: [
               { type: 'string', minLength: 1 },
               { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 }
             ]

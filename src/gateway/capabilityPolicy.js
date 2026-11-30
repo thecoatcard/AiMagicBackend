@@ -1,0 +1,274 @@
+import { decodedBase64Bytes } from './requestContract.js';
+
+function isPlainObject(value) {
+  if (value === null || typeof value !== 'object') return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function ownValue(object, key) {
+  const property = Object.getOwnPropertyDescriptor(object, key);
+  if (property && Object.hasOwn(property, 'value')) return property.value;
+}
+
+function isName(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function nameSet(list) {
+  if (!Array.isArray(list)) return null;
+  const names = new Set();
+  for (let index = 0; index < list.length; index++) {
+    const name = ownValue(list, index);
+    if (!isName(name)) return null;
+    names.add(name);
+  }
+  return names;
+}
+
+export const GATEWAY_POLICY_VERSION = '2026-11-30.2';
+
+// Server alias -> provider model ID. Clients only ever send the alias.
+const MODEL_IDS = { text_fast: 'gemini-3.5-flash-lite', embed_default: 'gemini-embedding-2' };
+const TOOL_SEARCH = 'google_search';
+const QUOTA_WINDOW_SECONDS = 3600;
+const KIB = 1024;
+const MIB = 1024 * KIB;
+
+// Request context limits (history, system prompt, inline attachments) per class.
+// Zero means the field is not accepted. Sizes are decoded bytes for attachments.
+const CONTEXT = {
+  stream: {
+    maxHistoryTurns: 40, maxHistoryBytes: 256 * KIB, maxSystemBytes: 16 * KIB,
+    maxAttachments: 8, maxAttachmentBytes: 6 * MIB, maxTotalAttachmentBytes: 10 * MIB,
+  },
+  long: {
+    maxHistoryTurns: 20, maxHistoryBytes: 128 * KIB, maxSystemBytes: 16 * KIB,
+    maxAttachments: 4, maxAttachmentBytes: 4 * MIB, maxTotalAttachmentBytes: 8 * MIB,
+  },
+  short: {
+    maxHistoryTurns: 0, maxHistoryBytes: 0, maxSystemBytes: 8 * KIB,
+    maxAttachments: 0, maxAttachmentBytes: 0, maxTotalAttachmentBytes: 0,
+  },
+};
+
+// Limit classes. See docs/gateway-plan/15-approved-policy-table.md.
+// maxProviderMs bounds one upstream call; the Redis lease outlives it by 10s.
+const CLASSES = {
+  stream: {
+    kind: 'stream', model: 'text_fast',
+    limits: { requests: 120, tokens: 400_000, concurrent: 2 },
+    maxInputBytes: 48 * KIB, maxOutputTokens: 8192, maxProviderMs: 120_000, maxResponseBytes: 512 * KIB,
+    context: CONTEXT.stream,
+    stream: {
+      maxEvents: 4096, maxEventBytes: 16 * KIB, maxStreamBytes: 1024 * KIB, drainTimeoutMs: 15_000,
+      maxUpstreamBytes: 4096 * KIB, maxLineBytes: 1024 * KIB,
+    },
+  },
+  long: {
+    kind: 'generate', model: 'text_fast',
+    limits: { requests: 120, tokens: 300_000, concurrent: 2 },
+    maxInputBytes: 48 * KIB, maxOutputTokens: 4096, maxProviderMs: 60_000, maxResponseBytes: 512 * KIB,
+    context: CONTEXT.long,
+  },
+  short: {
+    kind: 'generate', model: 'text_fast',
+    limits: { requests: 600, tokens: 300_000, concurrent: 4 },
+    maxInputBytes: 16 * KIB, maxOutputTokens: 2048, maxProviderMs: 30_000, maxResponseBytes: 256 * KIB,
+    context: CONTEXT.short,
+  },
+  embed: {
+    kind: 'embed', model: 'embed_default',
+    limits: { requests: 120, tokens: 200_000, concurrent: 2 },
+    maxInputBytes: 32 * KIB, maxOutputTokens: 1, maxProviderMs: 30_000, maxResponseBytes: 1024 * KIB,
+    embed: { dimensions: 768, maxTexts: 32 },
+  },
+};
+
+function operation(className, tools = []) {
+  const { model, ...rest } = structuredClone(CLASSES[className]);
+  return {
+    version: GATEWAY_POLICY_VERSION,
+    ...rest,
+    models: [model],
+    providerModels: { [model]: MODEL_IDS[model] },
+    tools: [...tools],
+    quotaTtlSeconds: QUOTA_WINDOW_SECONDS,
+    leaseTtlSeconds: Math.ceil(rest.maxProviderMs / 1000) + 10,
+  };
+}
+
+function deepFreeze(value) {
+  if (value && typeof value === 'object') {
+    Object.values(value).forEach(deepFreeze);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/**
+ * Approved, versioned product x operation table (data, not code defaults).
+ * The evaluator below stays fail-closed: anything not listed is denied. Legacy
+ * /v1 routes do not use this helper. Product labels match installation
+ * products; "dictation" covers desktop and Android.
+ */
+export const GATEWAY_CAPABILITY_PROFILES = deepFreeze({
+  web: {
+    web_chat: operation('stream'),
+    web_generate: operation('long'),
+    web_embed: operation('embed'),
+  },
+  flow: {
+    flow_chat: operation('stream', [TOOL_SEARCH]),
+    flow_solve: operation('long'),
+    flow_ask: operation('long', [TOOL_SEARCH]),
+    flow_cleanup: operation('short'),
+    flow_command: operation('short'),
+  },
+  interview: {
+    interview_chat: operation('stream'),
+    interview_answer: operation('long'),
+    interview_agent: operation('long', [TOOL_SEARCH]),
+  },
+  dictation: {
+    dictation_cleanup: operation('short'),
+    dictation_ask: operation('long', [TOOL_SEARCH]),
+    dictation_command: operation('short'),
+  },
+});
+
+const PROFILE_NUMBERS = [
+  'maxInputBytes', 'maxOutputTokens', 'maxProviderMs', 'maxResponseBytes', 'quotaTtlSeconds', 'leaseTtlSeconds',
+];
+
+const CONTEXT_FIELDS = [
+  'maxHistoryTurns', 'maxHistoryBytes', 'maxSystemBytes',
+  'maxAttachments', 'maxAttachmentBytes', 'maxTotalAttachmentBytes',
+];
+
+function positiveInt(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+/** Throws if a profile table is missing an alias map, limit or bound. */
+export function assertValidGatewayProfiles(profiles) {
+  for (const [product, operations] of Object.entries(profiles)) {
+    for (const [name, profile] of Object.entries(operations)) {
+      const where = `${product}/${name}`;
+      if (!['generate', 'stream', 'embed'].includes(profile.kind)) throw new Error(`${where}: bad kind`);
+      if (!profile.models.length || profile.models.some(alias => typeof profile.providerModels[alias] !== 'string')) {
+        throw new Error(`${where}: every alias needs a provider model`);
+      }
+      for (const field of PROFILE_NUMBERS) if (!positiveInt(profile[field])) throw new Error(`${where}: ${field}`);
+      for (const field of ['requests', 'tokens', 'concurrent']) {
+        if (!positiveInt(profile.limits[field])) throw new Error(`${where}: limits.${field}`);
+      }
+      if (profile.leaseTtlSeconds * 1000 <= profile.maxProviderMs) throw new Error(`${where}: lease too short`);
+      if (profile.kind !== 'embed') {
+        for (const field of CONTEXT_FIELDS) {
+          if (!Number.isSafeInteger(profile.context?.[field]) || profile.context[field] < 0) throw new Error(`${where}: context.${field}`);
+        }
+      }
+      if (profile.kind === 'stream') {
+        for (const value of Object.values(profile.stream)) if (!positiveInt(value)) throw new Error(`${where}: stream`);
+      }
+      if (profile.kind === 'embed' && !(positiveInt(profile.embed.dimensions) && positiveInt(profile.embed.maxTexts))) {
+        throw new Error(`${where}: embed`);
+      }
+    }
+  }
+  return profiles;
+}
+
+// Total UTF-8 bytes of the text or texts. Anything unreadable counts as too big.
+function inputBytes(input) {
+  if (!isPlainObject(input)) return Infinity;
+  const text = ownValue(input, 'text');
+  const texts = ownValue(input, 'texts');
+  const parts = typeof text === 'string' ? [text] : Array.isArray(texts) ? texts : [];
+  let total = 0;
+  for (const part of parts) {
+    if (typeof part !== 'string') return Infinity;
+    total += Buffer.byteLength(part, 'utf8');
+  }
+  return total;
+}
+
+// Checks history, system prompt and attachments against the profile context limits.
+// A missing context means zero: the extra fields are denied (fail closed).
+function contextDenial(input, profile) {
+  if (!isPlainObject(input)) return null;
+  const context = ownValue(profile, 'context');
+  const limit = name => (isPlainObject(context) && Number.isSafeInteger(ownValue(context, name)) ? ownValue(context, name) : 0);
+  const history = ownValue(input, 'history');
+  const system = ownValue(input, 'systemInstruction');
+  if (history !== undefined) {
+    if (!Array.isArray(history) || history.length > limit('maxHistoryTurns')) return 'history_too_long';
+    let bytes = 0;
+    for (const turn of history) {
+      const text = isPlainObject(turn) ? ownValue(turn, 'text') : undefined;
+      if (typeof text !== 'string') return 'history_too_long';
+      bytes += Buffer.byteLength(text, 'utf8');
+    }
+    if (bytes > limit('maxHistoryBytes')) return 'history_too_long';
+  }
+  if (system !== undefined &&
+      (typeof system !== 'string' || Buffer.byteLength(system, 'utf8') > limit('maxSystemBytes'))) {
+    return 'input_too_large';
+  }
+  const items = [];
+  for (const name of ['images', 'files']) {
+    const list = ownValue(input, name);
+    if (list === undefined) continue;
+    if (!Array.isArray(list)) return 'attachment_not_allowed';
+    items.push(...list);
+  }
+  if (items.length > limit('maxAttachments')) return 'attachment_not_allowed';
+  let total = 0;
+  for (const item of items) {
+    const bytes = isPlainObject(item) ? decodedBase64Bytes(ownValue(item, 'data')) : -1;
+    if (bytes < 1 || bytes > limit('maxAttachmentBytes')) return 'attachment_not_allowed';
+    total += bytes;
+  }
+  return total > limit('maxTotalAttachmentBytes') ? 'attachment_not_allowed' : null;
+}
+
+function profileFor(product, operation, profiles) {
+  if (!isName(product) || !isName(operation) || !isPlainObject(profiles)) return null;
+  const productProfiles = ownValue(profiles, product);
+  if (!isPlainObject(productProfiles)) return null;
+  const profile = ownValue(productProfiles, operation);
+  return isPlainObject(profile) ? profile : null;
+}
+
+/**
+ * Evaluates a new-gateway request against caller-supplied, versioned policy.
+ * A policy must explicitly enumerate aliases and named tools. Raw provider tool
+ * objects are rejected so future adapters never receive unreviewed tool config.
+ */
+export function authorizeGatewayCapability(input, profiles = GATEWAY_CAPABILITY_PROFILES) {
+  if (!isPlainObject(input)) return { allowed: false, reason: 'policy_unavailable' };
+  const profile = profileFor(ownValue(input, 'product'), ownValue(input, 'operation'), profiles);
+  const models = profile && nameSet(ownValue(profile, 'models'));
+  const availableTools = profile && nameSet(ownValue(profile, 'tools'));
+  if (!models || !availableTools) return { allowed: false, reason: 'policy_unavailable' };
+  if (!models.has(ownValue(input, 'model'))) {
+    return { allowed: false, reason: 'model_not_allowed' };
+  }
+  const toolsProperty = Object.getOwnPropertyDescriptor(input, 'tools');
+  if (toolsProperty && !Object.hasOwn(toolsProperty, 'value')) {
+    return { allowed: false, reason: 'tool_not_allowed' };
+  }
+  if (toolsProperty?.value !== undefined) {
+    const requestedTools = nameSet(toolsProperty.value);
+    if (!requestedTools || [...requestedTools].some(name => !availableTools.has(name))) {
+      return { allowed: false, reason: 'tool_not_allowed' };
+    }
+  }
+  if (inputBytes(ownValue(input, 'input')) > (ownValue(profile, 'maxInputBytes') ?? Infinity)) {
+    return { allowed: false, reason: 'input_too_large' };
+  }
+  const denied = contextDenial(ownValue(input, 'input'), profile);
+  if (denied) return { allowed: false, reason: denied };
+  return { allowed: true, profile };
+}

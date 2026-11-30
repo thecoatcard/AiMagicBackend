@@ -116,4 +116,13 @@ describe('authenticate()', () => {
     expect(request.user).toBeDefined();
     expect(request.user.email).toBe('user@test.com');
   });
+
+  it('should reject query tokens on new AI routes', async () => {
+    const token = jwt.sign({ email: 'user@test.com', sessionId: 'sess1', role: 'user' }, SECRET, { expiresIn: '1h' });
+    request.url = '/v1/ai/generate';
+    request.query = { token };
+    await authenticate(request, reply);
+    expect(reply.status).toHaveBeenCalledWith(401);
+    expect(reply._body.code).toBe('UNAUTHORIZED');
+  });
 });

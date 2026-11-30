@@ -1,0 +1,125 @@
+import { AUDIO_IN_BYTES_PER_MS, AUDIO_OUT_BYTES_PER_MS } from './liveConstants.js';
+
+const NAME = /^[a-z][a-z0-9_-]{0,63}$/;
+const ID = /^[A-Za-z0-9._:-]{1,128}$/;
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const IMAGE_MIME = new Set(['image/jpeg', 'image/png']);
+const MAX_TOKEN_CHARS = 8192;
+const MAX_TEXT_CHARS = 32_768;
+
+const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value) &&
+  [Object.prototype, null].includes(Object.getPrototypeOf(value));
+
+function exactKeys(frame, allowed) {
+  return Object.keys(frame).every(key => allowed.includes(key));
+}
+
+function image(value, maxChars) {
+  return isPlain(value) && exactKeys(value, ['mime', 'data']) && IMAGE_MIME.has(value.mime) &&
+    typeof value.data === 'string' && value.data.length > 0 && value.data.length <= maxChars &&
+    BASE64.test(value.data);
+}
+
+/**
+ * Validates one client JSON control frame. Returns { ok: true, frame } with a
+ * rebuilt frame (only known fields), or { ok: false, code } where code is
+ * INVALID_FRAME or FRAME_TOO_LARGE. Ordering rules live in the session.
+ */
+export function parseClientControlFrame(text, { maxMessageBytes }) {
+  if (Buffer.byteLength(text) > maxMessageBytes) return { ok: false, code: 'FRAME_TOO_LARGE' };
+  let frame;
+  try { frame = JSON.parse(text); } catch { return { ok: false, code: 'INVALID_FRAME' }; }
+  if (!isPlain(frame) || typeof frame.type !== 'string') return { ok: false, code: 'INVALID_FRAME' };
+  const bad = { ok: false, code: 'INVALID_FRAME' };
+  switch (frame.type) {
+    case 'hello':
+      if (!exactKeys(frame, ['type', 'session_id', 'installation_id']) ||
+          !ID.test(frame.session_id ?? '') || !ID.test(frame.installation_id ?? '')) return bad;
+      return { ok: true, frame: { type: 'hello', session_id: frame.session_id, installation_id: frame.installation_id } };
+    case 'audio_end':
+    case 'close':
+      return exactKeys(frame, ['type']) ? { ok: true, frame: { type: frame.type } } : bad;
+    case 'ping':
+      if (!exactKeys(frame, ['type', 'id']) || (frame.id !== undefined && !ID.test(frame.id))) return bad;
+      return { ok: true, frame: { type: 'ping', ...(frame.id && { id: frame.id }) } };
+    case 'video':
+      if (!exactKeys(frame, ['type', 'mime', 'data']) || !image({ mime: frame.mime, data: frame.data }, maxMessageBytes)) return bad;
+      return { ok: true, frame: { type: 'video', mime: frame.mime, data: frame.data } };
+    case 'text':
+      if (!exactKeys(frame, ['type', 'text', 'image']) || typeof frame.text !== 'string' ||
+          frame.text.trim().length === 0 || frame.text.length > MAX_TEXT_CHARS ||
+          (frame.image !== undefined && !image(frame.image, maxMessageBytes))) return bad;
+      return { ok: true, frame: { type: 'text', text: frame.text, ...(frame.image && { image: { mime: frame.image.mime, data: frame.image.data } }) } };
+    case 'tool_result':
+      if (!exactKeys(frame, ['type', 'call_id', 'name', 'response']) || !ID.test(frame.call_id ?? '') ||
+          !NAME.test(frame.name ?? '') || !isPlain(frame.response)) return bad;
+      return { ok: true, frame: { type: 'tool_result', call_id: frame.call_id, name: frame.name, response: frame.response } };
+    case 'reauth':
+      if (!exactKeys(frame, ['type', 'access_token']) || typeof frame.access_token !== 'string' ||
+          frame.access_token.length < 1 || frame.access_token.length > MAX_TOKEN_CHARS) return bad;
+      return { ok: true, frame: { type: 'reauth', access_token: frame.access_token } };
+    default:
+      return bad;
+  }
+}
+
+/**
+ * Rebuilds an upstream frame as a client-safe frame, or returns null. Only the
+ * fields named here can reach a client, so raw provider payloads, URLs and
+ * error text never pass through.
+ */
+export function toClientFrame(frame, { maxMessageBytes, toolNames }) {
+  if (!isPlain(frame)) return null;
+  switch (frame.type) {
+    case 'audio':
+      return Buffer.isBuffer(frame.data) && frame.data.length > 0 ? { binary: frame.data } : null;
+    case 'transcript':
+      if (!['input', 'output'].includes(frame.role) || typeof frame.text !== 'string' || frame.text.length > MAX_TEXT_CHARS) return null;
+      return { json: { type: 'transcript', role: frame.role, text: frame.text, final: frame.final === true } };
+    case 'text':
+      return typeof frame.text === 'string' && frame.text.length <= MAX_TEXT_CHARS
+        ? { json: { type: 'text', text: frame.text } } : null;
+    case 'tool_call': {
+      if (!ID.test(frame.call_id ?? '') || !NAME.test(frame.name ?? '') || !isPlain(frame.args)) return null;
+      if (!toolNames.has(frame.name)) return { denied: 'TOOL_NOT_ALLOWED' };
+      const json = { type: 'tool_call', call_id: frame.call_id, name: frame.name, args: frame.args };
+      return Buffer.byteLength(JSON.stringify(json)) <= maxMessageBytes ? { json } : null;
+    }
+    case 'tool_cancel':
+      return Array.isArray(frame.call_ids) && frame.call_ids.length <= 32 && frame.call_ids.every(id => ID.test(id ?? ''))
+        ? { json: { type: 'tool_cancel', call_ids: [...frame.call_ids] } } : null;
+    case 'turn_complete':
+    case 'interrupted':
+      return { json: { type: frame.type } };
+    default:
+      return null;
+  }
+}
+
+/** Provider-reported usage, if the upstream supplied it. Counters only. */
+export function providerUsageFrom(frame) {
+  if (frame?.type !== 'usage' || !isPlain(frame.counters)) return null;
+  const counters = {};
+  for (const name of ['inputTokens', 'outputTokens', 'totalTokens']) {
+    if (Number.isSafeInteger(frame.counters[name]) && frame.counters[name] >= 0) counters[name] = frame.counters[name];
+  }
+  return Object.keys(counters).length > 0 ? counters : null;
+}
+
+/**
+ * Usage for checkpoints and the final event. Byte counts are measured at the
+ * relay. They are labeled estimated because the provider bills its own way.
+ * Provider counters are labeled observed. No data at all gives null, never
+ * a fabricated zero.
+ */
+export function buildUsage({ inBytes, outBytes, provider }) {
+  if (inBytes === 0 && outBytes === 0 && !provider) return null;
+  return {
+    source: provider ? 'observed' : 'estimated',
+    ...provider,
+    audioInputBytes: inBytes,
+    audioOutputBytes: outBytes,
+    audioInputDurationMs: Math.floor(inBytes / AUDIO_IN_BYTES_PER_MS),
+    audioOutputDurationMs: Math.floor(outBytes / AUDIO_OUT_BYTES_PER_MS),
+  };
+}

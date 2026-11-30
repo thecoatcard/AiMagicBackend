@@ -1,0 +1,197 @@
+import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
+import { executeGatewayRequest } from '../gateway/executeGatewayRequest.js';
+import { createSseStream } from '../gateway/sseStream.js';
+import { parseGenerateInput } from '../gateway/requestContract.js';
+
+// Embed bodies are small. Generate and stream may carry inline base64 attachments;
+// the per-profile attachment limits in capabilityPolicy.js stay below this.
+const EMBED_BODY_LIMIT = 64 * 1024;
+const INLINE_BODY_LIMIT = 16 * 1024 * 1024;
+const BODY_FIELDS = new Set(['operation', 'model', 'input', 'tools']);
+const LABEL = /^[a-z][a-z0-9_-]{0,63}$/;
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
+const MAX_EMBED_TEXTS = 32;
+const MAX_EMBED_DIMENSIONS = 3072;
+const PENDING = new Set(['ADMITTED', 'RESERVED', 'DISPATCHING']);
+const TERMINAL = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED']);
+
+function parseBody(body, kind) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      Object.keys(body).some(key => !BODY_FIELDS.has(key))) return null;
+  const { operation, model, input, tools = [] } = body;
+  if (typeof operation !== 'string' || !LABEL.test(operation) ||
+      typeof model !== 'string' || !LABEL.test(model) ||
+      !input || typeof input !== 'object' || Array.isArray(input)) return null;
+  if (kind === 'embed') {
+    const texts = input.texts;
+    if (Object.keys(input).length !== 1 || Object.hasOwn(body, 'tools') || !Object.hasOwn(input, 'texts') ||
+        !Array.isArray(texts) || texts.length === 0 || texts.length > MAX_EMBED_TEXTS ||
+        !Array.from(texts).every(text => typeof text === 'string' && text.trim().length > 0)) return null;
+    return { operation, model, input: { texts: [...texts] } };
+  }
+  const parsedInput = parseGenerateInput(input);
+  if (!parsedInput || !Array.isArray(tools) || tools.length > 16 ||
+      !Array.from(tools).every(tool => typeof tool === 'string' && LABEL.test(tool)) ||
+      new Set(tools).size !== tools.length) return null;
+  return { operation, model, input: parsedInput, tools };
+}
+
+function profileAllowsKind(profile, kind) {
+  const configured = Object.getOwnPropertyDescriptor(profile, 'kind');
+  return configured ? configured.value === kind : kind === 'generate';
+}
+
+function outputFields(kind, payload, value) {
+  // A stream success is delivered as events, never as a JSON body.
+  if (kind === 'stream') return null;
+  if (kind === 'generate') return typeof value === 'string' ? { text: value } : null;
+  const vectors = value?.embeddings;
+  const dimensions = vectors?.[0]?.length;
+  if (!Array.isArray(vectors) || vectors.length !== payload.input.texts.length ||
+      !Number.isInteger(dimensions) || dimensions < 1 || dimensions > MAX_EMBED_DIMENSIONS ||
+      !Array.from(vectors).every(vector => Array.isArray(vector) && vector.length === dimensions &&
+        Array.from(vector).every(Number.isFinite))) return null;
+  return { embeddings: vectors };
+}
+
+function sendProblem(reply, status, code, error, requestId) {
+  return reply.code(status).send({ code, error, ...(requestId && { request_id: requestId }) });
+}
+
+function serializeResult(reply, result, kind, payload) {
+  const requestId = result.requestId;
+  switch (result.status) {
+    case 'succeeded': {
+      const output = outputFields(kind, payload, result.value);
+      if (output) return { request_id: requestId, model_used: payload.model, ...output, ...(result.usage && { usage: result.usage }) };
+      return sendProblem(reply, 502, 'INVALID_PROVIDER_RESPONSE', 'Provider response could not be read', requestId);
+    }
+    case 'replayed':
+      if (PENDING.has(result.state) || TERMINAL.has(result.state)) {
+        return reply.code(PENDING.has(result.state) ? 202 : 200).send({ request_id: requestId, state: result.state });
+      }
+      // A replay of UNRESOLVED carries the same explicit outcome warning.
+      return sendProblem(reply, 409, 'OUTCOME_UNKNOWN', 'The original request outcome is unknown', requestId);
+    case 'conflict':
+      return sendProblem(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This key was already used with a different payload', requestId);
+    case 'denied':
+      return sendProblem(reply, 429, 'QUOTA_EXCEEDED', 'Gateway quota exceeded for this request', requestId);
+    case 'failed':
+      return sendProblem(reply, 502, 'PROVIDER_FAILED', 'The provider could not complete the request', requestId);
+    case 'cancelled':
+      return sendProblem(reply, 409, 'REQUEST_CANCELLED', 'The request was cancelled', requestId);
+    case 'unresolved':
+      return sendProblem(reply, 409, 'OUTCOME_UNKNOWN', 'The original request outcome is unknown', requestId);
+    default:
+      return sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', requestId);
+  }
+}
+
+/**
+ * Server-owned wiring supplies installed capabilities and prepares the quota,
+ * credential selection, and adapter. Preparation performs no provider I/O.
+ */
+export async function gatewayInferenceRoutes(fastify, {
+  profiles = GATEWAY_CAPABILITY_PROFILES, prepare, prepareEmbed, prepareStream,
+} = {}) {
+  registerOperation(fastify, 'generate', profiles, prepare);
+  registerOperation(fastify, 'embed', profiles, prepareEmbed);
+  registerOperation(fastify, 'stream', profiles, prepareStream);
+}
+
+// Shared by every operation: session, idempotency key, body and capability policy.
+// Returns null after sending the problem response.
+function admitRequest(request, reply, kind, profiles, prepare) {
+  const user = request.user;
+  if (user?.sessionVersion !== 'v2' || !user.email || !user.installationId || !user.product) {
+    sendProblem(reply, 401, 'UNAUTHORIZED', 'Installation session required');
+    return null;
+  }
+  if (typeof prepare !== 'function') {
+    sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
+    return null;
+  }
+  const idempotencyKey = request.headers['idempotency-key'];
+  const input = parseBody(request.body, kind);
+  if (typeof idempotencyKey !== 'string' || !IDEMPOTENCY_KEY.test(idempotencyKey) || !input) {
+    sendProblem(reply, 400, 'INVALID_REQUEST', 'A valid request body and Idempotency-Key header are required');
+    return null;
+  }
+  const policy = authorizeGatewayCapability({ ...input, product: user.product }, profiles);
+  if (!policy.allowed || !profileAllowsKind(policy.profile, kind)) {
+    sendProblem(reply, 403, 'CAPABILITY_DENIED', 'The requested capability is unavailable');
+    return null;
+  }
+  const admissionRequest = {
+    accountEmail: user.email,
+    installationId: user.installationId,
+    product: user.product,
+    operation: input.operation,
+    idempotencyKey,
+    payload: kind === 'embed'
+      ? { model: input.model, input: { texts: [...input.input.texts] } }
+      : { model: input.model, input: { ...input.input }, tools: [...input.tools] },
+  };
+  return { user, input, profile: policy.profile, admissionRequest };
+}
+
+function streamErrorEvent(result) {
+  switch (result.status) {
+    case 'failed':
+      return { code: 'PROVIDER_FAILED', error: 'The provider could not complete the request', state: 'FAILED' };
+    case 'cancelled':
+      return { code: 'REQUEST_CANCELLED', error: 'The request was cancelled', state: 'CANCELLED' };
+    case 'unresolved':
+      return { code: 'OUTCOME_UNKNOWN', error: 'The request outcome is unknown', state: 'UNRESOLVED' };
+    default:
+      return { code: 'GATEWAY_UNAVAILABLE', error: 'Gateway temporarily unavailable', state: 'UNKNOWN' };
+  }
+}
+
+function registerOperation(fastify, kind, profiles, prepare) {
+  fastify.post(`/v1/ai/${kind}`, { bodyLimit: kind === 'embed' ? EMBED_BODY_LIMIT : INLINE_BODY_LIMIT }, async (request, reply) => {
+    const admitted = admitRequest(request, reply, kind, profiles, prepare);
+    if (!admitted) return reply;
+    const { user, input, profile, admissionRequest } = admitted;
+
+    const controller = new AbortController();
+    const onClose = () => { if (!reply.raw.writableEnded) controller.abort(); };
+    reply.raw.once('close', onClose);
+    if (reply.raw.destroyed) onClose();
+    let sse;
+    try {
+      if (controller.signal.aborted) return;
+      const prepared = await prepare({ user, profile, input, signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (!prepared) return sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
+      let execution = prepared;
+      if (kind === 'stream') {
+        // The prepared context owns the byte, event and drain bounds.
+        const { createDispatch, limits, ...rest } = prepared;
+        sse = createSseStream({ reply, signal: controller.signal, limits });
+        execution = { ...rest, dispatch: createDispatch(sse) };
+      }
+      const result = await executeGatewayRequest({
+        ...execution,
+        signal: controller.signal,
+        request: admissionRequest,
+      });
+      if (sse?.started) {
+        if (result.status === 'succeeded') {
+          return await sse.finish('completed', {
+            model_used: admissionRequest.payload.model, state: 'SUCCEEDED', usage: result.usage ?? null,
+          });
+        }
+        return await sse.finish('error', streamErrorEvent(result));
+      }
+      if (!reply.raw.destroyed) return serializeResult(reply, result, kind, admissionRequest.payload);
+    } catch {
+      if (sse?.started) return await sse.finish('error', streamErrorEvent({}));
+      if (!reply.raw.destroyed) {
+        return sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
+      }
+    } finally {
+      reply.raw.removeListener('close', onClose);
+    }
+  });
+}

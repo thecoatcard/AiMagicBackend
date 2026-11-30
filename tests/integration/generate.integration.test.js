@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { buildTestServer, makeToken } from './helpers/setup.js';
-import { getKey, disableKey } from '../../src/redis/keyPool.js';
+import { getKey, disableKey, cooldownKey, evictUnavailableKey } from '../../src/redis/keyPool.js';
+import { recordFailure } from '../../src/redis/modelHealth.js';
 import { streamGenerateContent } from '../../src/services/gemini.js';
 
 let app;
@@ -122,6 +123,35 @@ describe('Generate Integration', () => {
       expect(disableKey).toHaveBeenCalledWith('leaked-test-key', 'key_leaked');
       expect(bodyStream.json).toHaveBeenCalled();
       expect(bodyStream.destroy).toHaveBeenCalled();
+    });
+
+    it('evicts an unavailable credential and streams with the next key', async () => {
+      const gone = Object.assign(new Error('record gone'), { code: 'CREDENTIAL_UNAVAILABLE' });
+      const bodyStream = { on: vi.fn(), destroy: vi.fn(), json: vi.fn(async () => ({ error: { message: 'API key reported as leaked' } })) };
+      vi.mocked(getKey).mockResolvedValueOnce('cred-gone').mockResolvedValueOnce('cred-ok').mockResolvedValueOnce(null);
+      vi.mocked(streamGenerateContent).mockRejectedValueOnce(gone).mockResolvedValueOnce({ status: 400, bodyStream });
+      vi.mocked(recordFailure).mockClear();
+      vi.mocked(cooldownKey).mockClear();
+      vi.mocked(streamGenerateContent).mockClear();
+      await app.inject({ method: 'POST', url: '/v1/generate/stream', headers, payload: { prompt: 'Hello', model: 'test-model' } });
+      expect(evictUnavailableKey).toHaveBeenCalledWith('cred-gone');
+      expect(streamGenerateContent).toHaveBeenCalledTimes(2);
+      expect(recordFailure).not.toHaveBeenCalled();
+      expect(cooldownKey).not.toHaveBeenCalled();
+    });
+
+    it('fails fast with a generic 503 on a key provider outage and leaves model health alone', async () => {
+      const outage = Object.assign(new Error('kms secret detail'), { code: 'CREDENTIAL_KMS_UNAVAILABLE' });
+      vi.mocked(getKey).mockResolvedValueOnce('cred-1');
+      vi.mocked(streamGenerateContent).mockReset().mockRejectedValueOnce(outage);
+      vi.mocked(recordFailure).mockClear();
+      vi.mocked(cooldownKey).mockClear();
+      const res = await app.inject({ method: 'POST', url: '/v1/generate/stream', headers, payload: { prompt: 'Hello', model: 'test-model' } });
+      expect(res.statusCode).toBe(503);
+      expect(res.json()).toMatchObject({ code: 'PROVIDER_CREDENTIALS_UNAVAILABLE' });
+      expect(res.body).not.toContain('kms secret detail');
+      expect(recordFailure).not.toHaveBeenCalled();
+      expect(cooldownKey).not.toHaveBeenCalled();
     });
 
     it('should accept same body shape as /v1/generate', async () => {

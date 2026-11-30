@@ -33,6 +33,18 @@ export function writeAuditLog({ actorEmail, action, targetEmail = null, meta = {
     .catch(() => {}); // never block the request path
 }
 
+/** Persist a security-critical audit event before reporting success. */
+export async function recordAuditLog({ actorEmail, action, targetEmail = null, meta = {} }) {
+  const db = await getDb();
+  await db.collection('audit_log').insertOne({
+    actor_email: actorEmail,
+    action,
+    target_email: targetEmail,
+    meta,
+    created_at: new Date(),
+  });
+}
+
 /**
  * List audit log entries with optional filters and pagination.
  *

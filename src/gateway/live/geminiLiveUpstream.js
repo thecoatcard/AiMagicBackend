@@ -1,0 +1,276 @@
+import { WebSocket } from 'ws';
+import { getActiveCredentialMaterial } from '../../db/credentials.js';
+
+/**
+ * UpstreamLive for the Gemini Live (BidiGenerateContent) WebSocket.
+ *
+ * Protocol (derived from the @google/genai SDK and the Interview and Dictation
+ * clients, not yet verified against the real service, see docs 16):
+ *   URL      wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent
+ *   Auth     x-goog-api-key header (the SDK also accepts ?key=, the header keeps the key out of URLs)
+ *   First    { setup: { model, generationConfig, systemInstruction, tools, inputAudioTranscription, ... } }
+ *   Then     wait for { setupComplete }
+ *   In       { realtimeInput: { audio | video | audioStreamEnd } }, { clientContent: { turns, turnComplete } },
+ *            { toolResponse: { functionResponses } }
+ *   Out      { serverContent: { modelTurn.parts, inputTranscription, outputTranscription, turnComplete, interrupted } },
+ *            { toolCall }, { toolCallCancellation }, { usageMetadata }, { goAway }, { sessionResumptionUpdate }
+ *
+ * The credential is read through the credential lease inside connect() only.
+ * It is never logged, returned or put in an error message. Errors thrown here
+ * carry fixed text, never provider text or URLs.
+ */
+export const GEMINI_LIVE_URL = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+const AUDIO_IN_MIME = 'audio/pcm;rate=16000';
+const MAX_PROVIDER_MESSAGE_BYTES = 1024 * 1024;
+const MAX_SEND_BACKLOG_BYTES = 1024 * 1024;
+const MAX_PROVIDER_DROPS = 1000;
+
+const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const counter = value => (Number.isSafeInteger(value) && value >= 0 ? value : undefined);
+
+function buildSetup({ providerModel, config }) {
+  const setup = {
+    model: `models/${providerModel}`,
+    generationConfig: { responseModalities: [...config.responseModalities] },
+  };
+  if (config.systemInstruction) setup.systemInstruction = { parts: [{ text: config.systemInstruction }] };
+  if (config.inputTranscription) setup.inputAudioTranscription = {};
+  if (config.outputTranscription) setup.outputAudioTranscription = {};
+  if (config.toolDeclarations?.length > 0) setup.tools = [{ functionDeclarations: config.toolDeclarations.map(tool => structuredClone(tool)) }];
+  if (config.realtimeInputConfig) setup.realtimeInputConfig = structuredClone(config.realtimeInputConfig);
+  return { setup };
+}
+
+/** Provider message to normalized frames. Unknown shapes produce nothing. */
+export function mapProviderMessage(message) {
+  const frames = [];
+  if (!isPlain(message)) return frames;
+  const content = message.serverContent;
+  if (isPlain(content)) {
+    const parts = Array.isArray(content.modelTurn?.parts) ? content.modelTurn.parts : [];
+    for (const part of parts) {
+      if (!isPlain(part)) continue;
+      if (isPlain(part.inlineData) && typeof part.inlineData.data === 'string' &&
+          typeof part.inlineData.mimeType === 'string' && part.inlineData.mimeType.startsWith('audio/pcm')) {
+        const data = Buffer.from(part.inlineData.data, 'base64');
+        if (data.length > 0) frames.push({ type: 'audio', data });
+      } else if (typeof part.text === 'string' && part.text.length > 0 && part.thought !== true) {
+        frames.push({ type: 'text', text: part.text });
+      }
+    }
+    if (typeof content.inputTranscription?.text === 'string') {
+      frames.push({ type: 'transcript', role: 'input', text: content.inputTranscription.text, final: true });
+    }
+    if (typeof content.interimInputTranscription?.text === 'string') {
+      frames.push({ type: 'transcript', role: 'input', text: content.interimInputTranscription.text, final: false });
+    }
+    if (typeof content.outputTranscription?.text === 'string') {
+      frames.push({ type: 'transcript', role: 'output', text: content.outputTranscription.text, final: true });
+    }
+    if (content.interrupted === true) frames.push({ type: 'interrupted' });
+    if (content.turnComplete === true) frames.push({ type: 'turn_complete' });
+  }
+  if (Array.isArray(message.toolCall?.functionCalls)) {
+    for (const call of message.toolCall.functionCalls) {
+      if (!isPlain(call) || typeof call.id !== 'string' || typeof call.name !== 'string') continue;
+      frames.push({ type: 'tool_call', call_id: call.id, name: call.name, args: isPlain(call.args) ? call.args : {} });
+    }
+  }
+  if (Array.isArray(message.toolCallCancellation?.ids)) {
+    frames.push({ type: 'tool_cancel', call_ids: message.toolCallCancellation.ids.filter(id => typeof id === 'string') });
+  }
+  if (isPlain(message.usageMetadata)) {
+    const usage = message.usageMetadata;
+    const counters = {
+      inputTokens: counter(usage.promptTokenCount),
+      outputTokens: counter(usage.responseTokenCount),
+      totalTokens: counter(usage.totalTokenCount),
+    };
+    for (const name of Object.keys(counters)) if (counters[name] === undefined) delete counters[name];
+    if (Object.keys(counters).length > 0) frames.push({ type: 'usage', counters });
+  }
+  return frames;
+}
+
+/**
+ * options:
+ *   credentialId, credentialLease   from the Live handle (lease is passed to the credential store)
+ *   providerModel                   provider model id for this session
+ *   config                          { responseModalities, systemInstruction, inputTranscription,
+ *                                     outputTranscription, toolDeclarations, realtimeInputConfig }
+ *   connectTimeoutMs, closeTimeoutMs
+ *   url, WebSocketImpl, getMaterial  injectable for tests only
+ */
+export function createGeminiLiveUpstream({
+  credentialId, credentialLease, providerModel, config,
+  connectTimeoutMs = 10_000, closeTimeoutMs = 3000,
+  url = GEMINI_LIVE_URL, WebSocketImpl = WebSocket, getMaterial = getActiveCredentialMaterial,
+}) {
+  if (typeof providerModel !== 'string' || !providerModel || !Array.isArray(config?.responseModalities)) {
+    throw new TypeError('providerModel and config.responseModalities are required');
+  }
+  let handler = () => {};
+  let ws = null;
+  let state = 'new'; // new, connecting, open, closing, closed
+  let aborted = false;
+  let goAway = false;
+  let ended = false;
+  let drops = 0;
+  let tokens = {};
+  let rejectConnect = null;
+  let closePromise = null;
+
+  function emit(frame) {
+    try { handler(frame); } catch { /* a handler error must not break the provider socket */ }
+  }
+
+  function emitEnd(clean) {
+    if (ended) return;
+    ended = true;
+    emit({ type: 'end', clean });
+  }
+
+  function onProviderMessage(raw) {
+    let message;
+    try { message = JSON.parse(raw.toString('utf8')); } catch { message = null; }
+    if (!isPlain(message)) {
+      drops += 1;
+      if (drops > MAX_PROVIDER_DROPS) fail();
+      return;
+    }
+    if (isPlain(message.goAway)) goAway = true;
+    for (const frame of mapProviderMessage(message)) {
+      if (frame.type === 'usage') {
+        // Counters never go down, so a late smaller value cannot shrink the total.
+        for (const name of Object.keys(frame.counters)) tokens[name] = Math.max(tokens[name] ?? 0, frame.counters[name]);
+        emit({ type: 'usage', counters: { ...tokens } });
+      } else {
+        emit(frame);
+      }
+    }
+  }
+
+  function fail() {
+    state = 'closed';
+    try { ws?.terminate(); } catch { /* gone */ }
+    emitEnd(false);
+  }
+
+  async function connect({ signal } = {}) {
+    if (state !== 'new') throw new Error('Live upstream already used');
+    state = 'connecting';
+    const stop = () => abort();
+    signal?.addEventListener('abort', stop, { once: true });
+    try {
+      if (signal?.aborted) throw new Error('aborted');
+      let key = await getMaterial(credentialId, { lease: credentialLease });
+      if (aborted) throw new Error('aborted');
+      if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
+
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => settle(reject, new Error('Provider connect timed out')), connectTimeoutMs);
+        const settle = (fn, value) => { clearTimeout(timer); rejectConnect = null; fn(value); };
+        rejectConnect = error => settle(reject, error);
+        ws = new WebSocketImpl(url, {
+          headers: { 'x-goog-api-key': key },
+          maxPayload: MAX_PROVIDER_MESSAGE_BYTES,
+          perMessageDeflate: false,
+          handshakeTimeout: connectTimeoutMs,
+          followRedirects: false,
+        });
+        key = null;
+        ws.on('open', () => {
+          ws.send(JSON.stringify(buildSetup({ providerModel, config })), error => {
+            if (error) settle(reject, new Error('Provider connect failed'));
+          });
+        });
+        ws.on('message', raw => {
+          if (state === 'connecting') {
+            let message = null;
+            try { message = JSON.parse(raw.toString('utf8')); } catch { /* handled below */ }
+            if (isPlain(message) && message.setupComplete !== undefined) {
+              state = 'open';
+              settle(resolve);
+            }
+            return;
+          }
+          if (state === 'open') onProviderMessage(raw);
+        });
+        ws.on('error', () => {
+          if (state === 'connecting') settle(reject, new Error('Provider connect failed'));
+          else if (state === 'open') fail();
+        });
+        ws.on('close', code => {
+          if (state === 'connecting') return settle(reject, new Error('Provider connect failed'));
+          const wasOpen = state === 'open';
+          state = 'closed';
+          // Normal close, or any close after goAway, is a clean provider end.
+          if (wasOpen) emitEnd(code === 1000 || goAway);
+        });
+      });
+    } catch (error) {
+      abort();
+      throw new Error(error?.message === 'Provider connect timed out' ? error.message : 'Provider connect failed');
+    } finally {
+      signal?.removeEventListener('abort', stop);
+    }
+  }
+
+  async function sendFrame(frame) {
+    if (state !== 'open' || ws?.readyState !== WebSocket.OPEN) throw new Error('Provider session is not open');
+    if (ws.bufferedAmount > MAX_SEND_BACKLOG_BYTES) throw new Error('Provider send backlog');
+    let message;
+    switch (frame?.type) {
+      case 'audio':
+        message = { realtimeInput: { audio: { data: frame.data.toString('base64'), mimeType: AUDIO_IN_MIME } } };
+        break;
+      case 'audio_end':
+        message = { realtimeInput: { audioStreamEnd: true } };
+        break;
+      case 'video':
+        message = { realtimeInput: { video: { data: frame.data, mimeType: frame.mime } } };
+        break;
+      case 'text':
+        message = { clientContent: {
+          turns: [{ role: 'user', parts: [
+            ...(frame.image ? [{ inlineData: { data: frame.image.data, mimeType: frame.image.mime } }] : []),
+            { text: frame.text },
+          ] }],
+          turnComplete: true,
+        } };
+        break;
+      case 'tool_result':
+        message = { toolResponse: { functionResponses: [{ id: frame.call_id, name: frame.name, response: frame.response }] } };
+        break;
+      default:
+        throw new Error('Unsupported frame');
+    }
+    await new Promise((resolve, reject) => {
+      ws.send(JSON.stringify(message), error => (error ? reject(new Error('Provider send failed')) : resolve()));
+    });
+  }
+
+  function close() {
+    if (closePromise) return closePromise;
+    closePromise = new Promise(resolve => {
+      if (!ws || state === 'closed' || state === 'new') { state = 'closed'; return resolve(); }
+      state = 'closing';
+      const timer = setTimeout(() => { try { ws.terminate(); } catch { /* gone */ } }, closeTimeoutMs);
+      ws.once('close', () => { clearTimeout(timer); state = 'closed'; resolve(); });
+      try { ws.close(1000); } catch { try { ws.terminate(); } catch { /* gone */ } }
+    });
+    return closePromise;
+  }
+
+  function abort() {
+    aborted = true;
+    // Nothing more is reported once the relay asked for the stop.
+    ended = true;
+    const wasConnecting = state === 'connecting';
+    state = 'closed';
+    try { ws?.terminate(); } catch { /* gone */ }
+    if (wasConnecting) rejectConnect?.(new Error('aborted'));
+  }
+
+  return { connect, sendFrame, onFrame(fn) { handler = fn; }, close, abort };
+}

@@ -22,7 +22,8 @@ import {
   notifyAccountUnblocked,
   notifyPlanChanged,
 } from '../services/notifications.js';
-import { writeAuditLog } from '../db/auditLog.js';
+import { recordAuditLog, writeAuditLog } from '../db/auditLog.js';
+import { createSupportGrant } from '../auth/supportImpersonation.js';
 
 export async function usersRoutes(fastify) {
   // ── GET /v1/users/me — own profile (any authenticated user) ────────────────
@@ -216,7 +217,7 @@ export async function usersRoutes(fastify) {
         iat: Math.floor(Date.now() / 1000)
       },
       cfg.jwtSecret,
-      { expiresIn: '2h' } // Give them 2 hours for support
+      { expiresIn: '1h' }
     );
     writeAuditLog({
       actorEmail:  request.user.email,
@@ -225,6 +226,34 @@ export async function usersRoutes(fastify) {
       meta:        { target_role: user.role },
     });
     return { token, expires_in: '1h', impersonating: email };
+  });
+
+  // Browser support tabs exchange this one-use grant without putting a JWT in a URL.
+  fastify.post('/v1/users/:email/impersonation-grant', {
+    preHandler: requireOwner,
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['tab_nonce'],
+        properties: { tab_nonce: { type: 'string', minLength: 16, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' } },
+      },
+    },
+  }, async (request, reply) => {
+    const targetEmail = decodeURIComponent(request.params.email);
+    if (targetEmail === request.user.email) {
+      return reply.status(400).send({ error: 'Cannot impersonate your own account', code: 'INVALID' });
+    }
+    const result = await createSupportGrant({
+      actorEmail: request.user.email,
+      actorSessionId: request.user.sessionId,
+      targetEmail,
+      tabNonce: request.body.tab_nonce,
+      origin: request.headers.origin,
+    });
+    if (!result) return reply.status(403).send({ error: 'Support access unavailable', code: 'FORBIDDEN' });
+    await recordAuditLog({ actorEmail: request.user.email, action: 'impersonation_grant', targetEmail });
+    return result;
   });
 
   // ── PATCH /v1/users/:email/block — block a user (admin only) ───────────────

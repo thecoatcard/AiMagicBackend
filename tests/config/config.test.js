@@ -9,6 +9,8 @@ vi.hoisted(() => {
   process.env.GEMINI_KEYS = 'key1,key2';
   process.env.DEFAULT_MODEL = 'test-model';
   process.env.OWNER_EMAIL = 'owner@test.com';
+  process.env.FRONTEND_URL = 'http://web.example.test:3000/app';
+  process.env.CORS_ORIGINS = 'https://admin.example.test/settings, http://web.example.test:3000/';
 });
 
 // Mock dotenv/config to prevent .env file from overriding test env vars
@@ -38,6 +40,13 @@ describe('config', () => {
     expect(config.ownerEmail).toBe('owner@test.com');
   });
 
+  it('should normalize and deduplicate web and additional CORS origins', () => {
+    expect(config.corsOrigins).toEqual([
+      'http://web.example.test:3000',
+      'https://admin.example.test',
+    ]);
+  });
+
   it('should set jwtSecret from env', () => {
     expect(config.jwtSecret).toBe('test-jwt-secret');
   });
@@ -48,5 +57,18 @@ describe('config', () => {
 
   it('should have default maxRetries', () => {
     expect(config.maxRetries).toBeGreaterThan(0);
+  });
+});
+
+describe('config legacyCredentialMode', () => {
+  it('defaults to the plaintext legacy pool', () => {
+    expect(config.legacyCredentialMode).toBe('plaintext');
+  });
+
+  it('rejects an unknown mode at startup', async () => {
+    vi.resetModules();
+    vi.stubEnv('LEGACY_CREDENTIAL_MODE', 'hybrid');
+    await expect(import('../../src/config.js')).rejects.toThrow('LEGACY_CREDENTIAL_MODE');
+    vi.unstubAllEnvs();
   });
 });

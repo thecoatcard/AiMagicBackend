@@ -4,38 +4,11 @@ import { config } from '../config.js';
 import { requireAdmin } from '../auth/roles.js';
 
 export async function debugRoutes(fastify) {
-  fastify.post('/v1/debug/test-key', {
-    preHandler: requireAdmin,
-    schema: {
-      body: {
-        type: 'object',
-        required: ['key'],
-        properties: {
-          key:   { type: 'string', minLength: 1 },
-          model: { type: 'string' },
-        },
-      },
-    },
-  }, async (request) => {
-    const { key, model = config.defaultModel } = request.body;
-    const start = Date.now();
-
-    let status, error, latencyMs;
-    try {
-      const result = await generateContent(key, model, 'Say "ok"', { maxOutputTokens: 5 });
-      status = result.status;
-      latencyMs = Date.now() - start;
-      if (result.status === 200) {
-        return { ok: true, status, latency_ms: latencyMs, model };
-      }
-      error = result.data?.error?.message || `HTTP ${result.status}`;
-    } catch (err) {
-      status = err.code === 'TIMEOUT' ? 'timeout' : 'error';
-      error = err.message;
-      latencyMs = Date.now() - start;
-    }
-
-    return { ok: false, status, error, latency_ms: latencyMs, model };
+  fastify.post('/v1/debug/test-key', { preHandler: requireAdmin }, async (_request, reply) => {
+    return reply.code(410).send({
+      error: 'Raw credential probes are retired',
+      code: 'OPERATOR_PROVISIONING_REQUIRED',
+    });
   });
 
   fastify.post('/v1/debug/test-model', {

@@ -49,12 +49,15 @@ export async function switchToNextRedis() {
   }
 
   _failoverPromise = (async () => {
+    // Without an await, the finally block below would run before this promise is
+    // assigned, leaving a settled promise stored and blocking every later failover.
+    await Promise.resolve();
     try {
       _lastFailoverTime = Date.now();
       const oldIndex = _currentIndex;
       _currentIndex = (_currentIndex + 1) % config.redisUrls.length;
       
-      console.warn(`[Redis] Failing over: ${config.redisUrls[oldIndex]} -> ${config.redisUrls[_currentIndex]}`);
+      console.warn(`[Redis] Failing over from instance #${oldIndex} to #${_currentIndex}`);
 
       if (_client) {
         _client.quit().catch(() => {});

@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from 'crypto';
 import { config } from '../config.js';
 import { getKey, returnKey, cooldownKey, disableKey, recordKeySuccess, recordKeyFailure, isPoolExhausted, classifyKeyFailure } from '../redis/keyPool.js';
+import { isCredentialError, settleCredentialError, CREDENTIALS_UNAVAILABLE_CODE, CREDENTIALS_UNAVAILABLE_MESSAGE } from '../credentials/credentialFailure.js';
 import { generateContent, embedContent, batchEmbedContents, generateImage } from './gemini.js';
 import { recordSuccess, recordFailure, getBestModel } from '../redis/modelHealth.js';
 import { getActiveFallbackModels, getImageModels } from '../redis/modelConfig.js';
@@ -144,6 +145,13 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     try {
       result = await generateContent(key, currentModel, prompt, options, effectiveTimeoutMs);
     } catch (err) {
+      if (isCredentialError(err)) {
+        if (await settleCredentialError(key, err) === 'skip') continue;
+        logError({ type: 'credential', model: currentModel, key_masked: lastKeyMasked, message: err.code });
+        logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
+        requestsTotal.inc({ model: currentModel, status: 'error' });
+        return { error: CREDENTIALS_UNAVAILABLE_MESSAGE, code: CREDENTIALS_UNAVAILABLE_CODE, request_id: reqId, httpStatus: 503 };
+      }
       await returnKey(key);
 
       if (err.code === 'TIMEOUT') {
@@ -373,6 +381,11 @@ export async function runEmbed({ text, model, requestId, userEmail } = {}) {
         result = await embedContent(key, currentModel, text, effectiveTimeoutMs);
       }
     } catch (err) {
+      if (isCredentialError(err)) {
+        if (await settleCredentialError(key, err) === 'skip') continue;
+        logError({ type: 'credential', model: currentModel, key_masked: lastKeyMasked, message: err.code });
+        return { error: CREDENTIALS_UNAVAILABLE_MESSAGE, code: CREDENTIALS_UNAVAILABLE_CODE, request_id: reqId, httpStatus: 503 };
+      }
       await returnKey(key);
       if (err.code === 'TIMEOUT') {
         await recordFailure(currentModel, 'timeout');
@@ -500,6 +513,11 @@ export async function runImageGeneration({ prompt, options = {}, requestId, user
     try {
       result = await generateImage(key, currentModel, prompt, options, effectiveTimeoutMs);
     } catch (err) {
+      if (isCredentialError(err)) {
+        if (await settleCredentialError(key, err) === 'skip') continue;
+        logError({ type: 'credential', model: currentModel, key_masked: lastKeyMasked, message: err.code, user_email: userEmail });
+        return { error: CREDENTIALS_UNAVAILABLE_MESSAGE, code: CREDENTIALS_UNAVAILABLE_CODE, request_id: reqId, httpStatus: 503 };
+      }
       await returnKey(key);
       if (err.code === 'TIMEOUT') {
         await recordFailure(currentModel, 'timeout');

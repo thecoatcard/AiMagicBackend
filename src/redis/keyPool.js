@@ -1,16 +1,13 @@
 import { getRedis } from './client.js';
 import { config } from '../config.js';
 import { notifyAdminKeyPoolLow } from '../services/notifications.js';
-import { upsertApiKey, removeApiKey as removeKeyFromDb, getAllApiKeys, getApiKey } from '../db/apiKeys.js';
+import { upsertApiKey, removeApiKey as removeKeyFromDb, getAllApiKeys, getApiKey, incrementApiKeyStats } from '../db/apiKeys.js';
 import { createHash } from 'crypto';
 
 const KEY_POOL_LOW_THRESHOLD = parseInt(process.env.KEY_POOL_LOW_THRESHOLD || '5', 10);
 const AUTO_RESTORE_THRESHOLD = parseInt(process.env.AUTO_RESTORE_THRESHOLD || '30', 10);
 
-const ACTIVE_LIST = 'gemini_keys';
-const COOLDOWN_ZSET = 'gemini_keys_cooldown';
-const KEY_STATS_HASH = 'gemini_key_stats'; // Hash: maskedKey -> JSON { calls, success, fail }
-const KEY_REVERSE_MAP = 'gemini_key_reverse'; // Hash: maskedKey -> rawKey (O(1) reverse lookup)
+import { ACTIVE_LIST, COOLDOWN_ZSET, KEY_STATS_HASH, KEY_REVERSE_MAP, KEY_POOL_ENCRYPTED as ENCRYPTED } from './keyPoolNames.js';
 // Score used to permanently disable a key (year 9999)
 const DISABLED_SCORE = 253402300799000;
 
@@ -44,6 +41,17 @@ const ENABLE_LUA = `
   redis.call('LPUSH', KEYS[2], ARGV[1])
   return 1
 `;
+
+// Encrypted mode only: a pool ID that is absent from the reverse map was removed.
+// ARGV[1] is the pool ID and the last ARGV is its alias. Late callers (an
+// in-flight cooldown) must not bring a removed ID back into the pool.
+const REVERSE_GUARD = `if redis.call('HGET', KEYS[3], ARGV[#ARGV]) ~= ARGV[1] then return 0 end
+`;
+
+function evalPoolScript(redis, script, keys, key, ...args) {
+  if (!ENCRYPTED) return redis.eval(script, keys.length, ...keys, key, ...args);
+  return redis.eval(REVERSE_GUARD + script, keys.length + 1, ...keys, KEY_REVERSE_MAP, key, ...args, maskKey(key));
+}
 
 /**
  * Mask a key for display: first 4 + short hash + last 4.
@@ -125,7 +133,7 @@ export async function returnKey(key) {
 export async function cooldownKey(key, ttlMs, reason = 'unknown') {
   const expireAt = Date.now() + ttlMs;
   const redis = getRedis();
-  await redis.eval(COOLDOWN_LUA, 2, ACTIVE_LIST, COOLDOWN_ZSET, key, expireAt);
+  await evalPoolScript(redis, COOLDOWN_LUA, [ACTIVE_LIST, COOLDOWN_ZSET], key, expireAt);
 
   // Sync to MongoDB with reason
   await upsertApiKey(key, { status: 'cooldown', cooldownUntil: new Date(expireAt), reason });
@@ -142,7 +150,7 @@ export async function disableKey(key, reason = 'unknown') {
   const redis = getRedis();
   const rawKey = await resolveRawKey(key);
   if (!rawKey) return; // Key not found in any pool
-  await redis.eval(DISABLE_LUA, 2, ACTIVE_LIST, COOLDOWN_ZSET, rawKey, DISABLED_SCORE);
+  await evalPoolScript(redis, DISABLE_LUA, [ACTIVE_LIST, COOLDOWN_ZSET], rawKey, DISABLED_SCORE);
 
   // A compromised verdict must not be downgraded by a later, weaker failure reason.
   const stored = await getApiKey(rawKey);
@@ -184,7 +192,7 @@ export async function enableKey(key) {
     error.code = 'KEY_QUARANTINED';
     throw error;
   }
-  await redis.eval(ENABLE_LUA, 2, COOLDOWN_ZSET, ACTIVE_LIST, rawKey);
+  await evalPoolScript(redis, ENABLE_LUA, [COOLDOWN_ZSET, ACTIVE_LIST], rawKey);
 
   // Sync to MongoDB
   await upsertApiKey(rawKey, { status: 'active' });
@@ -195,6 +203,11 @@ export async function enableKey(key) {
  * Uses a Lua script to make the check-and-insert atomic.
  */
 export async function addKey(key) {
+  if (ENCRYPTED) {
+    const error = new Error('Raw provider keys cannot be imported in encrypted credential mode');
+    error.code = 'RAW_KEY_IMPORT_DISABLED';
+    throw error;
+  }
   const redis = getRedis();
 
   // Atomic: check both active list and cooldown ZSET, then push if absent
@@ -227,14 +240,39 @@ export async function removeKey(key) {
   const rawKey = await resolveRawKey(key);
   if (!rawKey) return { removed: false };
   const masked = maskKey(rawKey);
-  await removeKeyFromDb(rawKey);
+  if (!ENCRYPTED) await removeKeyFromDb(rawKey);
   await redis.hdel(KEY_REVERSE_MAP, masked);
   await Promise.all([
     redis.lrem(ACTIVE_LIST, 0, rawKey),
     redis.zrem(COOLDOWN_ZSET, rawKey),
     redis.hdel(KEY_STATS_HASH, masked),
   ]);
+  // Encrypted mode: Redis first, so a late cooldown cannot revive the ID
+  // (the reverse map is already gone and the Lua guard rejects it).
+  if (ENCRYPTED) await removeKeyFromDb(rawKey);
   return { removed: true };
+}
+
+/**
+ * Drop a credential ID whose record is gone or disabled from Redis only.
+ * No DB write: the record is already unavailable. Encrypted mode only.
+ */
+export async function evictUnavailableKey(key) {
+  if (!ENCRYPTED) return;
+  const redis = getRedis();
+  await redis.hdel(KEY_REVERSE_MAP, maskKey(key));
+  await Promise.all([redis.lrem(ACTIVE_LIST, 0, key), redis.zrem(COOLDOWN_ZSET, key)]);
+}
+
+// Encrypted mode: remove cooldown entries that are no longer in the reverse map
+// (removed IDs) before they can be moved back to the active list.
+async function dropOrphanedCooldowns(redis, maxScore) {
+  if (!ENCRYPTED) return;
+  const ids = await redis.zrangebyscore(COOLDOWN_ZSET, 0, maxScore);
+  if (ids.length === 0) return;
+  const aliases = await redis.hmget(KEY_REVERSE_MAP, ...ids.map(maskKey));
+  const orphans = ids.filter((id, i) => aliases[i] !== id);
+  if (orphans.length > 0) await redis.zrem(COOLDOWN_ZSET, ...orphans);
 }
 
 /**
@@ -244,6 +282,7 @@ export async function removeKey(key) {
 export async function restoreExpiredKeys() {
   const redis = getRedis();
   const now = Date.now();
+  await dropOrphanedCooldowns(redis, now);
 
   // Atomic Lua: ZRANGEBYSCORE + ZREM + LPUSH in one shot to avoid
   // the TOCTOU window where the same key gets restored twice by two callers.
@@ -343,6 +382,8 @@ export function categorizeTestResult(status, reason) {
 export async function clearAllCooldowns() {
   const redis = getRedis();
 
+  await dropOrphanedCooldowns(redis, DISABLED_SCORE - 1);
+
   // Restore only keys with score < DISABLED_SCORE (i.e. temporary cooldowns)
   const luaScript = `
     local keys = redis.call('ZRANGEBYSCORE', KEYS[1], 0, ARGV[1])
@@ -383,6 +424,7 @@ export async function getPoolStats() {
  * Skips keys that are already present (active or cooldown).
  */
 export async function seedKeysFromEnv(keys) {
+  if (ENCRYPTED) return; // Environment keys are plaintext; stage them with the credential tooling instead.
   // Use Promise.allSettled to seed all keys concurrently
   await Promise.allSettled(keys.map(key => addKey(key)));
 }
@@ -400,6 +442,13 @@ export async function syncApiKeysWithDb(client) {
   } catch (err) {
     console.error('[keyPool] MongoDB query failed during sync, keeping existing Redis state:', err.message);
     return false;
+  }
+
+  if (ENCRYPTED && keys?.length === 0) {
+    // The query succeeded and no legacy credential is left, so Redis must not
+    // keep IDs for records that were removed.
+    await redis.del(ACTIVE_LIST, COOLDOWN_ZSET, KEY_REVERSE_MAP);
+    return true;
   }
 
   if (!keys || keys.length === 0) {
@@ -491,7 +540,7 @@ export async function recordKeySuccess(maskedKey) {
   `;
   await getRedis().eval(lua, 1, KEY_STATS_HASH, maskedKey);
   // Persist to MongoDB (fire-and-forget, don't block the response)
-  persistStatToMongo(maskedKey, { $inc: { 'stats.calls': 1, 'stats.success': 1 } }).catch(() => {});
+  persistStatToMongo(maskedKey, { calls: 1, success: 1 }).catch(() => {});
 }
 
 /**
@@ -516,22 +565,17 @@ export async function recordKeyFailure(maskedKey) {
   `;
   await getRedis().eval(lua, 1, KEY_STATS_HASH, maskedKey);
   // Persist to MongoDB (fire-and-forget, don't block the response)
-  persistStatToMongo(maskedKey, { $inc: { 'stats.calls': 1, 'stats.fail': 1 } }).catch(() => {});
+  persistStatToMongo(maskedKey, { calls: 1, fail: 1 }).catch(() => {});
 }
 
 /**
  * Persist a stats increment to MongoDB atomically.
- * Uses the raw key from the reverse map to find the api_keys document.
+ * Uses the pool entry from the reverse map (raw key, or credential ID in encrypted mode).
  */
-async function persistStatToMongo(maskedKey, update) {
+async function persistStatToMongo(maskedKey, inc) {
   const rawKey = await resolveRawKey(maskedKey);
   if (!rawKey) return;
-  const { getDb } = await import('../db/client.js');
-  const db = await getDb();
-  await db.collection('api_keys').updateOne(
-    { key: rawKey },
-    { ...update, $set: { stats_updated_at: new Date() } },
-  );
+  await incrementApiKeyStats(rawKey, inc);
 }
 
 /**

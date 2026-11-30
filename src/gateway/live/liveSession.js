@@ -1,0 +1,470 @@
+import { LIVE_CLOSE, LIVE_ERRORS } from './liveConstants.js';
+import { assertUpstreamLive } from './liveUpstream.js';
+import { buildUsage, parseClientControlFrame, providerUsageFrom, toClientFrame } from './liveFrames.js';
+
+const OPEN = 1;
+const MAX_PENDING_CALLS = 64;
+const MAX_CHECKPOINT_FAILURES = 3;
+const MAX_AUTH_FAILURES = 2;
+const CLOSE_GRACE_MS = 2000;
+const POLL_MS = 5;
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function publicUsage(usage) {
+  return {
+    source: usage.source,
+    ...(usage.inputTokens !== undefined && { input_tokens: usage.inputTokens }),
+    ...(usage.outputTokens !== undefined && { output_tokens: usage.outputTokens }),
+    ...(usage.totalTokens !== undefined && { total_tokens: usage.totalTokens }),
+    audio_input_bytes: usage.audioInputBytes,
+    audio_output_bytes: usage.audioOutputBytes,
+    audio_input_duration_ms: usage.audioInputDurationMs,
+    audio_output_duration_ms: usage.audioOutputDurationMs,
+  };
+}
+
+/**
+ * Runs one Live session on an accepted WebSocket. Transport-agnostic: `socket`
+ * only needs the `ws` WebSocket surface (send, close, terminate, ping,
+ * bufferedAmount, readyState, on, once). The session is finalized exactly once.
+ *
+ * Outcomes written to the ledger:
+ *   SUCCEEDED   client close frame, provider clean end, max duration reached
+ *   FAILED      provider failed to connect or ended uncleanly
+ *   CANCELLED   client gone, drain, revocation, expiry, idle, violations, slow consumer
+ *   UNRESOLVED  the provider side could not be confirmed stopped in time
+ */
+export function runLiveSession({ socket, handle, authExpiresAt, upstream, durability, deps, log = () => {} }) {
+  assertUpstreamLive(upstream);
+  const { limits } = handle;
+  const now = deps.now ?? Date.now;
+  const toolNames = new Set(handle.tools);
+  const startedAt = now();
+  const sessionEndsAt = startedAt + limits.maxSessionMs;
+
+  let phase = 'hello'; // hello, connecting, open, closing
+  let closed = false;
+  let authExp = authExpiresAt;
+  let warnedFor = 0;
+  let lastActivity = startedAt;
+  let alive = true;
+  let inBytes = 0;
+  let outBytes = 0;
+  let providerUsage = null;
+  let lastCheckpointKey = '';
+  let checkpointSeq = 0;
+  let checkpointFailures = 0;
+  let authFailures = 0;
+  let checkpointing = false;
+  let authChecking = false;
+  let connectPromise = null;
+  let windowStart = now();
+  let windowFrames = 0;
+  let windowBytes = 0;
+  let pendingInbound = 0;
+  let inbound = Promise.resolve();
+  const pendingCalls = new Map();
+  const queue = [];
+  let queuedBytes = 0;
+  let pumping = false;
+  const timers = [];
+  let finishResult;
+  let resolveDone;
+  const done = new Promise(resolve => { resolveDone = resolve; });
+
+  // ---- outbound: bounded queue with backpressure --------------------------
+
+  function writable() { return socket.readyState === OPEN; }
+
+  function rawSend(data, binary) {
+    return new Promise(resolve => {
+      if (!writable()) return resolve(false);
+      try { socket.send(data, { binary }, error => resolve(!error)); } catch { resolve(false); }
+    });
+  }
+
+  async function waitBelowHighWater() {
+    const deadline = Date.now() + limits.slowConsumerMs;
+    while (socket.bufferedAmount > limits.highWaterBytes) {
+      if (closed || !writable() || Date.now() >= deadline) return false;
+      await sleep(POLL_MS);
+    }
+    return true;
+  }
+
+  async function pump() {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (queue.length > 0 && !closed) {
+        const item = queue.shift();
+        queuedBytes -= item.size;
+        if (!await waitBelowHighWater()) {
+          if (!closed) finish({ code: LIVE_CLOSE.SLOW_CONSUMER, errorCode: 'SLOW_CONSUMER', status: 'CANCELLED', reason: 'slow_consumer', graceful: false });
+          return;
+        }
+        await rawSend(item.data, item.binary);
+      }
+    } finally {
+      pumping = false;
+    }
+  }
+
+  function enqueue(data, binary = false) {
+    if (closed) return;
+    const size = binary ? data.length : Buffer.byteLength(data);
+    if (queue.length >= limits.maxQueueFrames || queuedBytes + size > limits.maxQueueBytes) {
+      finish({ code: LIVE_CLOSE.SLOW_CONSUMER, errorCode: 'SLOW_CONSUMER', status: 'CANCELLED', reason: 'slow_consumer', graceful: false });
+      return;
+    }
+    queue.push({ data, binary, size });
+    queuedBytes += size;
+    void pump();
+  }
+
+  const sendJson = frame => enqueue(JSON.stringify(frame));
+
+  async function flushQueue(timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while ((queue.length > 0 || pumping) && Date.now() < deadline && writable()) await sleep(POLL_MS);
+  }
+
+  // ---- finish: the single exit path ---------------------------------------
+
+  function finish(options) {
+    if (closed) return finishResult;
+    closed = true;
+    finishResult = doFinish(options).catch(error => {
+      log('live_finish_failed', { session_id: handle.sessionId, error: error?.message });
+      return { status: 'UNRESOLVED', reason: 'finalize_failed' };
+    }).then(result => { resolveDone(result); return result; });
+    return finishResult;
+  }
+
+  async function doFinish({ code, errorCode, status, reason, graceful, socketGone = false }) {
+    for (const timer of timers) clearInterval(timer);
+    const wasConnecting = phase === 'connecting';
+    const wasOpen = phase === 'open';
+    phase = 'closing';
+
+    if (!socketGone && writable()) {
+      if (graceful) await flushQueue(Math.min(limits.slowConsumerMs, 2000));
+      if (errorCode) {
+        await Promise.race([
+          rawSend(JSON.stringify({ type: 'closing', code: errorCode, message: LIVE_ERRORS[errorCode] ?? LIVE_ERRORS.GATEWAY_UNAVAILABLE, close_code: code }), false),
+          sleep(500),
+        ]);
+      }
+      closeSocket(code, errorCode ?? 'normal');
+    }
+    queue.length = 0;
+
+    // Stop the provider side and only report a known outcome if that is confirmed.
+    let confirmed = true;
+    if (wasOpen || wasConnecting) {
+      confirmed = await stopUpstream(wasConnecting);
+    }
+    const finalStatus = confirmed ? status : 'UNRESOLVED';
+    const usage = buildUsage({ inBytes, outBytes, provider: providerUsage });
+    await durability.finalize(handle, {
+      status: finalStatus,
+      reason: confirmed ? reason : `${reason}_unconfirmed`,
+      usage,
+      latencyMs: Math.max(0, now() - startedAt),
+    });
+    return { status: finalStatus, reason, closeCode: code };
+  }
+
+  function closeSocket(code, reason) {
+    try { socket.close(code, reason); } catch { /* already closing */ }
+    const timer = setTimeout(() => { try { socket.terminate(); } catch { /* gone */ } }, CLOSE_GRACE_MS);
+    timer.unref?.();
+    socket.once('close', () => clearTimeout(timer));
+  }
+
+  async function stopUpstream(wasConnecting) {
+    const timeout = sleep(limits.upstreamCloseTimeoutMs).then(() => false);
+    const stop = (async () => {
+      try {
+        if (wasConnecting) {
+          upstream.abort();
+          await connectPromise?.catch(() => {});
+        } else {
+          await upstream.close();
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    const ok = await Promise.race([stop, timeout]);
+    if (!ok) { try { upstream.abort(); } catch { /* best effort */ } }
+    return ok;
+  }
+
+  // ---- inbound -------------------------------------------------------------
+
+  function violation(code, errorCode, reason) {
+    finish({ code, errorCode, status: 'CANCELLED', reason, graceful: false });
+  }
+
+  function withinRate(size) {
+    const t = now();
+    if (t - windowStart >= 1000) { windowStart = t; windowFrames = 0; windowBytes = 0; }
+    windowFrames += 1;
+    windowBytes += size;
+    return windowFrames <= limits.maxFramesPerSecond && windowBytes <= limits.maxBytesPerSecond;
+  }
+
+  socket.on('message', (data, isBinary) => {
+    if (closed) return;
+    const buffer = Buffer.isBuffer(data) ? data : Buffer.concat(Array.isArray(data) ? data : [Buffer.from(data)]);
+    // Oversize is reported as such before the rate limit is considered.
+    if (buffer.length > (isBinary ? limits.maxAudioFrameBytes : limits.maxMessageBytes)) {
+      return violation(LIVE_CLOSE.TOO_BIG, 'FRAME_TOO_LARGE', 'frame_too_large');
+    }
+    if (!withinRate(buffer.length)) return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', 'rate_limited');
+    lastActivity = now();
+    if (pendingInbound >= limits.maxQueueFrames) return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', 'inbound_backlog');
+    pendingInbound += 1;
+    inbound = inbound.then(() => (isBinary ? onAudio(buffer) : onControl(buffer.toString('utf8'))))
+      .catch(() => finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'upstream_send_failed', graceful: false }))
+      .finally(() => { pendingInbound -= 1; });
+  });
+  socket.on('pong', () => { alive = true; });
+  socket.on('error', () => {});
+  socket.on('close', () => {
+    if (!closed) finish({ code: LIVE_CLOSE.NORMAL, status: 'CANCELLED', reason: 'client_disconnected', graceful: false, socketGone: true });
+  });
+
+  async function onAudio(buffer) {
+    if (closed) return;
+    if (phase !== 'open') return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'audio_out_of_order');
+    if (buffer.length > limits.maxAudioFrameBytes) return violation(LIVE_CLOSE.TOO_BIG, 'FRAME_TOO_LARGE', 'frame_too_large');
+    // 16-bit PCM: an empty or odd-length chunk cannot be valid audio.
+    if (buffer.length === 0 || buffer.length % 2 !== 0) return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'bad_audio_frame');
+    if (inBytes + buffer.length > limits.maxInputBytesTotal) {
+      return finish({ code: LIVE_CLOSE.SESSION_LIMIT, errorCode: 'SESSION_LIMIT', status: 'CANCELLED', reason: 'input_budget', graceful: true });
+    }
+    inBytes += buffer.length;
+    await upstream.sendFrame({ type: 'audio', data: buffer });
+  }
+
+  async function onControl(text) {
+    if (closed) return;
+    const parsed = parseClientControlFrame(text, limits);
+    if (!parsed.ok) {
+      return parsed.code === 'FRAME_TOO_LARGE'
+        ? violation(LIVE_CLOSE.TOO_BIG, 'FRAME_TOO_LARGE', 'frame_too_large')
+        : violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'invalid_frame');
+    }
+    const { frame } = parsed;
+    if (phase === 'hello') {
+      if (frame.type !== 'hello') return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'hello_required');
+      if (frame.session_id !== handle.sessionId || frame.installation_id !== handle.installationId) {
+        return violation(LIVE_CLOSE.FORBIDDEN, 'FORBIDDEN', 'binding_mismatch');
+      }
+      return connect();
+    }
+    if (phase !== 'open') return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'frame_before_ready');
+
+    switch (frame.type) {
+      case 'ping':
+        return sendJson({ type: 'pong', ...(frame.id && { id: frame.id }) });
+      case 'close':
+        return finish({ code: LIVE_CLOSE.NORMAL, status: 'SUCCEEDED', reason: 'client_close', graceful: true });
+      case 'reauth':
+        return reauthorize(frame.access_token);
+      case 'tool_result': {
+        const name = pendingCalls.get(frame.call_id);
+        if (name === undefined || name !== frame.name) return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'unknown_tool_call');
+        if (!toolNames.has(name)) return violation(LIVE_CLOSE.INVALID_FRAME, 'TOOL_NOT_ALLOWED', 'tool_not_allowed');
+        pendingCalls.delete(frame.call_id);
+        return upstream.sendFrame(frame);
+      }
+      case 'audio_end':
+      case 'video':
+      case 'text':
+        return upstream.sendFrame(frame);
+      default:
+        return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'invalid_frame');
+    }
+  }
+
+  // ---- upstream ------------------------------------------------------------
+
+  async function connect() {
+    phase = 'connecting';
+    clearTimeout(helloTimer);
+    upstream.onFrame(onUpstreamFrame);
+    const controller = new AbortController();
+    connectPromise = upstream.connect({ signal: controller.signal });
+    try {
+      await connectPromise;
+    } catch {
+      if (!closed) finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'upstream_connect_failed', graceful: false });
+      return;
+    }
+    if (closed) return;
+    phase = 'open';
+    startTimers();
+    sendJson({
+      type: 'ready',
+      session_id: handle.sessionId,
+      expires_at: new Date(sessionEndsAt).toISOString(),
+      auth_expires_at: new Date(authExp).toISOString(),
+      limits: {
+        max_audio_frame_bytes: limits.maxAudioFrameBytes,
+        max_message_bytes: limits.maxMessageBytes,
+        max_frames_per_second: limits.maxFramesPerSecond,
+        heartbeat_ms: limits.heartbeatMs,
+        idle_timeout_ms: limits.idleTimeoutMs,
+      },
+    });
+  }
+
+  function onUpstreamFrame(frame) {
+    if (closed || phase === 'closing') return;
+    if (frame?.type === 'end') {
+      return frame.clean === true
+        ? finish({ code: LIVE_CLOSE.NORMAL, status: 'SUCCEEDED', reason: 'upstream_closed', graceful: true })
+        : finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'upstream_failed', graceful: false });
+    }
+    const counters = providerUsageFrom(frame);
+    if (counters) { providerUsage = { ...providerUsage, ...counters }; return; }
+    const out = toClientFrame(frame, { maxMessageBytes: limits.maxMessageBytes, toolNames });
+    if (!out) return log('live_upstream_frame_dropped', { session_id: handle.sessionId, type: typeof frame?.type === 'string' ? frame.type : 'unknown' });
+    if (out.denied) return sendJson({ type: 'warning', code: out.denied });
+    if (out.binary) { outBytes += out.binary.length; return enqueue(out.binary, true); }
+    if (out.json.type === 'tool_call') {
+      if (pendingCalls.size >= MAX_PENDING_CALLS) return sendJson({ type: 'warning', code: 'TOOL_NOT_ALLOWED' });
+      pendingCalls.set(out.json.call_id, out.json.name);
+    }
+    if (out.json.type === 'tool_cancel') for (const id of out.json.call_ids) pendingCalls.delete(id);
+    enqueue(JSON.stringify(out.json));
+  }
+
+  // ---- timers: expiry, heartbeat, idle, revocation, checkpoints -------------
+
+  const helloTimer = setTimeout(() => {
+    if (phase === 'hello') violation(LIVE_CLOSE.IDLE_TIMEOUT, 'IDLE_TIMEOUT', 'hello_timeout');
+  }, limits.helloTimeoutMs);
+  timers.push(helloTimer);
+
+  function startTimers() {
+    const every = (ms, fn) => timers.push(setInterval(fn, ms));
+    const tickMs = Math.max(5, Math.min(1000, Math.floor(Math.min(
+      limits.idleTimeoutMs, limits.reauthGraceMs, limits.reauthWarnMs, limits.maxSessionMs) / 4)));
+    every(tickMs, tick);
+    every(limits.heartbeatMs, heartbeat);
+    every(limits.revocationCheckMs, checkAuthorization);
+    every(limits.checkpointIntervalMs, checkpoint);
+  }
+
+  function tick() {
+    if (closed) return;
+    const t = now();
+    if (t >= sessionEndsAt) {
+      return finish({ code: LIVE_CLOSE.SESSION_LIMIT, errorCode: 'SESSION_LIMIT', status: 'SUCCEEDED', reason: 'max_duration', graceful: true });
+    }
+    if (t >= authExp + limits.reauthGraceMs) {
+      return finish({ code: LIVE_CLOSE.TOKEN_EXPIRED, errorCode: 'TOKEN_EXPIRED', status: 'CANCELLED', reason: 'token_expired', graceful: false });
+    }
+    if (t >= authExp - limits.reauthWarnMs && warnedFor !== authExp) {
+      warnedFor = authExp;
+      sendJson({ type: 'auth_expiring', expires_at: new Date(authExp).toISOString(), grace_ms: limits.reauthGraceMs });
+    }
+    if (t - lastActivity >= limits.idleTimeoutMs) {
+      return finish({ code: LIVE_CLOSE.IDLE_TIMEOUT, errorCode: 'IDLE_TIMEOUT', status: 'CANCELLED', reason: 'idle_timeout', graceful: false });
+    }
+  }
+
+  function heartbeat() {
+    if (closed) return;
+    if (!alive) {
+      // No pong since the last ping: the peer is gone without a close frame.
+      finish({ code: LIVE_CLOSE.NORMAL, status: 'CANCELLED', reason: 'heartbeat_lost', graceful: false, socketGone: true });
+      try { socket.terminate(); } catch { /* gone */ }
+      return;
+    }
+    alive = false;
+    try { socket.ping(); } catch { /* handled by close */ }
+  }
+
+  async function checkAuthorization() {
+    if (closed || authChecking) return;
+    authChecking = true;
+    try {
+      const allowed = await deps.checkAuthorization({
+        accountEmail: handle.accountEmail, installationId: handle.installationId, product: handle.product,
+      });
+      authFailures = 0;
+      if (allowed !== true) {
+        finish({ code: LIVE_CLOSE.REVOKED, errorCode: 'SESSION_REVOKED', status: 'CANCELLED', reason: 'revoked', graceful: false });
+      }
+    } catch {
+      // Fail closed if authorization cannot be checked repeatedly.
+      authFailures += 1;
+      if (authFailures >= MAX_AUTH_FAILURES) {
+        finish({ code: LIVE_CLOSE.UNAVAILABLE, errorCode: 'GATEWAY_UNAVAILABLE', status: 'CANCELLED', reason: 'auth_unavailable', graceful: false });
+      }
+    } finally {
+      authChecking = false;
+    }
+  }
+
+  async function reauthorize(token) {
+    let result;
+    try { result = await deps.validateAccessToken(token); } catch { result = { valid: false }; }
+    if (closed) return;
+    if (!result?.valid) return violation(LIVE_CLOSE.TOKEN_EXPIRED, 'TOKEN_EXPIRED', 'reauth_invalid');
+    if (result.email?.toLowerCase() !== handle.accountEmail || result.installationId !== handle.installationId ||
+        result.product !== handle.product) {
+      return violation(LIVE_CLOSE.FORBIDDEN, 'FORBIDDEN', 'reauth_binding_mismatch');
+    }
+    if (!(result.expiresAt > authExp)) return violation(LIVE_CLOSE.TOKEN_EXPIRED, 'TOKEN_EXPIRED', 'reauth_not_newer');
+    authExp = result.expiresAt;
+    sendJson({ type: 'auth_extended', expires_at: new Date(authExp).toISOString() });
+  }
+
+  async function checkpoint() {
+    if (closed || checkpointing) return;
+    const usage = buildUsage({ inBytes, outBytes, provider: providerUsage });
+    const key = usage ? JSON.stringify(usage) : '';
+    if (!usage || key === lastCheckpointKey) return;
+    checkpointing = true;
+    try {
+      const sequence = checkpointSeq + 1;
+      await durability.checkpoint(handle, sequence, usage);
+      checkpointSeq = sequence;
+      lastCheckpointKey = key;
+      checkpointFailures = 0;
+      sendJson({ type: 'usage_checkpoint', sequence, usage: publicUsage(usage) });
+    } catch {
+      checkpointFailures += 1;
+      // Without durable accounting the session must not keep running.
+      if (checkpointFailures >= MAX_CHECKPOINT_FAILURES) {
+        finish({ code: LIVE_CLOSE.UNAVAILABLE, errorCode: 'GATEWAY_UNAVAILABLE', status: 'CANCELLED', reason: 'accounting_unavailable', graceful: false });
+      }
+    } finally {
+      checkpointing = false;
+    }
+  }
+
+  return {
+    sessionId: handle.sessionId,
+    owner: { accountEmail: handle.accountEmail, installationId: handle.installationId, product: handle.product },
+    done,
+    /** Tells the client a drain is coming without ending the session. */
+    notifyDraining() { if (phase === 'open') sendJson({ type: 'warning', code: 'DRAINING' }); },
+    /** Graceful server-initiated end. */
+    drain() {
+      return finish({ code: LIVE_CLOSE.GOING_AWAY, errorCode: 'DRAINING', status: 'CANCELLED', reason: 'drained', graceful: true });
+    },
+    /** Graceful owner-initiated termination (DELETE /v1/ai/live/sessions/:id). */
+    cancel() {
+      return finish({ code: LIVE_CLOSE.NORMAL, status: 'CANCELLED', reason: 'client_cancelled', graceful: true });
+    },
+  };
+}

@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { config } from '../config.js';
 import { getKey, returnKey, cooldownKey, disableKey, recordKeySuccess, recordKeyFailure, isPoolExhausted, classifyKeyFailure } from '../redis/keyPool.js';
+import { isCredentialError, settleCredentialError, CREDENTIALS_UNAVAILABLE_CODE, CREDENTIALS_UNAVAILABLE_MESSAGE } from '../credentials/credentialFailure.js';
 import { recordSuccess, recordFailure, getBestModel } from '../redis/modelHealth.js';
 import { getActiveFallbackModels, ALL_SUPPORTED_MODELS } from '../redis/modelConfig.js';
 import { streamGenerateContent } from '../services/gemini.js';
@@ -15,6 +16,7 @@ import { isHivemindEnabled, retrieveContext, storeContext, buildContextPrefix } 
 import { runEmbed } from '../services/orchestrator.js';
 import { config as appConfig } from '../config.js';
 import { getRedis } from '../redis/client.js';
+import { waitForStreamDrain, watchStreamDisconnect } from './streamCancellation.js';
 import {
   requestsTotal,
   requestDuration,
@@ -101,6 +103,28 @@ export async function streamRoutes(fastify) {
     const userEmail = request.user?.email;
     const promptLength = prompt?.length ?? 0;
     const wallStart = Date.now();
+    const res = reply.raw;
+    let retries = 0;
+    let lastKeyMasked = null;
+    let idleTimer;
+    let activeBodyStream;
+    function destroyUpstream(error) {
+      activeBodyStream?.destroy(error);
+      activeBodyStream = null;
+    }
+    const signal = watchStreamDisconnect(res, error => {
+      clearTimeout(idleTimer);
+      destroyUpstream(error);
+    });
+    function finishCancelled(currentModel) {
+      destroyUpstream();
+      reply.hijack();
+      logRequest({
+        request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked,
+        latency_ms: Date.now() - wallStart, status: 'cancelled', retries,
+        prompt_length: promptLength, user_email: userEmail,
+      });
+    }
 
     // ── Hivemind: retrieve relevant prior context for this user ────────────
     let hivemindRuntimeOn = true;
@@ -110,7 +134,7 @@ export async function streamRoutes(fastify) {
       // Redis unavailable — fall back to existing behaviour
       hivemindRuntimeOn = true;
     }
-    if (hivemindRuntimeOn && isHivemindEnabled() && userEmail && prompt) {
+    if (!signal.aborted && hivemindRuntimeOn && isHivemindEnabled() && userEmail && prompt) {
       try {
         // Time-box the embedding call so a slow / retrying embed pipeline
         // never blocks SSE response start for more than 1.5s. If it doesn't
@@ -144,8 +168,10 @@ export async function streamRoutes(fastify) {
       }
     }
 
+    if (signal.aborted) return finishCancelled(model);
     // ── Model selection — mirrors orchestrator.js logic ──────────────────────
     const fallbackModels = await getActiveFallbackModels();
+    if (signal.aborted) return finishCancelled(model);
 
     // Validate user-supplied model — accept hard-coded defaults AND admin-configured fallback models
     if (model && !ALL_SUPPORTED_MODELS.includes(model) && !fallbackModels.includes(model)) {
@@ -154,6 +180,7 @@ export async function streamRoutes(fastify) {
       return { error: `Model '${model}' is not supported`, code: 'INVALID_MODEL', request_id: requestId };
     }
     let currentModel = model ?? await getBestModel(fallbackModels);
+    if (signal.aborted) return finishCancelled(currentModel);
 
     // Short-circuit: if admin removed all fallback models AND caller omitted
     // `model`, send a clean 503 instead of looping with a null model.
@@ -170,16 +197,11 @@ export async function streamRoutes(fastify) {
     const deadline = Date.now() + config.maxRetryWallMs;
     let deadlineExceeded = false;
 
-    // Shared retry tracking (for logRequest parity with /v1/generate)
-    let retries = 0;
-    let lastKeyMasked = null;
     let model429Count = 0; // Consecutive 429 tracking for currentModel
-    // Track the previous attempt's bodyStream so we can guarantee teardown
-    // before each new upstream call regardless of which branch advanced us.
-    let activeBodyStream = null;
     // ─────────────────────────────────────────────────────────────────────────
 
     for (let attempt = 0; attempt < config.maxRetries; attempt++) {
+      if (signal.aborted) return finishCancelled(currentModel);
       if (attempt > 0) retries++;
 
       // Wall-clock deadline guard
@@ -190,20 +212,14 @@ export async function streamRoutes(fastify) {
       }
       const effectiveTimeoutMs = Math.min(config.requestTimeoutMs, Math.max(1000, remaining));
 
-      // Always destroy any stream left over from the previous iteration —
-      // prevents socket leaks if a branch above forgot to clean it up.
-      // NOTE: do NOT removeAllListeners() — undici emits 'error' synchronously
-      // on destroy() of an aborted body. Keep our existing handler (or attach
-      // a no-op sink) so the unhandled-error event can never crash the process.
-      if (activeBodyStream) {
-        try {
-          activeBodyStream.on('error', () => {});
-          activeBodyStream.destroy();
-        } catch { /* noop */ }
-        activeBodyStream = null;
-      }
+      // Tear down the previous attempt before starting a fallback.
+      destroyUpstream();
 
       const key = await getKey();
+      if (signal.aborted) {
+        if (key) await returnKey(key);
+        return finishCancelled(currentModel);
+      }
       if (!key) {
         logRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
         requestsTotal.inc({ model: currentModel ?? 'unknown', status: 'no_keys' });
@@ -216,15 +232,27 @@ export async function streamRoutes(fastify) {
 
       let result;
       try {
-        result = await streamGenerateContent(key, currentModel, prompt ?? '', options, effectiveTimeoutMs);
+        result = await streamGenerateContent(key, currentModel, prompt ?? '', options, effectiveTimeoutMs, { signal });
         // Track for guaranteed teardown next iteration / on success.
         activeBodyStream = result.bodyStream ?? null;
         // Prevent "Unhandled 'error' event" crash if the stream is destroyed or aborted
         result.bodyStream?.on('error', (err) => {
-          fastify.log.warn({ err }, '[stream] bodyStream error');
+          if (!signal.aborted) fastify.log.warn({ err }, '[stream] bodyStream error');
         });
       } catch (err) {
+        if (isCredentialError(err)) {
+          const outcome = await settleCredentialError(key, err);
+          if (signal.aborted) return finishCancelled(currentModel);
+          if (outcome === 'skip') continue;
+          logError({ type: 'credential', model: currentModel, key_masked: lastKeyMasked, message: err.code });
+          logRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
+          requestsTotal.inc({ model: currentModel, status: 'error' });
+          if (userEmail) refundQuota(userEmail, 1).catch(() => {});
+          reply.status(503);
+          return { error: CREDENTIALS_UNAVAILABLE_MESSAGE, code: CREDENTIALS_UNAVAILABLE_CODE, request_id: requestId };
+        }
         await returnKey(key);
+        if (signal.aborted) return finishCancelled(currentModel);
 
         if (err.code === 'TIMEOUT') {
           await recordFailure(currentModel, 'timeout');
@@ -253,6 +281,11 @@ export async function streamRoutes(fastify) {
         return { error: err.message, code: 'UPSTREAM_ERROR', request_id: requestId };
       }
 
+      if (signal.aborted) {
+        await returnKey(key);
+        return finishCancelled(currentModel);
+      }
+
       if (result.status === 429) {
         model429Count++;
         recordKeyFailure(lastKeyMasked).catch(() => {});
@@ -270,6 +303,10 @@ export async function streamRoutes(fastify) {
       let errorData;
       if ([400, 401, 403].includes(result.status)) {
         try { errorData = await result.bodyStream?.json(); } catch { errorData = null; }
+        if (signal.aborted) {
+          await returnKey(key);
+          return finishCancelled(currentModel);
+        }
       }
       const keyFailure = classifyKeyFailure({ status: result.status, data: errorData });
       if (keyFailure) {
@@ -308,11 +345,7 @@ export async function streamRoutes(fastify) {
       }
 
       if (result.status !== 200) {
-        try {
-          activeBodyStream?.on('error', () => {});
-          activeBodyStream?.destroy();
-        } catch { /* noop */ }
-        activeBodyStream = null;
+        destroyUpstream();
         await returnKey(key);
         await recordFailure(currentModel, 'other');
         logError({ type: String(result.status), model: currentModel, key_masked: lastKeyMasked, message: `Streaming error status: ${result.status}` });
@@ -324,11 +357,10 @@ export async function streamRoutes(fastify) {
       }
 
       // ── Success — stream back to client ────────────────────────────────────
-      // Hand ownership of bodyStream to the streaming loop below; the loop-top
-      // teardown guard no longer applies past this point.
-      activeBodyStream = null;
       await returnKey(key);
+      if (signal.aborted) return finishCancelled(currentModel);
       await recordSuccess(currentModel, Date.now() - wallStart);
+      if (signal.aborted) return finishCancelled(currentModel);
       recordKeySuccess(lastKeyMasked).catch(() => {});
       model429Count = 0; // Success -> reset counter
       requestsTotal.inc({ model: currentModel, status: 'success' });
@@ -336,8 +368,6 @@ export async function streamRoutes(fastify) {
       if (retries > 0) retriesTotal.inc({ model: currentModel }, retries);
 
       reply.hijack();
-
-      const res = reply.raw;
 
       // Disable Nagle's algorithm — prevents OS from batching small SSE chunks
       // into larger TCP packets, causing multi-second delivery delays.
@@ -378,17 +408,18 @@ export async function streamRoutes(fastify) {
 
       // Stream idle timeout: if no data arrives for streamIdleTimeoutMs, destroy the stream.
       // This catches the case where Gemini returns 200 headers but never sends body data.
-      let idleTimer = setTimeout(() => {
-        result.bodyStream.destroy(Object.assign(new Error('stream_idle_timeout'), { code: 'STREAM_IDLE_TIMEOUT' }));
-      }, config.streamIdleTimeoutMs);
+      function resetIdleTimer() {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          destroyUpstream(Object.assign(new Error('stream_idle_timeout'), { code: 'STREAM_IDLE_TIMEOUT' }));
+        }, config.streamIdleTimeoutMs);
+      }
+      resetIdleTimer();
 
       try {
         for await (const chunk of result.bodyStream) {
-          // Reset idle timer on each received chunk
-          clearTimeout(idleTimer);
-          idleTimer = setTimeout(() => {
-            result.bodyStream.destroy(Object.assign(new Error('stream_idle_timeout'), { code: 'STREAM_IDLE_TIMEOUT' }));
-          }, config.streamIdleTimeoutMs);
+          signal.throwIfAborted();
+          resetIdleTimer();
 
           if (res.writableEnded) break;
           if (!chunk || chunk.length === 0) continue;
@@ -504,23 +535,20 @@ export async function streamRoutes(fastify) {
           // write() returns false when kernel send-buffer is full (backpressure).
           const ok = res.write(outputChunk);
           if (!ok) {
-            await new Promise((resolve) => {
-              const onDrain = () => { cleanup(); resolve(); };
-              const onClose = () => { cleanup(); resolve(); };
-              const cleanup = () => {
-                res.removeListener('drain', onDrain);
-                res.removeListener('close', onClose);
-              };
-              res.once('drain', onDrain);
-              res.once('close', onClose);
-            });
-            if (res.destroyed || res.writableEnded) break;
+            clearTimeout(idleTimer);
+            await waitForStreamDrain(res, signal, config.streamIdleTimeoutMs);
+            resetIdleTimer();
           }
         }
+        signal.throwIfAborted();
       } catch (streamErr) {
         clearTimeout(idleTimer);
-        streamStatus = 'error';
-        if (!res.destroyed && !res.writableEnded) {
+        streamStatus = signal.aborted ? 'cancelled' : 'error';
+        if (streamErr.code === 'STREAM_DRAIN_TIMEOUT') {
+          // A blocked client cannot receive an SSE error frame. Close both ends.
+          destroyUpstream();
+          res.destroy();
+        } else if (!signal.aborted && !res.destroyed && !res.writableEnded) {
           const isIdleTimeout = streamErr.code === 'STREAM_IDLE_TIMEOUT';
           const errMsg = isIdleTimeout ? 'Stream stalled: no data received from provider' : (streamErr.message || 'Unknown stream error');
           const errCode = isIdleTimeout ? 'STREAM_IDLE_TIMEOUT' : 'STREAM_ERROR';
@@ -528,7 +556,8 @@ export async function streamRoutes(fastify) {
         }
       } finally {
         clearTimeout(idleTimer);
-        if (!res.writableEnded) res.end();
+        destroyUpstream();
+        if (!res.destroyed && !res.writableEnded) res.end();
 
         // ── Hivemind: store prompt+response for future context (fire-and-forget)
         if (hivemindRuntimeOn && isHivemindEnabled() && userEmail && prompt && streamedText && streamStatus === 'success') {
@@ -577,13 +606,8 @@ export async function streamRoutes(fastify) {
     // All retries exhausted
     // Final teardown: any stream from the last attempt that broke out of the
     // loop (e.g. via `if (!currentModel) break;`) must not be left dangling.
-    if (activeBodyStream) {
-      try {
-        activeBodyStream.on('error', () => {});
-        activeBodyStream.destroy();
-      } catch { /* noop */ }
-      activeBodyStream = null;
-    }
+    if (signal.aborted) return finishCancelled(currentModel);
+    destroyUpstream();
     const exitStatus = deadlineExceeded ? 'deadline_exceeded' : 'exhausted';
     logRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: exitStatus, retries, prompt_length: promptLength, user_email: userEmail });
     requestsTotal.inc({ model: currentModel ?? 'unknown', status: exitStatus });

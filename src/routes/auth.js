@@ -10,6 +10,11 @@ import { config } from '../config.js';
 import { isEmailAllowed } from '../db/whitelist.js';
 import { isRegistrationEnabled } from '../redis/systemConfig.js';
 import { getRedis } from '../redis/client.js';
+import { exchangeSupportGrant, revokeSupportSession } from '../auth/supportImpersonation.js';
+import { recordAuditLog } from '../db/auditLog.js';
+import jwt from 'jsonwebtoken';
+import { createInstallationSession, rotateInstallationSession } from '../auth/v2Session.js';
+import { revokeRefreshToken } from '../db/refreshTokens.js';
 
 
 /**
@@ -50,7 +55,113 @@ async function authThrottlePreHandler(request, reply, scope, ipLimit, ipWindow, 
   }
 }
 
+function requireWebBff(request, reply) {
+  if (!config.webBffSharedSecret || request.headers['x-web-bff-secret'] !== config.webBffSharedSecret) {
+    return reply.status(503).send({ error: 'Web session service is unavailable', code: 'UNAVAILABLE' });
+  }
+}
+
 export async function authRoutes(fastify) {
+  fastify.post('/auth/v2/web/session', {
+    preHandler: [authenticate, requireWebBff],
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false,
+        properties: { version: { type: 'string', minLength: 1, maxLength: 100 } },
+      },
+    },
+  }, async (request) => {
+    const session = await createInstallationSession({
+      accountEmail: request.user.email,
+      role: request.user.role,
+      plan: request.user.plan,
+      product: 'web',
+      platform: 'web',
+      version: request.body?.version ?? 'unknown',
+    });
+    return {
+      access_token: session.accessToken,
+      access_expires_in: session.accessExpiresIn,
+      refresh_token: session.refreshToken,
+      refresh_expires_at: session.refreshExpiresAt,
+      user: { email: session.installation.account_email, role: request.user.role, plan: request.user.plan },
+    };
+  });
+
+  fastify.post('/auth/v2/web/refresh', {
+    preHandler: requireWebBff,
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false, required: ['refresh_token'],
+        properties: { refresh_token: { type: 'string', minLength: 32, maxLength: 256 } },
+      },
+    },
+  }, async (request, reply) => {
+    const session = await rotateInstallationSession(request.body.refresh_token);
+    if (session.status !== 'rotated') {
+      return reply.status(401).send({ error: session.status === 'replay' ? 'Refresh token replayed' : 'Invalid refresh token', code: 'UNAUTHORIZED' });
+    }
+    return {
+      access_token: session.accessToken,
+      access_expires_in: session.accessExpiresIn,
+      refresh_token: session.refreshToken,
+      refresh_expires_at: session.refreshExpiresAt,
+      user: session.user,
+    };
+  });
+
+  fastify.post('/auth/v2/web/logout', {
+    preHandler: requireWebBff,
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false, required: ['refresh_token'],
+        properties: { refresh_token: { type: 'string', minLength: 32, maxLength: 256 } },
+      },
+    },
+  }, async (request) => {
+    await revokeRefreshToken(request.body.refresh_token, 'logout');
+    return { logged_out: true };
+  });
+
+  fastify.post('/auth/impersonation/exchange', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['grant', 'tab_nonce'],
+        properties: {
+          grant: { type: 'string', minLength: 32, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' },
+          tab_nonce: { type: 'string', minLength: 16, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const result = await exchangeSupportGrant({
+      grant: request.body.grant,
+      tabNonce: request.body.tab_nonce,
+      origin: request.headers.origin,
+    });
+    if (!result) return reply.status(401).send({ error: 'Invalid or expired support grant', code: 'UNAUTHORIZED' });
+    const { actorEmail, ...response } = result;
+    await recordAuditLog({ actorEmail, action: 'impersonation_exchange', targetEmail: result.impersonating });
+    return response;
+  });
+  fastify.post('/auth/impersonation/revoke', async (request, reply) => {
+    const authorization = request.headers.authorization;
+    if (!authorization?.startsWith('Bearer ')) {
+      return reply.status(401).send({ error: 'Missing support token', code: 'UNAUTHORIZED' });
+    }
+    let payload;
+    try { payload = jwt.verify(authorization.slice(7), config.jwtSecret); } catch {
+      return reply.status(401).send({ error: 'Invalid support token', code: 'UNAUTHORIZED' });
+    }
+    if (!payload.supportSession || !payload.jti) {
+      return reply.status(403).send({ error: 'Not a support session', code: 'FORBIDDEN' });
+    }
+    await revokeSupportSession(payload.jti);
+    await recordAuditLog({ actorEmail: payload.impersonator, action: 'impersonation_revoke', targetEmail: payload.email });
+    return { revoked: true };
+  });
   // ── Step 1: Request OTP ──────────────────────────────────────────────────
   fastify.post('/auth/login', {
     schema: {

@@ -14,11 +14,18 @@ import { activeKeysGauge, cooldownKeysGauge, queueSizeGauge, workerActiveGauge }
 import { notifyAdminQueueBacklog, notifyAdminDailySummary, notifyAdminHighFailureRate } from './services/notifications.js';
 import { loadSystemConfigFromDb, seedPlanLimitsToRedis, getFailureRateCount, getSystemConfig } from './redis/systemConfig.js';
 import { loadModelConfigFromDb } from './redis/modelConfig.js';
+import { ACTIVE_LIST as KEY_ACTIVE_LIST } from './redis/keyPoolNames.js';
 import { syncApiKeysWithDb, seedKeysFromEnv, restoreExpiredKeys, getPoolStats } from './redis/keyPool.js';
 import { invalidateUserLimitsCache } from './middleware/rateLimiter.js';
 import { invalidateSession } from './auth/session.js';
 import { writeAuditLog } from './db/auditLog.js';
 import { runDailyRotation, hydrateFromMongoIfNeeded, getYesterdayBoundsIST } from './services/dailySnapshot.js';
+import { ensureInstallationIndexes } from './db/installations.js';
+import { ensureRefreshTokenIndexes } from './db/refreshTokens.js';
+import { ensureGatewayExecutionIndexes } from './gateway/executionIndexes.js';
+import { enableGatewayQuotaRecovery } from './redis/gatewayReservation.js';
+import { gatewayQuotaJournal } from './db/gatewayQuotaJournal.js';
+import { startGatewayReconciliation } from './gateway/gatewayReconciliationWorker.js';
 
 const server = buildServer();
 
@@ -38,6 +45,9 @@ async function bootstrap() {
       ensureWhitelistIndexes(),
       ensureAuditLogIndexes(),
       ensureToolsIndexes(),
+      ensureInstallationIndexes(),
+      ensureRefreshTokenIndexes(),
+      ensureGatewayExecutionIndexes(),
     ]);
     await ensureOwner(config.ownerEmail);
   } catch (err) {
@@ -72,6 +82,8 @@ async function bootstrap() {
     const keysSynced = await syncApiKeysWithDb();
     if (keysSynced) {
       server.log.info('[Bootstrap] API key pool restored from MongoDB');
+    } else if (config.legacyCredentialMode === 'encrypted') {
+      server.log.warn('[Bootstrap] Encrypted credential pool is empty; stage and promote credentials before serving legacy traffic');
     } else if (config.geminiKeys.length > 0) {
       // Empty database — seed from Env for first-run backward compatibility
       await seedKeysFromEnv(config.geminiKeys);
@@ -99,6 +111,12 @@ async function bootstrap() {
 
 await bootstrap();
 
+// Journal every quota reservation so a failed-over Redis is rebuilt before it admits traffic.
+enableGatewayQuotaRecovery(gatewayQuotaJournal);
+const stopGatewayReconciliation = startGatewayReconciliation({
+  onReport: counts => server.log.info({ counts }, '[Gateway] Reconciliation scan finished'),
+});
+
 // ── Graceful Shutdown ────────────────────────────────────────────────────────
 
 const handleShutdown = async (signal) => {
@@ -110,6 +128,7 @@ const handleShutdown = async (signal) => {
 
   // 2. Stop the worker (waits for active jobs to finish)
   await import('./queue/worker.js').then(m => m.stopWorker());
+  await stopGatewayReconciliation();
 
   // 3. Close Redis and MongoDB connections
   const redis = getRedis();
@@ -389,7 +408,7 @@ async function sendDailySummary() {
 
     const redis = getRedis();
     const [activeKeys, totalUsers] = await Promise.all([
-      redis.llen('gemini_keys'),
+      redis.llen(KEY_ACTIVE_LIST),
       db.collection('users').countDocuments(),
     ]);
 

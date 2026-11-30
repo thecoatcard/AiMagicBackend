@@ -1,0 +1,177 @@
+import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
+import { getLiveSessionRecord } from '../db/gatewayLiveSessions.js';
+import { LIVE_CONNECT_PATH, LIVE_SUBPROTOCOL, normalizeLiveLimits } from '../gateway/live/liveConstants.js';
+import { createLiveDurability } from '../gateway/live/liveDurability.js';
+import { attachLiveRelay } from '../gateway/live/liveRelay.js';
+import { createLiveTicketStore, createRedisTicketBackend } from '../gateway/live/liveTicketStore.js';
+
+const BODY_LIMIT = 4 * 1024;
+const BODY_FIELDS = new Set(['operation', 'model', 'tools']);
+const LABEL = /^[a-z][a-z0-9_-]{0,63}$/;
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+// The stored ticket outlives its stated expiry a little, so an expired ticket
+// is still found and its session finalized instead of silently vanishing.
+const TICKET_STORE_GRACE_MS = 5000;
+const CREATOR_SWEEP_MS = 1000;
+
+function problem(reply, status, code, error, sessionId) {
+  return reply.code(status).send({ code, error, ...(sessionId && { session_id: sessionId }) });
+}
+
+function parseBody(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      Object.keys(body).some(key => !BODY_FIELDS.has(key))) return null;
+  const { operation, model, tools = [] } = body;
+  if (typeof operation !== 'string' || !LABEL.test(operation) || typeof model !== 'string' || !LABEL.test(model) ||
+      !Array.isArray(tools) || tools.length > 16 || !tools.every(tool => typeof tool === 'string' && LABEL.test(tool)) ||
+      new Set(tools).size !== tools.length) return null;
+  return { operation, model, tools: [...tools] };
+}
+
+function profileIsLive(profile) {
+  return Object.getOwnPropertyDescriptor(profile, 'kind')?.value === 'live';
+}
+
+/**
+ * Live session creation plus the WebSocket relay. Disabled unless the server
+ * supplies prepareLive and createUpstream: without them the route answers 503
+ * GATEWAY_UNAVAILABLE and no upgrade handler is attached.
+ *
+ * prepareLive({ user, profile, input, signal }) returns
+ *   { reservation, credentialId, limits } or a falsy value for "unavailable".
+ * It performs no provider I/O. createUpstream({ handle }) returns an UpstreamLive.
+ */
+export async function gatewayLiveRoutes(fastify, {
+  profiles = GATEWAY_CAPABILITY_PROFILES, prepareLive, createUpstream,
+  ticketStore, durability, getLiveSession = getLiveSessionRecord,
+  checkAuthorization, validateAccessToken, authExpiryMs, now = Date.now, log,
+  drainGraceMs = 0, onRelay,
+} = {}) {
+  const enabled = typeof prepareLive === 'function' && typeof createUpstream === 'function';
+  let relay = null;
+
+  if (enabled) {
+    const auth = await import('../gateway/live/liveAuth.js');
+    const { getRedis } = await import('../redis/client.js');
+    ticketStore ??= createLiveTicketStore({ backend: createRedisTicketBackend(getRedis()), now });
+    durability ??= createLiveDurability();
+    checkAuthorization ??= auth.isInstallationAuthorized;
+    validateAccessToken ??= auth.validateLiveAccessToken;
+    authExpiryMs ??= request => auth.accessTokenExpiryMs(request.headers.authorization);
+    log ??= (event, fields) => fastify.log.warn({ event, ...fields }, 'live gateway');
+    relay = attachLiveRelay({
+      server: fastify.server, ticketStore, durability, createUpstream, log, drainGraceMs,
+      deps: { now, checkAuthorization, validateAccessToken },
+    });
+    fastify.addHook('onClose', async () => { await relay.close(); });
+    onRelay?.(relay);
+  }
+
+  fastify.post('/v1/ai/live/sessions', { bodyLimit: BODY_LIMIT }, async (request, reply) => {
+    const user = request.user;
+    if (user?.sessionVersion !== 'v2' || !user.email || !user.installationId || !user.product) {
+      return problem(reply, 401, 'UNAUTHORIZED', 'Installation session required');
+    }
+    if (!enabled || relay.isDraining()) return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
+    const idempotencyKey = request.headers['idempotency-key'];
+    const input = parseBody(request.body);
+    if (typeof idempotencyKey !== 'string' || !IDEMPOTENCY_KEY.test(idempotencyKey) || !input) {
+      return problem(reply, 400, 'INVALID_REQUEST', 'A valid request body and Idempotency-Key header are required');
+    }
+    const policy = authorizeGatewayCapability({ ...input, product: user.product }, profiles);
+    if (!policy.allowed || !profileIsLive(policy.profile)) {
+      return problem(reply, 403, 'CAPABILITY_DENIED', 'The requested capability is unavailable');
+    }
+
+    let handle;
+    let stored;
+    try {
+      const expiresAt = await authExpiryMs(request);
+      if (!Number.isFinite(expiresAt) || expiresAt <= now()) return problem(reply, 401, 'UNAUTHORIZED', 'Installation session required');
+      const prepared = await prepareLive({ user, profile: policy.profile, input: { operation: input.operation, model: input.model }, signal: AbortSignal.timeout(10_000) });
+      if (!prepared) return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
+      const limits = normalizeLiveLimits(prepared.limits);
+
+      const result = await durability.admit({
+        user, operation: input.operation, model: input.model, tools: input.tools, idempotencyKey,
+        prepared: { ...prepared, limits },
+      });
+      switch (result.status) {
+        case 'admitted': break;
+        case 'replayed':
+          // The ticket was shown once and is never reissued.
+          return reply.code(200).send({ session_id: result.requestId, state: result.state });
+        case 'conflict':
+          return problem(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This key was already used with a different payload', result.requestId);
+        case 'denied':
+          return problem(reply, 429, 'QUOTA_EXCEEDED', 'Gateway quota exceeded for this request', result.requestId);
+        default:
+          return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', result.requestId);
+      }
+      handle = result.handle;
+
+      const ticketExpiresAt = now() + limits.ticketTtlMs;
+      stored = await ticketStore.issue(
+        { handle, authExpiresAt: expiresAt, ticketExpiresAt },
+        limits.ticketTtlMs + TICKET_STORE_GRACE_MS,
+      );
+      // If nobody connects, whoever removes the ticket first finalizes the session.
+      const sweep = setTimeout(async () => {
+        const unused = await ticketStore.discard(stored.ticketId).catch(() => null);
+        if (unused) await durability.finalize(handle, { status: 'CANCELLED', reason: 'ticket_expired', usage: null }).catch(() => {});
+      }, limits.ticketTtlMs + CREATOR_SWEEP_MS);
+      sweep.unref();
+
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(201).send({
+        session_id: handle.sessionId,
+        ticket: stored.ticket,
+        ticket_expires_at: new Date(ticketExpiresAt).toISOString(),
+        connect_path: LIVE_CONNECT_PATH,
+        subprotocol: LIVE_SUBPROTOCOL,
+        limits: {
+          max_session_ms: limits.maxSessionMs,
+          max_audio_frame_bytes: limits.maxAudioFrameBytes,
+          max_message_bytes: limits.maxMessageBytes,
+          max_frames_per_second: limits.maxFramesPerSecond,
+        },
+      });
+    } catch {
+      // An admitted session whose ticket could not be issued never ran upstream.
+      if (handle && !stored) {
+        await durability.finalize(handle, { status: 'CANCELLED', reason: 'ticket_issue_failed', usage: null }).catch(() => {});
+      }
+      return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', handle?.sessionId);
+    }
+  });
+
+  fastify.delete('/v1/ai/live/sessions/:sessionId', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const user = request.user;
+    if (user?.sessionVersion !== 'v2' || !user.email || !user.installationId || !user.product) {
+      return problem(reply, 401, 'UNAUTHORIZED', 'Installation session required');
+    }
+    if (!enabled) return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
+    const { sessionId } = request.params;
+    if (typeof sessionId !== 'string' || !UUID.test(sessionId)) {
+      return problem(reply, 404, 'NOT_FOUND', 'Session not found');
+    }
+    const id = sessionId.toLowerCase();
+    const owner = { accountEmail: user.email, installationId: user.installationId, product: user.product };
+    try {
+      const local = await relay.terminateSession(id, owner);
+      if (local.status === 'closed') {
+        return reply.code(200).send({ session_id: id, state: 'CANCELLED' });
+      }
+      const record = await getLiveSession({ sessionId: id, ...owner });
+      if (!record) return problem(reply, 404, 'NOT_FOUND', 'Session not found');
+      if (record.state !== 'OPEN') {
+        return reply.code(200).send({ session_id: id, state: record.state });
+      }
+      return reply.code(202).send({ session_id: id, state: 'OPEN' });
+    } catch {
+      return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', id);
+    }
+  });
+}

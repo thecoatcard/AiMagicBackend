@@ -1,0 +1,295 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const stores = vi.hoisted(() => ({
+  ensureAdmissions: vi.fn(),
+  ensureAttempts: vi.fn(),
+  ensureUsage: vi.fn(),
+  ensureCredentials: vi.fn(),
+  create: vi.fn(),
+  reserve: vi.fn(),
+  confirm: vi.fn(),
+  claim: vi.fn(),
+  begin: vi.fn(),
+  remaining: vi.fn(),
+  append: vi.fn(),
+  finish: vi.fn(),
+  transition: vi.fn(),
+  release: vi.fn(),
+  acquireCredential: vi.fn(),
+  credentialRemaining: vi.fn(),
+  releaseCredential: vi.fn(),
+}));
+
+vi.mock('../../src/db/admissions.js', async importOriginal => ({
+  ...await importOriginal(),
+  createOrGetAdmission: stores.create,
+  confirmAdmissionReservation: stores.confirm,
+  claimAdmissionDispatch: stores.claim,
+  transitionAdmission: stores.transition,
+  ensureAdmissionIndexes: stores.ensureAdmissions,
+}));
+
+vi.mock('../../src/db/providerAttempts.js', async importOriginal => ({
+  ...await importOriginal(),
+  beginProviderAttempt: stores.begin,
+  finishProviderAttempt: stores.finish,
+  ensureProviderAttemptIndexes: stores.ensureAttempts,
+}));
+
+vi.mock('../../src/db/gatewayUsageEvents.js', async importOriginal => ({
+  ...await importOriginal(),
+  appendGatewayUsageEvent: stores.append,
+  ensureGatewayUsageEventIndexes: stores.ensureUsage,
+}));
+
+vi.mock('../../src/db/retentionIndexes.js', () => ({ ensureRetentionIndexes: vi.fn(async () => {}) }));
+
+vi.mock('../../src/redis/gatewayReservation.js', () => ({
+  reserveGatewayQuota: stores.reserve,
+  getGatewayReservationRemainingMs: stores.remaining,
+  finalizeGatewayReservation: stores.release,
+}));
+
+vi.mock('../../src/db/credentials.js', () => ({
+  ensureCredentialIndexes: stores.ensureCredentials,
+  acquireGatewayCredential: stores.acquireCredential,
+  getGatewayCredentialLeaseRemainingMs: stores.credentialRemaining,
+  releaseGatewayCredential: stores.releaseCredential,
+}));
+
+import { executeGatewayRequest } from '../../src/gateway/executeGatewayRequest.js';
+
+const requestId = '9a2c56c8-004e-421f-9cb0-25bbe9d9ce25';
+const attemptId = '0147d469-513e-4cdd-9ba4-18edff6c9073';
+const credentialId = 'eb97d533-4b5d-4111-aa80-e4b72c99360c';
+const leaseToken = '3ccc05d8-caf5-45a8-bbe5-19df32543b55';
+const credentialLease = { credentialId, leaseToken: '65057393-9503-4982-8ee2-6116b8308f4d', product: 'web' };
+const request = {
+  accountEmail: 'member@example.test',
+  installationId: 'install-1',
+  product: 'web',
+  operation: 'generate',
+  idempotencyKey: 'request-1',
+  payload: { prompt: 'Fixture only' },
+};
+const admission = {
+  request_id: requestId,
+  account_email: request.accountEmail,
+  installation_id: request.installationId,
+  product: request.product,
+  operation: request.operation,
+};
+const attempt = { attempt_id: attemptId, request_id: requestId, attempt_number: 1, state: 'STARTED' };
+const reservation = {
+  limits: { requests: 10, tokens: 100, concurrent: 1 },
+  units: { requests: 1, tokens: 10, concurrent: 1 },
+  quotaTtlSeconds: 60,
+  leaseTtlSeconds: 5,
+};
+const usage = { source: 'observed', inputTokens: 5, outputTokens: 2 };
+const value = { text: 'Fixture response' };
+const dispatch = vi.fn();
+
+function execute(overrides = {}) {
+  return executeGatewayRequest({ request, reservation, credentialId, maxProviderMs: 1000, dispatch, ...overrides });
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  stores.ensureAdmissions.mockResolvedValue();
+  stores.ensureAttempts.mockResolvedValue();
+  stores.ensureUsage.mockResolvedValue();
+  stores.ensureCredentials.mockResolvedValue();
+  stores.create.mockResolvedValue({ status: 'created', admission: { ...admission, state: 'ADMITTED' } });
+  stores.reserve.mockResolvedValue({ allowed: true, reason: 'reserved', leaseToken });
+  stores.confirm.mockResolvedValue({ status: 'transitioned', admission: { ...admission, state: 'RESERVED' } });
+  stores.claim.mockResolvedValue({ status: 'transitioned', admission: { ...admission, state: 'DISPATCHING' } });
+  stores.begin.mockResolvedValue(attempt);
+  stores.remaining.mockResolvedValue(2000);
+  stores.append.mockResolvedValue({ status: 'created', eventId: `attempt-final:${attemptId}` });
+  stores.finish.mockImplementation(async ({ state }) => ({ status: 'finished', attempt: { ...attempt, state } }));
+  stores.transition.mockImplementation(async ({ to }) => ({ status: 'transitioned', admission: { ...admission, state: to } }));
+  stores.release.mockResolvedValue(true);
+  stores.acquireCredential.mockResolvedValue(credentialLease);
+  stores.credentialRemaining.mockResolvedValue(1500);
+  stores.releaseCredential.mockResolvedValue(true);
+  dispatch.mockResolvedValue({ status: 'SUCCEEDED', value, usage });
+});
+
+describe('executeGatewayRequest()', () => {
+  it('rejects invalid ledger attribution before admitting a request', async () => {
+    await expect(execute({ request: { ...request, operation: 'Invalid label' } })).rejects.toThrow(TypeError);
+    expect(stores.create).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('denies execution until the unique ledger indexes are ready and retries initialization', async () => {
+    stores.ensureAdmissions.mockRejectedValueOnce(new Error('index initialization failed'));
+
+    await expect(execute()).resolves.toEqual({ status: 'unavailable' });
+    expect(stores.create).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+
+    await expect(execute()).resolves.toMatchObject({ status: 'succeeded', requestId });
+    expect(stores.ensureAdmissions).toHaveBeenCalledTimes(2);
+    expect(dispatch).toHaveBeenCalledOnce();
+  });
+
+  it('persists admission, reservation and attempt before dispatch and releases after accounting', async () => {
+    await expect(execute()).resolves.toMatchObject({ status: 'succeeded', requestId, value });
+
+    const sequence = [
+      stores.create, stores.reserve, stores.confirm, stores.claim, stores.acquireCredential,
+      stores.begin, stores.remaining, stores.credentialRemaining,
+      dispatch, stores.append, stores.finish, stores.transition, stores.release, stores.releaseCredential,
+    ];
+    const order = sequence.map(mock => {
+      expect(mock).toHaveBeenCalledOnce();
+      return mock.mock.invocationCallOrder[0];
+    });
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(stores.reserve).toHaveBeenCalledWith(expect.objectContaining({
+      accountEmail: request.accountEmail,
+      installationId: request.installationId,
+      product: request.product,
+      reservationId: requestId,
+      ...reservation,
+    }));
+    expect(stores.confirm).toHaveBeenCalledWith({ requestId, leaseToken });
+    expect(stores.claim).toHaveBeenCalledWith({ requestId, leaseToken });
+    expect(stores.remaining).toHaveBeenCalledWith(expect.objectContaining({ reservationId: requestId, leaseToken }));
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
+      requestId, attemptId, credentialId, credentialLease, signal: expect.any(AbortSignal),
+    }));
+    expect(stores.append).toHaveBeenCalledWith(expect.objectContaining({
+      attemptId, requestId, credentialId, usage, status: 'SUCCEEDED',
+      accountEmail: request.accountEmail, product: request.product, operation: request.operation,
+    }));
+    expect(stores.finish).toHaveBeenCalledWith(expect.objectContaining({ requestId, attemptNumber: 1, state: 'SUCCEEDED' }));
+    expect(stores.transition).toHaveBeenCalledWith({ requestId, from: 'DISPATCHING', to: 'SUCCEEDED' });
+    expect(stores.release).toHaveBeenCalledWith(expect.objectContaining({ reservationId: requestId, leaseToken }));
+  });
+
+  it('does not start an attempt when the credential is leased elsewhere', async () => {
+    stores.acquireCredential.mockResolvedValueOnce(null);
+
+    await expect(execute()).resolves.toEqual({ status: 'unavailable', requestId });
+    expect(stores.begin).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(stores.transition).toHaveBeenCalledWith({ requestId, from: 'DISPATCHING', to: 'CANCELLED' });
+    expect(stores.release).toHaveBeenCalledOnce();
+  });
+
+  it('cancels without a provider call when the credential lease has expired', async () => {
+    stores.credentialRemaining.mockResolvedValueOnce(0);
+
+    await expect(execute()).resolves.toEqual({ status: 'cancelled', requestId });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(stores.releaseCredential).toHaveBeenCalledWith(credentialLease);
+  });
+
+  it('records provided usage for a known failed attempt before releasing the lease', async () => {
+    dispatch.mockResolvedValueOnce({ status: 'FAILED', usage });
+
+    await expect(execute()).resolves.toMatchObject({ status: 'failed', requestId });
+    expect(stores.append).toHaveBeenCalledWith(expect.objectContaining({ status: 'FAILED', usage }));
+    expect(stores.finish).toHaveBeenCalledWith(expect.objectContaining({ state: 'FAILED' }));
+    expect(stores.transition).toHaveBeenCalledWith({ requestId, from: 'DISPATCHING', to: 'FAILED' });
+    expect(stores.release).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['admission insert', stores.create],
+    ['quota reservation', stores.reserve],
+    ['reservation confirmation', stores.confirm],
+    ['dispatch claim', stores.claim],
+    ['attempt insert', stores.begin],
+    ['live lease check', stores.remaining],
+  ])('prevents provider dispatch when %s fails', async (_step, write) => {
+    write.mockRejectedValueOnce(new Error('fixture storage failure'));
+
+    const result = await execute();
+
+    expect(result.status).toBe('unavailable');
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(result).not.toHaveProperty('value');
+  });
+
+  it('does not dispatch on quota denial or issue an attempt', async () => {
+    stores.reserve.mockResolvedValueOnce({ allowed: false, reason: 'requests' });
+
+    await expect(execute()).resolves.toMatchObject({ status: 'denied', requestId });
+    expect(stores.confirm).not.toHaveBeenCalled();
+    expect(stores.begin).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('does not dispatch when the exact lease has expired', async () => {
+    stores.remaining.mockResolvedValueOnce(0);
+
+    await expect(execute()).resolves.toMatchObject({ status: 'cancelled', requestId });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(stores.append).toHaveBeenCalledWith(expect.objectContaining({ status: 'CANCELLED', usage: null }));
+  });
+
+  it('stops before reservation on an idempotency conflict', async () => {
+    stores.create.mockResolvedValueOnce({ status: 'conflict', admission: { ...admission, state: 'ADMITTED' } });
+
+    await expect(execute()).resolves.toMatchObject({ status: 'conflict', requestId });
+    expect(stores.reserve).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('replays a completed state without dispatch or leaking an internal lease token', async () => {
+    stores.create.mockResolvedValueOnce({
+      status: 'replayed', admission: { ...admission, state: 'SUCCEEDED', reservation_lease_token: leaseToken },
+    });
+
+    await expect(execute()).resolves.toEqual({ status: 'replayed', requestId, state: 'SUCCEEDED' });
+    expect(stores.reserve).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('records a thrown provider call as unresolved without releasing the live lease early', async () => {
+    dispatch.mockRejectedValueOnce(new Error('fixture provider outcome unknown'));
+
+    await expect(execute()).resolves.toMatchObject({ status: 'unresolved', requestId });
+    expect(stores.append).toHaveBeenCalledWith(expect.objectContaining({ status: 'UNRESOLVED', usage: null }));
+    expect(stores.finish).toHaveBeenCalledWith(expect.objectContaining({ state: 'UNRESOLVED' }));
+    expect(stores.transition).toHaveBeenCalledWith({ requestId, from: 'DISPATCHING', to: 'UNRESOLVED' });
+    expect(stores.release).not.toHaveBeenCalled();
+    expect(stores.releaseCredential).not.toHaveBeenCalled();
+  });
+
+  it('propagates a client abort and treats the provider outcome as unresolved', async () => {
+    const client = new AbortController();
+    dispatch.mockImplementationOnce(async ({ signal }) => {
+      client.abort();
+      expect(signal.aborted).toBe(true);
+      // A late provider result cannot prove the outcome of an aborted call.
+      return { status: 'SUCCEEDED', value, usage };
+    });
+
+    await expect(execute({ signal: client.signal })).resolves.toMatchObject({ status: 'unresolved', requestId });
+    expect(stores.append).toHaveBeenCalledWith(expect.objectContaining({ status: 'UNRESOLVED', usage: null }));
+    expect(stores.release).not.toHaveBeenCalled();
+    expect(stores.releaseCredential).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['usage write', stores.append],
+    ['attempt finalization', stores.finish],
+    ['admission finalization', stores.transition],
+  ])('never calls the provider again after a post-dispatch %s failure', async (_step, write) => {
+    write.mockRejectedValueOnce(new Error('fixture storage failure'));
+
+    await expect(execute()).resolves.toMatchObject({ status: 'unresolved', requestId });
+    expect(stores.release).not.toHaveBeenCalled();
+    expect(stores.releaseCredential).not.toHaveBeenCalled();
+
+    stores.create.mockResolvedValueOnce({ status: 'replayed', admission: { ...admission, state: 'DISPATCHING' } });
+    await expect(execute()).resolves.toEqual({ status: 'replayed', requestId, state: 'DISPATCHING' });
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(stores.reserve).toHaveBeenCalledOnce();
+  });
+});

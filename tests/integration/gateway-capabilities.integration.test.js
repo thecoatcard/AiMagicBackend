@@ -1,0 +1,110 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { makeToken } from './helpers/setup.js';
+import { parseGenerateInput } from '../../src/gateway/requestContract.js';
+import { buildProviderOptions } from '../../src/gateway/geminiRequestOptions.js';
+
+const mocks = vi.hoisted(() => ({
+  getActiveInstallation: vi.fn(),
+}));
+
+vi.mock('../../src/db/installations.js', async importOriginal => ({
+  ...await importOriginal(),
+  getActiveInstallation: mocks.getActiveInstallation,
+}));
+
+let appEnabled;
+let appDisabled;
+
+function tokenFor(product, id = `${product}-inst`) {
+  return makeToken({
+    email: 'user@test.com',
+    product,
+    installation_id: id,
+    typ: 'gateway_access_v2',
+  }, { audience: 'gateway' });
+}
+
+beforeAll(async () => {
+  const { buildServer } = await import('../../src/server.js');
+  const { createGatewayLiveWiring } = await import('../../src/gateway/gatewayLiveWiring.js');
+  const liveWiring = createGatewayLiveWiring({ selectCredential: async () => null });
+  appEnabled = buildServer({
+    gateway: {
+      ...liveWiring,
+      prepare: async () => null,
+      prepareStream: async () => null,
+      prepareEmbed: async () => null,
+    },
+  });
+  appDisabled = buildServer({ gateway: {} });
+  await Promise.all([appEnabled.ready(), appDisabled.ready()]);
+});
+
+afterAll(async () => {
+  await Promise.all([appEnabled?.close(), appDisabled?.close()]);
+});
+
+beforeEach(() => {
+  mocks.getActiveInstallation.mockImplementation(async installationId => {
+    const product = installationId.replace(/-inst$/, '');
+    return {
+      installation_id: installationId,
+      account_email: 'user@test.com',
+      product,
+    };
+  });
+});
+
+describe('GET /v1/ai/models and GET /v1/ai/status', () => {
+  it('requires a v2 installation session', async () => {
+    const legacyToken = makeToken({ email: 'user@test.com', role: 'user' });
+    expect((await appEnabled.inject({ method: 'GET', url: '/v1/ai/models', headers: { authorization: `Bearer ${legacyToken}` } })).statusCode).toBe(401);
+    expect((await appEnabled.inject({ method: 'GET', url: '/v1/ai/status', headers: { authorization: `Bearer ${legacyToken}` } })).statusCode).toBe(401);
+  });
+
+  it.each([
+    ['web', ['web_chat', 'web_generate', 'web_embed'], false],
+    ['flow', ['flow_chat', 'flow_solve', 'flow_ask', 'flow_cleanup', 'flow_command', 'flow_live'], true],
+    ['interview', ['interview_chat', 'interview_answer', 'interview_agent', 'interview_live'], true],
+    ['dictation', ['dictation_cleanup', 'dictation_ask', 'dictation_command', 'dictation_live'], true],
+  ])('returns product-scoped capabilities for %s without leaking provider model IDs', async (product, expectedOps, expectLive) => {
+    const token = tokenFor(product);
+    const modelsRes = await appEnabled.inject({ method: 'GET', url: '/v1/ai/models', headers: { authorization: `Bearer ${token}` } });
+    expect(modelsRes.statusCode).toBe(200);
+    expect(modelsRes.headers['cache-control']).toBe('no-store');
+    const body = modelsRes.json();
+    expect(body.product).toBe(product);
+    expect(body.operations.map(op => op.operation).sort()).toEqual([...expectedOps].sort());
+    expect(modelsRes.body).not.toContain('gemini-');
+
+    const statusRes = await appEnabled.inject({ method: 'GET', url: '/v1/ai/status', headers: { authorization: `Bearer ${token}` } });
+    expect(statusRes.statusCode).toBe(200);
+    expect(statusRes.json()).toMatchObject({
+      status: 'available',
+      product,
+      capabilities: { http: true, live: expectLive },
+    });
+  });
+
+  it('reports unavailable when neither HTTP nor Live wiring is active', async () => {
+    const res = await appDisabled.inject({
+      method: 'GET',
+      url: '/v1/ai/status',
+      headers: { authorization: `Bearer ${tokenFor('dictation')}` },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({
+      status: 'unavailable',
+      capabilities: { http: false, live: false },
+    });
+  });
+
+  it('supports strict responseFormat=json for structured Interview operations', () => {
+    expect(parseGenerateInput({ text: 'answer', responseFormat: 'json' })).toEqual({ text: 'answer', responseFormat: 'json' });
+    expect(parseGenerateInput({ text: 'answer', responseFormat: 'xml' })).toBeNull();
+    expect(buildProviderOptions({ maxOutputTokens: 1024, request: { responseFormat: 'json' } })).toMatchObject({
+      maxOutputTokens: 1024,
+      generationConfig: { responseMimeType: 'application/json' },
+    });
+  });
+});

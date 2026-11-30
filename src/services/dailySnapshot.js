@@ -3,6 +3,7 @@ import { getRedis } from '../redis/client.js';
 import { getDb } from '../db/client.js';
 import { listAllModels } from '../redis/modelHealth.js';
 import { getAllKeyStats } from '../redis/keyPool.js';
+import { KEY_STATS_HASH, KEY_POOL_ENCRYPTED } from '../redis/keyPoolNames.js';
 
 const SNAPSHOT_COLLECTION = 'daily_snapshots';
 
@@ -256,7 +257,7 @@ export async function clearVolatileRedisData(renamedRateKeys) {
   }
 
   // Delete single keys
-  await redis.unlink('gemini_key_stats');
+  await redis.unlink(KEY_STATS_HASH);
   totalDeleted++;
 
   console.info(`[DailySnapshot] Cleared ${totalDeleted} volatile Redis keys`);
@@ -323,10 +324,10 @@ export async function hydrateFromMongoIfNeeded() {
   let keyStatsEmpty = true;
   try {
     if (typeof redis.hlen === 'function') {
-      const len = await redis.hlen('gemini_key_stats');
+      const len = await redis.hlen(KEY_STATS_HASH);
       keyStatsEmpty = !len || len === 0;
     } else {
-      const exists = await redis.exists?.('gemini_key_stats');
+      const exists = await redis.exists?.(KEY_STATS_HASH);
       keyStatsEmpty = !exists;
     }
   } catch (err) {
@@ -345,10 +346,16 @@ export async function hydrateFromMongoIfNeeded() {
   // Hydrate gemini_key_stats from api_keys collection (real-time persisted)
   if (keyStatsEmpty) {
     try {
-      const apiKeys = await db.collection('api_keys').find(
-        { 'stats.calls': { $gt: 0 } },
-        { projection: { key: 1, stats: 1 } },
-      ).toArray();
+      // Encrypted mode keeps stats on the credential record, keyed by credential ID.
+      const apiKeys = KEY_POOL_ENCRYPTED
+        ? (await db.collection('credentials').find(
+            { 'legacy_state.stats.calls': { $gt: 0 } },
+            { projection: { credential_id: 1, 'legacy_state.stats': 1 } },
+          ).toArray()).map(doc => ({ key: doc.credential_id, stats: doc.legacy_state.stats }))
+        : await db.collection('api_keys').find(
+            { 'stats.calls': { $gt: 0 } },
+            { projection: { key: 1, stats: 1 } },
+          ).toArray();
 
       if (apiKeys.length > 0) {
         const { createHash } = await import('crypto');
@@ -357,7 +364,7 @@ export async function hydrateFromMongoIfNeeded() {
           if (doc.stats && doc.key) {
             const hash = createHash('sha256').update(doc.key).digest('hex').slice(0, 6);
             const masked = doc.key.slice(0, 4) + '…' + hash + '…' + doc.key.slice(-4);
-            pipeline.hset('gemini_key_stats', masked, JSON.stringify(doc.stats));
+            pipeline.hset(KEY_STATS_HASH, masked, JSON.stringify(doc.stats));
           }
         }
         await pipeline.exec();

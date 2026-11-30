@@ -1,0 +1,114 @@
+import jwt from 'jsonwebtoken';
+import { config } from '../config.js';
+import { getUser } from '../db/users.js';
+import { createInstallation, getActiveInstallation, revokeInstallation } from '../db/installations.js';
+import { issueRefreshToken, rotateRefreshToken, revokeRefreshFamily } from '../db/refreshTokens.js';
+
+export const ACCESS_TTL_SECONDS = 15 * 60;
+export const REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+function signAccessToken({ accountEmail, role, plan, installation }) {
+  return jwt.sign({
+    typ: 'gateway_access_v2',
+    email: accountEmail,
+    role,
+    plan,
+    product: installation.product,
+    installation_id: installation.installation_id,
+  }, config.jwtSecret, { expiresIn: ACCESS_TTL_SECONDS, audience: 'gateway' });
+}
+
+function isActiveUser(user) {
+  return Boolean(user && user.status === 'active');
+}
+
+export async function createInstallationSession({ accountEmail, role, plan = 'free', product, platform, version, publicKey = null }) {
+  const user = await getUser(accountEmail);
+  if (!isActiveUser(user)) throw new Error('ACCOUNT_UNAVAILABLE');
+  const installation = await createInstallation({ accountEmail, product, platform, version, publicKey });
+  try {
+    const refresh = await issueRefreshToken({
+      accountEmail,
+      installationId: installation.installation_id,
+      ttlSeconds: REFRESH_TTL_SECONDS,
+    });
+    return {
+      accessToken: signAccessToken({ accountEmail, role: role ?? user.role ?? 'user', plan, installation }),
+      accessExpiresIn: ACCESS_TTL_SECONDS,
+      refreshToken: refresh.token,
+      refreshExpiresAt: refresh.record.expires_at,
+      installation,
+    };
+  } catch (error) {
+    // Do not leave an apparently active installation behind when the session
+    // cannot acquire its refresh-token family. If Mongo remains available this
+    // is revoked immediately; the original persistence failure is preserved.
+    try {
+      await revokeInstallation(installation.installation_id, 'refresh_token_issue_failed');
+    } catch {
+      // Preserve the primary failure. Validation still fails closed whenever
+      // the backing store is unavailable.
+    }
+    throw error;
+  }
+}
+
+export async function rotateInstallationSession(refreshToken) {
+  const rotated = await rotateRefreshToken(refreshToken, { ttlSeconds: REFRESH_TTL_SECONDS });
+  if (rotated.status !== 'rotated') return rotated;
+
+  const [installation, user] = await Promise.all([
+    getActiveInstallation(rotated.previous.installation_id),
+    getUser(rotated.previous.account_email),
+  ]);
+  if (!installation || !isActiveUser(user)) {
+    await revokeRefreshFamily(rotated.previous.family_id, 'installation_or_account_inactive');
+    return { status: 'revoked' };
+  }
+  return {
+    status: 'rotated',
+    accessToken: signAccessToken({
+      accountEmail: user.email,
+      role: user.role ?? 'user',
+      plan: user.plan ?? 'free',
+      installation,
+    }),
+    accessExpiresIn: ACCESS_TTL_SECONDS,
+    refreshToken: rotated.token,
+    refreshExpiresAt: rotated.record.expires_at,
+    installation,
+    user: { email: user.email, role: user.role ?? 'user', plan: user.plan ?? 'free' },
+  };
+}
+
+export async function validateInstallationAccessToken(token) {
+  let payload;
+  try {
+    payload = jwt.verify(token, config.jwtSecret, { audience: 'gateway' });
+  } catch (error) {
+    return { valid: false, reason: error.name === 'TokenExpiredError' ? 'token_expired' : 'invalid_token' };
+  }
+  if (payload.typ !== 'gateway_access_v2' || !payload.installation_id || !payload.email || !payload.product) {
+    return { valid: false, reason: 'invalid_token' };
+  }
+  try {
+    const [installation, user] = await Promise.all([
+      getActiveInstallation(payload.installation_id),
+      getUser(payload.email),
+    ]);
+    if (!installation || installation.account_email !== payload.email || installation.product !== payload.product) {
+      return { valid: false, reason: 'installation_revoked' };
+    }
+    if (!isActiveUser(user)) return { valid: false, reason: 'account_unavailable' };
+    return {
+      valid: true,
+      email: user.email,
+      role: user.role ?? 'user',
+      plan: user.plan ?? 'free',
+      product: installation.product,
+      installationId: installation.installation_id,
+    };
+  } catch {
+    return { valid: false, reason: 'auth_store_unavailable' };
+  }
+}

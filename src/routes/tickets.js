@@ -186,6 +186,7 @@ export async function ticketsRoutes(fastify) {
           if (!reply.sent) reply.status(404).send({ error: 'Screenshot not found in database' });
         });
         reply.header('Content-Type', 'image/png'); 
+        reply.header('Cache-Control', 'private, no-store');
         return reply.send(downloadStream);
       } catch (err) {
         // Fall through

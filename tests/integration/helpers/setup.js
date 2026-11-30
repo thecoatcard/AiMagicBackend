@@ -57,6 +57,7 @@ vi.mock('../../../src/config.js', () => ({
     mongodbName: 'test',
     workerConcurrency: 1,
     frontendUrl: 'http://localhost:3000',
+    corsOrigins: ['http://localhost:3000', 'http://localhost:3001'],
     frontendEmailUrl: 'http://localhost:3000/api/email/send',
     emailApiSecret: 'test-email-secret',
     otpTtlMs: 600000,
@@ -275,6 +276,7 @@ vi.mock('../../../src/db/apiKeys.js', () => ({
 }));
 vi.mock('../../../src/db/auditLog.js', () => ({
   writeAuditLog: vi.fn(),
+  recordAuditLog: vi.fn().mockResolvedValue(undefined),
   listAuditLog: vi.fn(async () => ({ logs: [], total: 0 })),
 }));
 vi.mock('../../../src/db/logger.js', () => ({
@@ -381,6 +383,7 @@ vi.mock('../../../src/redis/keyPool.js', async (importOriginal) => ({
   getKey: vi.fn(async () => 'test-key'),
   returnKey: vi.fn(),
   cooldownKey: vi.fn(),
+  evictUnavailableKey: vi.fn(),
   recordKeySuccess: vi.fn().mockResolvedValue(undefined),
   recordKeyFailure: vi.fn().mockResolvedValue(undefined),
   isPoolExhausted: vi.fn().mockResolvedValue(false),

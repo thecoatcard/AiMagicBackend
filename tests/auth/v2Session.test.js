@@ -1,0 +1,132 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const state = vi.hoisted(() => ({
+  installations: [],
+  refreshTokens: [],
+  users: new Map(),
+  failRefreshInsert: false,
+}));
+
+function matches(record, filter) {
+  return Object.entries(filter).every(([key, expected]) => {
+    if (expected && typeof expected === 'object' && '$gt' in expected) return record[key] > expected.$gt;
+    return record[key] === expected;
+  });
+}
+
+function applySet(record, update) {
+  for (const [key, value] of Object.entries(update.$set ?? {})) record[key] = value;
+}
+
+const db = vi.hoisted(() => ({
+  collection(name) {
+    const source = name === 'installations' ? state.installations : state.refreshTokens;
+    return {
+      insertOne: vi.fn(async record => {
+        if (name === 'refresh_tokens' && state.failRefreshInsert) throw new Error('refresh persistence failed');
+        source.push({ ...record });
+        return { insertedId: record.installation_id ?? record.token_id };
+      }),
+      findOne: vi.fn(async filter => source.find(record => matches(record, filter)) ?? null),
+      updateOne: vi.fn(async (filter, update) => {
+        const record = source.find(item => matches(item, filter));
+        if (!record) return { modifiedCount: 0 };
+        applySet(record, update);
+        return { modifiedCount: 1 };
+      }),
+      updateMany: vi.fn(async (filter, update) => {
+        const found = source.filter(record => matches(record, filter));
+        found.forEach(record => applySet(record, update));
+        return { modifiedCount: found.length };
+      }),
+      findOneAndUpdate: vi.fn(async (filter, update) => {
+        const record = source.find(item => matches(item, filter));
+        if (!record) return null;
+        const before = { ...record };
+        applySet(record, update);
+        return before;
+      }),
+      createIndex: vi.fn().mockResolvedValue('ok'),
+    };
+  },
+}));
+
+vi.mock('../../src/db/client.js', () => ({ getDb: vi.fn(async () => db) }));
+vi.mock('../../src/config.js', () => ({ config: { jwtSecret: 'v2-test-secret' } }));
+vi.mock('../../src/db/users.js', () => ({
+  getUser: vi.fn(async email => state.users.get(email) ?? null),
+}));
+
+import { createInstallationSession, rotateInstallationSession, validateInstallationAccessToken } from '../../src/auth/v2Session.js';
+import { revokeInstallation } from '../../src/db/installations.js';
+
+beforeEach(() => {
+  state.installations.length = 0;
+  state.refreshTokens.length = 0;
+  state.failRefreshInsert = false;
+  state.users.clear();
+  state.users.set('user@example.test', { email: 'user@example.test', role: 'user', plan: 'free', status: 'active' });
+});
+
+describe('v2 installation session lifecycle', () => {
+  const input = {
+    accountEmail: 'user@example.test',
+    role: 'user',
+    plan: 'free',
+    product: 'web',
+    platform: 'web',
+    version: '2026.11.30',
+  };
+
+  it('stores only a refresh-token hash and issues a short access token', async () => {
+    const session = await createInstallationSession(input);
+
+    expect(session.accessExpiresIn).toBe(900);
+    expect(session.refreshToken).toHaveLength(64);
+    expect(state.installations).toHaveLength(1);
+    expect(state.refreshTokens).toHaveLength(1);
+    expect(state.refreshTokens[0]).toMatchObject({
+      account_email: input.accountEmail,
+      installation_id: session.installation.installation_id,
+      used_at: null,
+      revoked_at: null,
+    });
+    expect(state.refreshTokens[0].token_hash).not.toBe(session.refreshToken);
+    expect(JSON.stringify(state.refreshTokens[0])).not.toContain(session.refreshToken);
+  });
+
+  it('revokes an installation if creating its refresh-token family fails', async () => {
+    state.failRefreshInsert = true;
+
+    await expect(createInstallationSession(input)).rejects.toThrow('refresh persistence failed');
+
+    expect(state.installations).toHaveLength(1);
+    expect(state.installations[0]).toMatchObject({ state: 'revoked', revocation_reason: 'refresh_token_issue_failed' });
+  });
+
+  it('rotates a token once and revokes the whole family on replay', async () => {
+    const initial = await createInstallationSession(input);
+    const refreshed = await rotateInstallationSession(initial.refreshToken);
+
+    expect(refreshed.status).toBe('rotated');
+    expect(refreshed.refreshToken).not.toBe(initial.refreshToken);
+    expect(state.refreshTokens).toHaveLength(2);
+    expect(state.refreshTokens[0].used_at).toBeInstanceOf(Date);
+    expect(state.refreshTokens[0].replaced_by).toBe(state.refreshTokens[1].token_id);
+
+    await expect(rotateInstallationSession(initial.refreshToken)).resolves.toEqual({ status: 'replay' });
+    expect(state.refreshTokens.every(record => record.revoked_at instanceof Date)).toBe(true);
+  });
+
+  it('rejects a revoked installation and a blocked account on token validation', async () => {
+    const session = await createInstallationSession(input);
+    expect(await validateInstallationAccessToken(session.accessToken)).toMatchObject({ valid: true, product: 'web' });
+
+    await revokeInstallation(session.installation.installation_id);
+    expect(await validateInstallationAccessToken(session.accessToken)).toEqual({ valid: false, reason: 'installation_revoked' });
+
+    const next = await createInstallationSession(input);
+    state.users.set(input.accountEmail, { ...state.users.get(input.accountEmail), status: 'blocked' });
+    expect(await validateInstallationAccessToken(next.accessToken)).toEqual({ valid: false, reason: 'account_unavailable' });
+  });
+});

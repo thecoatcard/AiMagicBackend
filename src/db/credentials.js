@@ -1,0 +1,265 @@
+import { randomUUID } from 'node:crypto';
+import { getCredentialKeyProvider } from '../credentials/keyProvider.js';
+import { createCredentialRecord, decryptCredentialMaterial, rewrapCredentialDataKey } from '../credentials/envelope.js';
+import { getDb } from './client.js';
+
+const COLLECTION = 'credentials';
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const PRODUCT = /^[a-z][a-z0-9_-]{0,63}$/;
+const MAJORITY_WRITE = { writeConcern: { w: 'majority' } };
+const MAJORITY_PRIMARY = { readConcern: { level: 'majority' }, readPreference: 'primary' };
+const LEASE_EXPIRY = '$gateway_lease.expires_at';
+
+function requireId(value, name) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 100) throw new TypeError(`${name} is required`);
+  return value;
+}
+
+function requireUuid(value, name) {
+  if (typeof value !== 'string' || !UUID.test(value)) throw new TypeError(`${name} must be a UUID`);
+  return value.toLowerCase();
+}
+
+function requireProduct(product) {
+  if (typeof product !== 'string' || !PRODUCT.test(product)) {
+    throw new TypeError('product must be a normalized label');
+  }
+  return product;
+}
+
+function productScope(product) {
+  return {
+    owner: 'platform',
+    kind: 'provider_api_key',
+    state: 'active',
+    quarantined: { $ne: true },
+    'scope.products': { $type: 'array', $eq: requireProduct(product) },
+  };
+}
+
+function leaseIdentity({ credentialId, leaseToken, product }) {
+  return {
+    credential_id: requireUuid(credentialId, 'credentialId'),
+    'gateway_lease.token': requireUuid(leaseToken, 'leaseToken'),
+    'gateway_lease.product': requireProduct(product),
+  };
+}
+
+function liveLeaseFilter(lease) {
+  return {
+    ...productScope(lease.product),
+    ...leaseIdentity(lease),
+    $expr: { $and: [
+      { $eq: [{ $type: LEASE_EXPIRY }, 'date'] },
+      { $gt: [LEASE_EXPIRY, '$$NOW'] },
+    ] },
+  };
+}
+
+/**
+ * Stores a provider credential only as an envelope-encrypted record. Callers
+ * must never log, return, queue, or cache `material` outside an executor.
+ */
+export async function createEncryptedCredential({ material, owner = 'platform', scope = {} }, { keyProvider = getCredentialKeyProvider() } = {}) {
+  const record = await createCredentialRecord({ material, owner, scope, keyProvider });
+  await (await getDb()).collection(COLLECTION).insertOne(record);
+  return record;
+}
+
+/**
+ * Retrieves active material for immediate provider execution only. Database or
+ * KMS failures propagate so a future gateway dispatch fails closed.
+ */
+export async function getActiveCredentialMaterial(credentialId, { keyProvider, lease } = {}) {
+  const id = requireId(credentialId, 'credentialId');
+  const filter = lease === undefined ? { credential_id: id, state: 'active', quarantined: { $ne: true } } : liveLeaseFilter(lease);
+  if (lease !== undefined && requireUuid(id, 'credentialId') !== filter.credential_id) return null;
+  const record = await (await getDb()).collection(COLLECTION).findOne(filter, MAJORITY_PRIMARY);
+  if (!record) return null;
+  return decryptCredentialMaterial(record, keyProvider ?? getCredentialKeyProvider());
+}
+
+/**
+ * Legacy-pool filter: records staged from api_keys, not removed or disabled.
+ * It never matches by product scope, so it cannot widen gateway leases.
+ * Legacy removal sets legacy_state.status = 'removed' (not the top-level state)
+ * so it leaves the legacy pool without disabling the gateway credential.
+ * Quarantined records stay in the pool so admins can still list them as leaked;
+ * the gateway filters exclude them through the top-level quarantined flag.
+ */
+export const LEGACY_POOL_FILTER = {
+  legacy_state: { $exists: true },
+  'legacy_state.status': { $ne: 'removed' },
+  state: { $in: ['staged', 'active'] },
+};
+
+/**
+ * Decrypts a legacy-pool credential for one provider call. Failures propagate
+ * so the legacy caller fails closed instead of using a stale or wrong key.
+ */
+export async function getLegacyCredentialMaterial(credentialId, { keyProvider } = {}) {
+  const id = requireUuid(credentialId, 'credentialId');
+  const record = await (await getDb()).collection(COLLECTION)
+    .findOne({
+      credential_id: id,
+      ...LEGACY_POOL_FILTER,
+      // Redis can briefly hold stale IDs after a failover. Never decrypt a
+      // record the database says is disabled, removed or quarantined.
+      // Cooldown stays usable here: it is a Redis-side concern.
+      'legacy_state.status': { $nin: ['disabled', 'removed'] },
+      quarantined: { $ne: true },
+    }, MAJORITY_PRIMARY);
+  if (!record) return null;
+  return decryptCredentialMaterial(record, keyProvider ?? getCredentialKeyProvider());
+}
+
+/**
+ * Claims one scoped credential on the shared Mongo primary. Server time and
+ * an atomic update keep exclusivity independent of any worker's Redis node.
+ */
+export async function acquireGatewayCredential({ product, ttlMs, credentialId }) {
+  const scope = productScope(product);
+  if (!Number.isInteger(ttlMs) || ttlMs < 1 || ttlMs > 2_147_483_647) {
+    throw new TypeError('ttlMs must be an integer between 1 and 2147483647');
+  }
+  const id = credentialId === undefined ? undefined : requireUuid(credentialId, 'credentialId');
+  const leaseToken = randomUUID();
+  const result = await (await getDb()).collection(COLLECTION).findOneAndUpdate(
+    {
+      ...scope,
+      ...(id !== undefined && { credential_id: id }),
+      $expr: { $or: [
+        { $eq: [{ $type: '$gateway_lease' }, 'missing'] },
+        { $and: [
+          { $eq: [{ $type: LEASE_EXPIRY }, 'date'] },
+          { $lte: [LEASE_EXPIRY, '$$NOW'] },
+        ] },
+      ] },
+    },
+    [{ $set: { gateway_lease: {
+      token: leaseToken,
+      product,
+      expires_at: { $dateAdd: { startDate: '$$NOW', unit: 'millisecond', amount: ttlMs } },
+    } } }],
+    {
+      ...MAJORITY_WRITE,
+      sort: { credential_id: 1 },
+      projection: { _id: 0, credential_id: 1 },
+      returnDocument: 'after',
+      includeResultMetadata: true,
+    },
+  );
+  if (result?.ok !== 1) throw new Error('Credential lease write was not acknowledged');
+  if (!result.value) return null;
+  return { credentialId: requireUuid(result.value.credential_id, 'credentialId'), leaseToken, product };
+}
+
+/**
+ * Picks one active, non-quarantined credential scoped to the product that has no
+ * live gateway lease. It only chooses an ID; the executor still takes the lease.
+ * Returns null when none is free, so the route can answer 503.
+ */
+export async function selectGatewayCredentialId({ product }) {
+  const rows = await (await getDb()).collection(COLLECTION).find({
+    ...productScope(product),
+    $expr: { $or: [
+      { $eq: [{ $type: '$gateway_lease' }, 'missing'] },
+      { $and: [
+        { $eq: [{ $type: LEASE_EXPIRY }, 'date'] },
+        { $lte: [LEASE_EXPIRY, '$$NOW'] },
+      ] },
+    ] },
+  }, { ...MAJORITY_PRIMARY, projection: { _id: 0, credential_id: 1 } }).limit(16).toArray();
+  if (rows.length === 0) return null;
+  return requireUuid(rows[Math.floor(Math.random() * rows.length)].credential_id, 'credentialId');
+}
+
+/** Returns a conservative remaining lifetime using MongoDB's clock. */
+export async function getGatewayCredentialLeaseRemainingMs(lease) {
+  const filter = liveLeaseFilter(lease);
+  const started = performance.now();
+  const result = await (await getDb()).collection(COLLECTION).aggregate([
+    { $match: filter },
+    { $project: { _id: 0, remaining_ms: { $subtract: [LEASE_EXPIRY, '$$NOW'] } } },
+  ], MAJORITY_PRIMARY).next();
+  if (!result) return 0;
+  if (!Number.isSafeInteger(result.remaining_ms) || result.remaining_ms <= 0) {
+    throw new Error('Invalid credential lease lifetime');
+  }
+  return Math.max(0, result.remaining_ms - Math.ceil(performance.now() - started));
+}
+
+/** Clears only the matching lease, including after a credential is disabled. */
+export async function releaseGatewayCredential(lease) {
+  const filter = leaseIdentity(lease);
+  const result = await (await getDb()).collection(COLLECTION).updateOne(
+    filter,
+    { $unset: { gateway_lease: '' } },
+    MAJORITY_WRITE,
+  );
+  if (result?.acknowledged !== true) throw new Error('Credential lease release was not acknowledged');
+  return result.modifiedCount === 1;
+}
+
+export async function disableCredential(credentialId, reason = 'operator') {
+  const id = requireId(credentialId, 'credentialId');
+  const result = await (await getDb()).collection(COLLECTION).updateOne(
+    { credential_id: id, state: 'active' },
+    { $set: { state: 'disabled', disabled_at: new Date(), disable_reason: reason, updated_at: new Date() } },
+    MAJORITY_WRITE,
+  );
+  if (result?.acknowledged !== true) throw new Error('Credential disable was not acknowledged');
+  return result.modifiedCount === 1;
+}
+
+/**
+ * Operator-only rotation of records encrypted under one retired wrapping key.
+ * The cursor keeps memory bounded. A retry skips already rotated records.
+ * Use a standalone DB connection for dry runs to avoid startup index writes.
+ */
+export async function rotateCredentialWrappingKeys(db, { fromKeyId, keyProvider, apply = false }) {
+  const id = requireId(fromKeyId, 'fromKeyId');
+  if (id === keyProvider.keyId || !keyProvider.getKeyProviderFor?.(id)) {
+    throw new TypeError('Rotation requires a distinct historic wrapping key');
+  }
+
+  const collection = db.collection(COLLECTION);
+  const filter = { 'material.kek_key_id': id };
+  const summary = { checked: 0, rotated: 0, changedConcurrently: 0 };
+  for await (const record of collection.find(filter)) {
+    const wrapped = await rewrapCredentialDataKey(record, keyProvider);
+    summary.checked++;
+    if (!apply) continue;
+
+    const result = await collection.updateOne(
+      {
+        _id: record._id,
+        credential_id: record.credential_id,
+        key_version: record.key_version,
+        ...filter,
+        'material.wrapped_dek': record.material.wrapped_dek,
+      },
+      {
+        $set: {
+          'material.kek_key_id': wrapped.kek_key_id,
+          'material.wrapped_dek': wrapped.wrapped_dek,
+          updated_at: new Date(),
+        },
+      },
+      { writeConcern: { w: 'majority' } },
+    );
+    if (result.modifiedCount === 1) summary.rotated++;
+    else summary.changedConcurrently++;
+  }
+  return { ...summary, remaining: await collection.countDocuments(filter) };
+}
+
+export async function ensureCredentialIndexes(db) {
+  const collection = (db ?? await getDb()).collection(COLLECTION);
+  await Promise.all([
+    collection.createIndex({ credential_id: 1 }, { unique: true }),
+    collection.createIndex({ state: 1, updated_at: 1 }),
+    collection.createIndex({ 'metadata.fingerprint': 1 }, { unique: true }),
+    collection.createIndex({ owner: 1, kind: 1, state: 1, 'scope.products': 1, credential_id: 1 }),
+  ]);
+}

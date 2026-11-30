@@ -1,4 +1,4 @@
-import { listKeys, addKey, enableKey, disableKey, clearAllCooldowns, getPoolStats, removeKey, resolveRawKey, classifyKeyFailure, categorizeTestResult } from '../redis/keyPool.js';
+import { listKeys, enableKey, disableKey, clearAllCooldowns, getPoolStats, removeKey, resolveRawKey, classifyKeyFailure, categorizeTestResult } from '../redis/keyPool.js';
 import { generateContent } from '../services/gemini.js';
 import { config } from '../config.js';
 import { getDb } from '../db/client.js';
@@ -112,28 +112,13 @@ export async function keysRoutes(fastify) {
     return listKeys();
   });
 
-  // Add one or more keys
-  fastify.post('/v1/keys', {
-    schema: {
-      body: {
-        type: 'object',
-        required: ['keys'],
-        properties: {
-          keys: {
-            type: 'array',
-            items: { type: 'string', minLength: 1 },
-            minItems: 1,
-          },
-        },
-      },
-    },
-  }, async (request) => {
-    const results = [];
-    for (const key of request.body.keys) {
-      const result = await addKey(key);
-      results.push({ key: maskKey(key), ...result });
-    }
-    return { results };
+  // Raw provider credentials must never enter through the public/browser API.
+  // Provisioning is intentionally deferred to the operator KMS workflow.
+  fastify.post('/v1/keys', async (_request, reply) => {
+    return reply.code(410).send({
+      error: 'Browser credential provisioning is retired',
+      code: 'OPERATOR_PROVISIONING_REQUIRED',
+    });
   });
 
   // Enable a key (move from cooldown/disabled → active)

@@ -14,13 +14,14 @@ vi.mock('../../src/db/apiKeys.js', () => ({
   removeApiKey: vi.fn().mockResolvedValue(undefined),
   getAllApiKeys: vi.fn().mockResolvedValue([]),
   getApiKey: vi.fn().mockResolvedValue(null),
+  incrementApiKeyStats: vi.fn().mockResolvedValue(undefined),
 }));
 
 import {
   getKey, returnKey, cooldownKey, disableKey, enableKey,
   addKey, removeKey, listKeys, isPoolExhausted,
   getPoolStats, clearAllCooldowns, restoreExpiredKeys,
-  classifyKeyFailure, categorizeTestResult,
+  classifyKeyFailure, categorizeTestResult, evictUnavailableKey,
 } from '../../src/redis/keyPool.js';
 
 describe('key inventory security', () => {
@@ -37,6 +38,15 @@ describe('key inventory security', () => {
   it('does not delete unknown masked credentials', async () => {
     mockRedis.hget.mockResolvedValue(null);
     expect(await removeKey('raw-…missing…6789')).toEqual({ removed: false });
+    expect(mockRedis.lrem).not.toHaveBeenCalled();
+  });
+
+  it('keeps plaintext cooldown scripts unguarded and ignores eviction', async () => {
+    await cooldownKey('plain-key-123456789', 1000, 'test');
+    const call = mockRedis.eval.mock.calls.at(-1);
+    expect(call[0]).not.toContain('HGET');
+    expect(call.slice(1, 5)).toEqual([2, 'gemini_keys', 'gemini_keys_cooldown', 'plain-key-123456789']);
+    await evictUnavailableKey('plain-key-123456789');
     expect(mockRedis.lrem).not.toHaveBeenCalled();
   });
 
