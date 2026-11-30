@@ -361,9 +361,10 @@ export function classifyKeyFailure(result) {
   if (/leaked/i.test(message)) return 'key_leaked';
   if (/revoked|expired|suspended/i.test(message) || reasons.some(r => r === 'API_KEY_EXPIRED' || r === 'CONSUMER_SUSPENDED')) return 'key_revoked';
   if (result.status === 401 || reasons.includes('API_KEY_INVALID') || /api key not valid|invalid api key/i.test(message)) return 'key_invalid';
-  if (reasons.some(r => RESTRICTED_REASONS.has(r)) || /are blocked|referr?er|ip address|restricted/i.test(message)) return 'key_restricted';
-  // Gemini only returns 403 for credential/project permission problems.
-  if (result.status === 403) return 'key_restricted';
+  if (reasons.some(r => RESTRICTED_REASONS.has(r)) ||
+      /api key.{0,80}restricted|requests from (?:referr?er|ip address).*blocked/i.test(message)) return 'key_restricted';
+  // A bare 403 can also mean this project cannot use the selected model.
+  // Disable a credential only when the provider identifies a key problem.
   return null;
 }
 

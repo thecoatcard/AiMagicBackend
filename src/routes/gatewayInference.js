@@ -14,6 +14,7 @@ const MAX_EMBED_TEXTS = 32;
 const MAX_EMBED_DIMENSIONS = 3072;
 const PENDING = new Set(['ADMITTED', 'RESERVED', 'DISPATCHING']);
 const TERMINAL = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED']);
+const QUOTA_REASONS = new Set(['requests', 'tokens', 'concurrent', 'recovering']);
 
 function parseBody(body, kind) {
   if (!body || typeof body !== 'object' || Array.isArray(body) ||
@@ -76,7 +77,12 @@ function serializeResult(reply, result, kind, payload) {
     case 'conflict':
       return sendProblem(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This key was already used with a different payload', requestId);
     case 'denied':
-      return sendProblem(reply, 429, 'QUOTA_EXCEEDED', 'Gateway quota exceeded for this request', requestId);
+      return reply.code(429).send({
+        code: 'QUOTA_EXCEEDED',
+        error: 'Gateway quota exceeded for this request',
+        ...(requestId && { request_id: requestId }),
+        ...(QUOTA_REASONS.has(result.reason) && { quota_reason: result.reason }),
+      });
     case 'failed':
       return sendProblem(reply, 502, 'PROVIDER_FAILED', 'The provider could not complete the request', requestId);
     case 'cancelled':

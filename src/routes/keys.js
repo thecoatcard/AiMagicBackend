@@ -6,17 +6,19 @@ import { recordKeyTest } from '../db/apiKeys.js';
 import { notifyAdminKeyDisabled } from '../services/notifications.js';
 import { writeAuditLog } from '../db/auditLog.js';
 import { maskKey } from '../services/orchestrator.js';
-import { createEncryptedCredential, ensureCredentialIndexes } from '../db/credentials.js';
+import { createEncryptedCredential, ensureCredentialIndexes, getActiveCredentialMaterial } from '../db/credentials.js';
 import { credentialFingerprint } from '../credentials/envelope.js';
 import { GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
 import { resolveAdminTextModel } from '../gateway/adminTextModel.js';
 import { GATEWAY_PRODUCTS } from '../credentials/seedGatewayCredentials.js';
+import { getActiveFallbackModels } from '../redis/modelConfig.js';
 
 const MASKED_KEY_PATTERN = '^.{4}…[a-f0-9]{6}….{4}$';
 const maskedKeysSchema = { type: 'array', minItems: 1, maxItems: 100, uniqueItems: true, items: { type: 'string', pattern: MASKED_KEY_PATTERN } };
 const modelSchema = { type: 'string', minLength: 1, maxLength: 100, pattern: '^[a-zA-Z0-9._-]+$' };
 const TEST_CONCURRENCY = 8;
 const GATEWAY_IMPORT_CONCURRENCY = 4;
+const GATEWAY_CREDENTIAL_ID = '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$';
 const gatewayKeysSchema = {
   type: 'array', minItems: 1, maxItems: 20, uniqueItems: true,
   items: { type: 'string', minLength: 16, maxLength: 256, pattern: '^[A-Za-z0-9._-]+$' },
@@ -129,7 +131,7 @@ export async function keysRoutes(fastify) {
         const probe = await generateContent(key, model, 'Reply OK', { maxOutputTokens: 32 }, 15000);
         if (probe.status !== 200) {
           return { index: index + 1, status: 'rejected', provider_status: probe.status,
-            reason: classifyKeyFailure(probe) ?? 'provider_error' };
+            reason: classifyKeyFailure(probe) ?? (probe.status === 403 ? 'permission_unclassified' : 'provider_error') };
         }
         const record = await createEncryptedCredential({ material: key, scope: { products: [...GATEWAY_PRODUCTS] } });
         return { index: index + 1, status: 'saved', display_hint: record.metadata.display_hint };
@@ -156,6 +158,66 @@ export async function keysRoutes(fastify) {
       status: record.quarantined ? 'quarantined' : record.state,
       created_at: record.created_at,
     })) };
+  });
+
+  fastify.post('/v1/keys/gateway/test', {
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false, required: ['credential_ids'],
+        properties: {
+          credential_ids: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true,
+            items: { type: 'string', pattern: GATEWAY_CREDENTIAL_ID } },
+          model: modelSchema,
+        },
+      },
+    },
+  }, async (request, reply) => {
+    let model = request.body.model;
+    if (model) {
+      try {
+        const active = await getActiveFallbackModels();
+        if (!active.includes(model) || /live|tts|audio|image|translate|embed/i.test(model)) {
+          return reply.code(400).send({ code: 'INVALID_MODEL', error: 'Select an active text model' });
+        }
+      } catch {
+        return reply.code(503).send({ code: 'MODEL_CONFIG_UNAVAILABLE', error: 'Model configuration is unavailable' });
+      }
+    } else {
+      model = await resolveAdminTextModel(GATEWAY_CAPABILITY_PROFILES.web.web_chat.providerModels.text_fast);
+    }
+
+    let records;
+    try {
+      records = await (await getDb()).collection('credentials').find(
+        { credential_id: { $in: request.body.credential_ids }, owner: 'platform', kind: 'provider_api_key', 'scope.products': 'web' },
+        { projection: { _id: 0, credential_id: 1, state: 1, quarantined: 1, 'metadata.display_hint': 1 } },
+      ).toArray();
+    } catch {
+      return reply.code(503).send({ code: 'CREDENTIAL_STORE_UNAVAILABLE', error: 'Credential storage is unavailable' });
+    }
+    const byId = new Map(records.map(record => [record.credential_id, record]));
+    const results = await mapLimit(request.body.credential_ids, GATEWAY_IMPORT_CONCURRENCY, async id => {
+      const record = byId.get(id);
+      if (!record) return { id, status: 'not_found' };
+      const display_hint = record.metadata?.display_hint ?? 'Credential';
+      if (record.state !== 'active' || record.quarantined) return { id, display_hint, status: 'inactive' };
+      const started = Date.now();
+      try {
+        const key = await getActiveCredentialMaterial(id);
+        if (!key) return { id, display_hint, status: 'inactive' };
+        const probe = await generateContent(key, model, 'Reply OK', { maxOutputTokens: 32 }, 15000,
+          { maxResponseBytes: 64 * 1024 });
+        return { id, display_hint, status: probe.status === 200 ? 'healthy' : 'rejected',
+          provider_status: probe.status, latency_ms: Date.now() - started,
+          ...(probe.status !== 200 && { reason: classifyKeyFailure(probe) ??
+            (probe.status === 403 ? 'permission_unclassified' : 'provider_error') }) };
+      } catch {
+        return { id, display_hint, status: 'failed', latency_ms: Date.now() - started };
+      }
+    });
+    writeAuditLog({ actorEmail: request.user.email, action: 'gateway_key_test', meta: { model, count: results.length } });
+    reply.header('Cache-Control', 'no-store');
+    return { model, results };
   });
 
   fastify.post('/v1/keys/:key/test', {

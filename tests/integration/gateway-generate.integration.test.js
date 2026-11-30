@@ -206,7 +206,9 @@ describe('POST /v1/ai/generate', () => {
       .mockResolvedValueOnce({ status: 'replayed', requestId, state: 'DISPATCHING' });
 
     expect((await post()).statusCode).toBe(409);
-    expect((await post()).statusCode).toBe(429);
+    const denied = await post();
+    expect(denied.statusCode).toBe(429);
+    expect(denied.json()).toMatchObject({ code: 'QUOTA_EXCEEDED', quota_reason: 'requests', request_id: requestId });
     const success = await post();
     expect(success.statusCode).toBe(200);
     expect(success.json()).toMatchObject({ request_id: requestId, state: 'SUCCEEDED' });

@@ -81,6 +81,9 @@ describe('key inventory security', () => {
     expect(classifyKeyFailure({ status: 400, data: { error: { message: 'API key not valid. Please pass a valid API key.' } } })).toBe('key_invalid');
     expect(classifyKeyFailure({ status: 403, data: { error: { message: 'Blocked', details: [{ reason: 'API_KEY_SERVICE_BLOCKED' }] } } })).toBe('key_restricted');
     expect(classifyKeyFailure({ status: 403, data: { error: { message: 'Requests from referer <empty> are blocked.' } } })).toBe('key_restricted');
+    expect(classifyKeyFailure({ status: 403, data: { error: { message: 'Permission denied for this model' } } })).toBeNull();
+    expect(classifyKeyFailure({ status: 403, data: { error: { message: 'This model is restricted' } } })).toBeNull();
+    expect(classifyKeyFailure({ status: 403 })).toBeNull();
     expect(classifyKeyFailure({ status: 404, data: { error: { message: 'models/x is not found' } } })).toBeNull();
     expect(classifyKeyFailure({ status: 503 })).toBeNull();
   });

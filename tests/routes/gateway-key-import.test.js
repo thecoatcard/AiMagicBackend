@@ -3,21 +3,25 @@ import Fastify from 'fastify';
 
 vi.mock('../../src/db/client.js', () => ({ getDb: vi.fn() }));
 vi.mock('../../src/db/credentials.js', () => ({
-  createEncryptedCredential: vi.fn(), ensureCredentialIndexes: vi.fn(),
+  createEncryptedCredential: vi.fn(), ensureCredentialIndexes: vi.fn(), getActiveCredentialMaterial: vi.fn(),
 }));
 vi.mock('../../src/services/gemini.js', () => ({ generateContent: vi.fn() }));
 vi.mock('../../src/gateway/adminTextModel.js', () => ({ resolveAdminTextModel: vi.fn() }));
+vi.mock('../../src/redis/modelConfig.js', () => ({ getActiveFallbackModels: vi.fn() }));
 vi.mock('../../src/db/auditLog.js', () => ({ writeAuditLog: vi.fn() }));
 
 import { getDb } from '../../src/db/client.js';
-import { createEncryptedCredential, ensureCredentialIndexes } from '../../src/db/credentials.js';
+import { createEncryptedCredential, ensureCredentialIndexes, getActiveCredentialMaterial } from '../../src/db/credentials.js';
 import { generateContent } from '../../src/services/gemini.js';
 import { resolveAdminTextModel } from '../../src/gateway/adminTextModel.js';
+import { getActiveFallbackModels } from '../../src/redis/modelConfig.js';
 import { keysRoutes } from '../../src/routes/keys.js';
 
 const good = 'AIzaHealthyGatewayKey123';
 const restricted = 'AIzaRestrictedGatewayKey456';
 const failed = 'AIzaUnavailableGatewayKey789';
+const firstId = '11111111-1111-4111-8111-111111111111';
+const secondId = '22222222-2222-4222-8222-222222222222';
 let app;
 let collection;
 
@@ -30,6 +34,7 @@ beforeEach(async () => {
   vi.mocked(getDb).mockResolvedValue({ collection: () => collection });
   vi.mocked(ensureCredentialIndexes).mockResolvedValue(undefined);
   vi.mocked(resolveAdminTextModel).mockResolvedValue('gemini-3.5-flash-lite');
+  vi.mocked(getActiveFallbackModels).mockResolvedValue(['gemini-2.5-flash-lite']);
   vi.mocked(generateContent).mockImplementation(async key => {
     if (key === restricted) return { status: 403, data: { error: { message: 'Permission denied' } } };
     if (key === failed) throw new Error('provider unavailable');
@@ -54,7 +59,7 @@ describe('gateway bulk key import', () => {
       model: 'gemini-3.5-flash-lite', saved: 1,
       results: [
         { index: 1, status: 'saved' },
-        { index: 2, status: 'rejected', provider_status: 403, reason: 'key_restricted' },
+        { index: 2, status: 'rejected', provider_status: 403, reason: 'permission_unclassified' },
         { index: 3, status: 'failed' },
       ],
     });
@@ -93,6 +98,40 @@ describe('gateway bulk key import', () => {
     const response = await app.inject({ method: 'POST', url: '/v1/keys/gateway/bulk-add', payload: { keys: [good] } });
     expect(response.json()).toMatchObject({ saved: 0, results: [{ index: 1, status: 'failed' }] });
     expect(response.body).not.toContain(good);
+  });
+
+  it('tests existing encrypted gateway credentials without exposing or disabling them', async () => {
+    collection.find.mockReturnValueOnce({ toArray: async () => [
+      { credential_id: firstId, state: 'active', metadata: { display_hint: 'credential:first' } },
+      { credential_id: secondId, state: 'active', metadata: { display_hint: 'credential:second' } },
+    ] });
+    vi.mocked(getActiveCredentialMaterial).mockImplementation(async id => id === firstId ? good : restricted);
+    const response = await app.inject({ method: 'POST', url: '/v1/keys/gateway/test',
+      payload: { credential_ids: [firstId, secondId] } });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ model: 'gemini-3.5-flash-lite', results: [
+      { id: firstId, status: 'healthy', provider_status: 200 },
+      { id: secondId, status: 'rejected', provider_status: 403, reason: 'permission_unclassified' },
+    ] });
+    expect(response.body).not.toContain(good);
+    expect(response.body).not.toContain(restricted);
+    expect(createEncryptedCredential).not.toHaveBeenCalled();
+  });
+
+  it('allows an active alternate text model and rejects models outside the active list', async () => {
+    collection.find.mockReturnValueOnce({ toArray: async () => [
+      { credential_id: firstId, state: 'active', metadata: { display_hint: 'credential:first' } },
+    ] });
+    vi.mocked(getActiveCredentialMaterial).mockResolvedValue(good);
+    const accepted = await app.inject({ method: 'POST', url: '/v1/keys/gateway/test',
+      payload: { credential_ids: [firstId], model: 'gemini-2.5-flash-lite' } });
+    expect(accepted.statusCode).toBe(200);
+    expect(generateContent).toHaveBeenCalledWith(good, 'gemini-2.5-flash-lite', 'Reply OK',
+      { maxOutputTokens: 32 }, 15000, { maxResponseBytes: 64 * 1024 });
+    const denied = await app.inject({ method: 'POST', url: '/v1/keys/gateway/test',
+      payload: { credential_ids: [firstId], model: 'unapproved-model' } });
+    expect(denied.statusCode).toBe(400);
+    expect(generateContent).toHaveBeenCalledTimes(1);
   });
 
   it('rejects oversized and malformed submissions before probing keys', async () => {
