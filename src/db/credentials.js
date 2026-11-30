@@ -66,6 +66,14 @@ export async function createEncryptedCredential({ material, owner = 'platform', 
   return record;
 }
 
+/** Counts active platform provider credentials, read from the majority primary. */
+export async function countActiveGatewayCredentials() {
+  return (await getDb()).collection(COLLECTION).countDocuments(
+    { owner: 'platform', kind: 'provider_api_key', state: 'active' },
+    MAJORITY_PRIMARY,
+  );
+}
+
 /**
  * Retrieves active material for immediate provider execution only. Database or
  * KMS failures propagate so a future gateway dispatch fails closed.

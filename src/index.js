@@ -6,6 +6,7 @@ import { ensureTicketIndexes, ensureTicketTextIndex } from './db/tickets.js';
 import { ensureToolsIndexes } from './db/tools.js';
 import { ensureWhitelistIndexes } from './db/whitelist.js';
 import { ensureAuditLogIndexes } from './db/auditLog.js';
+import { seedGatewayCredentials } from './credentials/seedGatewayCredentials.js';
 import { startWorker } from './queue/worker.js';
 import { getQueue } from './queue/index.js';
 import { getRedis, redisEvents } from './redis/client.js';
@@ -93,6 +94,21 @@ async function bootstrap() {
     }
   } catch (err) {
     server.log.warn({ err }, '[Bootstrap] Failed to sync API keys');
+  }
+
+  // 4b. The AI gateway reads encrypted MongoDB credentials, not GEMINI_KEYS.
+  // Seed them once when none exist, otherwise every gateway request returns 503.
+  if (config.gatewayHttpEnabled || config.gatewayLiveEnabled) {
+    try {
+      const seeded = await seedGatewayCredentials({ keys: config.geminiKeys });
+      if (seeded.status === 'seeded') {
+        server.log.info(`[Bootstrap] Gateway credentials seeded from GEMINI_KEYS (${seeded.seeded})`);
+      } else if (seeded.status === 'no_keys') {
+        server.log.warn('[Bootstrap] No active gateway credentials and GEMINI_KEYS is empty; gateway requests will return 503');
+      }
+    } catch (err) {
+      server.log.error({ err }, '[Bootstrap] Failed to seed gateway credentials (check CREDENTIAL_KMS_* and MongoDB)');
+    }
   }
 
   // 5. Start BullMQ worker
