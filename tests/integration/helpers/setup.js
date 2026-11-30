@@ -60,6 +60,7 @@ vi.mock('../../../src/config.js', () => ({
     corsOrigins: ['http://localhost:3000', 'http://localhost:3001'],
     frontendEmailUrl: 'http://localhost:3000/api/email/send',
     emailApiSecret: 'test-email-secret',
+    webBffSharedSecret: 'test-web-bff-secret',
     otpTtlMs: 600000,
   },
 }));

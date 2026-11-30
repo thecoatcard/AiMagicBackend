@@ -56,7 +56,9 @@ async function authThrottlePreHandler(request, reply, scope, ipLimit, ipWindow, 
   }
 }
 
-function requireWebBff(request, reply) {
+// Must be async: Fastify waits for a returned promise (or done()) before
+// moving on. A sync 2-arg hook that passes would leave the request hanging.
+async function requireWebBff(request, reply) {
   if (!config.webBffSharedSecret || request.headers['x-web-bff-secret'] !== config.webBffSharedSecret) {
     return reply.status(503).send({ error: 'Web session service is unavailable', code: 'UNAVAILABLE' });
   }
