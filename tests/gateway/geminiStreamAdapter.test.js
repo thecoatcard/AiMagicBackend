@@ -174,4 +174,11 @@ describe('createGeminiStreamDispatch()', () => {
       warn.mockRestore();
     }
   });
+
+  it('marks a provider 400 as a confirmed failure eligible for another model', async () => {
+    stores.stream.mockResolvedValueOnce({ status: 400, bodyStream: new PassThrough() });
+    await expect(run(makeSink())).resolves.toEqual({
+      status: 'FAILED', usage: null, retryable: true, providerStatus: 400,
+    });
+  });
 });

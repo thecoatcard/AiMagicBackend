@@ -6,7 +6,7 @@ const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_OBSERVED_TOKEN_COUNT = 2_147_483_647;
 const OWN_STOPS = new Set(['STREAM_LIMIT', 'STREAM_DRAIN_TIMEOUT']);
-const RETRYABLE_PROVIDER_STATUS = new Set([401, 403, 404, 429, 500, 502, 503, 504]);
+const RETRYABLE_PROVIDER_STATUS = new Set([400, 401, 403, 404, 429, 500, 502, 503, 504]);
 const USAGE_NAMES = {
   promptTokenCount: 'inputTokens',
   candidatesTokenCount: 'outputTokens',

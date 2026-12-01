@@ -73,6 +73,21 @@ describe('gateway wiring', () => {
     expect(fallbackModel.createDispatch).toBeTypeOf('function');
   });
 
+  it('switches models on 400 and 503 without retrying the same model on another key', async () => {
+    const secondId = '6eb84de7-ae70-425d-a99d-69884f34837e';
+    const selectCredential = vi.fn(async ({ excludeIds = [] }) => excludeIds.length ? secondId : credentialId);
+    const wiring = createGatewayWiring({ selectCredential,
+      resolveTextModels: async () => ['model-one', 'model-two', 'model-three'],
+    });
+    const prepared = await wiring.prepareStream(context('web', 'web_chat', { text: 'hello' }));
+    const second = await prepared.retry({ providerStatus: 503 });
+    const third = await prepared.retry({ providerStatus: 400 });
+    expect(second.credentialId).toBe(credentialId);
+    expect(third.credentialId).toBe(credentialId);
+    expect(selectCredential).toHaveBeenCalledTimes(3);
+    expect(await prepared.retry({ providerStatus: 400 })).toBeNull();
+  });
+
   it('returns null when no credential is free', async () => {
     const wiring = createGatewayWiring({ selectCredential: async () => null });
     expect(await wiring.prepare(context('flow', 'flow_cleanup', { text: 'hi' }))).toBeNull();

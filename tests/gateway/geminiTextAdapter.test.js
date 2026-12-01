@@ -94,7 +94,7 @@ describe('createGeminiTextDispatch()', () => {
       stores.getCredential.mockResolvedValueOnce(null);
       await run();
       stores.generate.mockResolvedValueOnce({ status: 400, data: { error: { message: secret } } });
-      await run();
+      await expect(run()).resolves.toMatchObject({ status: 'FAILED', retryable: true, providerStatus: 400 });
 
       const context = { requestId, model: 'gemini-2.5-flash' };
       expect(warn.mock.calls).toEqual([

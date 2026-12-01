@@ -81,7 +81,9 @@ export function createGatewayWiring({
       first: build(models[0], credentialId),
       retry: async ({ providerStatus }) => {
         let nextId = null;
-        if (providerStatus !== 404 && tried.size < 3) {
+        // Invalid or unavailable models are not repaired by rotating keys.
+        // Try another key only for credential or quota failures.
+        if ([401, 403, 429].includes(providerStatus) && tried.size < 3) {
           nextId = await selectCredential({ product: user.product, excludeIds: [...tried] });
           if (tried.has(nextId)) nextId = null;
         }
