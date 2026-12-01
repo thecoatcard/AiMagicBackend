@@ -17,6 +17,7 @@ const db = vi.hoisted(() => {
     findOne: vi.fn(async filter => state.credentials.find(item => same(item, filter)) ?? null),
     findOneAndUpdate: vi.fn(),
     aggregate: vi.fn(),
+    countDocuments: vi.fn(async () => 0),
     updateOne: vi.fn(async (filter, update) => {
       const record = state.credentials.find(item => same(item, filter));
       if (!record) return { acknowledged: true, modifiedCount: 0 };
@@ -37,7 +38,10 @@ import {
   acquireGatewayCredential,
   createEncryptedCredential,
   disableCredential,
+  cooldownCredential,
   ensureCredentialIndexes,
+  getGatewayKeyHealthCounts,
+  quarantineCredential,
   getActiveCredentialMaterial,
   getGatewayCredentialLeaseRemainingMs,
   releaseGatewayCredential,
@@ -98,6 +102,7 @@ describe('gateway credential leases', () => {
     expect(collection.findOneAndUpdate).toHaveBeenCalledWith(
       {
         ...scope,
+        gateway_cooldown_until: { $not: { $gt: expect.any(Date) } },
         $expr: { $or: [
           { $eq: [{ $type: '$gateway_lease' }, 'missing'] },
           { $and: [
@@ -267,5 +272,34 @@ describe('wrapping-key rotation', () => {
       fromKeyId: 'local-v1', keyProvider: rotatingRing, apply: true,
     })).rejects.toMatchObject({ code: 'CREDENTIAL_KMS_INVALID_RESPONSE' });
     expect(collection.updateOne).not.toHaveBeenCalled();
+  });
+});
+
+describe('gateway key health', () => {
+  const collection = db.collection('credentials');
+
+  it('quarantines a credential so the active-credential lookup denies it', async () => {
+    const record = await createEncryptedCredential({ material: 'AIza-secret' }, { keyProvider: provider() });
+    await expect(quarantineCredential(record.credential_id, 'KEY_LEAKED')).resolves.toBe(true);
+    expect(state.credentials[0]).toMatchObject({ quarantined: true, quarantine_reason: 'KEY_LEAKED' });
+    await expect(getActiveCredentialMaterial(record.credential_id, { keyProvider: provider() })).resolves.toBeNull();
+    await expect(quarantineCredential('not-a-uuid', 'KEY_LEAKED')).rejects.toThrow(TypeError);
+  });
+
+  it('sets a server-time cooldown and rejects a bad duration', async () => {
+    const id = 'c6e96d60-fd57-45d5-9fd1-f0ac11cc6f29';
+    await cooldownCredential(id, 60_000);
+    const [filter, update] = collection.updateOne.mock.calls[0];
+    expect(filter).toMatchObject({ credential_id: id, owner: 'platform', kind: 'provider_api_key' });
+    expect(update[0].$set.gateway_cooldown_until.$dateAdd).toMatchObject({ startDate: '$$NOW', amount: 60_000 });
+    await expect(cooldownCredential(id, 0)).rejects.toThrow(TypeError);
+  });
+
+  it('reports counts only, with no ids or key material', async () => {
+    collection.countDocuments.mockResolvedValueOnce(10).mockResolvedValueOnce(7).mockResolvedValueOnce(2)
+      .mockResolvedValueOnce(1).mockResolvedValueOnce(3).mockResolvedValueOnce(3);
+    await expect(getGatewayKeyHealthCounts()).resolves.toEqual({
+      total: 10, active: 7, quarantined: 2, cooling: 1, leased: 3, free: 3,
+    });
   });
 });

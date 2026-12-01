@@ -27,8 +27,18 @@ import { ensureGatewayExecutionIndexes } from './gateway/executionIndexes.js';
 import { enableGatewayQuotaRecovery } from './redis/gatewayReservation.js';
 import { gatewayQuotaJournal } from './db/gatewayQuotaJournal.js';
 import { startGatewayReconciliation } from './gateway/gatewayReconciliationWorker.js';
+import { flushGatewayReleases } from './gateway/executeGatewayRequest.js';
+import { isReady, markReady } from './middleware/readiness.js';
 
-const server = buildServer();
+const server = buildServer({ isReady });
+
+// Listen first so the platform sees the port at once. /v1/* answers 503 until bootstrap is done.
+try {
+  await server.listen({ port: config.port, host: '0.0.0.0' });
+} catch (err) {
+  server.log.error(err);
+  process.exit(1);
+}
 
 // ── Startup Initialization Sequence ──────────────────────────────────────────
 
@@ -125,12 +135,22 @@ async function bootstrap() {
     server.log.warn({ err }, '[Bootstrap] Failed to hydrate from snapshot');
   }}
 
-await bootstrap();
+let stopGatewayReconciliation = async () => {};
 
-// Journal every quota reservation so a failed-over Redis is rebuilt before it admits traffic.
-enableGatewayQuotaRecovery(gatewayQuotaJournal);
-const stopGatewayReconciliation = startGatewayReconciliation({
-  onReport: counts => server.log.info({ counts }, '[Gateway] Reconciliation scan finished'),
+bootstrap().then(() => {
+  // Journal every quota reservation so a failed-over Redis is rebuilt before it admits traffic.
+  enableGatewayQuotaRecovery(gatewayQuotaJournal);
+  stopGatewayReconciliation = startGatewayReconciliation({
+    onReport: counts => server.log.info({ counts }, '[Gateway] Reconciliation scan finished'),
+  });
+  markReady();
+  server.log.info('[Bootstrap] Ready, /v1/* is now served');
+  // Startup cleanups wait for bootstrap, as they did before.
+  cleanupExpiredSubscriptions();
+  cleanupOldLogs();
+}).catch(err => {
+  server.log.error({ err }, '[Fatal] Bootstrap failed');
+  process.exit(1);
 });
 
 // ── Graceful Shutdown ────────────────────────────────────────────────────────
@@ -141,6 +161,7 @@ const handleShutdown = async (signal) => {
   // 1. Stop taking NEW HTTP requests first
   await server.close();
   server.log.info('[Server] HTTP listener closed');
+  await flushGatewayReleases();
 
   // 2. Stop the worker (waits for active jobs to finish)
   await import('./queue/worker.js').then(m => m.stopWorker());
@@ -298,9 +319,7 @@ async function cleanupExpiredSubscriptions() {
   }
 }
 
-// Run immediately on start
-cleanupExpiredSubscriptions();
-// Then run every hour
+// First run happens once bootstrap is ready, then every hour
 setInterval(cleanupExpiredSubscriptions, 60 * 60 * 1000);
 
 // Log Cleanup — delete high-volume request/error logs older than 15 days.
@@ -328,16 +347,8 @@ async function cleanupOldLogs() {
   }
 }
 
-// Run on startup then every 24 hours
-cleanupOldLogs();
+// First run happens once bootstrap is ready, then every 24 hours
 setInterval(cleanupOldLogs, 24 * 60 * 60 * 1000);
-
-try {
-  await server.listen({ port: config.port, host: '0.0.0.0' });
-} catch (err) {
-  server.log.error(err);
-  process.exit(1);
-}
 
 // FIX-3 / FIX-5: Re-anchor each tick to wall-clock so we don't accumulate
 // drift over weeks/months. computeNextFireTime is the single source of truth

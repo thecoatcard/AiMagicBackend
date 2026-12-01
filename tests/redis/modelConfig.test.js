@@ -15,6 +15,13 @@ import {
 } from '../../src/redis/modelConfig.js';
 
 describe('getFallbackModels()', () => {
+  it('puts Gemma models last because they reject system instructions and tools', () => {
+    const gemma = DEFAULT_FALLBACK_MODELS.filter(model => model.startsWith('gemma-'));
+    expect(gemma.length).toBeGreaterThan(0);
+    expect(DEFAULT_FALLBACK_MODELS.slice(-gemma.length)).toEqual(gemma);
+    expect(DEFAULT_FALLBACK_MODELS[0].startsWith('gemma-')).toBe(false);
+  });
+
   beforeEach(() => { vi.clearAllMocks(); });
 
   it('should return default models when Redis has no config', async () => {

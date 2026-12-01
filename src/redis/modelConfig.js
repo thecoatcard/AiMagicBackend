@@ -5,9 +5,8 @@ const CONFIG_KEY = 'model:config';
 
 // Default fallback chain — most capable to lightest.
 // Used when no admin override is stored in Redis.
+// Gemma models reject systemInstruction and tools (HTTP 400), so they come last.
 export const DEFAULT_FALLBACK_MODELS = [
-  'gemma-4-31b-it',
-  'gemma-4-26b-a4b-it',
   'gemini-3.1-flash-lite-preview',
   'gemini-3.1-flash-lite',
   'gemini-2.5-flash-lite',
@@ -18,6 +17,8 @@ export const DEFAULT_FALLBACK_MODELS = [
   'gemini-3.5-live-translate-preview',
   'gemini-2.5-flash-preview-native-audio-dialog',
   'gemini-3.1-flash-tts-preview',
+  'gemma-4-31b-it',
+  'gemma-4-26b-a4b-it',
 ];
 
 export const ALL_SUPPORTED_MODELS = [...DEFAULT_FALLBACK_MODELS, 'gemini-2.5-flash-image'];

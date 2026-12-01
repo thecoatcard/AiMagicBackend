@@ -33,6 +33,8 @@ import { adminSystemRoutes } from './routes/admin/system.js';
 import { adminAlertsRoutes } from './routes/admin/alerts.js';
 import { adminHealthRoutes } from './routes/admin/health.js';
 import { adminGatewayUsageRoutes } from './routes/admin/gatewayUsage.js';
+import { adminGatewayKeyRoutes } from './routes/admin/gatewayKeys.js';
+import { createReadinessGate } from './middleware/readiness.js';
 import { adminAuditRoutes } from './routes/admin/audit.js';
 import { adminToolsRoutes } from './routes/admin/tools.js';
 import { adminAnnouncementsRoutes } from './routes/admin/announcements.js';
@@ -42,7 +44,8 @@ import { config } from './config.js';
 import { serializeRequestForLog } from './logging/requestSerializer.js';
 
 
-export function buildServer({ gateway } = {}) {
+// `isReady` is optional. When given, /v1/* answers 503 until it returns true.
+export function buildServer({ gateway, isReady } = {}) {
   mkdirSync('uploads/payments', { recursive: true });
   mkdirSync('uploads/tickets', { recursive: true });
 
@@ -57,6 +60,8 @@ export function buildServer({ gateway } = {}) {
     // Allow up to 20 MB bodies to support base64-encoded image uploads
     bodyLimit: 20 * 1024 * 1024,
   });
+
+  if (isReady) fastify.addHook('onRequest', createReadinessGate(isReady));
 
   fastify.register(sensible);
   fastify.register(multipart, {
@@ -125,6 +130,7 @@ export function buildServer({ gateway } = {}) {
       // Allow admins to view system health on the overview page
       admin.register(adminHealthRoutes);
       admin.register(adminGatewayUsageRoutes);
+      admin.register(adminGatewayKeyRoutes);
     });
 
     // ── Owner-only endpoints (Sensitive) ─────────────────────────────────────

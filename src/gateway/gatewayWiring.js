@@ -1,9 +1,17 @@
-import { selectGatewayCredentialId } from '../db/credentials.js';
+import { cooldownCredential, quarantineCredential, selectGatewayCredentialId } from '../db/credentials.js';
 import { createGeminiEmbedDispatch } from './geminiEmbedAdapter.js';
 import { createGeminiStreamDispatch } from './geminiStreamAdapter.js';
 import { createGeminiTextDispatch } from './geminiTextAdapter.js';
 import { isMappedTool } from './geminiRequestOptions.js';
+import { PROVIDER_ERROR_CLASS as ERROR_CLASS } from './providerErrors.js';
+import { rememberRejectedModel, selectTextModels } from './textModelSelection.js';
 import { decodedBase64Bytes } from './requestContract.js';
+
+// Per model: up to 5 keys, because keys the provider rejects leave rotation.
+const MAX_KEYS_PER_MODEL = 5;
+const KEY_FAILURES = new Set([401, 403, 429]);
+const SERVER_FAILURES = new Set([500, 502, 503, 504]);
+const BAD_KEY_CLASSES = new Set([ERROR_CLASS.KEY_LEAKED, ERROR_CLASS.KEY_PERMISSION, ERROR_CLASS.KEY_INVALID]);
 
 const IMAGE_TOKENS = 2048;
 const MIN_FILE_TOKENS = 2048;
@@ -54,7 +62,21 @@ export function createGatewayWiring({
   // Maps a text alias's default provider model to the model to call. Identity by default.
   resolveTextModel = async defaultModel => defaultModel,
   resolveTextModels = async defaultModel => [await resolveTextModel(defaultModel)],
+  quarantineKey = quarantineCredential,
+  cooldownKey = cooldownCredential,
 } = {}) {
+  // Acts on the provider error label. Never throws: health upkeep must not fail a request.
+  async function recordKeyHealth(credentialId, errorClass, model) {
+    try {
+      if (errorClass === ERROR_CLASS.MODEL_UNSUPPORTED) rememberRejectedModel(model);
+      else if (typeof credentialId !== 'string') return;
+      else if (BAD_KEY_CLASSES.has(errorClass)) await quarantineKey(credentialId, errorClass);
+      else if (errorClass === ERROR_CLASS.RATE_LIMITED) await cooldownKey(credentialId);
+    } catch {
+      // The lease and the cooldown expire on their own, so a missed write only delays the cleanup.
+    }
+  }
+
   async function common({ user, profile, input }) {
     if (input.tools?.some(name => !isMappedTool(name))) return null;
     const credentialId = await selectCredential({ product: user.product });
@@ -73,17 +95,26 @@ export function createGatewayWiring({
 
   async function textCandidates({ user, profile, input, credentialId, build }) {
     const configured = await resolveTextModels(profile.providerModels[input.model]);
-    const models = [...new Set(configured)].slice(0, 5);
+    const needsInstructionOrTools = Boolean(input.input.systemInstruction) || (input.tools?.length ?? 0) > 0;
+    const models = selectTextModels([...new Set(configured)], { needsInstructionOrTools }).slice(0, 5);
     if (!models.length) return null;
     let modelIndex = 0;
     let tried = new Set([credentialId]);
+    let serverRetried = false;
     return {
       first: build(models[0], credentialId),
-      retry: async ({ providerStatus }) => {
+      retry: async ({ providerStatus, providerErrorClass, credentialId: failedId }) => {
+        await recordKeyHealth(failedId, providerErrorClass, models[modelIndex]);
         let nextId = null;
-        // Invalid or unavailable models are not repaired by rotating keys.
-        // Try another key only for credential or quota failures.
-        if ([401, 403, 429].includes(providerStatus) && tried.size < 3) {
+        // Invalid or unavailable models are not repaired by rotating keys. Try another
+        // key for credential, quota and pre-send failures, and once for a 5xx.
+        // A bad request (400, 404) goes straight to the next model.
+        let rotateKey = providerStatus === undefined || KEY_FAILURES.has(providerStatus);
+        if (SERVER_FAILURES.has(providerStatus) && !serverRetried) {
+          serverRetried = true;
+          rotateKey = true;
+        }
+        if (rotateKey && tried.size < MAX_KEYS_PER_MODEL) {
           nextId = await selectCredential({ product: user.product, excludeIds: [...tried] });
           if (tried.has(nextId)) nextId = null;
         }
@@ -91,6 +122,7 @@ export function createGatewayWiring({
           modelIndex++;
           if (modelIndex >= models.length) return null;
           tried = new Set();
+          serverRetried = false;
           nextId = await selectCredential({ product: user.product });
           if (!nextId) return null;
         }

@@ -1,6 +1,7 @@
 import { getActiveCredentialMaterial } from '../db/credentials.js';
 import { streamGenerateContent } from '../services/gemini.js';
 import { buildProviderOptions } from './geminiRequestOptions.js';
+import { classifyProviderError, isConnectPhaseError, readErrorBody } from './providerErrors.js';
 
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -54,11 +55,15 @@ export function createGeminiStreamDispatch({
   return sink => async context => {
     let body;
     let stopUpstream;
+    // Failures before the provider request is sent are safe to retry on another key.
+    let validContext = false;
+    let providerRequestSent = false;
     try {
       const { credentialId, credentialLease, signal } = context;
       if (typeof credentialId !== 'string' || !UUID.test(credentialId) || !(signal instanceof AbortSignal)) {
         throw new Error('Invalid dispatch context');
       }
+      validContext = true;
       signal.throwIfAborted();
       const key = credentialLease
         ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
@@ -70,6 +75,7 @@ export function createGeminiStreamDispatch({
       }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
+      providerRequestSent = true;
       const result = await streamGenerateContent(key, providerModel, text, providerOptions, undefined, { signal });
       body = result.bodyStream;
       // Do not rely on the transport alone: an abort always ends the body.
@@ -80,13 +86,18 @@ export function createGeminiStreamDispatch({
       if (!Number.isInteger(result.status) || result.status < 100 || result.status > 599) {
         throw new Error('Missing HTTP result');
       }
-      // A provider error body is never read or forwarded.
+      // A provider error body is never forwarded or logged. A small bounded read
+      // only picks a label from a short enum, then the body is dropped.
       if (result.status !== 200) {
-        // Status and model only. The body may echo request content, so it is never read or logged.
+        // Status and model only. The body may echo request content.
         console.warn(`[gateway] stream failed: provider_status:${result.status}`, {
           requestId: context.requestId, model: providerModel,
         });
-        return { status: 'FAILED', usage: null, retryable: RETRYABLE_PROVIDER_STATUS.has(result.status), providerStatus: result.status };
+        const providerErrorClass = classifyProviderError(result.status, await readErrorBody(body));
+        return {
+          status: 'FAILED', usage: null, retryable: RETRYABLE_PROVIDER_STATUS.has(result.status),
+          providerStatus: result.status, providerErrorClass,
+        };
       }
 
       // Headers are sent only now, so earlier failures stay plain JSON.
@@ -142,7 +153,12 @@ export function createGeminiStreamDispatch({
       // An early end without a finish reason is ambiguous, never a success.
       if (!finished) throw new Error('Stream ended without a finish reason');
       return { status: 'SUCCEEDED', value: null, usage };
-    } catch {
+    } catch (error) {
+      // Never sent, or failed while connecting (no response yet): a retry is safe.
+      if ((validContext && !providerRequestSent) || (!body && isConnectPhaseError(error))) {
+        console.warn('[gateway] stream failed: before_provider_response', { requestId: context?.requestId, model: providerModel });
+        return { status: 'FAILED', usage: null, retryable: true };
+      }
       // Provider bodies, credential material, storage errors, and abort
       // reasons must never cross the adapter boundary.
       throw new Error('Gemini stream dispatch did not confirm an outcome');

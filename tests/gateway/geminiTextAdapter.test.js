@@ -81,9 +81,12 @@ describe('createGeminiTextDispatch()', () => {
       usage: { source: 'observed', inputTokens: 7 },
       retryable: true,
       providerStatus: 429,
+      providerErrorClass: 'RATE_LIMITED',
     });
     stores.generate.mockResolvedValue({ status: 503, data: null, parseError: true });
-    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true, providerStatus: 503 });
+    await expect(dispatch()).resolves.toEqual({
+      status: 'FAILED', usage: null, retryable: true, providerStatus: 503, providerErrorClass: 'OTHER',
+    });
   });
 
   it('logs one safe reason line, with the request ID, for each known failure', async () => {
@@ -127,7 +130,8 @@ describe('createGeminiTextDispatch()', () => {
   it('keeps missing credentials and storage errors from reaching the provider', async () => {
     stores.getCredential.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error(secret));
     await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true });
-    await expect(dispatch()).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
+    // A storage or KMS failure happens before the request is sent, so it is retryable.
+    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true });
     expect(stores.generate).not.toHaveBeenCalled();
   });
 
@@ -139,7 +143,7 @@ describe('createGeminiTextDispatch()', () => {
   it('stops before transport if cancelled before or during credential lookup', async () => {
     const alreadyAborted = new AbortController();
     alreadyAborted.abort(new Error(secret));
-    await expect(dispatch(alreadyAborted.signal)).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
+    await expect(dispatch(alreadyAborted.signal)).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true });
     expect(stores.getCredential).not.toHaveBeenCalled();
 
     const pending = new AbortController();
@@ -147,8 +151,35 @@ describe('createGeminiTextDispatch()', () => {
       pending.abort(new Error(secret));
       return secret;
     });
-    await expect(dispatch(pending.signal)).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
+    await expect(dispatch(pending.signal)).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true });
     expect(stores.generate).not.toHaveBeenCalled();
+  });
+
+  it('classifies provider errors into a label and never returns the body', async () => {
+    const cases = [
+      [403, 'Your API key was reported as leaked.', 'KEY_LEAKED'],
+      [403, 'Permission denied: Consumer has been suspended.', 'KEY_PERMISSION'],
+      [403, 'Permission denied on resource models/x', 'OTHER'],
+      [400, 'API key not valid. Please pass a valid API key.', 'KEY_INVALID'],
+      [400, 'Developer instruction is not enabled for models/gemma-4-31b-it', 'MODEL_UNSUPPORTED'],
+      [400, 'Request contains an invalid argument', 'OTHER'],
+      [500, 'API key not valid', 'OTHER'],
+    ];
+    for (const [status, message, label] of cases) {
+      stores.generate.mockResolvedValueOnce({ status, data: { error: { message } } });
+      const outcome = await dispatch();
+      expect(outcome.providerErrorClass).toBe(label);
+      expect(JSON.stringify(outcome)).not.toContain(message);
+    }
+  });
+
+  it('treats connect-phase errors as retryable and later errors as ambiguous', async () => {
+    stores.generate.mockRejectedValueOnce(Object.assign(new Error(secret), { code: 'ECONNREFUSED' }));
+    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true });
+    stores.generate.mockRejectedValueOnce(Object.assign(new Error(secret), { code: 'TIMEOUT', originalCode: 'UND_ERR_CONNECT_TIMEOUT' }));
+    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true });
+    stores.generate.mockRejectedValueOnce(Object.assign(new Error(secret), { code: 'UND_ERR_BODY_TIMEOUT' }));
+    await expect(dispatch()).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
   });
 
   it.each([

@@ -57,7 +57,7 @@ vi.mock('../../src/db/credentials.js', () => ({
   releaseGatewayCredential: stores.releaseCredential,
 }));
 
-import { executeGatewayRequest } from '../../src/gateway/executeGatewayRequest.js';
+import { executeGatewayRequest, flushGatewayReleases } from '../../src/gateway/executeGatewayRequest.js';
 
 const requestId = '9a2c56c8-004e-421f-9cb0-25bbe9d9ce25';
 const attemptId = '0147d469-513e-4cdd-9ba4-18edff6c9073';
@@ -171,13 +171,43 @@ describe('executeGatewayRequest()', () => {
   });
 
   it('does not start an attempt when the credential is leased elsewhere', async () => {
-    stores.acquireCredential.mockResolvedValueOnce(null);
+    // The picked key and the any-free-key fallback are both taken.
+    stores.acquireCredential.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
 
     await expect(execute()).resolves.toEqual({ status: 'unavailable', requestId });
     expect(stores.begin).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
     expect(stores.transition).toHaveBeenCalledWith({ requestId, from: 'DISPATCHING', to: 'CANCELLED' });
     expect(stores.release).toHaveBeenCalledOnce();
+  });
+
+  it('takes another free key when the picked key was leased by a concurrent request', async () => {
+    const otherCredential = 'd21990fc-adcf-4e24-a31f-95bae36969df';
+    stores.acquireCredential.mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ ...credentialLease, credentialId: otherCredential });
+
+    await expect(execute()).resolves.toMatchObject({ status: 'succeeded', requestId });
+    expect(stores.acquireCredential).toHaveBeenNthCalledWith(1, expect.objectContaining({ credentialId }));
+    expect(stores.acquireCredential).toHaveBeenNthCalledWith(2, expect.objectContaining({ excludeIds: [credentialId] }));
+    expect(stores.begin).toHaveBeenCalledWith(expect.objectContaining({ credentialId: otherCredential }));
+  });
+
+  it('passes the provider error label to the retry callback', async () => {
+    dispatch.mockResolvedValueOnce({ status: 'FAILED', retryable: true, providerStatus: 403, providerErrorClass: 'KEY_LEAKED' });
+    const retry = vi.fn().mockResolvedValue(null);
+    await execute({ retry });
+    expect(retry).toHaveBeenCalledWith(expect.objectContaining({
+      providerStatus: 403, providerErrorClass: 'KEY_LEAKED', credentialId,
+    }));
+  });
+
+  it('does not wait for the lease release before returning', async () => {
+    let finishRelease;
+    stores.release.mockImplementationOnce(() => new Promise(resolve => { finishRelease = resolve; }));
+    await expect(execute()).resolves.toMatchObject({ status: 'succeeded', requestId });
+    expect(stores.release).toHaveBeenCalledOnce();
+    finishRelease();
+    await flushGatewayReleases();
   });
 
   it('cancels without a provider call when the credential lease has expired', async () => {

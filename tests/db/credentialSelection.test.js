@@ -19,6 +19,8 @@ describe('selectGatewayCredentialId()', () => {
       quarantined: { $ne: true }, 'scope.products': { $type: 'array', $eq: 'flow' },
     });
     expect(filter.$expr).toBeDefined();
+    // A key cooling after a provider 429 is skipped.
+    expect(filter.gateway_cooldown_until).toEqual({ $not: { $gt: expect.any(Date) } });
     expect(options.projection).toEqual({ _id: 0, credential_id: 1 });
   });
 

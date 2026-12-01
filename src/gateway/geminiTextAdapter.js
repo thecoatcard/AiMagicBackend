@@ -1,6 +1,7 @@
 import { getActiveCredentialMaterial } from '../db/credentials.js';
 import { generateContent } from '../services/gemini.js';
 import { buildProviderOptions } from './geminiRequestOptions.js';
+import { classifyProviderError, isConnectPhaseError } from './providerErrors.js';
 
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -60,11 +61,15 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
   const providerOptions = buildProviderOptions({ maxOutputTokens, request });
 
   return async context => {
+    // Failures before the provider request is sent are safe to retry on another key.
+    let validContext = false;
+    let providerRequestSent = false;
     try {
       const { credentialId, credentialLease, signal } = context;
       if (typeof credentialId !== 'string' || !UUID.test(credentialId) || !(signal instanceof AbortSignal)) {
         throw new Error('Invalid dispatch context');
       }
+      validContext = true;
       signal.throwIfAborted();
       const key = credentialLease
         ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
@@ -76,6 +81,7 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
       }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
+      providerRequestSent = true;
       const result = await generateContent(key, providerModel, text, providerOptions, undefined, {
         signal,
         maxResponseBytes,
@@ -87,13 +93,21 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
       if (status < 200 || status >= 300) {
         // Status and model only. The provider body is never logged.
         console.warn(`[gateway] generate failed: provider_status:${status}`, { requestId: context.requestId, model: providerModel });
-        return { status: 'FAILED', usage, retryable: RETRYABLE_PROVIDER_STATUS.has(status), providerStatus: status };
+        return {
+          status: 'FAILED', usage, retryable: RETRYABLE_PROVIDER_STATUS.has(status), providerStatus: status,
+          providerErrorClass: classifyProviderError(status, parseError ? null : data),
+        };
       }
 
       const value = parseError ? null : firstCandidateText(data);
       if (value === null || value.includes(key)) throw new Error('Invalid Gemini text response');
       return { status: 'SUCCEEDED', value, usage };
-    } catch {
+    } catch (error) {
+      // Never sent, or failed while connecting: no provider work happened, so a retry is safe.
+      if ((validContext && !providerRequestSent) || isConnectPhaseError(error)) {
+        console.warn('[gateway] generate failed: before_provider_response', { requestId: context?.requestId, model: providerModel });
+        return { status: 'FAILED', usage: null, retryable: true };
+      }
       // Provider bodies, credential material, storage errors, and abort
       // reasons must never cross the adapter boundary.
       throw new Error('Gemini text dispatch did not confirm an outcome');

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { GATEWAY_CAPABILITY_PROFILES as profiles } from '../../src/gateway/capabilityPolicy.js';
+import { clearRejectedModels } from '../../src/gateway/textModelSelection.js';
 import { createGatewayWiring, estimateTokens } from '../../src/gateway/gatewayWiring.js';
 
 const credentialId = 'dcb3fcb8-6dfa-4b5e-abe0-2c9b358dba9b';
@@ -73,7 +74,7 @@ describe('gateway wiring', () => {
     expect(fallbackModel.createDispatch).toBeTypeOf('function');
   });
 
-  it('switches models on 400 and 503 without retrying the same model on another key', async () => {
+  it('retries a 5xx once on another key, and switches models on 400', async () => {
     const secondId = '6eb84de7-ae70-425d-a99d-69884f34837e';
     const selectCredential = vi.fn(async ({ excludeIds = [] }) => excludeIds.length ? secondId : credentialId);
     const wiring = createGatewayWiring({ selectCredential,
@@ -81,11 +82,93 @@ describe('gateway wiring', () => {
     });
     const prepared = await wiring.prepareStream(context('web', 'web_chat', { text: 'hello' }));
     const second = await prepared.retry({ providerStatus: 503 });
-    const third = await prepared.retry({ providerStatus: 400 });
-    expect(second.credentialId).toBe(credentialId);
+    expect(second.credentialId).toBe(secondId);
+    // The same model already used its one 5xx retry, so the next 503 moves to model two.
+    const third = await prepared.retry({ providerStatus: 503 });
     expect(third.credentialId).toBe(credentialId);
-    expect(selectCredential).toHaveBeenCalledTimes(3);
+    const fourth = await prepared.retry({ providerStatus: 400 });
+    expect(fourth.credentialId).toBe(credentialId);
     expect(await prepared.retry({ providerStatus: 400 })).toBeNull();
+  });
+
+  it('allows up to five keys per model for credential failures', async () => {
+    const ids = Array.from({ length: 6 }, (_, i) => `00000000-0000-4000-8000-00000000000${i}`);
+    let next = 1;
+    const selectCredential = vi.fn(async ({ excludeIds = [] }) => (excludeIds.length ? ids[next++] : ids[0]));
+    const wiring = createGatewayWiring({ selectCredential, resolveTextModels: async () => ['model-one', 'model-two'] });
+    const prepared = await wiring.prepare(context('web', 'web_chat', { text: 'hello' }));
+    prepared.credentialId = ids[0];
+    for (let i = 1; i <= 4; i++) {
+      expect((await prepared.retry({ providerStatus: 429 })).credentialId).toBe(ids[i]);
+    }
+    // Five keys tried: the next failure moves to the second model.
+    const fresh = await prepared.retry({ providerStatus: 429 });
+    expect(selectCredential).toHaveBeenLastCalledWith({ product: 'web' });
+    expect(fresh.credentialId).toBe(ids[0]);
+  });
+
+  it('quarantines a key the provider rejected and cools a rate limited key', async () => {
+    const quarantineKey = vi.fn().mockResolvedValue(true);
+    const cooldownKey = vi.fn().mockResolvedValue(true);
+    const wiring = createGatewayWiring({ selectCredential: async () => credentialId, quarantineKey, cooldownKey,
+      resolveTextModels: async () => ['model-one', 'model-two'] });
+    const prepared = await wiring.prepare(context('web', 'web_chat', { text: 'hello' }));
+    await prepared.retry({ providerStatus: 403, providerErrorClass: 'KEY_LEAKED', credentialId });
+    expect(quarantineKey).toHaveBeenCalledWith(credentialId, 'KEY_LEAKED');
+    await prepared.retry({ providerStatus: 429, providerErrorClass: 'RATE_LIMITED', credentialId });
+    expect(cooldownKey).toHaveBeenCalledWith(credentialId);
+    await prepared.retry({ providerStatus: 503, providerErrorClass: 'OTHER', credentialId }).catch(() => {});
+    await prepared.retry({ providerStatus: 500, credentialId }).catch(() => {});
+    expect(quarantineKey).toHaveBeenCalledTimes(1);
+    expect(cooldownKey).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps retrying when the health write fails', async () => {
+    const quarantineKey = vi.fn().mockRejectedValue(new Error('db down'));
+    const wiring = createGatewayWiring({ selectCredential: async () => credentialId, quarantineKey,
+      resolveTextModels: async () => ['model-one', 'model-two'] });
+    const prepared = await wiring.prepare(context('web', 'web_chat', { text: 'hello' }));
+    await expect(prepared.retry({ providerStatus: 403, providerErrorClass: 'KEY_INVALID', credentialId }))
+      .resolves.toMatchObject({ credentialId });
+  });
+
+  describe('capability aware model choice', () => {
+    const chain = ['gemma-4-31b-it', 'gemini-2.5-flash', 'gemma-4-26b-a4b-it', 'gemini-2.5-flash-lite'];
+
+    beforeEach(() => clearRejectedModels());
+
+    async function modelsTried(input, tools = []) {
+      const seen = [];
+      const wiring = createGatewayWiring({
+        selectCredential: async () => credentialId,
+        resolveTextModels: async () => chain,
+      });
+      const prepared = await wiring.prepare(context('flow', 'flow_ask', input, tools));
+      let next = { dispatch: prepared.dispatch };
+      while (next) {
+        seen.push(next);
+        next = await prepared.retry({ providerStatus: 400 });
+      }
+      return seen.length;
+    }
+
+    it('skips Gemma models for a system instruction or tools', async () => {
+      expect(await modelsTried({ text: 'hi' })).toBe(4);
+      expect(await modelsTried({ text: 'hi', systemInstruction: 'Be brief' })).toBe(2);
+      expect(await modelsTried({ text: 'hi' }, ['google_search'])).toBe(2);
+    });
+
+    it('skips a model that recently answered 400 for an unsupported feature', async () => {
+      const wiring = createGatewayWiring({
+        selectCredential: async () => credentialId,
+        resolveTextModels: async () => ['model-one', 'model-two'],
+      });
+      const first = await wiring.prepare(context('flow', 'flow_ask', { text: 'hi' }));
+      await first.retry({ providerStatus: 400, providerErrorClass: 'MODEL_UNSUPPORTED', credentialId });
+      const second = await wiring.prepare(context('flow', 'flow_ask', { text: 'hi' }));
+      // model-one is skipped, so model-two is first and there is no further model.
+      expect(await second.retry({ providerStatus: 400 })).toBeNull();
+    });
   });
 
   it('returns null when no credential is free', async () => {

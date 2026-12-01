@@ -37,6 +37,12 @@ function productScope(product) {
   };
 }
 
+// Keys picked for new work also skip a key that is cooling after a provider 429.
+// Lease checks on a key already held keep using productScope() only.
+function selectableScope(product) {
+  return { ...productScope(product), gateway_cooldown_until: { $not: { $gt: new Date() } } };
+}
+
 function leaseIdentity({ credentialId, leaseToken, product }) {
   return {
     credential_id: requireUuid(credentialId, 'credentialId'),
@@ -125,8 +131,11 @@ export async function getLegacyCredentialMaterial(credentialId, { keyProvider } 
  * Claims one scoped credential on the shared Mongo primary. Server time and
  * an atomic update keep exclusivity independent of any worker's Redis node.
  */
-export async function acquireGatewayCredential({ product, ttlMs, credentialId }) {
-  const scope = productScope(product);
+export async function acquireGatewayCredential({ product, ttlMs, credentialId, excludeIds = [] }) {
+  const scope = selectableScope(product);
+  if (!Array.isArray(excludeIds) || excludeIds.length > 100 || excludeIds.some(value => !UUID.test(value))) {
+    throw new TypeError('excludeIds must contain credential UUIDs');
+  }
   if (!Number.isInteger(ttlMs) || ttlMs < 1 || ttlMs > 2_147_483_647) {
     throw new TypeError('ttlMs must be an integer between 1 and 2147483647');
   }
@@ -136,6 +145,7 @@ export async function acquireGatewayCredential({ product, ttlMs, credentialId })
     {
       ...scope,
       ...(id !== undefined && { credential_id: id }),
+      ...(id === undefined && excludeIds.length > 0 && { credential_id: { $nin: excludeIds.map(value => value.toLowerCase()) } }),
       $expr: { $or: [
         { $eq: [{ $type: '$gateway_lease' }, 'missing'] },
         { $and: [
@@ -172,7 +182,7 @@ export async function selectGatewayCredentialId({ product, excludeIds = [] }) {
     throw new TypeError('excludeIds must contain credential UUIDs');
   }
   const rows = await (await getDb()).collection(COLLECTION).find({
-    ...productScope(product),
+    ...selectableScope(product),
     ...(excludeIds.length && { credential_id: { $nin: excludeIds.map(id => id.toLowerCase()) } }),
     $expr: { $or: [
       { $eq: [{ $type: '$gateway_lease' }, 'missing'] },
@@ -222,6 +232,58 @@ export async function disableCredential(credentialId, reason = 'operator') {
   );
   if (result?.acknowledged !== true) throw new Error('Credential disable was not acknowledged');
   return result.modifiedCount === 1;
+}
+
+/**
+ * Takes a key out of gateway rotation after the provider said the key itself is
+ * bad (leaked, permission denied, invalid). Reversible by an operator. Never call
+ * this for 5xx or network errors. The reason is a short enum label, never a body.
+ */
+export async function quarantineCredential(credentialId, reason) {
+  const id = requireUuid(credentialId, 'credentialId');
+  const result = await (await getDb()).collection(COLLECTION).updateOne(
+    { credential_id: id, owner: 'platform', kind: 'provider_api_key', quarantined: { $ne: true } },
+    { $set: { quarantined: true, quarantine_reason: String(reason).slice(0, 64), quarantined_at: new Date(), updated_at: new Date() } },
+    MAJORITY_WRITE,
+  );
+  if (result?.acknowledged !== true) throw new Error('Credential quarantine was not acknowledged');
+  return result.modifiedCount === 1;
+}
+
+/** Skips a key for a short time (default 60s) after a provider 429. */
+export async function cooldownCredential(credentialId, ttlMs = 60_000) {
+  const id = requireUuid(credentialId, 'credentialId');
+  if (!Number.isInteger(ttlMs) || ttlMs < 1 || ttlMs > 3_600_000) throw new TypeError('ttlMs must be 1 to 3600000');
+  const result = await (await getDb()).collection(COLLECTION).updateOne(
+    { credential_id: id, owner: 'platform', kind: 'provider_api_key' },
+    [{ $set: { gateway_cooldown_until: { $dateAdd: { startDate: '$$NOW', unit: 'millisecond', amount: ttlMs } } } }],
+    MAJORITY_WRITE,
+  );
+  if (result?.acknowledged !== true) throw new Error('Credential cooldown was not acknowledged');
+  return result.modifiedCount === 1;
+}
+
+/**
+ * Counts of platform provider keys by health. Counts only: no ids, no material.
+ * active = usable state and not quarantined; cooling and leased are subsets of active.
+ */
+export async function getGatewayKeyHealthCounts() {
+  const base = { owner: 'platform', kind: 'provider_api_key' };
+  const active = { ...base, state: 'active', quarantined: { $ne: true } };
+  const leased = { $expr: { $and: [{ $eq: [{ $type: LEASE_EXPIRY }, 'date'] }, { $gt: [LEASE_EXPIRY, '$$NOW'] }] } };
+  const cooling = { gateway_cooldown_until: { $gt: new Date() } };
+  const collection = (await getDb()).collection(COLLECTION);
+  const count = filter => collection.countDocuments(filter, MAJORITY_PRIMARY);
+  const [total, activeCount, quarantined, coolingCount, leasedCount, free] = await Promise.all([
+    count(base),
+    count(active),
+    count({ ...base, quarantined: true }),
+    count({ ...active, ...cooling }),
+    count({ ...active, ...leased }),
+    count({ ...active, gateway_cooldown_until: { $not: { $gt: new Date() } },
+      $expr: { $not: [leased.$expr] } }),
+  ]);
+  return { total, active: activeCount, quarantined, cooling: coolingCount, leased: leasedCount, free };
 }
 
 /**

@@ -76,12 +76,14 @@ describe('createGeminiStreamDispatch()', () => {
     expect((await run(makeSink())).usage).toBeNull();
   });
 
-  it('fails without starting the stream when the provider rejects, and never reads its body', async () => {
+  it('fails without starting the stream when the provider rejects, and drops its body', async () => {
     const body = new PassThrough();
     stores.stream.mockResolvedValue({ status: 429, bodyStream: body });
     const sink = makeSink();
 
-    expect(await run(sink)).toEqual({ status: 'FAILED', usage: null, retryable: true, providerStatus: 429 });
+    expect(await run(sink)).toEqual({
+      status: 'FAILED', usage: null, retryable: true, providerStatus: 429, providerErrorClass: 'RATE_LIMITED',
+    });
     expect(sink.start).not.toHaveBeenCalled();
     expect(body.destroyed).toBe(true);
   });
@@ -178,7 +180,28 @@ describe('createGeminiStreamDispatch()', () => {
   it('marks a provider 400 as a confirmed failure eligible for another model', async () => {
     stores.stream.mockResolvedValueOnce({ status: 400, bodyStream: new PassThrough() });
     await expect(run(makeSink())).resolves.toEqual({
-      status: 'FAILED', usage: null, retryable: true, providerStatus: 400,
+      status: 'FAILED', usage: null, retryable: true, providerStatus: 400, providerErrorClass: 'OTHER',
     });
+  });
+
+  it('labels a leaked key from a bounded error body without returning the body', async () => {
+    const message = 'Your API key was reported as leaked.';
+    const body = upstreamWith(JSON.stringify({ error: { message } }));
+    stores.stream.mockResolvedValueOnce({ status: 403, bodyStream: body });
+    const outcome = await run(makeSink());
+    expect(outcome).toMatchObject({ status: 'FAILED', providerStatus: 403, providerErrorClass: 'KEY_LEAKED' });
+    expect(JSON.stringify(outcome)).not.toContain(message);
+  });
+
+  it('retries a failure before the request is sent, and a connect error, but not a later one', async () => {
+    stores.getCredential.mockRejectedValueOnce(new Error(secret));
+    await expect(run(makeSink())).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true });
+    stores.stream.mockRejectedValueOnce(Object.assign(new Error(secret), { code: 'ECONNREFUSED' }));
+    await expect(run(makeSink())).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true });
+    // A reset after the response started is ambiguous.
+    stores.stream.mockResolvedValueOnce({ status: 200, bodyStream: upstreamWith(line(['a'])) });
+    const sink = makeSink();
+    sink.delta.mockRejectedValueOnce(Object.assign(new Error(secret), { code: 'ECONNRESET' }));
+    await expect(run(sink)).rejects.toThrow('did not confirm');
   });
 });

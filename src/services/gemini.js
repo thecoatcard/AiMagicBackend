@@ -7,7 +7,11 @@ const GEMINI_BASE = 'https://generativelanguage.googleapis.com';
 // Shared connection pool — reuses TCP connections across requests
 const pool = new Pool(GEMINI_BASE, {
   connections: 100, // Increased for higher concurrency
-  pipelining: 0,
+  // pipelining 0 disables keep-alive reuse. 1 reuses sockets, one request at a time.
+  pipelining: 1,
+  keepAliveTimeout: 30_000,
+  keepAliveMaxTimeout: 60_000,
+  // The longest gateway profile (120s) is below this, and every call has an AbortSignal.
   headersTimeout: config.requestTimeoutMs,
   bodyTimeout: config.requestTimeoutMs,
 });
@@ -54,6 +58,7 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
     if (isTimeoutError(err)) {
       const timeoutErr = new Error('Request timed out');
       timeoutErr.code = 'TIMEOUT';
+      timeoutErr.originalCode = err.code;
       throw timeoutErr;
     }
     throw err;
@@ -120,6 +125,7 @@ export async function streamGenerateContent(key, model, prompt, options = {}, ti
     if (isTimeoutError(err)) {
       const timeoutErr = new Error('Request timed out');
       timeoutErr.code = 'TIMEOUT';
+      timeoutErr.originalCode = err.code;
       throw timeoutErr;
     }
     throw err;
@@ -218,6 +224,7 @@ export async function generateImage(key, model, prompt, options = {}) {
     if (isTimeoutError(err)) {
       const timeoutErr = new Error('Request timed out');
       timeoutErr.code = 'TIMEOUT';
+      timeoutErr.originalCode = err.code;
       throw timeoutErr;
     }
     throw err;
