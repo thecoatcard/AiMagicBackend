@@ -18,20 +18,13 @@ export async function ensureWhitelistIndexes() {
  *  - If the whitelist is empty → open registration, everyone allowed.
  *  - Otherwise: the email itself OR its domain must be in the whitelist.
  *
- * Fails open if the DB is unavailable (returns true) so a DB outage
- * never locks everyone out.
+ * A storage error propagates so callers can report unavailability.
  *
  * @param {string} email
  * @returns {Promise<boolean>}
  */
 export async function isEmailAllowed(email) {
-  let db;
-  try {
-    db = await getDb();
-  } catch {
-    return true; // fail open — DB unavailable
-  }
-
+  const db = await getDb();
   const col = db.collection('whitelist');
   const count = await col.countDocuments();
   if (count === 0) return true; // whitelist is empty = open registration

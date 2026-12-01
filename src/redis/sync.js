@@ -20,14 +20,17 @@ export async function warmupRedis(url) {
   });
 
   try {
-    await Promise.all([
+    const results = await Promise.allSettled([
       loadSystemConfigFromDb(tempClient),
       loadModelConfigFromDb(tempClient),
       syncApiKeysWithDb(tempClient),
     ]);
+    const failed = results.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
     console.info(`[Sync] Warmup complete for ${url.split('@').pop()}`);
   } catch (err) {
     console.error(`[Sync] Failed to warmup ${url.split('@').pop()}:`, err.message);
+    throw err;
   } finally {
     await tempClient.quit().catch(() => {});
   }

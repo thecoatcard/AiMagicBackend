@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import Fastify from 'fastify';
 import Redis from 'ioredis';
 import { MongoClient } from 'mongodb';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let mongo;
 let db;
@@ -38,6 +38,7 @@ import { getGatewayReservationRemainingMs, reserveGatewayQuota } from '../../src
 const mongoUrl = process.env.GATEWAY_TEST_MONGO_URL;
 const redisUrl = process.env.GATEWAY_TEST_REDIS_URL;
 const secondaryRedisUrl = process.env.GATEWAY_TEST_FAILOVER_REDIS_URL;
+const SUITE_REDIS_DB = 14;
 
 function validateFixture(value, protocol) {
   const url = new URL(value);
@@ -50,7 +51,7 @@ function validateFixture(value, protocol) {
 function input() {
   return {
     request: {
-      accountEmail: 'gateway-fixture@example.test',
+      accountEmail: `gateway-fixture-${randomUUID()}@example.test`,
       installationId: randomUUID(),
       product: 'web',
       operation: 'generate',
@@ -75,12 +76,21 @@ describe.skipIf(!mongoUrl || !redisUrl)('gateway execution with disposable Mongo
     mongo = new MongoClient(mongoUrl, { serverSelectionTimeoutMS: 3000 });
     await mongo.connect();
     db = mongo.db(`gateway_test_${randomUUID().replaceAll('-', '')}`);
-    redis = new Redis(redisUrl, { connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null });
+    redis = new Redis(redisUrl, {
+      db: SUITE_REDIS_DB, connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null,
+    });
     await redis.ping();
+  });
+
+  beforeEach(async () => {
+    const collections = await db.collections();
+    await Promise.all(collections.map(collection => collection.deleteMany({})));
+    vi.clearAllMocks();
   });
 
   afterAll(async () => {
     redis?.disconnect();
+    await db?.dropDatabase();
     await mongo?.close();
   });
 
@@ -125,7 +135,7 @@ describe.skipIf(!mongoUrl || !redisUrl)('gateway execution with disposable Mongo
 
     const firstRedis = redis;
     const secondary = new Redis(secondaryRedisUrl, {
-      connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null,
+      db: SUITE_REDIS_DB, connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null,
     });
     let started;
     let complete;

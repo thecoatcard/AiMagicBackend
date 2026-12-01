@@ -65,19 +65,19 @@ describe.skipIf(!mongoUrl)('gateway retention purge (real MongoDB)', () => {
 
     const preview = await purgeExpiredGatewayRecords(db, { now });
     expect(preview.mode).toBe('dry-run');
-    expect(preview.collections.gateway_requests).toMatchObject({ eligible: 5, protected: 1, deleted: 0 });
+    expect(preview.collections.gateway_requests).toMatchObject({ eligible: 4, protected: 2, deleted: 0 });
     expect(await db.collection('gateway_requests').countDocuments()).toBe(9);
 
-    // Two small pages per run: the first run cannot finish the 6 old terminal requests.
+    // Two small pages per run: unfinished attempts keep their request records protected.
     const first = await purgeExpiredGatewayRecords(db, { now, apply: true, pageSize: 2, maxPages: 2 });
-    expect(first.collections.gateway_requests).toMatchObject({ scanned: 4, deleted: 4, exhausted: false });
+    expect(first.collections.gateway_requests).toMatchObject({ scanned: 4, deleted: 3, protected: 1, exhausted: false });
     const second = await purgeExpiredGatewayRecords(db, { now, apply: true, pageSize: 2, maxPages: 5 });
-    expect(second.collections.gateway_requests).toMatchObject({ deleted: 1, protected: 1, exhausted: true });
+    expect(second.collections.gateway_requests).toMatchObject({ deleted: 1, protected: 2, exhausted: true });
     const rerun = await purgeExpiredGatewayRecords(db, { now, apply: true });
     expect(rerun.collections.gateway_requests.deleted).toBe(0);
 
     const ids = (name, key) => db.collection(name).find().toArray().then(rows => rows.map(r => r[key]).sort());
-    expect(await ids('gateway_requests', 'request_id')).toEqual(['dispatching', 'open-attempt', 'recent', 'unresolved']);
+    expect(await ids('gateway_requests', 'request_id')).toEqual(['dispatching', 'old-2', 'open-attempt', 'recent', 'unresolved']);
     // a4 is STARTED and a1 is UNRESOLVED. a3 has no usage event yet. Only a2 may go.
     expect(await ids('gateway_provider_attempts', 'attempt_id')).toEqual(['a1', 'a3', 'a4']);
     expect(await ids('gateway_usage_events', '_id')).toEqual(['attempt-final:a2', 'attempt-final:unresolved']);

@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const redisMocks = vi.hoisted(() => ({ clients: [] }));
+
 vi.mock('ioredis', () => ({
-  default: vi.fn().mockImplementation(function (url) {
+  default: vi.fn().mockImplementation(function (url, options) {
     this.url = url;
+    this.options = options;
     this.on = vi.fn();
     this.quit = vi.fn().mockResolvedValue(undefined);
+    redisMocks.clients.push(this);
   }),
 }));
 vi.mock('../../src/config.js', () => ({
@@ -17,6 +21,7 @@ describe('redis failover', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
     vi.spyOn(console, 'warn').mockImplementation(() => {});
+    redisMocks.clients.length = 0;
   });
 
   afterEach(() => {
@@ -48,5 +53,14 @@ describe('redis failover', () => {
     const results = await Promise.all([switchToNextRedis(), switchToNextRedis(), switchToNextRedis()]);
     expect(results).toEqual([true, true, true]);
     expect(getActiveRedisUrl()).toBe('redis://two:6379');
+  });
+
+  it('keeps retrying while failover is unavailable or cooling down', async () => {
+    const { getRedis } = await import('../../src/redis/client.js');
+    getRedis();
+    const { retryStrategy } = redisMocks.clients[0].options;
+
+    expect(retryStrategy(6)).toBeGreaterThan(0);
+    expect(retryStrategy(7)).toBeGreaterThan(0);
   });
 });

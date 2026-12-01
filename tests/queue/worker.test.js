@@ -39,18 +39,27 @@ import { startWorker, stopWorker } from '../../src/queue/worker.js';
 import { Worker } from 'bullmq';
 
 describe('worker', () => {
-  beforeEach(() => { vi.clearAllMocks(); });
+  beforeEach(async () => {
+    await stopWorker();
+    vi.clearAllMocks();
+  });
 
   it('startWorker() should create a Worker instance', () => {
     const worker = startWorker(2);
     expect(Worker).toHaveBeenCalled();
     expect(worker).toBeDefined();
+    const options = Worker.mock.calls.at(-1)[2];
+    expect(options.settings.backoffStrategy).toEqual(expect.any(Function));
+    expect(options.settings.backoffStrategies).toBeUndefined();
+    expect(options.settings.backoffStrategy(2, 'jitter')).toBeGreaterThanOrEqual(2000);
   });
 
   it('stopWorker() should close the worker', async () => {
-    startWorker(2);
+    const worker = startWorker(2);
+    const connection = Worker.mock.calls.at(-1)[2].connection;
     await stopWorker();
-    // After stop, calling start again should create a new worker
+    expect(worker.close).toHaveBeenCalledOnce();
+    expect(connection.quit).toHaveBeenCalledOnce();
   });
 
   it('startWorker() should not create duplicate workers', () => {

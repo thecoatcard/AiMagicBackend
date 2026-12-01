@@ -18,6 +18,12 @@ import { isEmailAllowed, listWhitelist, addWhitelistRule, removeWhitelistRule } 
 describe('isEmailAllowed()', () => {
   beforeEach(() => { vi.clearAllMocks(); });
 
+  it('propagates an unavailable policy store', async () => {
+    const { getDb } = await import('../../src/db/client.js');
+    getDb.mockRejectedValueOnce(new Error('unavailable'));
+    await expect(isEmailAllowed('example@example.org')).rejects.toThrow('unavailable');
+  });
+
   it('should return true when whitelist is empty (open registration)', async () => {
     mockDb.collection('whitelist').countDocuments.mockResolvedValue(0);
     expect(await isEmailAllowed('anyone@test.com')).toBe(true);

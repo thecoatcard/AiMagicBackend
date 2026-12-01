@@ -1,5 +1,5 @@
 import { extname } from 'path';
-import { getToolsBucket } from '../../db/gridfs.js';
+import { deleteGridFSFile, getToolsBucket, uploadGridFSPart } from '../../db/gridfs.js';
 import {
   createTool,
   getTool,
@@ -13,12 +13,12 @@ export async function adminToolsRoutes(fastify) {
   // ── POST /v1/admin/tools — create a tool ────────────────────────────────────
   fastify.post('/v1/admin/tools', async (request, reply) => {
     let toolData;
+    let savedFileId = null;
 
     if (request.isMultipart()) {
       // ── Multipart upload path ──
       const parts = request.parts();
       const fields = {};
-      let savedFileId = null;
       let savedFileName = null;
       let savedFileSize = 0;
 
@@ -32,14 +32,8 @@ export async function adminToolsRoutes(fastify) {
           }
 
           const bucket = await getToolsBucket();
-          const uploadStream = bucket.openUploadStream(savedFileName, {
+          const uploadStream = await uploadGridFSPart(bucket, part, {
             contentType: 'application/zip',
-          });
-
-          await new Promise((resolve, reject) => {
-            part.file.pipe(uploadStream);
-            uploadStream.on('finish', resolve);
-            uploadStream.on('error', reject);
           });
 
           savedFileId = uploadStream.id;
@@ -56,7 +50,7 @@ export async function adminToolsRoutes(fastify) {
       if (!fields.name || !fields.description) {
         // Cleanup GridFS if metadata is missing
         const bucket = await getToolsBucket();
-        try { await bucket.delete(savedFileId); } catch {}
+        await deleteGridFSFile(bucket, savedFileId);
         reply.status(400);
         return { error: 'name and description are required', code: 'MISSING_FIELDS' };
       }
@@ -69,7 +63,7 @@ export async function adminToolsRoutes(fastify) {
           parsedTags = JSON.parse(fields.tags);
         } catch {
           const bucket = await getToolsBucket();
-          bucket.delete(savedFileId).catch(() => {});
+          await deleteGridFSFile(bucket, savedFileId);
           reply.status(400);
           return { error: 'tags must be valid JSON', code: 'INVALID_TAGS' };
         }
@@ -116,12 +110,13 @@ export async function adminToolsRoutes(fastify) {
     try {
       tool = await createTool(toolData);
     } catch (err) {
-      // Any post-upload failure must clean up the GridFS blob to prevent
-      // orphan files (duplicate-name 11000, validation, transient DB error, etc.)
-      if (toolData.file_id) {
+      // A duplicate key proves insertOne did not create the reference. Other
+      // write failures may be ambiguous, so keep the blob to avoid a committed
+      // tool record pointing at a file deleted during error recovery.
+      if (toolData.file_id && err.code === 11000) {
         try {
           const bucket = await getToolsBucket();
-          await bucket.delete(savedFileId);
+          await deleteGridFSFile(bucket, savedFileId);
         } catch {}
       }
       if (err.code === 11000) {
@@ -185,7 +180,9 @@ export async function adminToolsRoutes(fastify) {
     }
 
     // deleteTool helper already cleans up GridFS file_id
-    await deleteTool(request.params.id);
+    if (!await deleteTool(request.params.id)) {
+      return reply.code(404).send({ error: 'Tool not found', id: request.params.id });
+    }
     writeAuditLog({ actorEmail: request.user.email, action: 'delete_tool', meta: { toolId: tool.id, name: tool.name } });
     reply.status(204);
     return '';

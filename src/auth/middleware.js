@@ -116,8 +116,19 @@ export async function authenticate(request, reply) {
     return reply.status(401).send({ error: result.reason, code: 'UNAUTHORIZED' });
   }
 
-  // Check blocked status from MongoDB (fail open if DB is unavailable)
-  const userDoc = await getUser(result.email);
+  // A Redis session is not sufficient after its account record disappears.
+  // Storage failures are service failures, while a confirmed missing account
+  // is an authentication failure. Both paths fail closed.
+  let userDoc;
+  try {
+    userDoc = await getUser(result.email);
+  } catch (err) {
+    request.log?.error?.({ err }, '[auth] account lookup failed');
+    return reply.status(503).send({ error: 'Authentication service is unavailable', code: 'UNAVAILABLE' });
+  }
+  if (!userDoc) {
+    return reply.status(401).send({ error: 'account_unavailable', code: 'UNAUTHORIZED' });
+  }
   if (userDoc?.status === 'blocked') {
     return reply.status(403).send({ error: 'Account blocked', code: 'ACCOUNT_BLOCKED' });
   }
@@ -126,7 +137,8 @@ export async function authenticate(request, reply) {
   let role = result.role ?? userDoc?.role ?? 'user';
 
   // Owner override: always gets 'owner' role regardless of DB or JWT state.
-  // Emergency safeguard — ensures lockout is impossible even if DB is corrupted.
+  // Emergency safeguard for an existing, non-blocked owner account. Older
+  // user records may predate the explicit `status: active` field.
   if (config.ownerEmail && result.email === config.ownerEmail) {
     role = 'owner';
   }

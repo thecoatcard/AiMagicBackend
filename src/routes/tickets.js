@@ -20,7 +20,7 @@ import { writeAuditLog } from '../db/auditLog.js';
 import { createReadStream, existsSync } from 'fs';
 import path from 'path';
 import { ObjectId } from 'mongodb';
-import { getToolsBucket } from '../db/gridfs.js';
+import { deleteGridFSFile, getToolsBucket, uploadGridFSPart } from '../db/gridfs.js';
 
 const VALID_STATUSES   = ['open', 'in_progress', 'resolved', 'closed'];
 const VALID_PRIORITIES = ['low', 'medium', 'high'];
@@ -36,31 +36,29 @@ export async function ticketsRoutes(fastify) {
     let subject, description, priority = 'medium', screenshotId = null;
     const parts = request.parts();
 
-    const bucket = await getToolsBucket();
+    let bucket;
 
     for await (const part of parts) {
       if (part.type === 'file') {
         if (part.fieldname === 'screenshot') {
-          const ext = part.filename.split('.').pop().toLowerCase();
+          const ext = path.extname(part.filename).slice(1).toLowerCase();
           const allowed = ['jpg', 'jpeg', 'png', 'webp', 'gif'];
           if (!allowed.includes(ext)) {
+            part.file.resume();
             reply.status(400);
             return { error: 'Invalid file type. Only JPG, PNG, and WebP are allowed.', code: 'INVALID_FILE' };
           }
           
           // Stream directly to GridFS
-          const uploadStream = bucket.openUploadStream(part.filename, {
+          bucket ??= await getToolsBucket();
+          const uploadStream = await uploadGridFSPart(bucket, part, {
             contentType: part.mimetype || `image/${ext === 'jpg' ? 'jpeg' : ext}`,
             metadata: { type: 'ticket_screenshot', user: request.user.email }
           });
 
-          await new Promise((res, rej) => {
-            part.file.pipe(uploadStream);
-            uploadStream.on('finish', res);
-            uploadStream.on('error', rej);
-          });
-
           screenshotId = uploadStream.id.toString();
+        } else {
+          part.file.resume();
         }
       } else {
         if (part.fieldname === 'subject') subject = part.value;
@@ -70,14 +68,17 @@ export async function ticketsRoutes(fastify) {
     }
 
     if (!subject || subject.length < 3) {
+      await deleteGridFSFile(bucket, screenshotId);
       reply.status(400);
       return { error: 'Subject is required (min 3 chars)', code: 'BAD_REQUEST' };
     }
     if (!description || description.length < 10) {
+      await deleteGridFSFile(bucket, screenshotId);
       reply.status(400);
       return { error: 'Description is required (min 10 chars)', code: 'BAD_REQUEST' };
     }
     if (!VALID_PRIORITIES.includes(priority)) {
+      await deleteGridFSFile(bucket, screenshotId);
       reply.status(400);
       return { error: `priority must be one of: ${VALID_PRIORITIES.join(', ')}`, code: 'INVALID_PRIORITY' };
     }
@@ -179,8 +180,8 @@ export async function ticketsRoutes(fastify) {
     }
 
     if (screenshotId) {
-      const bucket = await getToolsBucket();
       try {
+        const bucket = await getToolsBucket();
         const downloadStream = bucket.openDownloadStream(new ObjectId(screenshotId));
         downloadStream.on('error', () => {
           if (!reply.sent) reply.status(404).send({ error: 'Screenshot not found in database' });
@@ -319,17 +320,19 @@ export async function ticketsRoutes(fastify) {
       for await (const part of parts) {
         if (part.type === 'file') {
           if (part.fieldname === 'screenshot' || part.fieldname === 'image') {
-            const ext = part.filename.split('.').pop().toLowerCase();
-            const uploadStream = bucket.openUploadStream(part.filename, {
+            const ext = path.extname(part.filename).slice(1).toLowerCase();
+            if (!['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext)) {
+              part.file.resume();
+              reply.status(400);
+              return { error: 'Invalid image file type', code: 'INVALID_FILE' };
+            }
+            const uploadStream = await uploadGridFSPart(bucket, part, {
               contentType: part.mimetype || `image/${ext === 'jpg' ? 'jpeg' : ext}`,
               metadata: { type: 'chat_image', user: request.user.email, ticketId: request.params.id }
             });
-            await new Promise((res, rej) => {
-              part.file.pipe(uploadStream);
-              uploadStream.on('finish', res);
-              uploadStream.on('error', rej);
-            });
             screenshotId = uploadStream.id.toString();
+          } else {
+            part.file.resume();
           }
         } else if (part.fieldname === 'text') {
           text = part.value;

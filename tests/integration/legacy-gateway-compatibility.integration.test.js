@@ -7,6 +7,7 @@ import { getToolsBucket } from '../../src/db/gridfs.js';
 import { streamGenerateContent } from '../../src/services/gemini.js';
 import { getQueue } from '../../src/queue/index.js';
 import { createBatch } from '../../src/db/batches.js';
+import { refundQuota } from '../../src/middleware/rateLimiter.js';
 
 // Baseline for current /v1 consumers. The query-token assertions are temporary
 // compatibility checks; remove them only with the frontend migration release.
@@ -55,7 +56,11 @@ describe('legacy gateway compatibility', () => {
 
   it('preserves batch admission fields and the queue status URL', async () => {
     const queue = {
-      add: vi.fn(async (name, data, options) => ({ id: options.jobId, name, data })),
+      addBulk: vi.fn(async definitions => definitions.map(({ name, data, opts }) => ({
+        id: opts.jobId,
+        name,
+        data,
+      }))),
     };
     vi.mocked(getQueue).mockReturnValue(queue);
 
@@ -77,12 +82,68 @@ describe('legacy gateway compatibility', () => {
     });
     expect(body.batch_id).toEqual(expect.any(String));
     expect(body.status_url).toBe(`/v1/queue/batch/${body.batch_id}`);
-    expect(queue.add).toHaveBeenCalledTimes(2);
+    expect(queue.addBulk).toHaveBeenCalledOnce();
+    expect(vi.mocked(createBatch).mock.invocationCallOrder.at(-1))
+      .toBeLessThan(queue.addBulk.mock.invocationCallOrder[0]);
     expect(vi.mocked(createBatch)).toHaveBeenCalledWith(body.batch_id, {
       jobIds: body.jobs.map(job => job.job_id),
       userEmail: 'user@test.com',
       total: 2,
     });
+  });
+
+  it('retains batch metadata and quota when addBulk has an ambiguous failure', async () => {
+    vi.mocked(createBatch).mockClear();
+    vi.mocked(refundQuota).mockClear();
+    const queue = {
+      addBulk: vi.fn().mockRejectedValue(new Error('connection dropped after command write')),
+    };
+    vi.mocked(getQueue).mockReturnValue(queue);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/generate/batch',
+      headers: { authorization: `Bearer ${makeToken()}` },
+      payload: { prompts: ['first', 'second'], model: 'test-model' },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(res.json()).toMatchObject({
+      batch_id: expect.any(String),
+      admission_status: 'unknown',
+      status_url: expect.stringMatching(/^\/v1\/queue\/batch\//),
+    });
+    expect(createBatch).toHaveBeenCalledOnce();
+    expect(refundQuota).not.toHaveBeenCalled();
+  });
+
+  it('allows a caller to read their own batch status without owner permissions', async () => {
+    const { getBatch } = await import('../../src/db/batches.js');
+    vi.mocked(getBatch).mockResolvedValueOnce({
+      batch_id: 'batch-user',
+      user_email: 'user@test.com',
+      job_ids: ['job-1'],
+      total: 1,
+    });
+    const queue = {
+      getJob: vi.fn().mockResolvedValue({
+        id: 'job-1',
+        data: { prompt_index: 0 },
+        returnvalue: { text: 'done' },
+        getState: vi.fn().mockResolvedValue('completed'),
+      }),
+    };
+    vi.mocked(getQueue).mockReturnValue(queue);
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/queue/batch/batch-user',
+      headers: { authorization: `Bearer ${makeToken()}` },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ batch_id: 'batch-user', total: 1, completed: 1 });
+    expect(getBatch).toHaveBeenCalledWith('batch-user', 'user@test.com', false);
   });
 
   it('preserves the owner queue status response envelope', async () => {

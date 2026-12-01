@@ -9,8 +9,7 @@ import { config } from '../config.js';
  */
 export async function sendEmail(to, template, data = {}) {
   if (!config.emailApiSecret) {
-    console.error('[email] EMAIL_API_SECRET is not set. Cannot send email.');
-    return;
+    throw new Error('EMAIL_API_SECRET is not configured');
   }
 
   let url;
@@ -31,7 +30,8 @@ export async function sendEmail(to, template, data = {}) {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${config.emailApiSecret}`
       },
-      body: JSON.stringify({ to, template, data })
+      body: JSON.stringify({ to, template, data }),
+      signal: AbortSignal.timeout(config.requestTimeoutMs ?? 10_000),
     });
 
     let result;

@@ -134,21 +134,20 @@ export async function toggleToolActive(id) {
 }
 
 export async function deleteTool(id) {
-  try {
-    const db = await getDb();
-    const doc = await db.collection('tools').findOne({ _id: new ObjectId(id) });
-    
-    if (doc?.file_id) {
-      const { getToolsBucket } = await import('./gridfs.js');
-      const bucket = await getToolsBucket();
-      try { await bucket.delete(doc.file_id); } catch {}
-    }
+  if (!ObjectId.isValid(id)) return false;
+  const db = await getDb();
+  const doc = await db.collection('tools').findOneAndDelete({ _id: new ObjectId(id) });
+  if (!doc) return false;
 
-    const result = await db.collection('tools').deleteOne({ _id: new ObjectId(id) });
-    return result.deletedCount > 0;
-  } catch {
-    return false;
+  if (doc.file_id) {
+    try {
+      const { getToolsBucket } = await import('./gridfs.js');
+      await (await getToolsBucket()).delete(doc.file_id);
+    } catch {
+      console.warn('[Tools] Could not clean up the file for deleted tool', id);
+    }
   }
+  return true;
 }
 
 /**

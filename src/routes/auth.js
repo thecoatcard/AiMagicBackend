@@ -293,8 +293,12 @@ export async function authRoutes(fastify) {
       return { error: 'New sign-ins are temporarily disabled by the administrator.', code: 'REGISTRATION_DISABLED' };
     }
 
-    // Check whitelist — fails open if DB is unavailable
-    const allowed = await isEmailAllowed(email);
+    let allowed;
+    try {
+      allowed = await isEmailAllowed(email);
+    } catch {
+      return reply.code(503).send({ error: 'Sign-in temporarily unavailable', code: 'UNAVAILABLE' });
+    }
     if (!allowed) {
       reply.status(403);
       return { error: 'This email address is not authorised to access this service.', code: 'NOT_WHITELISTED' };

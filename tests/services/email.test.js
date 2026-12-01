@@ -32,6 +32,7 @@ describe('sendEmail()', () => {
     expect(body.to).toBe('user@test.com');
     expect(body.template).toBe('otp');
     expect(body.data.otp).toBe('123456');
+    expect(opts.signal).toBeInstanceOf(AbortSignal);
   });
 
   it('should throw on HTTP error response', async () => {
@@ -44,10 +45,11 @@ describe('sendEmail()', () => {
     await expect(sendEmail('user@test.com', 'otp', {})).rejects.toThrow('Internal error');
   });
 
-  it('should early return when emailApiSecret is empty', async () => {
+  it('should fail clearly when emailApiSecret is empty', async () => {
     const { config } = await import('../../src/config.js');
     config.emailApiSecret = '';
-    await sendEmail('user@test.com', 'otp', {});
+    await expect(sendEmail('user@test.com', 'otp', {}))
+      .rejects.toThrow('EMAIL_API_SECRET is not configured');
     expect(mockFetch).not.toHaveBeenCalled();
     config.emailApiSecret = 'test-secret'; // restore
   });

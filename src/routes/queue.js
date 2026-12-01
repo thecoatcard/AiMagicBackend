@@ -14,65 +14,6 @@ export async function queueRoutes(fastify) {
     };
   });
 
-  // GET /v1/queue/batch/:batchId — status of all jobs in a batch
-  fastify.get('/v1/queue/batch/:batchId', async (request, reply) => {
-    const { batchId } = request.params;
-    const queue = getQueue();
-
-    let batch;
-    try {
-      // Validate ownership / exists in MongoDB
-      batch = await getBatch(batchId, request.user?.email, request.user?.role === 'owner');
-    } catch (err) {
-      if (err.code === 'FORBIDDEN') {
-        reply.status(403);
-        return { error: 'Forbidden', code: 'FORBIDDEN' };
-      }
-      throw err;
-    }
-
-    if (!batch) {
-      reply.status(404);
-      return { error: 'Batch not found', batch_id: batchId };
-    }
-
-    // Process jobs in chunks to avoid massive concurrent Redis calls
-    const jobs = [];
-    for (let i = 0; i < batch.job_ids.length; i += BATCH_CHUNK_SIZE) {
-      const chunk = batch.job_ids.slice(i, i + BATCH_CHUNK_SIZE);
-      const chunkResults = await Promise.all(
-        chunk.map(async (jobId, ci) => {
-          const idx = i + ci;
-          const job = await queue.getJob(jobId);
-          if (!job) {
-            return { job_id: jobId, prompt_index: idx, state: 'deleted', error: 'Job result expired' };
-          }
-          const state = await job.getState();
-          return {
-            job_id: jobId,
-            prompt_index: job.data?.prompt_index ?? idx,
-            state,
-            result: state === 'completed' ? job.returnvalue : undefined,
-            error:  state === 'failed' ? job.failedReason : undefined,
-          };
-        })
-      );
-      jobs.push(...chunkResults);
-    }
-
-    const done = jobs.filter(j => j.state === 'completed').length;
-    const failed = jobs.filter(j => j.state === 'failed').length;
-
-    return {
-      batch_id: batchId,
-      total: batch.total,
-      completed: done,
-      failed,
-      pending: Math.max(0, batch.total - done - failed),
-      jobs,
-    };
-  });
-
   // POST /v1/queue/retry — retry failed jobs in paginated batches
   fastify.post('/v1/queue/retry', {
     schema: {
@@ -146,4 +87,66 @@ export async function queueRoutes(fastify) {
     await job.retry();
     return { retried: true, jobId: job.id };
   });
+}
+
+export async function batchStatusRoutes(fastify) {
+  // GET /v1/queue/batch/:batchId — status of a caller-owned batch
+  fastify.get('/v1/queue/batch/:batchId', async (request, reply) => {
+    const { batchId } = request.params;
+    const queue = getQueue();
+
+    let batch;
+    try {
+      // Validate ownership / exists in MongoDB
+      batch = await getBatch(batchId, request.user?.email, request.user?.role === 'owner');
+    } catch (err) {
+      if (err.code === 'FORBIDDEN') {
+        reply.status(403);
+        return { error: 'Forbidden', code: 'FORBIDDEN' };
+      }
+      throw err;
+    }
+
+    if (!batch) {
+      reply.status(404);
+      return { error: 'Batch not found', batch_id: batchId };
+    }
+
+    // Process jobs in chunks to avoid massive concurrent Redis calls
+    const jobs = [];
+    for (let i = 0; i < batch.job_ids.length; i += BATCH_CHUNK_SIZE) {
+      const chunk = batch.job_ids.slice(i, i + BATCH_CHUNK_SIZE);
+      const chunkResults = await Promise.all(
+        chunk.map(async (jobId, ci) => {
+          const idx = i + ci;
+          const job = await queue.getJob(jobId);
+          if (!job) {
+            return { job_id: jobId, prompt_index: idx, state: 'deleted', error: 'Job result expired' };
+          }
+          const state = await job.getState();
+          return {
+            job_id: jobId,
+            prompt_index: job.data?.prompt_index ?? idx,
+            state,
+            result: state === 'completed' ? job.returnvalue : undefined,
+            error:  state === 'failed' ? job.failedReason : undefined,
+          };
+        })
+      );
+      jobs.push(...chunkResults);
+    }
+
+    const done = jobs.filter(j => j.state === 'completed').length;
+    const failed = jobs.filter(j => j.state === 'failed').length;
+
+    return {
+      batch_id: batchId,
+      total: batch.total,
+      completed: done,
+      failed,
+      pending: Math.max(0, batch.total - done - failed),
+      jobs,
+    };
+  });
+
 }

@@ -6,6 +6,7 @@ vi.mock('../../src/redis/client.js', () => ({ getRedis: () => mockRedis }));
 vi.mock('../../src/db/users.js', () => ({
   getUser: vi.fn(),
   incrementUserUsage: vi.fn(),
+  decrementUserUsage: vi.fn(),
 }));
 vi.mock('../../src/config/plans.js', () => ({
   PLANS: { free: { daily_requests: 5 }, premium: { daily_requests: 500 } },
@@ -67,6 +68,8 @@ describe('checkUserRateLimit()', () => {
     await checkUserRateLimit(request, reply);
     expect(reply.status).toHaveBeenCalledWith(429);
     expect(reply._body.code).toBe('DAILY_LIMIT_EXCEEDED');
+    expect(mockRedis.eval).toHaveBeenCalledTimes(3);
+    expect(mockRedis.eval.mock.calls[2].slice(1)).toEqual([1, 'rate:user@test.com:min', 1]);
   });
 });
 
@@ -95,6 +98,18 @@ describe('checkBatchRateLimit()', () => {
     mockRedis.eval.mockResolvedValueOnce([-1, 30]);
     await checkBatchRateLimit(request, reply);
     expect(reply.status).toHaveBeenCalledWith(429);
+  });
+
+  it('should roll back the minute counter when the daily batch limit rejects', async () => {
+    mockRedis.eval
+      .mockResolvedValueOnce([3, 60])
+      .mockResolvedValueOnce([-1, 3600])
+      .mockResolvedValueOnce(1);
+
+    await checkBatchRateLimit(request, reply);
+
+    expect(reply.status).toHaveBeenCalledWith(429);
+    expect(mockRedis.eval.mock.calls[2].slice(1)).toEqual([1, 'rate:user@test.com:min', 3]);
   });
 });
 

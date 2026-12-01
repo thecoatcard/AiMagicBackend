@@ -13,7 +13,7 @@ import {
 import { writeAuditLog } from '../../db/auditLog.js';
 import { existsSync, mkdirSync, unlinkSync } from 'fs';
 import { join, extname } from 'path';
-import { getToolsBucket } from '../../db/gridfs.js';
+import { deleteGridFSFile, getToolsBucket, uploadGridFSPart } from '../../db/gridfs.js';
 
 const UPLOADS_DIR = join(process.cwd(), 'uploads', 'payments');
 
@@ -230,6 +230,7 @@ export async function adminSystemRoutes(fastify) {
     const ext = extname(part.filename).toLowerCase();
     const allowed = ['.jpg', '.jpeg', '.png', '.webp'];
     if (!allowed.includes(ext)) {
+      part.file.resume();
       reply.status(400);
       return { error: 'Only image files (jpg, png, webp) are allowed', code: 'INVALID_TYPE' };
     }
@@ -237,26 +238,9 @@ export async function adminSystemRoutes(fastify) {
     const cfg = await getAllSystemConfig();
     const bucket = await getToolsBucket();
 
-    // 1. Clean up old GridFS file if exists
-    if (cfg.payment_qr_file_id && ObjectId.isValid(cfg.payment_qr_file_id)) {
-      try { await bucket.delete(new ObjectId(cfg.payment_qr_file_id)); } catch {}
-    }
-
-    // 2. Clean up old disk QR if exists (Legacy)
-    if (cfg.payment_qr_path && existsSync(cfg.payment_qr_path)) {
-      try { unlinkSync(cfg.payment_qr_path); } catch {}
-    }
-
-    // 3. Stream to GridFS
-    const uploadStream = bucket.openUploadStream(part.filename, {
+    const uploadStream = await uploadGridFSPart(bucket, part, {
       contentType: part.mimetype,
       metadata: { type: 'payment_qr', originalName: part.filename }
-    });
-
-    await new Promise((res, rej) => {
-      part.file.pipe(uploadStream);
-      uploadStream.on('finish', res);
-      uploadStream.on('error', rej);
     });
 
     const fileId = uploadStream.id.toString();
@@ -266,6 +250,15 @@ export async function adminSystemRoutes(fastify) {
       payment_qr_file_id: fileId,
       payment_qr_path: '' // Clear legacy path
     });
+
+    // Remove the previous assets only after the new pointer is committed. If
+    // the config write fails ambiguously, both files remain available.
+    if (cfg.payment_qr_file_id && ObjectId.isValid(cfg.payment_qr_file_id)) {
+      await deleteGridFSFile(bucket, new ObjectId(cfg.payment_qr_file_id));
+    }
+    if (cfg.payment_qr_path && existsSync(cfg.payment_qr_path)) {
+      try { unlinkSync(cfg.payment_qr_path); } catch {}
+    }
 
     writeAuditLog({ actorEmail: request.user.email, action: 'payment_qr_upload', meta: { filename: part.filename, fileId } });
     
@@ -277,9 +270,12 @@ export async function adminSystemRoutes(fastify) {
     const cfg = await getAllSystemConfig();
     const bucket = await getToolsBucket();
 
-    // 1. Clean up GridFS file if exists
+    // Clear the reference first. Keep the file if the config write fails.
     if (cfg.payment_qr_file_id && ObjectId.isValid(cfg.payment_qr_file_id)) {
-      try { await bucket.delete(new ObjectId(cfg.payment_qr_file_id)); } catch {}
+      await setSystemConfig({ payment_qr_file_id: '', payment_qr_path: '' });
+      await deleteGridFSFile(bucket, new ObjectId(cfg.payment_qr_file_id));
+    } else {
+      await setSystemConfig({ payment_qr_file_id: '', payment_qr_path: '' });
     }
 
     // 2. Clean up legacy disk file if exists
@@ -288,11 +284,6 @@ export async function adminSystemRoutes(fastify) {
     }
 
     // 3. Update config
-    await setSystemConfig({ 
-      payment_qr_file_id: '', 
-      payment_qr_path: '' 
-    });
-
     writeAuditLog({ actorEmail: request.user.email, action: 'payment_qr_delete' });
     return { success: true };
   });

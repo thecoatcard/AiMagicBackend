@@ -90,6 +90,7 @@ export const config = {
   // Email (Now handled by Frontend)
   frontendEmailUrl: process.env.FRONTEND_URL ? `${process.env.FRONTEND_URL}/api/email/send` : 'http://localhost:3000/api/email/send',
   emailApiSecret: process.env.EMAIL_API_SECRET || '',
+  prometheusScrapeToken: process.env.PROMETHEUS_SCRAPE_TOKEN || '',
 
   // Auth
   jwtSecret: process.env.JWT_SECRET || (() => {

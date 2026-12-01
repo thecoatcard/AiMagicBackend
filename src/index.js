@@ -7,8 +7,8 @@ import { ensureToolsIndexes } from './db/tools.js';
 import { ensureWhitelistIndexes } from './db/whitelist.js';
 import { ensureAuditLogIndexes } from './db/auditLog.js';
 import { seedGatewayCredentials } from './credentials/seedGatewayCredentials.js';
-import { startWorker } from './queue/worker.js';
-import { getQueue } from './queue/index.js';
+import { startWorker, stopWorker } from './queue/worker.js';
+import { getQueue, closeQueue } from './queue/index.js';
 import { getRedis, redisEvents } from './redis/client.js';
 import { syncAllBackups, warmupRedis } from './redis/sync.js';
 import { activeKeysGauge, cooldownKeysGauge, queueSizeGauge, workerActiveGauge } from './metrics/index.js';
@@ -30,6 +30,7 @@ import { startGatewayReconciliation } from './gateway/gatewayReconciliationWorke
 import { startGatewayKeyHealthSweep } from './gateway/keyHealthSweep.js';
 import { flushGatewayReleases } from './gateway/executeGatewayRequest.js';
 import { isReady, markReady } from './middleware/readiness.js';
+import { initializePersistence } from './bootstrap.js';
 
 const server = buildServer({ isReady });
 
@@ -46,25 +47,29 @@ try {
 async function bootstrap() {
   // 1. Connect to MongoDB (Required for persistence)
   try {
-    await getDb();
+    await initializePersistence({
+      getDb,
+      ensureIndexes: [
+        ensureUserIndexes,
+        ensureTicketIndexes,
+        ensureTicketTextIndex,
+        ensureWhitelistIndexes,
+        ensureAuditLogIndexes,
+        ensureToolsIndexes,
+        ensureInstallationIndexes,
+        ensureRefreshTokenIndexes,
+        ensureGatewayExecutionIndexes,
+      ],
+      ensureOwner,
+      ownerEmail: config.ownerEmail,
+    });
     server.log.info('[MongoDB] Connected');
-
-    // Ensure all critical indexes
-    await Promise.all([
-      ensureUserIndexes(),
-      ensureTicketIndexes(),
-      ensureTicketTextIndex(),
-      ensureWhitelistIndexes(),
-      ensureAuditLogIndexes(),
-      ensureToolsIndexes(),
-      ensureInstallationIndexes(),
-      ensureRefreshTokenIndexes(),
-      ensureGatewayExecutionIndexes(),
-    ]);
-    await ensureOwner(config.ownerEmail);
   } catch (err) {
-    server.log.error({ err }, '[Fatal] Could not connect to MongoDB — persistence disabled');
+    server.log.error({ err }, '[Fatal] Could not initialize MongoDB persistence');
+    throw err;
   }
+
+  await getRedis().ping();
 
   // 2. Load System Configuration from MongoDB into Redis
   try {
@@ -130,12 +135,14 @@ async function bootstrap() {
   try {
     const hydration = await hydrateFromMongoIfNeeded();
     if (hydration.hydrated) {
-      server.log.info(`[Bootstrap] Hydrated Redis from ${hydration.date} snapshot`);
+      server.log.info({ keyStats: hydration.keyStats, models: hydration.models }, '[Bootstrap] Redis hydration completed');
     }
   } catch (err) {
     server.log.warn({ err }, '[Bootstrap] Failed to hydrate from snapshot');
-  }}
+  }
+}
 
+let stopKeyHealthSweep = () => {};
 let stopGatewayReconciliation = async () => {};
 
 bootstrap().then(() => {
@@ -146,7 +153,7 @@ bootstrap().then(() => {
   });
   markReady();
   // Dead provider keys are removed from rotation at boot and every 30 minutes.
-  startGatewayKeyHealthSweep({ onReport: counts => server.log.info({ counts }, '[Gateway] Key health sweep finished') });
+  stopKeyHealthSweep = startGatewayKeyHealthSweep({ onReport: counts => server.log.info({ counts }, '[Gateway] Key health sweep finished') });
   server.log.info('[Bootstrap] Ready, /v1/* is now served');
   // Startup cleanups wait for bootstrap, as they did before.
   cleanupExpiredSubscriptions();
@@ -158,7 +165,11 @@ bootstrap().then(() => {
 
 // ── Graceful Shutdown ────────────────────────────────────────────────────────
 
+let shuttingDown = false;
 const handleShutdown = async (signal) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  stopKeyHealthSweep();
   server.log.info(`[OS] Received ${signal} — starting graceful shutdown...`);
   
   // 1. Stop taking NEW HTTP requests first
@@ -167,7 +178,8 @@ const handleShutdown = async (signal) => {
   await flushGatewayReleases();
 
   // 2. Stop the worker (waits for active jobs to finish)
-  await import('./queue/worker.js').then(m => m.stopWorker());
+  await stopWorker();
+  await closeQueue();
   await stopGatewayReconciliation();
 
   // 3. Close Redis and MongoDB connections
@@ -178,7 +190,7 @@ const handleShutdown = async (signal) => {
   await closeDb();
   server.log.info('[MongoDB] Connection closed');
 
-  process.exit(0);
+  process.exit(signal === 'uncaughtException' ? 1 : 0);
 };
 
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));
@@ -442,9 +454,9 @@ async function sendDailySummary() {
       db.collection('users').countDocuments(),
     ]);
 
-    const today = new Date().toISOString().slice(0, 10);
-    notifyAdminDailySummary({
-      date:            today,
+    const summaryDate = startUtc.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    await notifyAdminDailySummary({
+      date:            summaryDate,
       totalRequests:   stats?.totalRequests   ?? 0,
       successRequests: stats?.successRequests ?? 0,
       errorRequests:   stats?.errorRequests   ?? 0,

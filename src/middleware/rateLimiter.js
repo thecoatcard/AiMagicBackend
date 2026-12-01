@@ -30,6 +30,18 @@ const RATE_LIMIT_LUA = `
   return {newVal, t}
 `;
 
+const ROLLBACK_COUNTER_LUA = `
+  local v = redis.call('DECRBY', KEYS[1], tonumber(ARGV[1]))
+  if v < 0 then redis.call('SET', KEYS[1], 0) end
+  return 1
+`;
+
+function recordUsage(promise) {
+  Promise.resolve(promise).catch(err => {
+    console.error('[rateLimiter] Failed to persist usage:', err.message);
+  });
+}
+
 /**
  * Fastify preHandler — enforces per-user rate limits (requests/min + requests/day).
  * Admins and owners bypass rate limiting entirely.
@@ -40,7 +52,7 @@ const RATE_LIMIT_LUA = `
 export async function checkUserRateLimit(request, reply) {
   const { email, role } = request.user;
   if (role === 'admin' || role === 'owner') {
-    incrementUserUsage(email); // admins are not rate-limited but their calls are still counted
+    recordUsage(incrementUserUsage(email)); // admins are not rate-limited but their calls are still counted
     return;
   }
 
@@ -69,6 +81,7 @@ export async function checkUserRateLimit(request, reply) {
   const [dayCount, dayTtl] = await redis.eval(RATE_LIMIT_LUA, 1, dayKey, maxPerDay, 86400, 1);
 
   if (dayCount === -1) {
+    await redis.eval(ROLLBACK_COUNTER_LUA, 1, minKey, 1);
     // Don't re-fire the quota notification — the 80%-tier warning already
     // fired on the request that crossed the threshold. Blocked requests
     // just return 429.
@@ -84,7 +97,7 @@ export async function checkUserRateLimit(request, reply) {
   // Fire 80% quota warning (non-blocking; notifyQuotaWarning self-throttles)
   notifyQuotaWarning(email, { used: dayCount, limit: maxPerDay, resetInSeconds: dayTtl });
 
-  incrementUserUsage(email);
+  recordUsage(incrementUserUsage(email));
 }
 
 /**
@@ -96,7 +109,7 @@ export async function checkBatchRateLimit(request, reply) {
   const count = request.body?.prompts?.length ?? 1;
 
   if (role === 'admin' || role === 'owner') {
-    incrementUserUsage(email, count); // count each prompt in the batch
+    recordUsage(incrementUserUsage(email, count)); // count each prompt in the batch
     return;
   }
   const redis = getRedis();
@@ -124,6 +137,7 @@ export async function checkBatchRateLimit(request, reply) {
   const [dayCount, dayTtl] = await redis.eval(RATE_LIMIT_LUA, 1, dayKey, maxPerDay, 86400, count);
 
   if (dayCount === -1) {
+    await redis.eval(ROLLBACK_COUNTER_LUA, 1, minKey, count);
     // Don't re-fire the quota notification — the 80%-tier warning already
     // fired on the request that crossed the threshold.
     reply.status(429).send({
@@ -137,7 +151,7 @@ export async function checkBatchRateLimit(request, reply) {
 
   notifyQuotaWarning(email, { used: dayCount, limit: maxPerDay, resetInSeconds: dayTtl });
 
-  incrementUserUsage(email, count);
+  recordUsage(incrementUserUsage(email, count));
 }
 
 /**
@@ -185,7 +199,7 @@ export async function refundQuota(email, count = 1) {
   if (!email || !Number.isFinite(count) || count <= 0) return;
   
   // Refund MongoDB (total count)
-  decrementUserUsage(email, count);
+  recordUsage(decrementUserUsage(email, count));
 
   // Refund Redis (rate limits)
   try {

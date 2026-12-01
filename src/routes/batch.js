@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto';
 import { getQueue } from '../queue/index.js';
-import { checkBatchRateLimit } from '../middleware/rateLimiter.js';
+import { checkBatchRateLimit, refundQuota } from '../middleware/rateLimiter.js';
 import { createBatch } from '../db/batches.js';
 
 export async function batchRoutes(fastify) {
@@ -23,7 +23,7 @@ export async function batchRoutes(fastify) {
         },
       },
     },
-  }, async (request) => {
+  }, async (request, reply) => {
     const { prompts, model, temperature, maxOutputTokens } = request.body;
     const options = {};
     if (temperature !== undefined) options.temperature = temperature;
@@ -32,25 +32,51 @@ export async function batchRoutes(fastify) {
     const batchId = randomUUID();
     const queue = getQueue();
 
-    const jobs = prompts.map((prompt, i) => {
+    const definitions = prompts.map((prompt, i) => {
       const requestId = randomUUID();
-      return queue.add(
-        `batch-${batchId}-${i}`,
-        { prompt, model, options, requestId, batchId, prompt_index: i, userEmail: request.user?.email },
-        // attempts: 2 — orchestrator already retries internally, so queue-level
-        // retries beyond 2 multiply work without improving success rate.
-        { jobId: requestId, attempts: 2 }
-      ).then(job => ({ job_id: job.id, request_id: requestId, prompt_index: i }));
+      return {
+        name: `batch-${batchId}-${i}`,
+        data: { prompt, model, options, requestId, batchId, prompt_index: i, userEmail: request.user?.email },
+        opts: { jobId: requestId, attempts: 2 },
+      };
     });
 
-    const results = await Promise.all(jobs);
-    
-    // Persist batch metadata to MongoDB for fast, secure lookup
-    await createBatch(batchId, {
-      jobIds: results.map(j => j.job_id),
-      userEmail: request.user?.email,
-      total: results.length
-    });
+    const results = definitions.map((definition, i) => ({
+      job_id: definition.opts.jobId,
+      request_id: definition.data.requestId,
+      prompt_index: i,
+    }));
+
+    // Persist ownership and every planned job ID before Redis can execute work.
+    // If addBulk later reports an ambiguous network error, callers can still
+    // inspect every ID without deleting jobs that may already be active.
+    try {
+      await createBatch(batchId, {
+        jobIds: results.map(j => j.job_id),
+        userEmail: request.user?.email,
+        total: results.length
+      });
+    } catch (err) {
+      // Redis has not been called, so the admission definitely failed.
+      await refundQuota(request.user?.email, prompts.length);
+      throw err;
+    }
+
+    // BullMQ runs addBulk atomically inside Redis. A client-side rejection can
+    // still be ambiguous if Redis committed before the connection dropped, so
+    // retain metadata and quota rather than deleting or refunding blindly.
+    try {
+      await queue.addBulk(definitions);
+    } catch {
+      reply.status(202);
+      return {
+        batch_id: batchId,
+        total: results.length,
+        jobs: results,
+        admission_status: 'unknown',
+        status_url: `/v1/queue/batch/${batchId}`,
+      };
+    }
 
     return {
       batch_id: batchId,

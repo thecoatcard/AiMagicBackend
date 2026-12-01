@@ -16,11 +16,16 @@ function makeRedisConnection() {
 }
 
 let _queue;
+let _queueConnection;
+let _queueDesired = false;
+let _queueLifecycle = Promise.resolve();
 
 export function getQueue() {
+  _queueDesired = true;
   if (!_queue) {
+    _queueConnection = makeRedisConnection();
     _queue = new Queue(QUEUE_NAME, {
-      connection: makeRedisConnection(),
+      connection: _queueConnection,
       defaultJobOptions: {
         attempts: config.maxRetries,
         backoff: { type: 'jitter' },
@@ -34,20 +39,46 @@ export function getQueue() {
         },
       },
     });
+    _queue.on('error', err => {
+      console.error('[Queue] BullMQ error:', err);
+    });
   }
   return _queue;
 }
 
-export async function closeQueue() {
+async function closeQueueNow() {
   if (_queue) {
-    await _queue.close();
+    const queue = _queue;
+    const connection = _queueConnection;
     _queue = null;
+    _queueConnection = null;
+    let closeError;
+    try {
+      await queue.close();
+    } catch (err) {
+      closeError = err;
+    } finally {
+      if (connection) await connection.quit().catch(() => {});
+    }
+    if (closeError) throw closeError;
   }
+}
+
+export function closeQueue() {
+  _queueDesired = false;
+  _queueLifecycle = _queueLifecycle.then(closeQueueNow, closeQueueNow);
+  return _queueLifecycle;
 }
 
 // Re-initialize queue on redis failover
 redisEvents.on('failover', async () => {
   console.info('[Queue] Resetting queue due to Redis failover...');
-  await closeQueue();
-  getQueue(); // Re-create with new connection
+  const shouldRestart = _queueDesired;
+  _queueLifecycle = _queueLifecycle.then(async () => {
+    await closeQueueNow();
+    if (shouldRestart && _queueDesired) getQueue();
+  });
+  await _queueLifecycle.catch(err => {
+    console.error('[Queue] Failover reset failed:', err);
+  });
 });

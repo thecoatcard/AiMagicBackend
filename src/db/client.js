@@ -17,27 +17,32 @@ export async function getDb() {
         serverSelectionTimeoutMS: 5000,
       });
 
-      await client.connect();
-      const db = client.db(config.mongodbName);
+      try {
+        await client.connect();
+        const db = client.db(config.mongodbName);
 
-      await db.collection('requests').createIndexes([
-        { key: { created_at: -1 } },
-        { key: { api_key_masked: 1, created_at: -1 } },
-        { key: { model: 1, created_at: -1 } },
-        { key: { status: 1 } },
-        { key: { user_email: 1, created_at: -1 } },
-      ]);
+        await db.collection('requests').createIndexes([
+          { key: { created_at: -1 } },
+          { key: { api_key_masked: 1, created_at: -1 } },
+          { key: { model: 1, created_at: -1 } },
+          { key: { status: 1 } },
+          { key: { user_email: 1, created_at: -1 } },
+        ]);
 
-      await db.collection('errors').createIndexes([
-        { key: { timestamp: -1 } },
-        { key: { type: 1 } },
-        { key: { model: 1 } },
-      ]);
+        await db.collection('errors').createIndexes([
+          { key: { timestamp: -1 } },
+          { key: { type: 1 } },
+          { key: { model: 1 } },
+        ]);
 
-      console.info('[MongoDB] connected to', config.mongodbName);
-      _client = client;
-      _db = db;
-      return db;
+        console.info('[MongoDB] connected to', config.mongodbName);
+        _client = client;
+        _db = db;
+        return db;
+      } catch (err) {
+        await client.close().catch(() => {});
+        throw err;
+      }
     })().catch((err) => {
       _connectingPromise = null; // allow retry on next call
       throw err;
@@ -51,6 +56,10 @@ export async function getDb() {
  * Close the MongoDB connection gracefully.
  */
 export async function closeDb() {
+  if (_connectingPromise && !_client) {
+    await _connectingPromise.catch(() => {});
+  }
+
   if (_client) {
     await _client.close();
     _client = null;

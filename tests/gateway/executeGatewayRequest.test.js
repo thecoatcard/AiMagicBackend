@@ -349,4 +349,23 @@ describe('executeGatewayRequest()', () => {
     expect(dispatch).toHaveBeenCalledOnce();
     expect(stores.reserve).toHaveBeenCalledOnce();
   });
+
+  it('commits the recovery event before making the attempt terminal', async () => {
+    await expect(execute()).resolves.toMatchObject({ status: 'succeeded' });
+    expect(stores.append.mock.invocationCallOrder[0]).toBeLessThan(stores.finish.mock.invocationCallOrder[0]);
+  });
+
+  it('does not make the attempt terminal when the recovery event write fails', async () => {
+    stores.append.mockRejectedValueOnce(new Error('usage store unavailable'));
+    await expect(execute()).resolves.toMatchObject({ status: 'unresolved', requestId });
+    expect(stores.finish).not.toHaveBeenCalled();
+    expect(stores.transition).not.toHaveBeenCalledWith(expect.objectContaining({ to: 'SUCCEEDED' }));
+  });
+
+  it('leaves a durable recovery event when attempt finalization fails', async () => {
+    stores.finish.mockRejectedValueOnce(new Error('attempt store unavailable'));
+    await expect(execute()).resolves.toMatchObject({ status: 'unresolved', requestId });
+    expect(stores.append).toHaveBeenCalledOnce();
+    expect(stores.transition).not.toHaveBeenCalledWith(expect.objectContaining({ to: 'SUCCEEDED' }));
+  });
 });

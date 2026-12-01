@@ -1,11 +1,15 @@
-FROM node:20-alpine
+FROM node:22-alpine
 
 WORKDIR /app
 
 COPY package*.json ./
 RUN npm ci --omit=dev
 
-COPY src/ ./src/
+COPY --chown=node:node src/ ./src/
+RUN mkdir -p uploads/payments uploads/tickets \
+    && chown -R node:node uploads
+
+USER node
 
 EXPOSE 3000
 

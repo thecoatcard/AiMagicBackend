@@ -95,11 +95,8 @@ describe('Error Response Shapes Integration', () => {
     });
 
     it('GET /v1/users/:email with nonexistent user → 404 (admin)', async () => {
-      const { getUser } = await import('../../src/db/users.js');
-      getUser.mockResolvedValueOnce(null) // first call from middleware — returns null (fail open)
-             .mockResolvedValueOnce(null); // second call from route handler
-      // Use owner token since admin is blocked by owner check on the user email endpoint...
-      // Actually the /v1/users/:email uses requireAdmin, let's use admin
+      const { getPublicUser } = await import('../../src/db/users.js');
+      getPublicUser.mockResolvedValueOnce(null);
       const adminToken = makeAdminToken();
       const res = await app.inject({
         method: 'GET',

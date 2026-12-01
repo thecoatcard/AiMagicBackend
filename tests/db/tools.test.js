@@ -5,6 +5,7 @@ const { mockDb } = vi.hoisted(() => {
   const mkCol = () => ({
     findOne: vi.fn(), find: vi.fn(() => ({ sort: vi.fn().mockReturnThis(), skip: vi.fn().mockReturnThis(), limit: vi.fn().mockReturnThis(), toArray: vi.fn().mockResolvedValue([]) })),
     insertOne: vi.fn().mockResolvedValue({ insertedId: { toString: () => '507f1f77bcf86cd799439011' } }),
+    findOneAndDelete: vi.fn(),
     deleteOne: vi.fn().mockResolvedValue({ deletedCount: 1 }),
     countDocuments: vi.fn().mockResolvedValue(0),
     findOneAndUpdate: vi.fn(),
@@ -77,9 +78,16 @@ describe('deleteTool()', () => {
     expect(await deleteTool('invalid')).toBe(false);
   });
 
+  it('keeps the file when metadata deletion fails', async () => {
+    const { getToolsBucket } = await import('../../src/db/gridfs.js');
+    mockDb.collection('tools').findOneAndDelete.mockRejectedValueOnce(new Error('write failed'));
+    await expect(deleteTool('507f1f77bcf86cd799439011')).rejects.toThrow('write failed');
+    expect(getToolsBucket).not.toHaveBeenCalled();
+  });
+
   it('should delete tool and return true', async () => {
     mockDb.collection('tools').findOne.mockResolvedValue({ _id: 'id', file_id: null });
-    mockDb.collection('tools').deleteOne.mockResolvedValue({ deletedCount: 1 });
+    mockDb.collection('tools').findOneAndDelete.mockResolvedValue({ file_id: null });
     expect(await deleteTool('507f1f77bcf86cd799439011')).toBe(true);
   });
 });

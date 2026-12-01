@@ -40,6 +40,13 @@ describe('warmupRedis()', () => {
     await warmupRedis('');
     expect(loadSystemConfigFromDb).not.toHaveBeenCalled();
   });
+
+  it('should reject when a required warmup operation fails', async () => {
+    const failure = new Error('database unavailable');
+    loadSystemConfigFromDb.mockRejectedValueOnce(failure);
+
+    await expect(warmupRedis('redis://localhost:6379')).rejects.toBe(failure);
+  });
 });
 
 describe('syncAllBackups()', () => {

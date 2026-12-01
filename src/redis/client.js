@@ -89,7 +89,10 @@ function createClient(url) {
       // If we've tried 5 times and still failing, maybe trigger failover
       if (times > 5) {
         switchToNextRedis().catch(err => console.error('[Redis] Auto-failover failed:', err));
-        return null; // Stop retrying this specific instance
+        // Keep retrying this connection until failover actually replaces it.
+        // Returning null here permanently disconnects single-node deployments
+        // and also disconnects during the failover cooldown.
+        return Math.min(times * 500, 10_000);
       }
       return Math.min(times * 200, 10_000);
     },

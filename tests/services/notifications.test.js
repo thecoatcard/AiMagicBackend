@@ -64,4 +64,11 @@ describe('notifications', () => {
     await new Promise(r => setTimeout(r, 10));
     expect(sendEmail).toHaveBeenCalledWith('owner@test.com', 'adminNoKeys', expect.any(Object));
   });
+
+  it('should not throw or send when notification configuration is unavailable', async () => {
+    getSystemConfig.mockRejectedValueOnce(new Error('redis unavailable'));
+
+    await expect(notifyNewDeviceLogin('user@test.com')).resolves.toBeUndefined();
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
 });

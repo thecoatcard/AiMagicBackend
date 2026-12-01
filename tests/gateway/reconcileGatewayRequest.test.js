@@ -110,6 +110,25 @@ describe('reconcileGatewayRequest', () => {
     expect(mocks.transitionAdmission.mock.invocationCallOrder[0]).toBeLessThan(mocks.releaseGatewayCredential.mock.invocationCallOrder[0]);
   });
 
+  it('repairs an event-first partial write without changing its recorded usage', async () => {
+    const recorded = { ...event, usage: { source: 'observed', input_tokens: 7 } };
+    mocks.readEvent.mockResolvedValue(recorded);
+
+    await expect(reconcileGatewayRequest(requestId)).resolves.toMatchObject({ status: 'reconciled', state: 'SUCCEEDED' });
+    expect(mocks.finishProviderAttempt).toHaveBeenCalledWith({ requestId, attemptNumber: 1, state: 'SUCCEEDED' });
+    expect(mocks.readEvent).toHaveBeenCalledOnce();
+  });
+
+  it('does not infer a missing event from an already terminal attempt', async () => {
+    mocks.readAttempt.mockResolvedValue({ ...attempt, state: 'SUCCEEDED' });
+    mocks.readEvent.mockResolvedValue(null);
+
+    await expect(reconcileGatewayRequest(requestId)).resolves.toEqual({ status: 'not_ready', requestId });
+    expect(mocks.finishProviderAttempt).not.toHaveBeenCalled();
+    expect(mocks.transitionAdmission).not.toHaveBeenCalled();
+    expect(mocks.finalizeGatewayReservation).not.toHaveBeenCalled();
+  });
+
   it('rechecks a competing terminal write on each CAS and can complete cleanup', async () => {
     mocks.finishProviderAttempt.mockResolvedValue({ status: 'not_found_or_already_finished' });
     mocks.readAttempt.mockResolvedValueOnce(attempt).mockResolvedValue({ ...attempt, state: 'SUCCEEDED' });

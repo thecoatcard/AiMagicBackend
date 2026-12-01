@@ -18,12 +18,17 @@ function makeRedisConnection() {
 }
 
 let _worker;
+let _workerConnection;
 let _currentConcurrency = 5;
+let _workerDesired = false;
+let _workerLifecycle = Promise.resolve();
 
 export function startWorker(concurrency = 5) {
   _currentConcurrency = concurrency;
+  _workerDesired = true;
   if (_worker) return _worker;
 
+  _workerConnection = makeRedisConnection();
   _worker = new Worker(
     QUEUE_NAME,
     async (job) => {
@@ -43,15 +48,15 @@ export function startWorker(concurrency = 5) {
       return result;
     },
     {
-      connection: makeRedisConnection(),
+      connection: _workerConnection,
       concurrency,
       limiter: {
         max: concurrency,
         duration: 1000,
       },
       settings: {
-        backoffStrategies: {
-          jitter: (attemptsMade) => {
+        backoffStrategy: (attemptsMade, type) => {
+          if (type === 'jitter') {
             // Cap exponential backoff at 30s to prevent runaway delays.
             // Orchestrator already retries internally; queue-level backoff
             // beyond 30s adds no value and starves throughput.
@@ -59,13 +64,18 @@ export function startWorker(concurrency = 5) {
             const jitter = Math.floor(Math.random() * 1000);
             return delay + jitter;
           }
-        }
+          throw new Error(`Unknown backoff strategy: ${type}`);
+        },
       },
     }
   );
 
   _worker.on('completed', (job) => {
     console.info(`[worker] job ${job.id} completed (model: ${job.returnvalue?.model})`);
+  });
+
+  _worker.on('error', err => {
+    console.error('[Worker] BullMQ error:', err);
   });
 
   _worker.on('failed', (job, err) => {
@@ -98,18 +108,41 @@ export function startWorker(concurrency = 5) {
  * Perform a graceful shutdown of the worker.
  * Returns a promise that resolves when active jobs are finished and connections closed.
  */
-export async function stopWorker() {
+async function stopWorkerNow() {
   if (_worker) {
     console.info('[worker] shutting down gracefully...');
-    await _worker.close();
+    const worker = _worker;
+    const connection = _workerConnection;
     _worker = null;
+    _workerConnection = null;
+    let closeError;
+    try {
+      await worker.close();
+    } catch (err) {
+      closeError = err;
+    } finally {
+      if (connection) await connection.quit().catch(() => {});
+    }
     console.info('[worker] shut down complete');
+    if (closeError) throw closeError;
   }
+}
+
+export function stopWorker() {
+  _workerDesired = false;
+  _workerLifecycle = _workerLifecycle.then(stopWorkerNow, stopWorkerNow);
+  return _workerLifecycle;
 }
 
 // Re-initialize worker on redis failover
 redisEvents.on('failover', async () => {
   console.info('[Worker] Resetting worker due to Redis failover...');
-  await stopWorker();
-  startWorker(_currentConcurrency);
+  const shouldRestart = _workerDesired;
+  _workerLifecycle = _workerLifecycle.then(async () => {
+    await stopWorkerNow();
+    if (shouldRestart && _workerDesired) startWorker(_currentConcurrency);
+  });
+  await _workerLifecycle.catch(err => {
+    console.error('[Worker] Failover reset failed:', err);
+  });
 });

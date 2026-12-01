@@ -35,11 +35,12 @@ vi.mock('../../src/db/client.js', () => ({
 }));
 
 import {
-  getOrCreateUser, getUser, listUsers, setUserRole,
+  getOrCreateUser, getUser, getPublicUser, listUsers, setUserRole,
   setUserStatus, setUserLimits, setUserPlan, deleteUser,
   incrementUserUsage, ensureOwner, getUserStats,
   bulkUpdateUsers, listUsersFiltered,
 } from '../../src/db/users.js';
+import { getDb } from '../../src/db/client.js';
 
 describe('getOrCreateUser()', () => {
   beforeEach(() => {
@@ -59,6 +60,7 @@ describe('getOrCreateUser()', () => {
 describe('getUser()', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    getDb.mockResolvedValue(mockDb);
   });
 
   it('should return user when found', async () => {
@@ -71,6 +73,30 @@ describe('getUser()', () => {
     mockDb.collection('users').findOne.mockResolvedValue(null);
     const user = await getUser('nonexistent@test.com');
     expect(user).toBeNull();
+  });
+
+  it('should propagate storage failures instead of reporting a missing user', async () => {
+    getDb.mockRejectedValueOnce(new Error('database unavailable'));
+    await expect(getUser('user@test.com')).rejects.toThrow('database unavailable');
+  });
+});
+
+describe('public user reads', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getDb.mockResolvedValue(mockDb);
+  });
+
+  it('uses a projection that excludes reusable OTP fields', async () => {
+    const fakeSecret = 'otp-fixture-secret-123456';
+    mockDb.collection('users').findOne.mockResolvedValue({ email: 'user@test.com' });
+    const user = await getPublicUser('user@test.com');
+
+    expect(mockDb.collection('users').findOne).toHaveBeenCalledWith(
+      { email: 'user@test.com' },
+      { projection: { _id: 0, previous_otp: 0, previous_otp_expires_at: 0 } },
+    );
+    expect(JSON.stringify(user)).not.toContain(fakeSecret);
   });
 });
 

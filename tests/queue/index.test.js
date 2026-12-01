@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 vi.mock('bullmq', () => ({
   Queue: vi.fn().mockImplementation(function() {
     this.add = vi.fn().mockResolvedValue({ id: 'job-1' });
+    this.on = vi.fn();
     this.close = vi.fn().mockResolvedValue(undefined);
   }),
 }));
@@ -36,8 +37,8 @@ describe('queue/index', () => {
   });
 
   it('closeQueue() should close the queue', async () => {
-    getQueue(); // ensure queue exists
+    const queue = getQueue();
     await closeQueue();
-    // After close, calling getQueue creates a new one
+    expect(queue.close).toHaveBeenCalledOnce();
   });
 });

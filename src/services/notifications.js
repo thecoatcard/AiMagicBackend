@@ -27,29 +27,38 @@ function sendAdmin(template, data = {}) {
   send(config.ownerEmail, template, data);
 }
 
+async function notificationEnabled(key) {
+  try {
+    return await getSystemConfig(key) !== '0';
+  } catch (err) {
+    console.warn(`[notifications] Failed to read ${key}:`, err.message);
+    return false;
+  }
+}
+
 // ─── USER NOTIFICATIONS ───────────────────────────────────────────────────────
 
 /** Sent when a new device/session signs in, to the previous session's owner. */
 export async function notifyNewDeviceLogin(email) {
-  if (await getSystemConfig('email_security_enabled') === '0') return;
+  if (!await notificationEnabled('email_security_enabled')) return;
   send(email, 'newDeviceLogin', { email });
 }
 
 /** Sent when a user is kicked out because their account signed in elsewhere. */
 export async function notifySessionInvalidated(email) {
-  if (await getSystemConfig('email_security_enabled') === '0') return;
+  if (!await notificationEnabled('email_security_enabled')) return;
   send(email, 'sessionInvalidated', { email });
 }
 
 /** Sent when a user is blocked by an admin. */
 export async function notifyAccountBlocked(email) {
-  if (await getSystemConfig('email_status_enabled') === '0') return;
+  if (!await notificationEnabled('email_status_enabled')) return;
   send(email, 'accountBlocked', { email });
 }
 
 /** Sent when a user is unblocked by an admin. */
 export async function notifyAccountUnblocked(email) {
-  if (await getSystemConfig('email_status_enabled') === '0') return;
+  if (!await notificationEnabled('email_status_enabled')) return;
   send(email, 'accountUnblocked', { email });
 }
 
@@ -57,7 +66,7 @@ export async function notifyAccountUnblocked(email) {
  * Sent when an admin changes a user's plan.
  */
 export async function notifyPlanChanged(email, { oldPlan, newPlan, newLimit, expiresAt }) {
-  if (await getSystemConfig('email_status_enabled') === '0') return;
+  if (!await notificationEnabled('email_status_enabled')) return;
   const PLAN_ORDER = ['free', 'premium'];
   const isUpgrade = PLAN_ORDER.indexOf(newPlan) > PLAN_ORDER.indexOf(oldPlan);
   send(email, 'planChanged', { email, oldPlan, newPlan, newLimit, isUpgrade, expiresAt });
@@ -67,7 +76,7 @@ export async function notifyPlanChanged(email, { oldPlan, newPlan, newLimit, exp
  * Sent to the user when their ticket is successfully created.
  */
 export async function notifyTicketCreated(email, { ticketId, subject, priority, description }) {
-  if (await getSystemConfig('email_tickets_enabled') === '0') return;
+  if (!await notificationEnabled('email_tickets_enabled')) return;
   send(email, 'ticketCreated', { email, ticketId, subject, priority, description });
 }
 
@@ -75,7 +84,7 @@ export async function notifyTicketCreated(email, { ticketId, subject, priority, 
  * Sent to the user when an admin posts a response to their ticket.
  */
 export async function notifyTicketReply(email, { ticketId, subject, adminResponse, status }) {
-  if (await getSystemConfig('email_tickets_enabled') === '0') return;
+  if (!await notificationEnabled('email_tickets_enabled')) return;
   send(email, 'ticketReply', { ticketId, subject, adminResponse, status });
 }
 
@@ -83,7 +92,7 @@ export async function notifyTicketReply(email, { ticketId, subject, adminRespons
  * Sent to the user when their ticket is resolved or closed.
  */
 export async function notifyTicketClosed(email, { ticketId, subject, status }) {
-  if (await getSystemConfig('email_tickets_enabled') === '0') return;
+  if (!await notificationEnabled('email_tickets_enabled')) return;
   send(email, 'ticketClosed', { ticketId, subject, status });
 }
 
@@ -91,7 +100,7 @@ export async function notifyTicketClosed(email, { ticketId, subject, status }) {
  * Sent when a user hits 80% or 100% of their daily quota.
  */
 export async function notifyQuotaWarning(email, { used, limit, resetInSeconds }) {
-  if (await getSystemConfig('email_quota_enabled') === '0') return;
+  if (!await notificationEnabled('email_quota_enabled')) return;
 
   const percent = Math.floor((used / limit) * 100);
   if (percent < 80) return;
@@ -112,7 +121,7 @@ export async function notifyQuotaWarning(email, { used, limit, resetInSeconds })
  * Sent to the owner when a new support ticket is created.
  */
 export async function notifyAdminNewTicket(opts) {
-  if (await getSystemConfig('email_tickets_enabled') === '0') return;
+  if (!await notificationEnabled('email_tickets_enabled')) return;
   sendAdmin('adminNewTicket', opts);
 }
 
@@ -120,7 +129,7 @@ export async function notifyAdminNewTicket(opts) {
  * Sent when getKey() returns null — all keys are on cooldown or disabled.
  */
 export async function notifyAdminNoKeys() {
-  if (await getSystemConfig('email_admin_alerts_enabled') === '0') return;
+  if (!await notificationEnabled('email_admin_alerts_enabled')) return;
   shouldSendAlert('alert:no_keys', 600).then(ok => {
     if (!ok) return;
     sendAdmin('adminNoKeys', {});
@@ -131,7 +140,7 @@ export async function notifyAdminNoKeys() {
  * Sent when the failure rate exceeds a threshold.
  */
 export async function notifyAdminHighFailureRate(opts) {
-  if (await getSystemConfig('email_admin_alerts_enabled') === '0') return;
+  if (!await notificationEnabled('email_admin_alerts_enabled')) return;
   shouldSendAlert('alert:high_failure_rate', 900).then(ok => {
     if (!ok) return;
     sendAdmin('adminHighFailureRate', opts);
@@ -142,7 +151,7 @@ export async function notifyAdminHighFailureRate(opts) {
  * Sent when the queue backlog exceeds a threshold.
  */
 export async function notifyAdminQueueBacklog(opts) {
-  if (await getSystemConfig('email_admin_alerts_enabled') === '0') return;
+  if (!await notificationEnabled('email_admin_alerts_enabled')) return;
   shouldSendAlert('alert:queue_backlog', 900).then(ok => {
     if (!ok) return;
     sendAdmin('adminQueueBacklog', opts);
@@ -153,7 +162,7 @@ export async function notifyAdminQueueBacklog(opts) {
  * Sent when a BullMQ job permanently fails.
  */
 export async function notifyAdminWorkerFailure(opts) {
-  if (await getSystemConfig('email_admin_alerts_enabled') === '0') return;
+  if (!await notificationEnabled('email_admin_alerts_enabled')) return;
   sendAdmin('adminWorkerFailure', opts);
 }
 
@@ -161,7 +170,7 @@ export async function notifyAdminWorkerFailure(opts) {
  * Sent when a key is disabled.
  */
 export async function notifyAdminKeyDisabled(opts) {
-  if (await getSystemConfig('email_admin_alerts_enabled') === '0') return;
+  if (!await notificationEnabled('email_admin_alerts_enabled')) return;
   const { maskedKey } = opts;
   shouldSendAlert(`alert:key_disabled:${maskedKey}`, 3600).then(ok => {
     if (!ok) return;
@@ -173,7 +182,7 @@ export async function notifyAdminKeyDisabled(opts) {
  * Sent when a key accumulates many 429 responses.
  */
 export async function notifyAdminKeyHighRateLimit(opts) {
-  if (await getSystemConfig('email_admin_alerts_enabled') === '0') return;
+  if (!await notificationEnabled('email_admin_alerts_enabled')) return;
   const { maskedKey } = opts;
   shouldSendAlert(`alert:key_429:${maskedKey}`, 1800).then(ok => {
     if (!ok) return;
@@ -185,7 +194,7 @@ export async function notifyAdminKeyHighRateLimit(opts) {
  * Sent when the active key pool drops below a threshold.
  */
 export async function notifyAdminKeyPoolLow(opts) {
-  if (await getSystemConfig('email_admin_alerts_enabled') === '0') return;
+  if (!await notificationEnabled('email_admin_alerts_enabled')) return;
   shouldSendAlert('alert:key_pool_low', 1800).then(ok => {
     if (!ok) return;
     sendAdmin('adminKeyPoolLow', opts);
@@ -196,6 +205,6 @@ export async function notifyAdminKeyPoolLow(opts) {
  * Daily summary.
  */
 export async function notifyAdminDailySummary(opts) {
-  if (await getSystemConfig('email_admin_alerts_enabled') === '0') return;
+  if (!await notificationEnabled('email_admin_alerts_enabled')) return;
   sendAdmin('adminDailySummary', opts);
 }

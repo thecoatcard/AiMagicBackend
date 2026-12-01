@@ -22,8 +22,8 @@ import { modelsRoutes } from './routes/models.js';
 import { streamRoutes } from './routes/stream.js';
 import { analyticsRoutes } from './routes/analytics.js';
 import { batchRoutes } from './routes/batch.js';
-import { queueRoutes } from './routes/queue.js';
-import { metricsRoutes } from './routes/metrics.js';
+import { batchStatusRoutes, queueRoutes } from './routes/queue.js';
+import { metricsRoutes, prometheusMetricsRoutes } from './routes/metrics.js';
 import { debugRoutes } from './routes/debug.js';
 import { usersRoutes } from './routes/users.js';
 import { ticketsRoutes } from './routes/tickets.js';
@@ -82,6 +82,10 @@ export function buildServer({ gateway, isReady } = {}) {
   fastify.register(healthRoutes);
   fastify.register(authRoutes);
 
+  // Internal scrape endpoint uses a dedicated bearer secret; /v1/metrics stays
+  // inside the owner-authenticated route group below.
+  fastify.register(prometheusMetricsRoutes);
+
   // Protected routes — all /v1/* require a valid JWT
   fastify.register(async (instance) => {
     instance.addHook('preHandler', authenticate);
@@ -109,6 +113,7 @@ export function buildServer({ gateway, isReady } = {}) {
     instance.register(gatewayLiveRoutes, liveGateway);
     instance.register(streamRoutes);
     instance.register(batchRoutes);
+    instance.register(batchStatusRoutes);
     // analytics — /v1/logs & /v1/usage user-filtered; /v1/errors admin-only (inline)
     instance.register(analyticsRoutes);
     // users — /v1/users/me open; admin sub-routes protected inline

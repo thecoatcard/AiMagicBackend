@@ -329,8 +329,8 @@ export async function analyticsRoutes(fastify) {
     const headers = ['request_id', 'user_email', 'model', 'status', 'latency_ms', 'retries', 'created_at'];
     const rows = docs.map(d =>
       headers.map(h => {
-        const v = d[h] ?? '';
-        return String(v).includes(',') ? `"${v}"` : v;
+        const value = d[h] instanceof Date ? d[h].toISOString() : String(d[h] ?? '');
+        return /[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
       }).join(',')
     );
 

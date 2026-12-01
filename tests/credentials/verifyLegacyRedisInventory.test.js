@@ -131,8 +131,10 @@ describe('legacy Redis inventory parity', () => {
       throw new Error('Set LEGACY_INVENTORY_TEST_REDIS_URL to a disposable loopback Redis fixture with an explicit port');
     }
     const redis = new Redis(url.toString(), { connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null });
+    let ownsFixtureKeys = false;
     try {
       expect(await redis.exists(ACTIVE_LIST, COOLDOWN_SET, REVERSE_MAP)).toBe(0);
+      ownsFixtureKeys = true;
       const expiresAt = Date.now() + 60_000;
       await redis.rpush(ACTIVE_LIST, active);
       await redis.zadd(COOLDOWN_SET, expiresAt, cooldown, DISABLED_SCORE, disabled);
@@ -147,7 +149,11 @@ describe('legacy Redis inventory parity', () => {
       expect(await redis.zcard(COOLDOWN_SET)).toBe(2);
       expect(await redis.hlen(REVERSE_MAP)).toBe(3);
     } finally {
-      redis.disconnect();
+      try {
+        if (ownsFixtureKeys) await redis.del(ACTIVE_LIST, COOLDOWN_SET, REVERSE_MAP);
+      } finally {
+        redis.disconnect();
+      }
     }
   });
 });

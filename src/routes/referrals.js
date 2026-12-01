@@ -1,11 +1,8 @@
-import { authenticate } from '../auth/middleware.js';
 import { getUser, getReferrals, giftPremium } from '../db/users.js';
 
 export async function referralRoutes(fastify) {
   // Get current user's referral info
-  fastify.get('/referrals/me', {
-    preHandler: authenticate,
-  }, async (request) => {
+  fastify.get('/referrals/me', async (request) => {
     let user = await getUser(request.user.email);
     if (!user) {
       throw fastify.httpErrors.notFound('User not found');
@@ -31,7 +28,6 @@ export async function referralRoutes(fastify) {
 
   // Gift 1 month premium to another user (Premium users only)
   fastify.post('/referrals/gift', {
-    preHandler: authenticate,
     schema: {
       body: {
         type: 'object',
@@ -51,9 +47,7 @@ export async function referralRoutes(fastify) {
   });
 
   // List all users referred by current user
-  fastify.get('/referrals/list', {
-    preHandler: authenticate,
-  }, async (request) => {
+  fastify.get('/referrals/list', async (request) => {
     const referrals = await getReferrals(request.user.email);
     return {
       referrals: referrals.map(r => {

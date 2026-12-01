@@ -1,4 +1,5 @@
 import os from 'os';
+import { randomUUID } from 'crypto';
 import { getRedis } from '../redis/client.js';
 import { getDb } from '../db/client.js';
 import { listAllModels } from '../redis/modelHealth.js';
@@ -50,20 +51,14 @@ export function getYesterdayBoundsIST() {
  *
  * RENAME / RENAMENX on a single key are atomic in Redis. We use RENAMENX
  * defensively to avoid clobbering any leftover rotated key from a failed
- * previous run (those are cleaned up at the start of runDailyRotation).
+ * previous run. Retries include those frozen counters in the snapshot.
  */
 async function rotateRateKeys(dateStamp) {
   const redis = getRedis();
   const renamed = [];
   let cursor = '0';
   do {
-    let res;
-    try {
-      res = await redis.scan(cursor, 'MATCH', 'rate:*:day', 'COUNT', 200);
-    } catch (err) {
-      console.warn('[DailySnapshot] rotateRateKeys SCAN failed', err?.message);
-      break;
-    }
+    const res = await redis.scan(cursor, 'MATCH', 'rate:*:day', 'COUNT', 200);
     const [nextCursor, keys] = res;
     cursor = nextCursor;
     for (const k of keys) {
@@ -79,7 +74,7 @@ async function rotateRateKeys(dateStamp) {
         renamed.push(target);
       } catch (err) {
         // Source missing (already moved) or target collision — non-fatal
-        console.warn(`[DailySnapshot] rename failed for ${k} -> ${target}: ${err?.message}`);
+        if (!err.message?.includes('no such key')) throw err;
       }
     }
   } while (cursor !== '0');
@@ -87,36 +82,20 @@ async function rotateRateKeys(dateStamp) {
 }
 
 /**
- * Remove leftover `rate:*:day:rotating:*` keys from a previously failed
- * rotation so they don't accumulate indefinitely.
+ * Find counters already frozen for this date after an interrupted rotation.
  */
-async function cleanupStaleRotatedKeys() {
+async function listRotatedKeys(dateStamp) {
   const redis = getRedis();
   let cursor = '0';
-  let deleted = 0;
+  const found = [];
   do {
-    let res;
-    try {
-      res = await redis.scan(cursor, 'MATCH', 'rate:*:day:rotating:*', 'COUNT', 200);
-    } catch (err) {
-      console.warn('[DailySnapshot] cleanupStaleRotatedKeys SCAN failed', err?.message);
-      break;
-    }
-    const [nextCursor, keys] = res;
+    const [nextCursor, keys] = await redis.scan(
+      cursor, 'MATCH', `rate:*:day:rotating:${dateStamp}`, 'COUNT', 200,
+    );
     cursor = nextCursor;
-    if (keys.length > 0) {
-      try {
-        await redis.unlink(...keys);
-        deleted += keys.length;
-      } catch (err) {
-        console.warn('[DailySnapshot] cleanupStaleRotatedKeys UNLINK failed', err?.message);
-      }
-    }
+    found.push(...keys);
   } while (cursor !== '0');
-  if (deleted > 0) {
-    console.info(`[DailySnapshot] Removed ${deleted} stale rotated rate keys from previous run`);
-  }
-  return deleted;
+  return found;
 }
 
 /**
@@ -156,6 +135,7 @@ export async function saveSnapshotToMongo(renamedKeys) {
     for (const k of keys) pipeline.get(k);
     const results = await pipeline.exec();
     keys.forEach((k, i) => {
+      if (results[i][0]) throw results[i][0];
       const id = extractId(k);
       const count = parseInt(results[i][1] || '0', 10);
       if (count > 0) rateLimits[id] = count;
@@ -247,12 +227,8 @@ export async function clearVolatileRedisData(renamedRateKeys) {
   if (useRotated && renamedRateKeys.length > 0) {
     for (let i = 0; i < renamedRateKeys.length; i += 200) {
       const chunk = renamedRateKeys.slice(i, i + 200);
-      try {
-        await redis.unlink(...chunk);
-        totalDeleted += chunk.length;
-      } catch (err) {
-        console.warn('[DailySnapshot] unlink rotated rate keys failed', err?.message);
-      }
+      await redis.unlink(...chunk);
+      totalDeleted += chunk.length;
     }
   }
 
@@ -276,30 +252,61 @@ export async function runDailyRotation() {
   const redis = getRedis();
   const dateStamp = yesterdayIST();
   const lockKey = `daily_rotation_lock:${dateStamp}`;
+  const lockToken = `${INSTANCE_ID}:${randomUUID()}`;
+  const db = await getDb();
+  const snapshots = db.collection(SNAPSHOT_COLLECTION);
 
-  // Leader lock — auto-released after 1h TTL (FIX-3)
-  let acquired = true;
+  // Fail closed when leadership cannot be proven.
+  let acquired = false;
   try {
-    const result = await redis.set(lockKey, INSTANCE_ID, 'EX', 3600, 'NX');
+    const result = await redis.set(lockKey, lockToken, 'EX', 3600, 'NX');
     acquired = result === 'OK';
   } catch (err) {
-    // If SET NX fails, fall through and proceed (single-instance fallback).
-    console.warn('[DailySnapshot] leader lock SET NX failed, proceeding anyway', err?.message);
+    console.warn('[DailySnapshot] leader lock unavailable, skipping rotation', err?.message);
+    return { skipped: true, reason: 'leader_lock_unavailable' };
   }
   if (!acquired) {
     console.info(`[DailySnapshot] Another instance is rotating ${dateStamp}, skipping`);
     return { skipped: true, reason: 'leader_lock_held' };
   }
 
-  // Clear any rotated keys left behind by a previous failed rotation
-  await cleanupStaleRotatedKeys();
+  try {
+    const existing = await snapshots.findOne({ _id: dateStamp });
+    if (existing?.rotation_state === 'complete') {
+      return { skipped: true, reason: 'already_complete' };
+    }
 
-  // Atomically freeze today's live counters into the rotated namespace
-  const renamedKeys = await rotateRateKeys(dateStamp);
+    const existingRotated = await listRotatedKeys(dateStamp);
+    let snapshot;
+    let renamedKeys = existingRotated;
 
-  const snapshot = await saveSnapshotToMongo(renamedKeys);
-  const cleared = await clearVolatileRedisData(renamedKeys);
-  return { snapshot, cleared };
+    if (existing?.rotation_state !== 'snapshot_saved') {
+      const newlyRotated = await rotateRateKeys(dateStamp);
+      renamedKeys = [...new Set([...existingRotated, ...newlyRotated])];
+      snapshot = await saveSnapshotToMongo(renamedKeys);
+      await snapshots.updateOne(
+        { _id: dateStamp },
+        { $set: { rotation_state: 'snapshot_saved' } },
+      );
+    }
+
+    const cleared = await clearVolatileRedisData(renamedKeys);
+    await snapshots.updateOne(
+      { _id: dateStamp },
+      { $set: { rotation_state: 'complete', rotation_completed_at: new Date() } },
+    );
+    return { snapshot: snapshot ?? { date: dateStamp, resumed: true }, cleared };
+  } finally {
+    const unlock = `
+      if redis.call('GET', KEYS[1]) == ARGV[1] then
+        return redis.call('DEL', KEYS[1])
+      end
+      return 0
+    `;
+    await redis.eval(unlock, 1, lockKey, lockToken).catch(err => {
+      console.warn('[DailySnapshot] leader lock release failed', err?.message);
+    });
+  }
 }
 
 /**

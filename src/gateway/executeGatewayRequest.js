@@ -47,25 +47,25 @@ async function dispatchWithSignal(dispatch, context) {
 
 async function persistOutcome({ admission, attempt, attemptNumber, credentialId, outcome, latencyMs, retryPlanned }) {
   const requestId = admission.request_id;
-  // The two writes are independent, so they run together.
-  const [event, finished] = await Promise.all([
-    appendGatewayUsageEvent({
-      attemptId: attempt.attempt_id,
-      requestId,
-      credentialId,
-      accountEmail: admission.account_email,
-      product: admission.product,
-      operation: admission.operation,
-      status: outcome.status,
-      occurredAt: new Date(),
-      latencyMs,
-      retries: attemptNumber - 1,
-      ...(retryPlanned && { retryPlanned: true }),
-      usage: outcome.usage ?? null,
-    }),
-    finishProviderAttempt({ requestId, attemptNumber, state: outcome.status }),
-  ]);
+  // The immutable usage event is the recovery source of truth. Commit it
+  // before making the mutable attempt terminal so reconciliation can safely
+  // finish a partial write without inventing usage.
+  const event = await appendGatewayUsageEvent({
+    attemptId: attempt.attempt_id,
+    requestId,
+    credentialId,
+    accountEmail: admission.account_email,
+    product: admission.product,
+    operation: admission.operation,
+    status: outcome.status,
+    occurredAt: new Date(),
+    latencyMs,
+    retries: attemptNumber - 1,
+    ...(retryPlanned && { retryPlanned: true }),
+    usage: outcome.usage ?? null,
+  });
   if (event.status !== 'created' && event.status !== 'replayed') throw new Error('Gateway usage write conflicted');
+  const finished = await finishProviderAttempt({ requestId, attemptNumber, state: outcome.status });
   if (finished.status !== 'finished') throw new Error('Gateway attempt state changed');
 }
 

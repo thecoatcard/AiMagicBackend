@@ -162,6 +162,7 @@ vi.mock('../../../src/db/users.js', () => ({
     if (email === 'blocked@test.com') return { ...mockUserDoc, email: 'blocked@test.com', status: 'blocked' };
     return { ...mockUserDoc, email };
   }),
+  getPublicUser: vi.fn(async email => ({ ...mockUserDoc, email })),
   getOrCreateUser: vi.fn(async (email) => ({ email, role: 'user', plan: 'free' })),
   listUsers: vi.fn(async () => ({ users: [mockUserDoc], total: 1 })),
   listUsersFiltered: vi.fn(async () => ({ users: [mockUserDoc], total: 1 })),
@@ -257,7 +258,8 @@ vi.mock('../../../src/db/tools.js', () => ({
   toggleToolActive: vi.fn(async () => ({ is_active: true })),
 }));
 
-vi.mock('../../../src/db/gridfs.js', () => ({
+vi.mock('../../../src/db/gridfs.js', async importOriginal => ({
+  ...await importOriginal(),
   getToolsBucket: vi.fn(async () => ({
     openUploadStream: vi.fn(() => {
       const { EventEmitter } = require('events');

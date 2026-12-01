@@ -83,12 +83,41 @@ describe('authenticate()', () => {
     expect(reply._body.code).toBe('ACCOUNT_BLOCKED');
   });
 
+  it('should reject a valid session when its account no longer exists', async () => {
+    getUser.mockResolvedValue(null);
+    const token = jwt.sign({ email: 'user@test.com', sessionId: 'sess1', role: 'user' }, SECRET, { expiresIn: '1h' });
+    request.headers['authorization'] = `Bearer ${token}`;
+    await authenticate(request, reply);
+    expect(reply.status).toHaveBeenCalledWith(401);
+    expect(reply._body).toEqual({ error: 'account_unavailable', code: 'UNAUTHORIZED' });
+    expect(request.user).toBeNull();
+  });
+
+  it('should fail closed with a service error when account storage is unavailable', async () => {
+    getUser.mockRejectedValue(new Error('database unavailable'));
+    const token = jwt.sign({ email: 'user@test.com', sessionId: 'sess1', role: 'user' }, SECRET, { expiresIn: '1h' });
+    request.headers['authorization'] = `Bearer ${token}`;
+    await authenticate(request, reply);
+    expect(reply.status).toHaveBeenCalledWith(503);
+    expect(reply._body).toEqual({ error: 'Authentication service is unavailable', code: 'UNAVAILABLE' });
+    expect(request.user).toBeNull();
+  });
+
   it('should override role to owner for ownerEmail', async () => {
     getUser.mockResolvedValue({ email: 'owner@test.com', role: 'user', status: 'active' });
     const token = jwt.sign({ email: 'owner@test.com', sessionId: 'sess1', role: 'user' }, SECRET, { expiresIn: '1h' });
     request.headers['authorization'] = `Bearer ${token}`;
     await authenticate(request, reply);
     expect(request.user.role).toBe('owner');
+  });
+
+  it('should treat a historical user without a status field as active', async () => {
+    getUser.mockResolvedValue({ email: 'user@test.com', role: 'user' });
+    const token = jwt.sign({ email: 'user@test.com', sessionId: 'sess1', role: 'user' }, SECRET, { expiresIn: '1h' });
+    request.headers['authorization'] = `Bearer ${token}`;
+    await authenticate(request, reply);
+    expect(request.user).toMatchObject({ email: 'user@test.com', role: 'user' });
+    expect(reply.status).not.toHaveBeenCalled();
   });
 
   it('should handle impersonation tokens (read-only)', async () => {
