@@ -27,6 +27,7 @@ import { ensureGatewayExecutionIndexes } from './gateway/executionIndexes.js';
 import { enableGatewayQuotaRecovery } from './redis/gatewayReservation.js';
 import { gatewayQuotaJournal } from './db/gatewayQuotaJournal.js';
 import { startGatewayReconciliation } from './gateway/gatewayReconciliationWorker.js';
+import { startGatewayKeyHealthSweep } from './gateway/keyHealthSweep.js';
 import { flushGatewayReleases } from './gateway/executeGatewayRequest.js';
 import { isReady, markReady } from './middleware/readiness.js';
 
@@ -144,6 +145,8 @@ bootstrap().then(() => {
     onReport: counts => server.log.info({ counts }, '[Gateway] Reconciliation scan finished'),
   });
   markReady();
+  // Dead provider keys are removed from rotation at boot and every 30 minutes.
+  startGatewayKeyHealthSweep({ onReport: counts => server.log.info({ counts }, '[Gateway] Key health sweep finished') });
   server.log.info('[Bootstrap] Ready, /v1/* is now served');
   // Startup cleanups wait for bootstrap, as they did before.
   cleanupExpiredSubscriptions();

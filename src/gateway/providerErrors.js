@@ -32,6 +32,8 @@ function errorText(data) {
  */
 export function classifyProviderError(status, data) {
   if (status === 429) return C.RATE_LIMITED;
+  // The key rides in x-goog-api-key, so a 401 is the key itself (for example a deleted service account).
+  if (status === 401) return C.KEY_INVALID;
   const { message, reasons } = errorText(data);
   if (status === 403) {
     if (/leaked/i.test(message)) return C.KEY_LEAKED;

@@ -250,6 +250,15 @@ export async function quarantineCredential(credentialId, reason) {
   return result.modifiedCount === 1;
 }
 
+/** Ids of active, non-quarantined platform provider keys. Ids only, no material. */
+export async function listActiveGatewayCredentialIds() {
+  const rows = await (await getDb()).collection(COLLECTION).find(
+    { owner: 'platform', kind: 'provider_api_key', state: 'active', quarantined: { $ne: true } },
+    { ...MAJORITY_PRIMARY, projection: { _id: 0, credential_id: 1 } },
+  ).toArray();
+  return rows.map(row => row.credential_id);
+}
+
 /** Skips a key for a short time (default 60s) after a provider 429. */
 export async function cooldownCredential(credentialId, ttlMs = 60_000) {
   const id = requireUuid(credentialId, 'credentialId');

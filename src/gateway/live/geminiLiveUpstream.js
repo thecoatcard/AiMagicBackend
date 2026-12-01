@@ -1,5 +1,5 @@
 import { WebSocket } from 'ws';
-import { getActiveCredentialMaterial } from '../../db/credentials.js';
+import { getActiveCredentialMaterial, quarantineCredential } from '../../db/credentials.js';
 
 /**
  * UpstreamLive for the Gemini Live (BidiGenerateContent) WebSocket.
@@ -105,6 +105,7 @@ export function createGeminiLiveUpstream({
   credentialId, credentialLease, providerModel, config,
   connectTimeoutMs = 10_000, closeTimeoutMs = 3000,
   url = GEMINI_LIVE_URL, WebSocketImpl = WebSocket, getMaterial = getActiveCredentialMaterial,
+  quarantineKey = quarantineCredential,
 }) {
   if (typeof providerModel !== 'string' || !providerModel || !Array.isArray(config?.responseModalities)) {
     throw new TypeError('providerModel and config.responseModalities are required');
@@ -195,6 +196,12 @@ export function createGeminiLiveUpstream({
             return;
           }
           if (state === 'open') onProviderMessage(raw);
+        });
+        // A 401 on the handshake means the key itself is dead (for example a deleted service account).
+        ws.on('unexpected-response', (_request, response) => {
+          response.resume();
+          if (response.statusCode === 401) void Promise.resolve(quarantineKey(credentialId, 'provider_key_invalid')).catch(() => {});
+          if (state === 'connecting') settle(reject, new Error('Provider connect failed'));
         });
         ws.on('error', () => {
           if (state === 'connecting') settle(reject, new Error('Provider connect failed'));
