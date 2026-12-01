@@ -81,7 +81,7 @@ describe('createGeminiStreamDispatch()', () => {
     stores.stream.mockResolvedValue({ status: 429, bodyStream: body });
     const sink = makeSink();
 
-    expect(await run(sink)).toEqual({ status: 'FAILED', usage: null });
+    expect(await run(sink)).toEqual({ status: 'FAILED', usage: null, retryable: true, providerStatus: 429 });
     expect(sink.start).not.toHaveBeenCalled();
     expect(body.destroyed).toBe(true);
   });
@@ -145,7 +145,7 @@ describe('createGeminiStreamDispatch()', () => {
 
   it('fails when the credential is gone and before any provider call when the context is invalid', async () => {
     stores.getCredential.mockResolvedValue(null);
-    expect(await run(makeSink())).toEqual({ status: 'FAILED', usage: null });
+    expect(await run(makeSink())).toEqual({ status: 'FAILED', usage: null, retryable: true });
     expect(stores.stream).not.toHaveBeenCalled();
     await expect(createGeminiStreamDispatch(settings)(makeSink())({ credentialId: 'bad', signal: AbortSignal.abort() }))
       .rejects.toThrow('did not confirm');

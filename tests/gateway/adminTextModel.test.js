@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { resolveAdminTextModel } from '../../src/gateway/adminTextModel.js';
+import { resolveAdminTextModel, resolveAdminTextModels } from '../../src/gateway/adminTextModel.js';
 
 const DEFAULT = 'gemini-3.5-flash-lite';
 const resolve = getActive => resolveAdminTextModel(DEFAULT, { getActive });
 
 describe('resolveAdminTextModel', () => {
+  it('keeps the ordered active text fallback chain', async () => {
+    await expect(resolveAdminTextModels(DEFAULT, { getActive: async () => ['gemini-3.5-flash-lite', 'gemini-3-flash-live', 'gemini-2.5-flash', 'gemini-2.5-flash'] }))
+      .resolves.toEqual(['gemini-3.5-flash-lite', 'gemini-2.5-flash']);
+  });
   it('uses the first active admin model (Primary)', async () => {
     await expect(resolve(async () => ['gemini-3.1-flash-lite-preview', 'gemini-3.8-flash']))
       .resolves.toBe('gemini-3.1-flash-lite-preview');

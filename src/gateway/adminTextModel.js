@@ -11,12 +11,16 @@ const NON_TEXT_MODEL = /live|tts|audio|image|translate|embed/i;
  * "Primary"). Any problem reading the config, or no usable entry, returns the
  * server-approved default, so the gateway never depends on Redis being up.
  */
-export async function resolveAdminTextModel(defaultModel, { getActive = getActiveFallbackModels } = {}) {
+export async function resolveAdminTextModels(defaultModel, { getActive = getActiveFallbackModels } = {}) {
   try {
     const active = await getActive();
-    const primary = active.find(model => typeof model === 'string' && MODEL_ID.test(model) && !NON_TEXT_MODEL.test(model));
-    return primary ?? defaultModel;
+    const models = [...new Set(active.filter(model => typeof model === 'string' && MODEL_ID.test(model) && !NON_TEXT_MODEL.test(model)))];
+    return models.length ? models : [defaultModel];
   } catch {
-    return defaultModel;
+    return [defaultModel];
   }
+}
+
+export async function resolveAdminTextModel(defaultModel, options) {
+  return (await resolveAdminTextModels(defaultModel, options))[0];
 }

@@ -23,7 +23,7 @@ function matchesEvent(event, eventId, request, attempt) {
 }
 
 function validAttempt(attempt, requestId) {
-  return attempt.request_id === requestId && attempt.attempt_number === 1 &&
+  return attempt.request_id === requestId && Number.isInteger(attempt.attempt_number) && attempt.attempt_number >= 1 &&
     typeof attempt.attempt_id === 'string' && UUID.test(attempt.attempt_id);
 }
 
@@ -62,7 +62,8 @@ async function releaseCredential(request, attempt) {
 }
 
 /**
- * Repairs the split writes after an immutable final event was committed.
+ * Repairs split writes from the latest durable attempt. A failed attempt with
+ * a planned retry cannot finalize the request while that retry is pending.
  * This path never invokes a provider or creates a replacement usage event.
  */
 export async function reconcileGatewayRequest(requestId) {
@@ -76,7 +77,7 @@ export async function reconcileGatewayRequest(requestId) {
     const db = await getDb();
     const readRequest = () => db.collection('gateway_requests').findOne({ request_id: id }, READ_OPTIONS);
     const readAttempt = () => db.collection('gateway_provider_attempts')
-      .findOne({ request_id: id, attempt_number: 1 }, READ_OPTIONS);
+      .findOne({ request_id: id }, { ...READ_OPTIONS, sort: { attempt_number: -1 } });
     const request = await readRequest();
     if (!request) return result('not_found');
     if (!validRequest(request, id)) return result('inconsistent');
@@ -95,13 +96,14 @@ export async function reconcileGatewayRequest(requestId) {
     const event = await db.collection('gateway_usage_events').findOne({ _id: eventId }, READ_OPTIONS);
     if (!event) return result('not_ready');
     if (!matchesEvent(event, eventId, request, attempt)) return result('inconsistent');
+    if (event.retry_planned === true && request.state === ADMISSION_STATES.DISPATCHING) return result('not_ready');
 
     const state = event.status;
     if (request.state !== ADMISSION_STATES.DISPATCHING && request.state !== state) return result('inconsistent');
     if (attempt.state !== PROVIDER_ATTEMPT_STATES.STARTED && attempt.state !== state) return result('inconsistent');
 
     if (attempt.state === PROVIDER_ATTEMPT_STATES.STARTED) {
-      const update = await finishProviderAttempt({ requestId: id, attemptNumber: 1, state });
+      const update = await finishProviderAttempt({ requestId: id, attemptNumber: attempt.attempt_number, state });
       const current = update.status === 'finished' ? update.attempt : await readAttempt();
       if (!current || !validAttempt(current, id) || current.attempt_id !== attempt.attempt_id ||
           current.credential_id !== attempt.credential_id ||

@@ -79,9 +79,11 @@ describe('createGeminiTextDispatch()', () => {
     await expect(dispatch()).resolves.toEqual({
       status: 'FAILED',
       usage: { source: 'observed', inputTokens: 7 },
+      retryable: true,
+      providerStatus: 429,
     });
     stores.generate.mockResolvedValue({ status: 503, data: null, parseError: true });
-    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null });
+    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true, providerStatus: 503 });
   });
 
   it('logs one safe reason line, with the request ID, for each known failure', async () => {
@@ -124,7 +126,7 @@ describe('createGeminiTextDispatch()', () => {
 
   it('keeps missing credentials and storage errors from reaching the provider', async () => {
     stores.getCredential.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error(secret));
-    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null });
+    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true });
     await expect(dispatch()).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
     expect(stores.generate).not.toHaveBeenCalled();
   });

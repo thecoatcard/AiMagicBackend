@@ -58,6 +58,21 @@ describe('gateway wiring', () => {
     expect(prepared.reservation.units.tokens).toBe(2 + 8192);
   });
 
+  it('tries another key, then the next configured text model after a confirmed 403', async () => {
+    const secondId = '6eb84de7-ae70-425d-a99d-69884f34837e';
+    const selectCredential = vi.fn(async ({ excludeIds = [] }) => excludeIds.length ? secondId : credentialId);
+    const wiring = createGatewayWiring({ selectCredential,
+      resolveTextModels: async () => ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'],
+    });
+    const prepared = await wiring.prepareStream(context('web', 'web_chat', { text: 'hello' }));
+    const second = await prepared.retry({ providerStatus: 403 });
+    expect(second.credentialId).toBe(secondId);
+    expect(selectCredential).toHaveBeenCalledWith({ product: 'web', excludeIds: [credentialId] });
+    const fallbackModel = await prepared.retry({ providerStatus: 404 });
+    expect(fallbackModel.credentialId).toBe(credentialId);
+    expect(fallbackModel.createDispatch).toBeTypeOf('function');
+  });
+
   it('returns null when no credential is free', async () => {
     const wiring = createGatewayWiring({ selectCredential: async () => null });
     expect(await wiring.prepare(context('flow', 'flow_cleanup', { text: 'hi' }))).toBeNull();

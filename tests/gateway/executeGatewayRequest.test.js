@@ -198,6 +198,33 @@ describe('executeGatewayRequest()', () => {
     expect(stores.release).toHaveBeenCalledOnce();
   });
 
+  it('retries a confirmed provider rejection with another credential under one admission', async () => {
+    const nextCredential = 'dcb3fcb8-6dfa-4b5e-abe0-2c9b358dba9b';
+    const nextAttemptId = 'ff80d1f7-8c51-4536-8109-c2323899ca9d';
+    const nextDispatch = vi.fn().mockResolvedValue({ status: 'SUCCEEDED', value, usage });
+    const retry = vi.fn().mockResolvedValue({ credentialId: nextCredential, dispatch: nextDispatch });
+    dispatch.mockResolvedValueOnce({ status: 'FAILED', usage: null, retryable: true, providerStatus: 403 });
+    stores.begin.mockResolvedValueOnce(attempt).mockResolvedValueOnce({ ...attempt, attempt_id: nextAttemptId, attempt_number: 2 });
+    stores.acquireCredential.mockResolvedValueOnce(credentialLease).mockResolvedValueOnce({ ...credentialLease, credentialId: nextCredential });
+
+    await expect(execute({ retry })).resolves.toMatchObject({ status: 'succeeded', requestId });
+    expect(stores.create).toHaveBeenCalledOnce();
+    expect(stores.reserve).toHaveBeenCalledOnce();
+    expect(stores.begin).toHaveBeenCalledTimes(2);
+    expect(stores.append).toHaveBeenCalledWith(expect.objectContaining({ attemptId, credentialId, status: 'FAILED', retries: 0, retryPlanned: true }));
+    expect(stores.append).toHaveBeenCalledWith(expect.objectContaining({ attemptId: nextAttemptId, credentialId: nextCredential, status: 'SUCCEEDED', retries: 1 }));
+    expect(stores.transition).toHaveBeenCalledExactlyOnceWith({ requestId, from: 'DISPATCHING', to: 'SUCCEEDED' });
+    expect(stores.releaseCredential).toHaveBeenCalledTimes(2);
+    expect(nextDispatch).toHaveBeenCalledOnce();
+  });
+
+  it('never retries an unresolved provider outcome', async () => {
+    const retry = vi.fn();
+    dispatch.mockRejectedValueOnce(new Error('Provider may have processed the request'));
+    await expect(execute({ retry })).resolves.toMatchObject({ status: 'unresolved' });
+    expect(retry).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['admission insert', stores.create],
     ['quota reservation', stores.reserve],

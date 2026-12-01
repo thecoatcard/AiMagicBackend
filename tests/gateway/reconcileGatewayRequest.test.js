@@ -91,7 +91,7 @@ describe('reconcileGatewayRequest', () => {
       status: 'reconciled', requestId, state: 'SUCCEEDED', leaseReleased: true,
     });
     expect(mocks.readRequest).toHaveBeenCalledWith({ request_id: requestId }, durableRead);
-    expect(mocks.readAttempt).toHaveBeenCalledWith({ request_id: requestId, attempt_number: 1 }, durableRead);
+    expect(mocks.readAttempt).toHaveBeenCalledWith({ request_id: requestId }, { ...durableRead, sort: { attempt_number: -1 } });
     expect(mocks.readEvent).toHaveBeenCalledWith({ _id: event._id }, durableRead);
     expect(mocks.finishProviderAttempt).toHaveBeenCalledWith({ requestId, attemptNumber: 1, state: 'SUCCEEDED' });
     expect(mocks.transitionAdmission).toHaveBeenCalledWith({ requestId, from: 'DISPATCHING', to: 'SUCCEEDED' });
@@ -170,6 +170,22 @@ describe('reconcileGatewayRequest', () => {
     expect(mocks.transitionAdmission).toHaveBeenCalledWith({ requestId, from: 'DISPATCHING', to: 'UNRESOLVED' });
     expect(mocks.finalizeGatewayReservation).not.toHaveBeenCalled();
     expect(mocks.releaseGatewayCredential).not.toHaveBeenCalled();
+  });
+
+  it('uses the latest attempt after a retry instead of the first failed attempt', async () => {
+    const latest = { ...attempt, attempt_number: 2, attempt_id: '00000000-0000-4000-8000-000000000006' };
+    mocks.readAttempt.mockResolvedValue(latest);
+    mocks.readEvent.mockResolvedValue({ ...event, _id: `attempt-final:${latest.attempt_id}`, attempt_id: latest.attempt_id });
+    mocks.finishProviderAttempt.mockResolvedValue({ status: 'finished', attempt: { ...latest, state: 'SUCCEEDED' } });
+
+    await expect(reconcileGatewayRequest(requestId)).resolves.toMatchObject({ status: 'reconciled', state: 'SUCCEEDED' });
+    expect(mocks.finishProviderAttempt).toHaveBeenCalledWith({ requestId, attemptNumber: 2, state: 'SUCCEEDED' });
+  });
+
+  it('does not finalize a failed attempt while its recorded retry is pending', async () => {
+    mocks.readEvent.mockResolvedValue({ ...event, status: 'FAILED', retry_planned: true });
+    await expect(reconcileGatewayRequest(requestId)).resolves.toEqual({ status: 'not_ready', requestId });
+    expect(mocks.transitionAdmission).not.toHaveBeenCalled();
   });
 
   it.each([

@@ -6,6 +6,7 @@ const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_OBSERVED_TOKEN_COUNT = 2_147_483_647;
+const RETRYABLE_PROVIDER_STATUS = new Set([401, 403, 404, 429, 500, 502, 503, 504]);
 const USAGE_NAMES = {
   promptTokenCount: 'inputTokens',
   candidatesTokenCount: 'outputTokens',
@@ -71,7 +72,7 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
       signal.throwIfAborted();
       if (key === null) {
         console.warn('[gateway] generate failed: credential_not_active', { requestId: context.requestId, model: providerModel });
-        return { status: 'FAILED', usage: null };
+        return { status: 'FAILED', usage: null, retryable: true };
       }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
@@ -86,7 +87,7 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
       if (status < 200 || status >= 300) {
         // Status and model only. The provider body is never logged.
         console.warn(`[gateway] generate failed: provider_status:${status}`, { requestId: context.requestId, model: providerModel });
-        return { status: 'FAILED', usage };
+        return { status: 'FAILED', usage, retryable: RETRYABLE_PROVIDER_STATUS.has(status), providerStatus: status };
       }
 
       const value = parseError ? null : firstCandidateText(data);

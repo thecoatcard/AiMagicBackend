@@ -27,4 +27,10 @@ describe('selectGatewayCredentialId()', () => {
     expect(await selectGatewayCredentialId({ product: 'web' })).toBeNull();
     await expect(selectGatewayCredentialId({ product: 'Bad Product' })).rejects.toThrow(TypeError);
   });
+
+  it('excludes credentials already tried for this model', async () => {
+    find.mockReturnValue({ limit: () => ({ toArray: async () => [] }) });
+    await selectGatewayCredentialId({ product: 'web', excludeIds: [id] });
+    expect(find.mock.lastCall[0].credential_id).toEqual({ $nin: [id] });
+  });
 });

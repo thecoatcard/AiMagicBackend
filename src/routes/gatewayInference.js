@@ -174,9 +174,14 @@ function registerOperation(fastify, kind, profiles, prepare) {
       let execution = prepared;
       if (kind === 'stream') {
         // The prepared context owns the byte, event and drain bounds.
-        const { createDispatch, limits, ...rest } = prepared;
+        const { createDispatch, limits, retry, ...rest } = prepared;
         sse = createSseStream({ reply, signal: controller.signal, limits });
-        execution = { ...rest, dispatch: createDispatch(sse) };
+        execution = { ...rest, dispatch: createDispatch(sse),
+          ...(retry && { retry: async details => {
+            const next = await retry(details);
+            return next && { credentialId: next.credentialId, dispatch: next.createDispatch(sse) };
+          } }),
+        };
       }
       const result = await executeGatewayRequest({
         ...execution,

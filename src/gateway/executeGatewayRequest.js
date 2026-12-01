@@ -19,7 +19,7 @@ import {
 } from '../redis/gatewayReservation.js';
 import { ensureGatewayExecutionIndexes } from './executionIndexes.js';
 
-const ATTEMPT_NUMBER = 1;
+const MAX_ATTEMPTS = 9;
 
 function assertTransition(result) {
   if (result.status !== 'transitioned') throw new Error('Gateway request state changed');
@@ -45,7 +45,7 @@ async function dispatchWithSignal(dispatch, context) {
   return { status: STATE.UNRESOLVED };
 }
 
-async function persistOutcome({ admission, attempt, credentialId, outcome, latencyMs }) {
+async function persistOutcome({ admission, attempt, attemptNumber, credentialId, outcome, latencyMs, retryPlanned }) {
   const requestId = admission.request_id;
   const event = await appendGatewayUsageEvent({
     attemptId: attempt.attempt_id,
@@ -57,31 +57,31 @@ async function persistOutcome({ admission, attempt, credentialId, outcome, laten
     status: outcome.status,
     occurredAt: new Date(),
     latencyMs,
-    retries: 0,
+    retries: attemptNumber - 1,
+    ...(retryPlanned && { retryPlanned: true }),
     usage: outcome.usage ?? null,
   });
   if (event.status !== 'created' && event.status !== 'replayed') throw new Error('Gateway usage write conflicted');
 
-  const finished = await finishProviderAttempt({ requestId, attemptNumber: ATTEMPT_NUMBER, state: outcome.status });
+  const finished = await finishProviderAttempt({ requestId, attemptNumber, state: outcome.status });
   if (finished.status !== 'finished') throw new Error('Gateway attempt state changed');
-  assertTransition(await transitionAdmission({ requestId, from: STATE.DISPATCHING, to: outcome.status }));
 }
 
 /**
- * Execute a single HTTP attempt for a server-authorized, normalized request.
- * The caller supplies server policy limits and a trusted credential ID. Mongo
- * fences use of that credential across independent Redis instances. The
- * adapter must honor the signal and resolve only after upstream work ends.
- * Ledger recovery uses the durable terminal event if a later write fails.
+ * Execute bounded, confirmed provider attempts under one authorized request.
+ * Each attempt has its own credential lease and durable usage event. Only a
+ * known failure before usable output may advance to another key or model.
+ * Unknown outcomes stay fenced so the provider is never replayed blindly.
  */
 export async function executeGatewayRequest({
-  request, reservation, credentialId, maxProviderMs, signal, dispatch,
+  request, reservation, credentialId, maxProviderMs, signal, dispatch, retry,
 }) {
   const { credential_id: normalizedCredential } = gatewayUsageScope({ ...request, credentialId });
   if (!Number.isInteger(maxProviderMs) || maxProviderMs < 1 || maxProviderMs > 2_147_483_647) {
     throw new TypeError('maxProviderMs must be a valid timeout');
   }
   if (typeof dispatch !== 'function') throw new TypeError('A provider adapter is required');
+  if (retry !== undefined && typeof retry !== 'function') throw new TypeError('retry must be a function');
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('signal must be an AbortSignal');
   if (signal?.aborted) return { status: 'cancelled' };
 
@@ -114,44 +114,64 @@ export async function executeGatewayRequest({
     lease = { ...scope, leaseToken };
     assertTransition(await confirmAdmissionReservation({ requestId, leaseToken }));
     assertTransition(await claimAdmissionDispatch({ requestId, leaseToken }));
-    credentialLease = await acquireGatewayCredential({
-      credentialId: normalizedCredential, product: admission.product, ttlMs: maxProviderMs,
-    });
-    if (!credentialLease) {
-      assertTransition(await transitionAdmission({ requestId, from: STATE.DISPATCHING, to: STATE.CANCELLED }));
-      return { status: 'unavailable', requestId };
-    }
-    const attempt = await beginProviderAttempt({
-      requestId, attemptNumber: ATTEMPT_NUMBER, credentialId: normalizedCredential,
-      credentialLeaseToken: credentialLease.leaseToken,
-    });
-    const checkedAt = performance.now();
-    const [quotaRemaining, credentialRemaining] = await Promise.all([
-      getGatewayReservationRemainingMs(lease),
-      getGatewayCredentialLeaseRemainingMs(credentialLease),
-    ]);
-    const remaining = Math.min(quotaRemaining, credentialRemaining) - Math.ceil(performance.now() - checkedAt);
+    let candidate = { credentialId: normalizedCredential, dispatch };
+    for (let attemptNumber = 1; attemptNumber <= MAX_ATTEMPTS; attemptNumber++) {
+      const candidateCredential = gatewayUsageScope({ ...request, credentialId: candidate.credentialId }).credential_id;
+      credentialLease = await acquireGatewayCredential({
+        credentialId: candidateCredential, product: admission.product, ttlMs: maxProviderMs,
+      });
+      if (!credentialLease) {
+        const finalState = attemptNumber === 1 ? STATE.CANCELLED : STATE.FAILED;
+        assertTransition(await transitionAdmission({ requestId, from: STATE.DISPATCHING, to: finalState }));
+        knownOutcomeCommitted = true;
+        return { status: attemptNumber === 1 ? 'unavailable' : 'failed', requestId };
+      }
+      const attempt = await beginProviderAttempt({
+        requestId, attemptNumber, credentialId: candidateCredential,
+        credentialLeaseToken: credentialLease.leaseToken,
+      });
+      const checkedAt = performance.now();
+      const [quotaRemaining, credentialRemaining] = await Promise.all([
+        getGatewayReservationRemainingMs(lease),
+        getGatewayCredentialLeaseRemainingMs(credentialLease),
+      ]);
+      const remaining = Math.min(quotaRemaining, credentialRemaining) - Math.ceil(performance.now() - checkedAt);
 
-    let outcome = { status: STATE.CANCELLED };
-    let latencyMs = null;
-    if (remaining > 0 && !signal?.aborted) {
-      const timeout = AbortSignal.timeout(Math.min(maxProviderMs, remaining));
-      const dispatchSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
-      const started = performance.now();
-      outcome = await dispatchWithSignal(context => {
-        providerMayHaveRun = true;
-        return dispatch(context);
-      }, { requestId, attemptId: attempt.attempt_id, credentialId: normalizedCredential, credentialLease, signal: dispatchSignal });
-      latencyMs = Math.ceil(performance.now() - started);
-    }
+      let outcome = { status: STATE.CANCELLED };
+      let latencyMs = null;
+      if (remaining > 0 && !signal?.aborted) {
+        const timeout = AbortSignal.timeout(Math.min(maxProviderMs, remaining));
+        const dispatchSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
+        const started = performance.now();
+        outcome = await dispatchWithSignal(context => {
+          providerMayHaveRun = true;
+          return candidate.dispatch(context);
+        }, { requestId, attemptId: attempt.attempt_id, credentialId: candidateCredential, credentialLease, signal: dispatchSignal });
+        latencyMs = Math.ceil(performance.now() - started);
+      }
 
-    await persistOutcome({ admission, attempt, credentialId: normalizedCredential, outcome, latencyMs });
-    knownOutcomeCommitted = outcome.status !== STATE.UNRESOLVED;
-    if (outcome.status === STATE.SUCCEEDED) {
-      const usage = normalizeGatewayUsage(outcome.usage);
-      return { status: 'succeeded', requestId, value: outcome.value, ...(usage && { usage }) };
+      let next = null;
+      if (outcome.status === STATE.FAILED && outcome.retryable === true && retry && attemptNumber < MAX_ATTEMPTS && !signal?.aborted) {
+        try { next = await retry({ attemptNumber, providerStatus: outcome.providerStatus, credentialId: candidateCredential }); }
+        catch { next = null; }
+        if (next && typeof next.dispatch !== 'function') next = null;
+      }
+      await persistOutcome({ admission, attempt, attemptNumber, credentialId: candidateCredential, outcome, latencyMs,
+        retryPlanned: Boolean(next) });
+      if (next) {
+        await releaseGatewayCredential(credentialLease);
+        credentialLease = null;
+        candidate = next;
+        continue;
+      }
+      assertTransition(await transitionAdmission({ requestId, from: STATE.DISPATCHING, to: outcome.status }));
+      knownOutcomeCommitted = outcome.status !== STATE.UNRESOLVED;
+      if (outcome.status === STATE.SUCCEEDED) {
+        const usage = normalizeGatewayUsage(outcome.usage);
+        return { status: 'succeeded', requestId, value: outcome.value, ...(usage && { usage }) };
+      }
+      return { status: outcome.status.toLowerCase(), requestId };
     }
-    return { status: outcome.status.toLowerCase(), requestId };
   } catch {
     // Keep a claimed request fenced if a write may have failed after dispatch.
     const status = providerMayHaveRun ? 'unresolved' : 'unavailable';

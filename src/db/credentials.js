@@ -167,9 +167,13 @@ export async function acquireGatewayCredential({ product, ttlMs, credentialId })
  * live gateway lease. It only chooses an ID; the executor still takes the lease.
  * Returns null when none is free, so the route can answer 503.
  */
-export async function selectGatewayCredentialId({ product }) {
+export async function selectGatewayCredentialId({ product, excludeIds = [] }) {
+  if (!Array.isArray(excludeIds) || excludeIds.length > 100 || excludeIds.some(id => !UUID.test(id))) {
+    throw new TypeError('excludeIds must contain credential UUIDs');
+  }
   const rows = await (await getDb()).collection(COLLECTION).find({
     ...productScope(product),
+    ...(excludeIds.length && { credential_id: { $nin: excludeIds.map(id => id.toLowerCase()) } }),
     $expr: { $or: [
       { $eq: [{ $type: '$gateway_lease' }, 'missing'] },
       { $and: [

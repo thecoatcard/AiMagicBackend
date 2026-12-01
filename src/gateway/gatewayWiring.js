@@ -53,6 +53,7 @@ export function createGatewayWiring({
   selectCredential = selectGatewayCredentialId,
   // Maps a text alias's default provider model to the model to call. Identity by default.
   resolveTextModel = async defaultModel => defaultModel,
+  resolveTextModels = async defaultModel => [await resolveTextModel(defaultModel)],
 } = {}) {
   async function common({ user, profile, input }) {
     if (input.tools?.some(name => !isMappedTool(name))) return null;
@@ -70,20 +71,52 @@ export function createGatewayWiring({
     };
   }
 
+  async function textCandidates({ user, profile, input, credentialId, build }) {
+    const configured = await resolveTextModels(profile.providerModels[input.model]);
+    const models = [...new Set(configured)].slice(0, 5);
+    if (!models.length) return null;
+    let modelIndex = 0;
+    let tried = new Set([credentialId]);
+    return {
+      first: build(models[0], credentialId),
+      retry: async ({ providerStatus }) => {
+        let nextId = null;
+        if (providerStatus !== 404 && tried.size < 3) {
+          nextId = await selectCredential({ product: user.product, excludeIds: [...tried] });
+          if (tried.has(nextId)) nextId = null;
+        }
+        if (!nextId) {
+          modelIndex++;
+          if (modelIndex >= models.length) return null;
+          tried = new Set();
+          nextId = await selectCredential({ product: user.product });
+          if (!nextId) return null;
+        }
+        tried.add(nextId);
+        return build(models[modelIndex], nextId);
+      },
+    };
+  }
+
   return {
     async prepare(context) {
       const base = await common(context);
       if (!base) return null;
-      const { profile, input } = context;
-      return {
-        ...base,
-        dispatch: createGeminiTextDispatch({
-          providerModel: await resolveTextModel(profile.providerModels[input.model]),
+      const { profile, input, user } = context;
+      const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
+        build: (providerModel, credentialId) => ({ credentialId, dispatch: createGeminiTextDispatch({
+          providerModel,
           text: input.input.text,
           maxOutputTokens: profile.maxOutputTokens,
           maxResponseBytes: profile.maxResponseBytes,
           request: requestExtras(input),
-        }),
+        }) }),
+      });
+      if (!candidates) return null;
+      return {
+        ...base,
+        dispatch: candidates.first.dispatch,
+        retry: candidates.retry,
       };
     },
 
@@ -105,19 +138,24 @@ export function createGatewayWiring({
     async prepareStream(context) {
       const base = await common(context);
       if (!base) return null;
-      const { profile, input } = context;
+      const { profile, input, user } = context;
       const { maxEvents, maxEventBytes, maxStreamBytes, drainTimeoutMs, maxUpstreamBytes, maxLineBytes } = profile.stream;
-      return {
-        ...base,
-        limits: { maxEvents, maxEventBytes, maxStreamBytes, drainTimeoutMs },
-        createDispatch: createGeminiStreamDispatch({
-          providerModel: await resolveTextModel(profile.providerModels[input.model]),
+      const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
+        build: (providerModel, credentialId) => ({ credentialId, createDispatch: createGeminiStreamDispatch({
+          providerModel,
           text: input.input.text,
           maxOutputTokens: profile.maxOutputTokens,
           maxUpstreamBytes,
           maxLineBytes,
           request: requestExtras(input),
-        }),
+        }) }),
+      });
+      if (!candidates) return null;
+      return {
+        ...base,
+        limits: { maxEvents, maxEventBytes, maxStreamBytes, drainTimeoutMs },
+        createDispatch: candidates.first.createDispatch,
+        retry: candidates.retry,
       };
     },
   };

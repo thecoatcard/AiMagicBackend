@@ -88,6 +88,7 @@ function toFinalEvent(input) {
     occurred_at: new Date(input.occurredAt),
     latency_ms: input.latencyMs == null ? null : requireCount(input.latencyMs, 'latencyMs'),
     retries: requireCount(input.retries, 'retries'),
+    ...(input.retryPlanned === true && { retry_planned: true }),
     usage: normalizeGatewayUsage(input.usage),
   };
 }
