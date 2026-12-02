@@ -4,9 +4,32 @@ import { requireAdmin, requireOwner } from '../auth/roles.js';
 import { getDailyUsage } from '../middleware/rateLimiter.js';
 import { PLANS } from '../config/plans.js';
 import { getPlanDailyLimit } from '../redis/systemConfig.js';
+import { GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
+const SERVICE_LABELS = {
+  web: 'Web App',
+  flow: 'AiMagic Flow',
+  dictation: 'Dictation',
+  interview: 'Interview',
+  legacy: 'Legacy Web API',
+};
+const SERVICE_ORDER = ['web', 'flow', 'dictation', 'interview', 'legacy'];
+
+function policyCeilingForProduct(product) {
+  const ops = GATEWAY_CAPABILITY_PROFILES[product];
+  if (!ops) return null;
+  const entries = Object.values(ops);
+  const reqs = entries.map(op => op.limits?.requests).filter(Number.isFinite);
+  const tokens = entries.map(op => op.limits?.tokens).filter(Number.isFinite);
+  if (!reqs.length || !tokens.length) return null;
+  return {
+    min_requests: Math.min(...reqs),
+    max_requests: Math.max(...reqs),
+    tokens: Math.max(...tokens),
+  };
+}
 
 export async function analyticsRoutes(fastify) {
   // GET /v1/logs — paginated request log
@@ -369,6 +392,182 @@ export async function analyticsRoutes(fastify) {
       remaining,
       reset_in_seconds,
       plan_details:     PLANS[plan] ?? null,
+    };
+  });
+
+  // GET /v1/usage/services — breakdown of a user's requests and tokens across
+  // all services (Web, Flow, Dictation, Interview, and Legacy Web API).
+  fastify.get('/v1/usage/services', {
+    schema: {
+      querystring: {
+        type: 'object',
+        properties: {
+          days: { type: 'integer', minimum: 1, maximum: 30, default: 30 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    let db;
+    try { db = await getDb(); } catch {
+      reply.status(503); return { error: 'Database unavailable', code: 'DB_UNAVAILABLE' };
+    }
+
+    const days = request.query?.days ?? 30;
+    const email = request.user.email;
+    const normalizedEmail = email.toLowerCase();
+    const isPrivileged = request.user.role === 'admin' || request.user.role === 'owner';
+    const now = Date.now();
+    const windowSince = new Date(now - days * 24 * 60 * 60 * 1000);
+    const todaySince = new Date(now - 24 * 60 * 60 * 1000);
+    const hourSince = new Date(now - 60 * 60 * 1000);
+
+    const [user, dailyUsage, gatewayRows, legacyRows] = await Promise.all([
+      isPrivileged ? Promise.resolve(null) : getUser(email).catch(() => null),
+      isPrivileged ? Promise.resolve({ used: 0, reset_in_seconds: null }) : getDailyUsage(email).catch(() => ({ used: 0, reset_in_seconds: null })),
+      db.collection('gateway_usage_events').aggregate([
+        { $match: { account_email: normalizedEmail, occurred_at: { $gte: windowSince } } },
+        {
+          $group: {
+            _id: { product: '$product', operation: '$operation' },
+            requests_window: { $sum: 1 },
+            requests_today: { $sum: { $cond: [{ $gte: ['$occurred_at', todaySince] }, 1, 0] } },
+            requests_last_hour: { $sum: { $cond: [{ $gte: ['$occurred_at', hourSince] }, 1, 0] } },
+            succeeded: { $sum: { $cond: [{ $eq: ['$status', 'SUCCEEDED'] }, 1, 0] } },
+            failed: { $sum: { $cond: [{ $eq: ['$status', 'FAILED'] }, 1, 0] } },
+            cancelled: { $sum: { $cond: [{ $eq: ['$status', 'CANCELLED'] }, 1, 0] } },
+            observed_tokens: {
+              $sum: { $cond: [{ $eq: ['$usage.source', 'observed'] }, { $ifNull: ['$usage.total_tokens', 0] }, 0] },
+            },
+            estimated_tokens: {
+              $sum: { $cond: [{ $eq: ['$usage.source', 'estimated'] }, { $ifNull: ['$usage.total_tokens', 0] }, 0] },
+            },
+            last_used: { $max: '$occurred_at' },
+          },
+        },
+      ], { maxTimeMS: 3000 }).toArray().catch(() => []),
+      db.collection('requests').aggregate([
+        { $match: { user_email: email, created_at: { $gte: windowSince } } },
+        {
+          $group: {
+            _id: null,
+            requests_window: { $sum: 1 },
+            requests_today: { $sum: { $cond: [{ $gte: ['$created_at', todaySince] }, 1, 0] } },
+            requests_last_hour: { $sum: { $cond: [{ $gte: ['$created_at', hourSince] }, 1, 0] } },
+            succeeded: { $sum: { $cond: [{ $eq: ['$status', 'success'] }, 1, 0] } },
+            failed: { $sum: { $cond: [{ $ne: ['$status', 'success'] }, 1, 0] } },
+            observed_tokens: { $sum: { $ifNull: ['$usage_metadata.totalTokenCount', 0] } },
+            last_used: { $max: '$created_at' },
+          },
+        },
+      ], { maxTimeMS: 3000 }).toArray().catch(() => []),
+    ]);
+
+    const plan = isPrivileged ? request.user.role : (user?.plan ?? 'free');
+    const dailyLimit = isPrivileged ? null : (user?.limits?.max_requests_per_day ?? await getPlanDailyLimit(plan).catch(() => null));
+
+    const byService = new Map();
+    for (const service of ['web', 'flow', 'dictation', 'interview']) {
+      byService.set(service, {
+        service,
+        label: SERVICE_LABELS[service],
+        quota_scope: 'gateway_hourly',
+        requests_today: 0,
+        requests_last_hour: 0,
+        requests_window: 0,
+        succeeded: 0,
+        failed: 0,
+        cancelled: 0,
+        observed_tokens: 0,
+        estimated_tokens: 0,
+        last_used: null,
+        hourly_limit: policyCeilingForProduct(service),
+        operations: [],
+      });
+    }
+
+    for (const row of gatewayRows) {
+      const product = row._id?.product;
+      const op = row._id?.operation;
+      if (!product) continue;
+      if (!byService.has(product)) {
+        byService.set(product, {
+          service: product,
+          label: SERVICE_LABELS[product] ?? product,
+          quota_scope: 'gateway_hourly',
+          requests_today: 0,
+          requests_last_hour: 0,
+          requests_window: 0,
+          succeeded: 0,
+          failed: 0,
+          cancelled: 0,
+          observed_tokens: 0,
+          estimated_tokens: 0,
+          last_used: null,
+          hourly_limit: policyCeilingForProduct(product),
+          operations: [],
+        });
+      }
+      const entry = byService.get(product);
+      entry.requests_today += row.requests_today ?? 0;
+      entry.requests_last_hour += row.requests_last_hour ?? 0;
+      entry.requests_window += row.requests_window ?? 0;
+      entry.succeeded += row.succeeded ?? 0;
+      entry.failed += row.failed ?? 0;
+      entry.cancelled += row.cancelled ?? 0;
+      entry.observed_tokens += row.observed_tokens ?? 0;
+      entry.estimated_tokens += row.estimated_tokens ?? 0;
+      if (row.last_used) {
+        const iso = row.last_used instanceof Date ? row.last_used.toISOString() : String(row.last_used);
+        if (!entry.last_used || iso > entry.last_used) entry.last_used = iso;
+      }
+      if (op) {
+        entry.operations.push({
+          operation: op,
+          requests: row.requests_window ?? 0,
+          requests_today: row.requests_today ?? 0,
+        });
+      }
+    }
+
+    const legacy = legacyRows[0];
+    byService.set('legacy', {
+      service: 'legacy',
+      label: SERVICE_LABELS.legacy,
+      quota_scope: 'daily_account',
+      requests_today: legacy?.requests_today ?? 0,
+      requests_last_hour: legacy?.requests_last_hour ?? 0,
+      requests_window: legacy?.requests_window ?? 0,
+      succeeded: legacy?.succeeded ?? 0,
+      failed: legacy?.failed ?? 0,
+      cancelled: 0,
+      observed_tokens: legacy?.observed_tokens ?? 0,
+      estimated_tokens: 0,
+      last_used: legacy?.last_used instanceof Date ? legacy.last_used.toISOString() : (legacy?.last_used ?? null),
+      hourly_limit: null,
+      operations: [],
+    });
+
+    const services = [...byService.values()].map(svc => ({
+      ...svc,
+      operations: svc.operations.sort((a, b) => b.requests - a.requests).slice(0, 6),
+    })).sort((a, b) => {
+      if (b.requests_today !== a.requests_today) return b.requests_today - a.requests_today;
+      if (b.requests_window !== a.requests_window) return b.requests_window - a.requests_window;
+      const ai = SERVICE_ORDER.indexOf(a.service);
+      const bi = SERVICE_ORDER.indexOf(b.service);
+      return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+    });
+
+    const totalToday = services.reduce((sum, s) => sum + s.requests_today, 0);
+    const totalWindow = services.reduce((sum, s) => sum + s.requests_window, 0);
+
+    return {
+      days,
+      daily_used: dailyUsage.used ?? 0,
+      daily_limit: dailyLimit,
+      total_requests_today: totalToday,
+      total_requests_window: totalWindow,
+      services,
     };
   });
 }
