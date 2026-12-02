@@ -1,4 +1,7 @@
-import { listKeys, enableKey, disableKey, clearAllCooldowns, getPoolStats, removeKey, resolveRawKey, classifyKeyFailure, categorizeTestResult } from '../redis/keyPool.js';
+import {
+  listKeys, enableKey, disableKey, clearAllCooldowns, getPoolStats, removeKey, resolveRawKey,
+  classifyKeyFailure, categorizeTestResult, addKey, addLegacyCredentialId, isKeyInPool,
+} from '../redis/keyPool.js';
 import { generateContent } from '../services/gemini.js';
 import { config } from '../config.js';
 import { getDb } from '../db/client.js';
@@ -6,7 +9,10 @@ import { recordKeyTest } from '../db/apiKeys.js';
 import { notifyAdminKeyDisabled } from '../services/notifications.js';
 import { writeAuditLog } from '../db/auditLog.js';
 import { maskKey } from '../services/orchestrator.js';
-import { createEncryptedCredential, ensureCredentialIndexes, getActiveCredentialMaterial } from '../db/credentials.js';
+import {
+  createEncryptedCredential, createEncryptedLegacyCredential, attachLegacyStateToCredential,
+  promoteStagedCredentialToGateway, ensureCredentialIndexes, getActiveCredentialMaterial,
+} from '../db/credentials.js';
 import { credentialFingerprint } from '../credentials/envelope.js';
 import { GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
 import { resolveAdminTextModel } from '../gateway/adminTextModel.js';
@@ -60,6 +66,19 @@ async function testCredential(maskedKey, model) {
   }
   await recordKeyTest(key, { ok: outcome.ok, status: outcome.status, reason: outcome.reason, model, latencyMs: outcome.latency_ms }).catch(() => {});
   return { key: maskedKey, model, ...outcome };
+}
+
+async function probeSubmittedKey(key, model) {
+  const started = Date.now();
+  const probe = await generateContent(key, model, 'Reply OK', { maxOutputTokens: 32 }, 15000);
+  if (probe.status !== 200) {
+    return {
+      ok: false,
+      provider_status: probe.status,
+      reason: classifyKeyFailure(probe) ?? (probe.status === 403 ? 'permission_unclassified' : 'provider_error'),
+    };
+  }
+  return { ok: true, latencyMs: Date.now() - started };
 }
 
 export async function keysRoutes(fastify) {
@@ -125,13 +144,20 @@ export async function keysRoutes(fastify) {
       try {
         const existing = await db.collection('credentials').findOne(
           { 'metadata.fingerprint': fingerprint },
-          { projection: { _id: 0, state: 1, 'metadata.display_hint': 1 } },
+          { projection: { _id: 0, credential_id: 1, state: 1, quarantined: 1, 'metadata.display_hint': 1 } },
         );
-        if (existing) return { index: index + 1, status: 'already_exists', display_hint: existing.metadata?.display_hint ?? null };
-        const probe = await generateContent(key, model, 'Reply OK', { maxOutputTokens: 32 }, 15000);
-        if (probe.status !== 200) {
-          return { index: index + 1, status: 'rejected', provider_status: probe.status,
-            reason: classifyKeyFailure(probe) ?? (probe.status === 403 ? 'permission_unclassified' : 'provider_error') };
+        if (existing && (existing.state !== 'staged' || existing.quarantined)) {
+          return { index: index + 1, status: 'already_exists', display_hint: existing.metadata?.display_hint ?? null };
+        }
+        const probe = await probeSubmittedKey(key, model);
+        if (!probe.ok) {
+          return { index: index + 1, status: 'rejected', provider_status: probe.provider_status, reason: probe.reason };
+        }
+        if (existing) {
+          const promoted = await promoteStagedCredentialToGateway({ credentialId: existing.credential_id, products: GATEWAY_PRODUCTS });
+          return promoted
+            ? { index: index + 1, status: 'saved', display_hint: existing.metadata?.display_hint ?? null }
+            : { index: index + 1, status: 'already_exists', display_hint: existing.metadata?.display_hint ?? null };
         }
         const record = await createEncryptedCredential({ material: key, scope: { products: [...GATEWAY_PRODUCTS] } });
         return { index: index + 1, status: 'saved', display_hint: record.metadata.display_hint };
@@ -142,6 +168,83 @@ export async function keysRoutes(fastify) {
     });
     const saved = results.filter(result => result.status === 'saved').length;
     writeAuditLog({ actorEmail: request.user.email, action: 'gateway_key_bulk_add', meta: { model, submitted: results.length, saved } });
+    reply.header('Cache-Control', 'no-store');
+    return { model, saved, results };
+  });
+
+  // Owner-only parent route. Tests submitted keys against the active text model
+  // and imports healthy keys into the legacy key pool (encrypted or plaintext mode).
+  fastify.post('/v1/keys/legacy/bulk-add', {
+    bodyLimit: 8 * 1024,
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false, required: ['keys'],
+        properties: { keys: gatewayKeysSchema },
+      },
+    },
+  }, async (request, reply) => {
+    const encryptedMode = config.legacyCredentialMode === 'encrypted';
+    let db;
+    if (encryptedMode) {
+      try {
+        await ensureCredentialIndexes();
+        db = await getDb();
+      } catch {
+        return reply.code(503).send({ code: 'CREDENTIAL_STORE_UNAVAILABLE', error: 'Credential storage is unavailable' });
+      }
+    }
+    const model = await resolveAdminTextModel(GATEWAY_CAPABILITY_PROFILES.web.web_chat.providerModels.text_fast);
+    const results = await mapLimit(request.body.keys, GATEWAY_IMPORT_CONCURRENCY, async (key, index) => {
+      try {
+        if (encryptedMode) {
+          const fingerprint = credentialFingerprint(key);
+          const existing = await db.collection('credentials').findOne(
+            { 'metadata.fingerprint': fingerprint },
+            { projection: { _id: 0, credential_id: 1, state: 1, quarantined: 1, quarantine_reason: 1, legacy_state: 1, 'metadata.display_hint': 1 } },
+          );
+          const inLegacyPool = existing?.legacy_state && existing.legacy_state.status !== 'removed' && (existing.state === 'staged' || existing.state === 'active');
+          if (inLegacyPool) {
+            return { index: index + 1, status: 'already_exists', display_hint: existing.metadata?.display_hint ?? null };
+          }
+          if (existing?.quarantined || existing?.state === 'disabled') {
+            return { index: index + 1, status: 'rejected', reason: existing.quarantine_reason ?? 'quarantined', display_hint: existing.metadata?.display_hint ?? null };
+          }
+          const probe = await probeSubmittedKey(key, model);
+          if (!probe.ok) {
+            return { index: index + 1, status: 'rejected', provider_status: probe.provider_status, reason: probe.reason };
+          }
+          const lastTest = { ok: true, status: 200, reason: null, model, latency_ms: probe.latencyMs, at: new Date() };
+          if (existing) {
+            const attached = await attachLegacyStateToCredential({ credentialId: existing.credential_id, lastTest });
+            if (!attached) return { index: index + 1, status: 'failed' };
+            await addLegacyCredentialId(existing.credential_id);
+            return { index: index + 1, status: 'saved', display_hint: existing.metadata?.display_hint ?? null };
+          }
+          const record = await createEncryptedLegacyCredential({ material: key, lastTest });
+          await addLegacyCredentialId(record.credential_id);
+          return { index: index + 1, status: 'saved', display_hint: record.metadata.display_hint };
+        }
+
+        if (await isKeyInPool(key)) {
+          return { index: index + 1, status: 'already_exists', display_hint: maskKey(key) };
+        }
+        const probe = await probeSubmittedKey(key, model);
+        if (!probe.ok) {
+          return { index: index + 1, status: 'rejected', provider_status: probe.provider_status, reason: probe.reason };
+        }
+        const added = await addKey(key);
+        if (!added?.added) {
+          return { index: index + 1, status: 'already_exists', display_hint: maskKey(key) };
+        }
+        await recordKeyTest(key, { ok: true, status: 200, reason: null, model, latencyMs: probe.latencyMs }).catch(() => {});
+        return { index: index + 1, status: 'saved', display_hint: maskKey(key) };
+      } catch (error) {
+        if (error?.code === 11000) return { index: index + 1, status: 'already_exists' };
+        return { index: index + 1, status: 'failed' };
+      }
+    });
+    const saved = results.filter(result => result.status === 'saved').length;
+    writeAuditLog({ actorEmail: request.user.email, action: 'legacy_key_bulk_add', meta: { model, submitted: results.length, saved } });
     reply.header('Cache-Control', 'no-store');
     return { model, saved, results };
   });

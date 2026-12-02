@@ -72,6 +72,68 @@ export async function createEncryptedCredential({ material, owner = 'platform', 
   return record;
 }
 
+/**
+ * Stores a staged provider credential dedicated to the legacy key pool.
+ * Uses state: 'staged' and an empty scope so it is never leased by the AI gateway.
+ */
+export async function createEncryptedLegacyCredential({ material, lastTest = null }, { keyProvider = getCredentialKeyProvider() } = {}) {
+  const record = await createCredentialRecord({ material, owner: 'platform', scope: {}, keyProvider });
+  record.state = 'staged';
+  record.legacy_state = {
+    status: 'active',
+    cooldown_until: null,
+    quarantine_reason: null,
+    ...(lastTest && { last_test: lastTest }),
+  };
+  await (await getDb()).collection(COLLECTION).insertOne(record, MAJORITY_WRITE);
+  return record;
+}
+
+/**
+ * Attaches active legacy_state to an existing non-quarantined credential
+ * without changing its top-level gateway state or product scope.
+ */
+export async function attachLegacyStateToCredential({ credentialId, lastTest = null }) {
+  const id = requireUuid(credentialId, 'credentialId');
+  const result = await (await getDb()).collection(COLLECTION).updateOne(
+    { credential_id: id, quarantined: { $ne: true }, state: { $in: ['staged', 'active'] } },
+    {
+      $set: {
+        'legacy_state.status': 'active',
+        'legacy_state.cooldown_until': null,
+        'legacy_state.quarantine_reason': null,
+        ...(lastTest && { 'legacy_state.last_test': lastTest }),
+        updated_at: new Date(),
+      },
+      $unset: { 'legacy_state.last_reason': '', legacy_removed_at: '' },
+    },
+    MAJORITY_WRITE,
+  );
+  if (result?.acknowledged !== true) throw new Error('Legacy credential update was not acknowledged');
+  return result.modifiedCount === 1;
+}
+
+/**
+ * Promotes a staged legacy credential into active Shared AI gateway service.
+ */
+export async function promoteStagedCredentialToGateway({ credentialId, products }) {
+  const id = requireUuid(credentialId, 'credentialId');
+  const normalizedProducts = [...new Set(products.map(requireProduct))];
+  const result = await (await getDb()).collection(COLLECTION).updateOne(
+    { credential_id: id, state: 'staged', quarantined: { $ne: true } },
+    {
+      $set: {
+        state: 'active',
+        'scope.products': normalizedProducts,
+        updated_at: new Date(),
+      },
+    },
+    MAJORITY_WRITE,
+  );
+  if (result?.acknowledged !== true) throw new Error('Gateway credential promotion was not acknowledged');
+  return result.modifiedCount === 1;
+}
+
 /** Counts active platform provider credentials, read from the majority primary. */
 export async function countActiveGatewayCredentials() {
   return (await getDb()).collection(COLLECTION).countDocuments(

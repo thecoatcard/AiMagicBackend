@@ -16,16 +16,21 @@ describe('Admin Routes Integration', () => {
   const adminToken = makeAdminToken();
   const ownerToken = makeOwnerToken();
 
-  it('allows only the owner to import, list or test shared gateway credentials', async () => {
+  it('allows only the owner to import, list or test shared gateway or legacy credentials', async () => {
     const headers = { authorization: `Bearer ${adminToken}` };
     const importResponse = await app.inject({
       method: 'POST', url: '/v1/keys/gateway/bulk-add', headers,
       payload: { keys: ['AIzaHealthyGatewayKey123'] },
     });
+    const legacyImportResponse = await app.inject({
+      method: 'POST', url: '/v1/keys/legacy/bulk-add', headers,
+      payload: { keys: ['AIzaHealthyLegacyKey1234'] },
+    });
     const inventoryResponse = await app.inject({ method: 'GET', url: '/v1/keys/gateway', headers });
     const testResponse = await app.inject({ method: 'POST', url: '/v1/keys/gateway/test', headers,
       payload: { credential_ids: ['11111111-1111-4111-8111-111111111111'] } });
     expect(importResponse.statusCode).toBe(403);
+    expect(legacyImportResponse.statusCode).toBe(403);
     expect(inventoryResponse.statusCode).toBe(403);
     expect(testResponse.statusCode).toBe(403);
   });

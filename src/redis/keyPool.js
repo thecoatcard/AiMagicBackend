@@ -199,6 +199,50 @@ export async function enableKey(key) {
 }
 
 /**
+ * Check whether a pool entry (raw key or credential ID) is already registered in Redis.
+ */
+export async function isKeyInPool(key) {
+  const redis = getRedis();
+  const [resolved, cooldownScore] = await Promise.all([
+    resolveRawKey(maskKey(key)),
+    redis.zscore(COOLDOWN_ZSET, key),
+  ]);
+  return resolved === key || (cooldownScore !== null && cooldownScore !== undefined);
+}
+
+/**
+ * Add an encrypted credential ID to the legacy Redis pool (encrypted mode only).
+ */
+export async function addLegacyCredentialId(credentialId) {
+  if (!ENCRYPTED) {
+    const error = new Error('Encrypted legacy credential pool is not active');
+    error.code = 'ENCRYPTED_POOL_DISABLED';
+    throw error;
+  }
+  const redis = getRedis();
+  const masked = maskKey(credentialId);
+  const luaScript = `
+    local active = redis.call('LPOS', KEYS[1], ARGV[1])
+    if active ~= false then
+      redis.call('HSET', KEYS[3], ARGV[2], ARGV[1])
+      return 1
+    end
+    local cooldown = redis.call('ZSCORE', KEYS[2], ARGV[1])
+    if cooldown ~= false then
+      redis.call('HSET', KEYS[3], ARGV[2], ARGV[1])
+      return 2
+    end
+    redis.call('HSET', KEYS[3], ARGV[2], ARGV[1])
+    redis.call('RPUSH', KEYS[1], ARGV[1])
+    return 0
+  `;
+  const result = await redis.eval(luaScript, 3, ACTIVE_LIST, COOLDOWN_ZSET, KEY_REVERSE_MAP, credentialId, masked);
+  if (result === 1) return { added: false, reason: 'already_active' };
+  if (result === 2) return { added: false, reason: 'in_cooldown' };
+  return { added: true };
+}
+
+/**
  * Add a new key to the active pool (only if not already present).
  * Uses a Lua script to make the check-and-insert atomic.
  */
