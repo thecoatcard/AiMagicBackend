@@ -36,7 +36,7 @@ export async function adminAlertsRoutes(fastify) {
   // ── DELETE /v1/admin/alerts/throttles/:key — clear one throttle key ─────────
   fastify.delete('/v1/admin/alerts/throttles/:key', async (request, reply) => {
     const redis = getRedis();
-    const key = `alert:${decodeURIComponent(request.params.key)}`;
+    const key = `alert:${request.params.key}`;
     const deleted = await redis.del(key);
     if (!deleted) {
       reply.status(404);

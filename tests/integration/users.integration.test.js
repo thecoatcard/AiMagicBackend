@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { buildTestServer, makeToken } from './helpers/setup.js';
+import { buildTestServer, makeAdminToken, makeToken } from './helpers/setup.js';
 
 let app;
 
@@ -12,6 +12,17 @@ afterAll(async () => { await app.close(); });
 describe('User Profile Integration', () => {
   const token = makeToken();
   const headers = { authorization: `Bearer ${token}` };
+
+  it.each(['user+tag@example.test', 'user%label@example.test', 'user%41@example.test'])(
+    'preserves the exact account identifier %s through Fastify routing', async email => {
+      const response = await app.inject({
+        method: 'GET', url: '/v1/users/' + encodeURIComponent(email),
+        headers: { authorization: 'Bearer ' + makeAdminToken() },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().email).toBe(email);
+    },
+  );
 
   describe('GET /v1/users/me', () => {
     it('should return user document with expected shape', async () => {

@@ -42,3 +42,9 @@
 The audit app container, three temporary database/cache containers, their anonymous volumes, isolated Docker network, local audit image tag and named temporary test logs were removed. The configured external MongoDB and Redis received read-only checks. The provider calls and accepted test email are external side effects. The audit did not deploy the application or delete existing data.
 
 A read-only rerun of the application's own health probe checked all 23 configured credentials. The catalog accepted seven. The probe classified sixteen as invalid, with zero inconclusive results. Its write callback was replaced by a no-op for this check.
+
+## Follow-up client integration audit
+
+A later audit of the four shipping clients corrected three server-side contracts. User/key/alert route handlers now consume Fastify's decoded path parameters once. External tool downloads now use the Fastify 5 redirect signature and validate the target scheme. Ticket responses omit internal notes for basic users. Tool-list test fixtures also use the real paginated response shape. These changes passed a subsequent full backend run of 995 tests across 115 files against disposable MongoDB and Redis. The original audit totals above describe the earlier baseline.
+
+The actual clients for web, Flow, Dictation and Interview each completed a separate real Gemini generation through Fastify with a durable success and observed usage. Ordinary client credentials and existing database records were excluded from these fixtures.

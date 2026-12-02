@@ -25,6 +25,12 @@ import { deleteGridFSFile, getToolsBucket, uploadGridFSPart } from '../db/gridfs
 const VALID_STATUSES   = ['open', 'in_progress', 'resolved', 'closed'];
 const VALID_PRIORITIES = ['low', 'medium', 'high'];
 
+function ticketForViewer(ticket, role) {
+  if (role === 'admin' || role === 'owner') return ticket;
+  const { admin_notes, ...visible } = ticket;
+  return visible;
+}
+
 export async function ticketsRoutes(fastify) {
   // ── POST /v1/tickets — create a ticket (any authenticated user) ────────────
   fastify.post('/v1/tickets', async (request, reply) => {
@@ -112,7 +118,7 @@ export async function ticketsRoutes(fastify) {
     });
 
     reply.status(201);
-    return ticket;
+    return ticketForViewer(ticket, request.user.role);
   });
   
   // ── POST /v1/tickets/direct — admin initiates a chat (admin only) ─────────
@@ -151,7 +157,7 @@ export async function ticketsRoutes(fastify) {
     });
 
     reply.status(201);
-    return ticket;
+    return ticketForViewer(ticket, request.user.role);
   });
 
   fastify.get('/v1/tickets/:id/screenshot', async (request, reply) => {
@@ -274,7 +280,7 @@ export async function ticketsRoutes(fastify) {
       reply.status(503);
       return { error: 'Database unavailable', code: 'DB_UNAVAILABLE' };
     }
-    return result;
+    return { ...result, tickets: result.tickets.map(ticket => ticketForViewer(ticket, request.user.role)) };
   });
 
   // ── GET /v1/tickets/:id — get a single ticket ──────────────────────────────
@@ -293,7 +299,7 @@ export async function ticketsRoutes(fastify) {
       return { error: 'Forbidden', code: 'FORBIDDEN' };
     }
 
-    return ticket;
+    return ticketForViewer(ticket, request.user.role);
   });
 
   // ── POST /v1/tickets/:id/messages — add a message to chat ─────────────
@@ -356,7 +362,7 @@ export async function ticketsRoutes(fastify) {
       notifyAdminNewTicket({ ticketId: ticket.id, userEmail: ticket.user_email, subject: ticket.subject, description: text });
     }
 
-    return updated;
+    return ticketForViewer(updated, request.user.role);
   });
 
   // ── PATCH /v1/tickets/:id — update ticket status / priority (admin) ────────

@@ -22,7 +22,7 @@ export async function toolsRoutes(fastify) {
 
     try {
       // Admins see all tools (including inactive); regular users see only active
-      return listTools({ activeOnly: !isAdmin, limit, skip, tag });
+      return await listTools({ activeOnly: !isAdmin, limit, skip, tag });
     } catch {
       reply.status(503);
       return { error: 'Database unavailable', code: 'DB_UNAVAILABLE' };
@@ -74,8 +74,17 @@ export async function toolsRoutes(fastify) {
         reply.status(502);
         return { error: 'External URL not configured', code: 'NO_EXTERNAL_URL' };
       }
+      let target;
+      try {
+        target = new URL(tool.external_url);
+      } catch {
+        // Older entries may lack a valid external URL.
+      }
+      if (!target || !['https:', 'http:'].includes(target.protocol)) {
+        return reply.code(502).send({ error: 'Invalid external tool URL' });
+      }
       bumpCount();
-      return reply.redirect(302, tool.external_url);
+      return reply.redirect(target.href, 302);
     }
 
     // ZIP type — stream file

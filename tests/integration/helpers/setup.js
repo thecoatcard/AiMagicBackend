@@ -237,10 +237,10 @@ vi.mock('../../../src/db/tools.js', () => ({
     external_url: 'https://example.com/tool',
     is_active: true,
     tags: ['test'],
-    downloads: 0,
+    download_count: 0,
     created_at: new Date().toISOString(),
   })),
-  listTools: vi.fn(async () => ([
+  listTools: vi.fn(async () => ({ total: 1, items: [
     {
       id: 'tool-1',
       name: 'Tool One',
@@ -248,10 +248,10 @@ vi.mock('../../../src/db/tools.js', () => ({
       type: 'external',
       is_active: true,
       tags: ['ai'],
-      downloads: 42,
+      download_count: 42,
     },
-  ])),
-  incrementDownloadCount: vi.fn(),
+  ] })),
+  incrementDownloadCount: vi.fn(async () => {}),
   createTool: vi.fn(async (data) => ({ id: 'new-tool-id', ...data })),
   updateTool: vi.fn(async () => ({ matchedCount: 1, modifiedCount: 1 })),
   deleteTool: vi.fn(async () => ({ deletedCount: 1 })),

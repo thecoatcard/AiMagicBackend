@@ -254,7 +254,7 @@ export async function keysRoutes(fastify) {
 
   // Enable a key (move from cooldown/disabled → active)
   fastify.patch('/v1/keys/:key/enable', async (request, reply) => {
-    const key = decodeURIComponent(request.params.key);
+    const key = request.params.key;
     await enableKey(key);
     writeAuditLog({ actorEmail: request.user.email, action: 'key_enable', meta: { key: displayKey(key) } });
     reply.status(200);
@@ -263,7 +263,7 @@ export async function keysRoutes(fastify) {
 
   // Disable a key (move from active → permanent disabled)
   fastify.patch('/v1/keys/:key/disable', async (request, reply) => {
-    const key = decodeURIComponent(request.params.key);
+    const key = request.params.key;
     await disableKey(key, 'admin');
     notifyAdminKeyDisabled({ maskedKey: displayKey(key) });
     writeAuditLog({ actorEmail: request.user.email, action: 'key_disable', meta: { key: displayKey(key) } });
@@ -336,7 +336,7 @@ export async function keysRoutes(fastify) {
 
   // Per-key usage stats from MongoDB
   fastify.get('/v1/keys/:key/stats', async (request, reply) => {
-    const keyMasked = decodeURIComponent(request.params.key);
+    const keyMasked = request.params.key;
     let db;
     try {
       db = await getDb();

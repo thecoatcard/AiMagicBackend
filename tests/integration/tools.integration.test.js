@@ -14,18 +14,19 @@ describe('Tools Integration', () => {
   const headers = { authorization: `Bearer ${token}` };
 
   describe('GET /v1/tools', () => {
-    it('should return array of tools', async () => {
+    it('returns the paginated tool collection', async () => {
       const res = await app.inject({ method: 'GET', url: '/v1/tools', headers });
       expect(res.statusCode).toBe(200);
       const body = res.json();
-      expect(Array.isArray(body)).toBe(true);
-      if (body.length > 0) {
-        const tool = body[0];
+      expect(body.total).toBe(1);
+      expect(Array.isArray(body.items)).toBe(true);
+      if (body.items.length > 0) {
+        const tool = body.items[0];
         expect(tool).toHaveProperty('id');
         expect(tool).toHaveProperty('name');
         expect(tool).toHaveProperty('description');
         expect(tool).toHaveProperty('is_active');
-        expect(tool).toHaveProperty('downloads');
+        expect(tool).toHaveProperty('download_count');
       }
     });
 
@@ -37,6 +38,12 @@ describe('Tools Integration', () => {
       });
       expect(res.statusCode).toBe(200);
     });
+  });
+
+  it('redirects to the configured external tool', async () => {
+    const response = await app.inject({ method: 'GET', url: '/v1/tools/tool-1/download', headers });
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe('https://example.com/tool');
   });
 
   describe('GET /v1/tools/:id', () => {

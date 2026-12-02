@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { buildTestServer, makeToken } from './helpers/setup.js';
+import { buildTestServer, makeToken, makeAdminToken } from './helpers/setup.js';
 
 let app;
 
@@ -12,6 +12,22 @@ afterAll(async () => { await app.close(); });
 describe('Tickets Integration', () => {
   const token = makeToken();
   const headers = { authorization: `Bearer ${token}` };
+
+  it('shows internal notes only to ticket administrators', async () => {
+    const { getTicketById, listTickets } = await import('../../src/db/tickets.js');
+    const ticket = { id: 'ticket-001', user_email: 'user@test.com', admin_notes: 'internal fixture note' };
+    for (const [auth, privileged] of [[token, false], [makeAdminToken(), true]]) {
+      getTicketById.mockResolvedValueOnce(ticket);
+      listTickets.mockResolvedValueOnce({ total: 1, tickets: [ticket] });
+      for (const path of ['/v1/tickets/ticket-001', '/v1/tickets']) {
+        const response = await app.inject({ method: 'GET', url: path, headers: { authorization: 'Bearer ' + auth } });
+        expect(response.statusCode).toBe(200);
+        const body = response.json();
+        const item = body.tickets ? body.tickets[0] : body;
+        expect(Object.hasOwn(item, 'admin_notes')).toBe(privileged);
+      }
+    }
+  });
 
   describe('POST /v1/tickets (multipart)', () => {
     it('should accept multipart form with subject, description, priority', async () => {

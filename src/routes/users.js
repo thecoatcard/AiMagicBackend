@@ -182,7 +182,7 @@ export async function usersRoutes(fastify) {
   fastify.get('/v1/users/:email', {
     preHandler: requireAdmin,
   }, async (request, reply) => {
-    const email = decodeURIComponent(request.params.email);
+    const email = request.params.email;
     const user = await getPublicUser(email);
     if (!user) {
       reply.status(404);
@@ -195,7 +195,7 @@ export async function usersRoutes(fastify) {
   fastify.post('/v1/users/:email/impersonate', {
     preHandler: requireOwner,
   }, async (request, reply) => {
-    const email = decodeURIComponent(request.params.email);
+    const email = request.params.email;
     if (email === request.user.email) {
       reply.status(400);
       return { error: 'Cannot impersonate your own account', code: 'INVALID' };
@@ -241,7 +241,7 @@ export async function usersRoutes(fastify) {
       },
     },
   }, async (request, reply) => {
-    const targetEmail = decodeURIComponent(request.params.email);
+    const targetEmail = request.params.email;
     if (targetEmail === request.user.email) {
       return reply.status(400).send({ error: 'Cannot impersonate your own account', code: 'INVALID' });
     }
@@ -261,7 +261,7 @@ export async function usersRoutes(fastify) {
   fastify.patch('/v1/users/:email/block', {
     preHandler: requireAdmin,
   }, async (request, reply) => {
-    const email = decodeURIComponent(request.params.email);
+    const email = request.params.email;
     if (email === request.user.email) {
       reply.status(403);
       return { error: 'Cannot block your own account', code: 'FORBIDDEN' };
@@ -286,7 +286,7 @@ export async function usersRoutes(fastify) {
   fastify.patch('/v1/users/:email/unblock', {
     preHandler: requireAdmin,
   }, async (request, reply) => {
-    const email = decodeURIComponent(request.params.email);
+    const email = request.params.email;
     const found = await setUserStatus(email, 'active');
     if (!found) {
       reply.status(404);
@@ -312,7 +312,7 @@ export async function usersRoutes(fastify) {
       },
     },
   }, async (request, reply) => {
-    const email = decodeURIComponent(request.params.email);
+    const email = request.params.email;
     const found = await setUserLimits(email, request.body);
     if (!found) {
       reply.status(404);
@@ -336,7 +336,7 @@ export async function usersRoutes(fastify) {
       },
     },
   }, async (request, reply) => {
-    const email = decodeURIComponent(request.params.email);
+    const email = request.params.email;
     if (email === request.user.email) {
       reply.status(403);
       return { error: 'Cannot change your own role', code: 'FORBIDDEN' };
@@ -370,7 +370,7 @@ export async function usersRoutes(fastify) {
       },
     },
   }, async (request, reply) => {
-    const email = decodeURIComponent(request.params.email);
+    const email = request.params.email;
     const { plan, duration = '1m' } = request.body;
     // Fetch old plan before overwriting so the notification shows the change
     const existingUser = await getUser(email);
@@ -411,7 +411,7 @@ export async function usersRoutes(fastify) {
   fastify.delete('/v1/users/:email', {
     preHandler: requireOwner,
   }, async (request, reply) => {
-    const email = decodeURIComponent(request.params.email);
+    const email = request.params.email;
     if (email === request.user.email) {
       reply.status(403);
       return { error: 'Cannot delete your own account', code: 'FORBIDDEN' };
