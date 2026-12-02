@@ -23,3 +23,19 @@
 | AUD-19 | Low | src/routes/analytics and index.js | CSV fields with quotes or line breaks were malformed. Daily summary used the wrong date and hydration logged an undefined date. | Escape CSV, derive date from aggregation window, log hydration counts. Verify CSV regression and inspect date computation. | Verified |
 | AUD-20 | High | src/db/whitelist and routes/auth | Failure to obtain a database connection treated the registration whitelist as open. | Distinguish an empty allowlist from an unavailable policy store. Whitelist failure test and sign-in suites. | Verified |
 | OPS-01 | High | Configured Gemini credentials | Sixteen environment entries returned HTTP 401. An initial lifecycle-state query did not check quarantine. | Read-only checks confirmed all sixteen were already quarantined, with zero in the primary legacy active list. Keep stale environment entries out of future bootstrap configurations. | Verified |
+
+## Gemini routing and Dictation follow-up, 2026-12-02
+
+| ID | Severity | Module | Observed behavior and root cause | Expected behavior and verification | Status |
+|---|---|---|---|---|---|
+| AIML-01 | Medium | `src/routes/models.js`, `src/redis/modelConfig.js`, gateway profile wiring | The owner can manage a global HTTP fallback chain, but cannot import a provider catalog or select a model for an individual product/operation. Static profile mappings decide all gateway traffic. | Owner-only catalog import and per-operation assignments, persisted through Redis and Mongo. Reject unknown, unimported, incompatible, or non-existent product/operation assignments. Test authorization, validation, persistence, and isolation between operations. | In progress |
+| AIML-02 | High | `src/gateway/gatewayLiveWiring.js`, Live ticket admission | This is a forward-compatibility risk, not a reproduced current failure: upstream creation re-reads the profile after ticket admission. A mutable routing source could change a ticket's provider model mid-session setup. | Resolve the provider model at Live admission and store it in the durable handle used by the socket relay. Test that an assignment change after ticket issuance does not change the ticket's model. | Open implementation constraint |
+| AIML-03 | Investigation | `src/gateway/live/geminiLiveUpstream.js` and Flow/Dictation clients | The reported Dictation failure has not been reproduced in the backend protocol tests. The server maps both interim and final upstream input transcription fields and sends the expected 16 kHz PCM protocol frames. Real provider acceptance, quota, network path, and microphone capture remain unverified. | Run a non-destructive configured-credential Live setup and a synthetic PCM end-to-end check. Record only status/error class, never key material or raw audio. | In progress |
+
+## December 2 follow-up disposition
+
+| Issue | Outcome |
+|---|---|
+| AIML-01 | Verified. Owner-only catalog import, assignment, recommendation and reset are implemented. Concurrent assignments survived a fresh store instance on disposable MongoDB. |
+| AIML-02 | Verified. A Live ticket retains its admitted provider model through socket connection. |
+| AIML-03 | The reported device failure was not reproduced. Two real synthetic speech tests returned the expected final transcript. Physical microphone capture, device permissions and OS paste remain unverified. |

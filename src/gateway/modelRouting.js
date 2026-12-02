@@ -1,0 +1,86 @@
+import { getDb } from '../db/client.js';
+import { GATEWAY_CAPABILITY_PROFILES } from './capabilityPolicy.js';
+import { mergeLiveProfiles } from './liveProfiles.js';
+import { getGeminiCatalog, validModelId } from '../services/geminiCatalog.js';
+import { resolveAdminTextModel } from './adminTextModel.js';
+
+const profiles = mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES);
+const routes = Object.entries(profiles).flatMap(([product, operations]) =>
+  Object.entries(operations).map(([operation, profile]) => {
+    const [alias] = profile.models;
+    const kind = profile.kind === 'live' ? (alias === 'live_stt' ? 'transcribe' : 'live_voice') : profile.kind;
+    return { product, operation, alias, kind, default_model: profile.providerModels[alias] };
+  }));
+const field = id => Buffer.from(id).toString('base64url');
+const routeKey = (product, operation) => product + '/' + operation;
+const configId = 'gateway_model_routing';
+const bad = () => Object.assign(new Error('Invalid routing change'), { code: 'INVALID_ROUTING_CHANGE' });
+const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
+
+export function createRoutingStore({ collection = async () => (await getDb()).collection('config'), catalog = getGeminiCatalog,
+  textDefault = resolveAdminTextModel } = {}) {
+  const read = async () => (await (await collection()).findOne({ _id: configId }, { readPreference: 'primary' })) ?? {};
+  async function view(doc) {
+    const defaults = new Map();
+    for (const route of routes) if (['generate', 'stream'].includes(route.kind) && !defaults.has(route.default_model)) {
+      defaults.set(route.default_model, await textDefault(route.default_model));
+    }
+    return { imported: Object.values(doc.imported ?? {}), routes: routes.map(route => ({ ...route,
+      default_model: defaults.get(route.default_model) ?? route.default_model,
+      selected_model: doc.assignments?.[routeKey(route.product, route.operation)] ?? null })) };
+  }
+  let hot = null, expires = 0;
+  return {
+    async getRouting() { return view(await read()); },
+    async getAssignedModel(product, operation) {
+      if (!hot || Date.now() >= expires) { hot = await read(); expires = Date.now() + 3000; }
+      return hot.assignments?.[routeKey(product, operation)] ?? null;
+    },
+    async patch(change) {
+      if (!object(change) || Object.keys(change).some(k => !['import_models','assignments'].includes(k))) throw bad();
+      const imports = change.import_models === undefined ? [] : change.import_models;
+      const assignments = change.assignments === undefined ? [] : change.assignments;
+      if (!Array.isArray(imports) || imports.length > 500 || !imports.every(validModelId) ||
+          !Array.isArray(assignments) || assignments.length > routes.length || !imports.length && !assignments.length) throw bad();
+      const doc = await read();
+      const imported = { ...doc.imported };
+      const set = { updated_at: new Date() }, unset = {};
+      if (imports.length) {
+        const available = new Map((await catalog()).map(item => [item.id, item]));
+        for (const id of new Set(imports)) {
+          const item = available.get(id);
+          if (!item) throw bad();
+          const key = field(id);
+          if (!imported[key]) { imported[key] = item; set['imported.' + key] = item; }
+        }
+      }
+      const seen = new Set();
+      for (const entry of assignments) {
+        if (!object(entry) || Object.keys(entry).some(k => !['product','operation','model'].includes(k))) throw bad();
+        const route = routes.find(r => r.product === entry.product && r.operation === entry.operation);
+        if (!route) throw bad();
+        const key = 'assignments.' + routeKey(route.product, route.operation);
+        if (seen.has(key)) throw bad();
+        seen.add(key);
+        if (entry.model === null) unset[key] = '';
+        else if (validModelId(entry.model) && imported[field(entry.model)]?.kinds.includes(route.kind)) set[key] = entry.model;
+        else throw bad();
+      }
+      // Imports are additive. Updating only the affected paths preserves unrelated concurrent selections.
+      const update = { $set: set, ...(Object.keys(unset).length && { $unset: unset }) };
+      const col = await collection();
+      const options = { returnDocument: 'after', writeConcern: { w: 'majority' } };
+      let saved;
+      try { saved = await col.findOneAndUpdate({ _id: configId }, update, { ...options, upsert: true }); }
+      catch (err) {
+        if (err.code !== 11000) throw err;
+        saved = await col.findOneAndUpdate({ _id: configId }, update, options);
+      }
+      hot = null;
+      return view(saved);
+    },
+  };
+}
+
+export const modelRouting = createRoutingStore();
+export const getAssignedModel = modelRouting.getAssignedModel;

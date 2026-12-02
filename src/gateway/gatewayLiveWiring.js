@@ -11,6 +11,7 @@ import { createGeminiLiveUpstream } from './live/geminiLiveUpstream.js';
  */
 export function createGatewayLiveWiring({
   selectCredential = selectGatewayCredentialId,
+  getAssignedModel = async () => null,
   profiles = mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES, LIVE_CAPABILITY_PROFILES),
   createUpstreamImpl = createGeminiLiveUpstream,
 } = {}) {
@@ -27,6 +28,7 @@ export function createGatewayLiveWiring({
       if (!credentialId) return null;
       return {
         credentialId,
+        providerModel: await getAssignedModel(user.product, input.operation) ?? providerModel,
         reservation: {
           limits: { ...profile.limits },
           units: { requests: 1, tokens: profile.estimatedTokens, concurrent: 1 },
@@ -39,7 +41,8 @@ export function createGatewayLiveWiring({
 
     createUpstream({ handle }) {
       const profile = profiles[handle.product]?.[handle.operation];
-      const providerModel = profile?.providerModels?.[handle.model];
+      // Tickets issued before routing was introduced have only the static alias.
+      const providerModel = handle.providerModel ?? profile?.providerModels?.[handle.model];
       if (profile?.kind !== 'live' || typeof providerModel !== 'string' || !profile.live?.config) {
         throw new Error('Live profile unavailable');
       }

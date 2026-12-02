@@ -2,6 +2,15 @@ import { describe, expect, it, vi } from 'vitest';
 import { GATEWAY_CAPABILITY_PROFILES as profiles } from '../../src/gateway/capabilityPolicy.js';
 import { clearRejectedModels } from '../../src/gateway/textModelSelection.js';
 import { createGatewayWiring, estimateTokens } from '../../src/gateway/gatewayWiring.js';
+import { getActiveCredentialMaterial } from '../../src/db/credentials.js';
+import { generateContent } from '../../src/services/gemini.js';
+
+vi.mock('../../src/db/credentials.js', async importOriginal => ({
+  ...await importOriginal(), getActiveCredentialMaterial: vi.fn(),
+}));
+vi.mock('../../src/services/gemini.js', async importOriginal => ({
+  ...await importOriginal(), generateContent: vi.fn(),
+}));
 
 const credentialId = 'dcb3fcb8-6dfa-4b5e-abe0-2c9b358dba9b';
 const signal = new AbortController().signal;
@@ -16,6 +25,23 @@ function context(product, operation, input, tools = []) {
 }
 
 describe('gateway wiring', () => {
+  it('applies a task override only to its operation and keeps the text fallback chain', async () => {
+    vi.mocked(getActiveCredentialMaterial).mockResolvedValue('fixture');
+    vi.mocked(generateContent).mockResolvedValue({ status: 200, data: {
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'ok' }] } }],
+    } });
+    const wiring = createGatewayWiring({ selectCredential: async () => credentialId,
+      getAssignedModel: async (product, operation) => product === 'flow' && operation === 'flow_cleanup' ? 'chosen-model' : null,
+      resolveTextModels: async () => ['fallback-model'],
+    });
+    const selected = await wiring.prepare(context('flow', 'flow_cleanup', { text: 'hi' }));
+    await selected.dispatch({ credentialId, signal });
+    const retry = await selected.retry({ providerStatus: 404 });
+    await retry.dispatch({ credentialId, signal });
+    const other = await wiring.prepare(context('flow', 'flow_command', { text: 'hi' }));
+    await other.dispatch({ credentialId, signal });
+    expect(vi.mocked(generateContent).mock.calls.map(call => call[1])).toEqual(['chosen-model', 'fallback-model', 'fallback-model']);
+  });
   it('prepares generate with the approved limits and a credential for the product', async () => {
     const selectCredential = vi.fn().mockResolvedValue(credentialId);
     const { prepare } = createGatewayWiring({ selectCredential });

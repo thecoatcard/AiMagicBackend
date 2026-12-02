@@ -1,0 +1,87 @@
+import Fastify from 'fastify';
+import { describe, expect, it, vi } from 'vitest';
+import { createCatalogReader, catalogEntry } from '../../src/services/geminiCatalog.js';
+import { createRoutingStore } from '../../src/gateway/modelRouting.js';
+import { modelsRoutes } from '../../src/routes/models.js';
+
+const entries = [
+  ['gemini-3.5-flash-lite', 'generateContent'], ['gemini-3.5-transcribe-live', 'bidiGenerateContent'],
+  ['gemini-embedding-2', 'embedContent'], ['gemini-3.8-live', 'bidiGenerateContent'],
+  ['gemini-decision-1', 'createDecision'], ['gemini-nano-banana-2.1', 'generateContent'],
+].map(([id, method]) => ({ name: 'models/' + id, displayName: id, supportedGenerationMethods: [method] }));
+const models = entries.map(catalogEntry);
+
+function fixture() {
+  const doc = { imported: {}, assignments: {} };
+  const col = { findOne: async () => structuredClone(doc), findOneAndUpdate: vi.fn(async (_, update) => {
+    for (const [path,value] of Object.entries(update.$set)) {
+      if (path.includes('.')) { const [section,key] = path.split('.'); doc[section][key] = value; }
+    }
+    for (const path of Object.keys(update.$unset ?? {})) delete doc.assignments[path.split('.')[1]];
+    return structuredClone(doc);
+  }) };
+  const options = { catalog: async () => models, collection: async () => col, textDefault: async () => 'gemini-flash-latest' };
+  return { store: createRoutingStore(options), options, col };
+}
+
+describe('owner Gemini catalog and routing', () => {
+  it('classifies capabilities, including display-only models, and paginates without exposing credentials', async () => {
+    expect(models.map(m => m.kinds)).toEqual([['generate','stream'],['transcribe'],['embed'],['live_voice'],[],[]]);
+    const release = vi.fn();
+    const request = vi.fn().mockResolvedValueOnce(Response.json({ models: entries.slice(0,2), nextPageToken: 'page2' }))
+      .mockResolvedValueOnce(Response.json({ models: entries.slice(2) }));
+    const load = createCatalogReader({ acquire: async () => ({ credentialId:'test-id' }), material: async () => 'test-secret',
+      release, request });
+    const [first, second] = await Promise.all([load(), load()]);
+    expect(first).toEqual(second);
+    expect(await load()).toHaveLength(6);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[1][0].searchParams.get('pageToken')).toBe('page2');
+    expect(JSON.stringify(first)).not.toContain('test-secret');
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it('persists imports and scoped assignments in one durable update, reads after restart and resets', async () => {
+    const { store, col, options } = fixture();
+    const target = { product: 'flow', operation: 'flow_live', model: models[1].id };
+    const result = await store.patch({ import_models: [target.model, target.model], assignments: [target] });
+    expect(result.imported).toEqual([models[1]]);
+    expect(col.findOneAndUpdate).toHaveBeenCalledTimes(1);
+    expect(col.findOneAndUpdate.mock.calls[0][2].writeConcern).toEqual({ w:'majority' });
+    expect(await createRoutingStore(options).getAssignedModel('flow','flow_live')).toBe(target.model);
+    expect(await store.getAssignedModel('dictation','dictation_live')).toBeNull();
+    expect(result.routes.find(r => r.operation === 'flow_ask').default_model).toBe('gemini-flash-latest');
+    await store.patch({ assignments: [{ ...target, model: null }] });
+    expect(await store.getAssignedModel('flow','flow_live')).toBeNull();
+  });
+
+  it('rejects unknown models, operations, incompatible models and unsupported patch shapes without writes', async () => {
+    const { store, col } = fixture();
+    const target = { product:'flow', operation:'flow_live', model:models[0].id };
+    for (const change of [{}, {other:true}, {import_models:null}, {import_models:['gemini-unknown']},
+      {assignments:[target]}, {import_models:[target.model], assignments:[target]},
+      {assignments:[{ ...target, operation:'unsafe', model:null }]}, {assignments:[null]}]) {
+      await expect(store.patch(change)).rejects.toMatchObject({ code:'INVALID_ROUTING_CHANGE' });
+    }
+    expect(col.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it('protects every route and sanitizes catalog errors', async () => {
+    const app = Fastify();
+    const catalog = vi.fn().mockRejectedValue(new Error('test-secret'));
+    app.addHook('onRequest', async req => { req.user = { role:req.headers.role }; });
+    app.register(modelsRoutes, { routing:fixture().store, catalog });
+    try {
+      for (const role of ['user','admin']) for (const [method,suffix] of [
+        ['GET','gateway-routing'],['PATCH','gateway-routing'],['GET','gemini-catalog']]) {
+        expect((await app.inject({ method, url:'/v1/models/' + suffix, headers:{ role } })).statusCode).toBe(403);
+      }
+      expect(catalog).not.toHaveBeenCalled();
+      const failure = await app.inject({ url:'/v1/models/gemini-catalog', headers:{role:'owner'} });
+      expect(failure.statusCode).toBe(503);
+      expect(failure.body).not.toContain('test-secret');
+      const result = await app.inject({ method:'PATCH', url:'/v1/models/gateway-routing', headers:{role:'owner'}, payload:{ import_models:[models[0].id] } });
+      expect(result.json().imported).toEqual([models[0]]);
+    } finally { await app.close(); }
+  });
+});

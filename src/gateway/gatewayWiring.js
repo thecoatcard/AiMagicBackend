@@ -59,6 +59,7 @@ function requestExtras(input) {
  */
 export function createGatewayWiring({
   selectCredential = selectGatewayCredentialId,
+  getAssignedModel = async () => null,
   // Maps a text alias's default provider model to the model to call. Identity by default.
   resolveTextModel = async defaultModel => defaultModel,
   resolveTextModels = async defaultModel => [await resolveTextModel(defaultModel)],
@@ -94,7 +95,10 @@ export function createGatewayWiring({
   }
 
   async function textCandidates({ user, profile, input, credentialId, build }) {
-    const configured = await resolveTextModels(profile.providerModels[input.model]);
+    const [assigned, fallbacks] = await Promise.all([
+      getAssignedModel(user.product, input.operation), resolveTextModels(profile.providerModels[input.model]),
+    ]);
+    const configured = assigned ? [assigned, ...fallbacks] : fallbacks;
     const needsInstructionOrTools = Boolean(input.input.systemInstruction) || (input.tools?.length ?? 0) > 0;
     const models = selectTextModels([...new Set(configured)], { needsInstructionOrTools }).slice(0, 5);
     if (!models.length) return null;
@@ -161,7 +165,7 @@ export function createGatewayWiring({
       return {
         ...base,
         dispatch: createGeminiEmbedDispatch({
-          providerModel: profile.providerModels[input.model],
+          providerModel: await getAssignedModel(context.user.product, input.operation) ?? profile.providerModels[input.model],
           texts: input.input.texts,
           dimensions: profile.embed.dimensions,
           maxResponseBytes: profile.maxResponseBytes,

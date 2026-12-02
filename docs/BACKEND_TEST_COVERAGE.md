@@ -273,3 +273,20 @@ The table records whether a matching request appeared in full-server test logs. 
 Use dedicated disposable loopback instances with GATEWAY_TEST_MONGO_URL, GATEWAY_TEST_REDIS_URL, GATEWAY_TEST_FAILOVER_REDIS_URL and LEGACY_INVENTORY_TEST_REDIS_URL. Set DOTENV_CONFIG_PATH=NUL when running the automated suite on Windows. The fixture suites write and clear keys.
 
 Keep coverage for concurrent admission, usage-event ordering, account renewal, quota rejection, file cleanup, snapshot retry, lease recovery and ambiguous queue submission. Production-size loads, prolonged real audio/video traffic, restart during cross-store writes, disaster recovery and inbox delivery remain outside the verified coverage.
+
+## Gemini routing and Dictation regression requirements, 2026-12-02
+
+The historical baseline above predates the in-progress owner model-routing feature. Its test counts are not evidence for this feature until the affected suites are rerun.
+
+| Area | Existing evidence | Required added or rerun evidence |
+|---|---|---|
+| Gemini catalog discovery | No route-level coverage for a server-side provider catalog. | Stub the provider list response. Verify metadata sanitization, capability classification, TTL/cache behavior, unavailable-provider error handling, and that no credential or upstream URL appears in a response or log fixture. |
+| Imported catalog and assignments | Existing `modelConfig` tests cover global fallback and image model settings only. | Verify Redis and Mongo reload persistence, duplicate imports, model removal policy, unknown model rejection, and fail-closed validation for product, operation, and task kind. |
+| Owner authorization | Existing model configuration routes are owner-protected. | Assert all new routing endpoints reject ordinary authenticated users and admins without owner permission. |
+| HTTP dispatch | Existing gateway adapter and policy suites exercise aliases and defaults. | Assert one operation's selected provider model reaches only that operation, default selection remains backward compatible, and clients still receive aliases rather than provider model IDs. |
+| Live dispatch | `liveWiringAndProfiles`, `liveTicketStore`, and `geminiLiveUpstream` cover mocked setup and relay paths. | Assert provider model selection is snapshotted in the admission handle, survives ticket/socket creation, and does not change after a routing update. |
+| Dictation protocol | Focused mocked Live tests cover interim/final transcript normalization and PCM framing. | Run an isolated synthetic PCM end-to-end flow through actual backend wiring. If authorized and available, run one real Live setup with a configured credential and record only model/result class. |
+
+The current audit does not treat a successful mocked Live relay as proof of an end-user Dictation session. A production-style check still needs a valid provider account, Live API entitlement, network access, and a known-good 16 kHz PCM input source.
+
+Follow-up results supersede the pending checks above. The full backend suite passed 1,003 tests across 117 files with disposable MongoDB and two Redis instances. The two additional opt-in speech cases passed separately against the real provider using each client's push-to-talk implementation and a synthetic 16 kHz phrase. All 248 frontend tests passed. Additional checks covered concurrent MongoDB routing updates, reload, reset and a real Gemini Decision 1 recommendation. These checks did not exercise OS microphone capture or paste.

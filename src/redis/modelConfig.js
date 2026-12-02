@@ -7,6 +7,7 @@ const CONFIG_KEY = 'model:config';
 // Used when no admin override is stored in Redis.
 // Gemma models reject systemInstruction and tools (HTTP 400), so they come last.
 export const DEFAULT_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite-preview',
   'gemini-3.1-flash-lite',
   'gemini-2.5-flash-lite',

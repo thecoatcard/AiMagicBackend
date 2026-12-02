@@ -103,6 +103,7 @@ export function createLiveDurability(overrides = {}) {
         sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: normalizedCredential,
         accountEmail: admission.account_email, installationId: admission.installation_id,
         product: admission.product, operation, model, tools, limits,
+        ...(prepared.providerModel && { providerModel: prepared.providerModel }),
         reservationLease, credentialLease,
       };
       await deps.createLiveSessionRecord({

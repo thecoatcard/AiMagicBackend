@@ -1,4 +1,6 @@
 import { WebSocket, WebSocketServer } from 'ws';
+import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeToken } from './helpers/setup.js';
 import { createFakeLiveDeps } from '../helpers/fakeLive.js';
@@ -55,6 +57,7 @@ describe('Phase 0b + Phase 4 local E2E smoke test (GATEWAY_HTTP_ENABLED=true, GA
   let liveStores;
   let providerConnections = [];
   let keySeq = 0;
+  let spokenProbe = false;
 
   beforeAll(async () => {
     // 1. Start a loopback mock Gemini Live BidiGenerateContent WebSocket server
@@ -106,8 +109,10 @@ describe('Phase 0b + Phase 4 local E2E smoke test (GATEWAY_HTTP_ENABLED=true, GA
       selectCredential: mocks.selectGatewayCredentialId,
       createUpstreamImpl: opts => createGeminiLiveUpstream({
         ...opts,
-        url: mockProviderUrl,
-        getMaterial: async () => PROVIDER_SECRET,
+        ...(spokenProbe ? {
+          getMaterial: async () => process.env.GATEWAY_SPOKEN_TEST_KEY,
+          quarantineKey: async () => {},
+        } : { url: mockProviderUrl, getMaterial: async () => PROVIDER_SECRET }),
       }),
     });
 
@@ -313,6 +318,61 @@ describe('Phase 0b + Phase 4 local E2E smoke test (GATEWAY_HTTP_ENABLED=true, GA
     expect(await delRes.json()).toEqual({ session_id: flowSession.session_id, state: 'CANCELLED' });
     expect(await flowClosed).toBe(1000);
   });
+
+  // Opt in on Windows with sibling desktop checkouts and a dedicated provider key.
+  // Only synthesized speech leaves loopback. Tickets, account and usage are fixtures.
+  it.skipIf(!process.env.GATEWAY_SPOKEN_TEST_KEY).each(['flow', 'dictation'])(
+    'transcribes synthetic speech through the %s desktop client and authenticated relay', async product => {
+      const require = createRequire(import.meta.url);
+      const phrase = 'The blue bicycle is beside the yellow door.';
+      const script = `$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$m = New-Object System.IO.MemoryStream
+$format = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+$s.SetOutputToAudioStream($m,$format)
+$s.Speak('${phrase}')
+$s.SetOutputToNull()
+[Convert]::ToBase64String($m.ToArray())
+$s.Dispose()
+$m.Dispose()`;
+      const pcm = Buffer.from(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
+        { encoding: 'utf8', windowsHide: true, timeout: 10000 }).trim(), 'base64');
+      expect(pcm.length).toBeGreaterThan(16_000);
+      let close;
+      try {
+        spokenProbe = true;
+        const installationId = product + '-inst-1';
+        const accessToken = v2Token(product, installationId);
+        const loadFlow = file => import(/* @vite-ignore */ new URL('../../../AiMagic-Flow/flow-engine-src/src/core/' + file, import.meta.url).href);
+        const { createGatewayLiveConnect } = product === 'flow' ? await loadFlow('gateway.ts')
+          : require('../../../flow-dictation/packages/core/dist/gateway.js');
+        const { SttSession } = product === 'flow' ? await loadFlow('stt.js')
+          : require('../../../flow-dictation/packages/core/dist/stt.js');
+        let ready;
+        const connect = createGatewayLiveConnect({ baseUrl, installationId, getAccessToken: () => accessToken,
+          createWebSocket: (url, protocols) => new WebSocket(url, protocols) }, { operation: product + '_live' });
+        const start = Date.now();
+        const stt = new SttSession(async handlers => {
+          const session = await connect(handlers);
+          ready = Date.now();
+          close = () => session.close();
+          return session;
+        });
+        for (let offset = 0; offset < pcm.length; offset += 3200) {
+          stt.pushAudio(pcm.subarray(offset, offset + 3200));
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        const result = await stt.finish();
+        expect(result.text).toMatch(/blue bicycle.*yellow door/i);
+        process.stdout.write(JSON.stringify({ spokenProbe: product, readyMs: ready - start,
+          audioMs: Math.round(result.audioSeconds * 1000), finalizeMs: result.finalizeMs,
+          transcriptMs: Date.now() - start }) + '\n');
+      } finally {
+        await close?.();
+        spokenProbe = false;
+      }
+    }, 30000);
 
   it('enforces security boundaries: rejects query-string token and cross-product access', async () => {
     const token = v2Token('web');

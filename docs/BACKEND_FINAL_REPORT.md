@@ -48,3 +48,15 @@ A read-only rerun of the application's own health probe checked all 23 configure
 A later audit of the four shipping clients corrected three server-side contracts. User/key/alert route handlers now consume Fastify's decoded path parameters once. External tool downloads now use the Fastify 5 redirect signature and validate the target scheme. Ticket responses omit internal notes for basic users. Tool-list test fixtures also use the real paginated response shape. These changes passed a subsequent full backend run of 995 tests across 115 files against disposable MongoDB and Redis. The original audit totals above describe the earlier baseline.
 
 The actual clients for web, Flow, Dictation and Interview each completed a separate real Gemini generation through Fastify with a durable success and observed usage. Ordinary client credentials and existing database records were excluded from these fixtures.
+
+## December 2 model routing and speech verification
+
+The owner can browse Google's live catalog, import models, get a compatible suggestion, and save a separate assignment for each gateway task. Clearing an assignment restores the existing default. A saved text assignment takes priority over the global fallback chain. New installations start the chain with Flash Lite. Existing owner settings are preserved. Live tickets retain their admitted model.
+
+The recommendation uses the [Gemini Decisions API](https://aistudio.google.com/docs/decisions-api) during owner configuration. A synthetic Flow cleanup recommendation selected `gemini-3.5-flash-lite` over `gemini-3.1-pro` in 498 ms. No recommendation call is added to end-user traffic. This measurement does not establish a before-and-after latency improvement.
+
+Flow and Dictation both returned the expected final transcript from synthetic speech sent through their push-to-talk classes, authenticated loopback gateway and real Gemini transcription model. The Interview voice profile completed a real provider handshake. Device permissions, microphone capture and system paste remain outside this evidence. The original device failure could not be reproduced.
+
+Backend regression passed 1,003 tests, plus both opt-in real speech cases in a separate run. Frontend regression passed all 248 tests. New assignments survived concurrent MongoDB updates and a store reload. No production model assignment, deployment or historical record change was made.
+
+For one 3.105-second synthetic phrase per client, Flow connected in 664 ms and returned the transcript 830 ms after audio ended. Dictation connected in 325 ms and returned the transcript 903 ms after audio ended. These single samples include the network trip to Gemini. The three disposable regression containers were removed after verification.

@@ -14,11 +14,13 @@ import { gatewayLiveRoutes } from './routes/gatewayLive.js';
 import { gatewayStatusRoutes } from './routes/gatewayStatus.js';
 import { gatewayCapabilitiesRoutes } from './routes/gatewayCapabilities.js';
 import { createGatewayWiring } from './gateway/gatewayWiring.js';
-import { resolveAdminTextModel, resolveAdminTextModels } from './gateway/adminTextModel.js';
+import { resolveAdminTextModels } from './gateway/adminTextModel.js';
+import { getAssignedModel } from './gateway/modelRouting.js';
 import { createGatewayLiveWiring } from './gateway/gatewayLiveWiring.js';
 import { systemRoutes } from './routes/system.js';
 import { keysRoutes } from './routes/keys.js';
 import { modelsRoutes } from './routes/models.js';
+import { modelRecommendationRoutes } from './routes/modelRecommendation.js';
 import { streamRoutes } from './routes/stream.js';
 import { analyticsRoutes } from './routes/analytics.js';
 import { batchRoutes } from './routes/batch.js';
@@ -99,8 +101,8 @@ export function buildServer({ gateway, isReady } = {}) {
     // ── User + Admin endpoints ───────────────────────────────────────────────
     // generate, stream, batch — rate-limited per user (via route-level preHandler)
     instance.register(generateRoutes);
-    const httpGateway = gateway ?? (config.gatewayHttpEnabled ? createGatewayWiring({ resolveTextModel: resolveAdminTextModel, resolveTextModels: resolveAdminTextModels }) : {});
-    const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring() : {});
+    const httpGateway = gateway ?? (config.gatewayHttpEnabled ? createGatewayWiring({ getAssignedModel, resolveTextModels: resolveAdminTextModels }) : {});
+    const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring({ getAssignedModel }) : {});
     instance.register(gatewayInferenceRoutes, httpGateway);
     instance.register(gatewayCapabilitiesRoutes, {
       ...(liveGateway.profiles && { profiles: liveGateway.profiles }),
@@ -124,6 +126,7 @@ export function buildServer({ gateway, isReady } = {}) {
     instance.register(toolsRoutes);
     // models — listing available models is public for chat settings; admin routes protected inline
     instance.register(modelsRoutes);
+    instance.register(modelRecommendationRoutes);
     instance.register(referralRoutes);
     instance.register(announcementsRoutes);
 

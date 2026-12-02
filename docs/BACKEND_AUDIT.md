@@ -156,3 +156,22 @@ Fastify injection tests use dependency mocks. Load capacity, external email deli
 | Operations and deployment | Redis failover and warmup, backup sync, model and key health, alarms, credential maintenance, retention and daily rotation. Container startup, monitoring configuration and graceful shutdown checked. |
 
 Second-pass defects included split gateway writes, status URL scope, missing-account authorization, queue connection lifecycle and cleanup of referenced files. Final disposition is in BUG_TRACKER.md. Operational scripts were statically checked. Destructive maintenance commands were excluded from execution on existing data.
+
+## Gemini routing and Live Dictation follow-up, 2026-12-02
+
+This follow-up records the state observed before the in-progress admin-routing change. It is deliberately separate from the historical audit totals above.
+
+| Area | Evidence reviewed | Finding | Verification status |
+|---|---|---|---|
+| Live transcription profile | `src/gateway/liveProfiles.js` | Flow and Dictation use the `live_stt` alias, mapped server-side to `gemini-3.5-transcribe-live`. Interview uses `live_voice`, mapped to `gemini-3.8-live`. Clients continue to send aliases, not provider IDs. | Static review and focused mocked Live tests |
+| Audio ingress | `src/gateway/live/geminiLiveUpstream.js`, `src/gateway/live/liveFrames.js`, `src/routes/gatewayLive.js` | The upstream setup enables input transcription, sends mono PCM as `audio/pcm;rate=16000`, and ends audio with `realtimeInput.audioStreamEnd`. | Static review and focused mocked Live tests |
+| Transcript egress | `mapProviderMessage` in `src/gateway/live/geminiLiveUpstream.js` | Both `serverContent.interimInputTranscription` and final `serverContent.inputTranscription` are normalized as client transcript frames. The previously suspected missing-field mapping was not reproduced. | Focused mocked protocol test |
+| HTTP model selection | `src/gateway/capabilityPolicy.js`, `src/gateway/gatewayWiring.js`, `src/gateway/adminTextModel.js`, `src/redis/modelConfig.js` | HTTP profiles have fixed aliases and server-side provider defaults. The existing owner page manages a shared fallback chain, not individual product/operation assignments. | Confirmed product gap |
+| Live model selection | `src/gateway/gatewayLiveWiring.js` | The provider model is derived from the profile during upstream creation. A future dynamic assignment must be resolved and stored when the Live admission handle is issued, otherwise a later admin change could alter the model between ticket creation and socket connection. | Design constraint to test during implementation |
+| Provider connectivity | Configured credential and real Gemini Live setup | Provider credentials, quotas, regional access, microphone hardware, and a real upstream setup response were not established by the mocked tests. No credential values were inspected or recorded here. | Pending non-destructive live probe |
+
+The proposed owner-only admin flow must discover Gemini models only from the server, persist imported choices and operation assignments through the existing Redis plus Mongo configuration pattern, validate model capability against the operation kind, and never return provider credentials to the browser. The client capability endpoint must continue exposing aliases only.
+
+Official provider references used for default selection are the Gemini model and Live API documentation: `gemini-3.5-transcribe-live` is the dedicated low-latency bidirectional transcription model, while `gemini-3.8-live` is the current low-latency voice-agent model. Catalog membership alone is not treated as proof that a model supports a specific Live capability.
+
+The completed implementation stores routing in a single MongoDB config document with majority writes and atomic updates per operation. Gateway processes cache assignments for three seconds. This avoids cross-store update failures. The existing global fallback chain continues to use Redis and MongoDB. An owner can import catalog entries, request a recommendation using only task and model metadata, review it, and save or clear an assignment. Live sessions keep the model chosen at admission. See the final report for the real speech and decision results.

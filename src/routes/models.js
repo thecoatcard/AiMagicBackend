@@ -11,8 +11,28 @@ import {
   ALL_SUPPORTED_MODELS,
 } from '../redis/modelConfig.js';
 import { requireOwner } from '../auth/roles.js';
+import { modelRouting } from '../gateway/modelRouting.js';
+import { getGeminiCatalog } from '../services/geminiCatalog.js';
 
-export async function modelsRoutes(fastify) {
+export async function modelsRoutes(fastify, { routing = modelRouting, catalog = getGeminiCatalog } = {}) {
+  const owner = { preHandler: [requireOwner] };
+  fastify.get('/v1/models/gateway-routing', owner, async (_request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try { return await routing.getRouting(); }
+    catch { return reply.code(503).send({ error: 'Gateway model configuration temporarily unavailable' }); }
+  });
+  fastify.get('/v1/models/gemini-catalog', owner, async (_request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try { return { models: await catalog() }; }
+    catch { return reply.code(503).send({ error: 'Gemini catalog temporarily unavailable' }); }
+  });
+  fastify.patch('/v1/models/gateway-routing', { ...owner, bodyLimit: 64 * 1024 }, async (request, reply) => {
+    try { return await routing.patch(request.body); }
+    catch (err) {
+      if (err.code === 'INVALID_ROUTING_CHANGE') return reply.code(400).send({ code: err.code, error: 'Unknown or incompatible model assignment or import' });
+      return reply.code(503).send({ error: 'Gateway model configuration temporarily unavailable' });
+    }
+  });
   // ── Public/User authenticated ─────────────────────────────────────────────
 
   // GET /v1/models/available — returns flat array of model names for dropdowns

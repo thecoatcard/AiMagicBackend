@@ -9,6 +9,19 @@ import { createGatewayLiveWiring } from '../../../src/gateway/gatewayLiveWiring.
 const credentialId = 'dcb3fcb8-6dfa-4b5e-abe0-2c9b358dba9b';
 
 describe('live profiles and gatewayLiveWiring', () => {
+  it('keeps the admitted provider model across a later routing change', async () => {
+    const getAssignedModel = vi.fn().mockResolvedValue('chosen-transcribe-live');
+    const createUpstreamImpl = vi.fn();
+    const wiring = createGatewayLiveWiring({ getAssignedModel, createUpstreamImpl, selectCredential: async () => credentialId });
+    const user = { product: 'dictation' };
+    const input = { operation: 'dictation_live', model: 'live_stt' };
+    const profile = wiring.profiles.dictation.dictation_live;
+    const prepared = await wiring.prepareLive({ user, profile, input });
+    getAssignedModel.mockResolvedValue('new-transcribe-live');
+    wiring.createUpstream({ handle: { ...user, ...input, ...prepared } });
+    expect(getAssignedModel).toHaveBeenCalledExactlyOnceWith('dictation', 'dictation_live');
+    expect(createUpstreamImpl).toHaveBeenCalledWith(expect.objectContaining({ providerModel: 'chosen-transcribe-live' }));
+  });
   it('merges HTTP and Live profiles without collisions and authorizes all three native live products', () => {
     const merged = mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES, LIVE_CAPABILITY_PROFILES);
     expect(authorizeGatewayCapability({ product: 'flow', operation: 'flow_live', model: 'live_stt', tools: [] }, merged).allowed).toBe(true);

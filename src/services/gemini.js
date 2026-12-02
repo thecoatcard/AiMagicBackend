@@ -84,6 +84,11 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
   }
 }
 
+/** The Decisions API accepts typed questions and returns a fixed option ID. */
+export function requestGeminiDecision(key, payload) {
+  return requestGeminiJson(key, '/v1beta/decisions', JSON.stringify(payload), 8000, { maxResponseBytes: 64 * 1024 });
+}
+
 async function readBoundedJson(body, limit) {
   const chunks = [];
   let size = 0;

@@ -9,7 +9,7 @@ const reservation = {
   limits: { requests: 10, tokens: 1000, concurrent: 2 }, units: { requests: 1, tokens: 1, concurrent: 1 },
   quotaTtlSeconds: 3600, leaseTtlSeconds: 3600,
 };
-const prepared = { reservation, credentialId, limits: PLACEHOLDER_LIVE_LIMITS };
+const prepared = { reservation, credentialId, limits: PLACEHOLDER_LIVE_LIMITS, providerModel: 'chosen-live' };
 const request = { user, operation: 'live_transcribe', model: 'live', tools: [], idempotencyKey: 'k1', prepared };
 
 function setup(options) {
@@ -26,6 +26,7 @@ describe('live durability', () => {
     expect(state.states.get(result.handle.requestId)).toBe('DISPATCHING');
     expect(state.sessions.get(result.handle.sessionId)).toBeTruthy();
     expect(result.handle.accountEmail).toBe('user@test.com');
+    expect(result.handle.providerModel).toBe('chosen-live');
   });
 
   it('replays a repeated key without a second reservation and flags a changed payload', async () => {
