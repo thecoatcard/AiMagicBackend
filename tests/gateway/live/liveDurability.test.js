@@ -91,4 +91,15 @@ describe('live durability', () => {
     expect(state.checkpoints).toHaveLength(1);
     expect(state.events).toHaveLength(0);
   });
+
+  it('releases both reservation and credential leases when dispatch claim fails in parallel', async () => {
+    const fake = createFakeLiveDeps();
+    const { confirmAdmissionReservation: _c, claimAdmissionDispatch: _d, ...rest } = fake.deps;
+    const durability = createLiveDurability({
+      ...rest,
+      claimAdmissionReservationAndDispatch: async () => ({ status: 'not_found_or_state_changed' }),
+    });
+    await expect(durability.admit(request)).rejects.toThrow(/state changed/);
+    expect(fake.state.releases).toEqual({ reservation: 1, credential: 1 });
+  });
 });

@@ -44,9 +44,9 @@ function normalizeUuid(value, field) {
  * Persists an attempt before provider I/O. Future dispatchers must call this
  * after moving an admission to DISPATCHING and before invoking an adapter.
  */
-export async function beginProviderAttempt({ requestId, attemptNumber, credentialId, credentialLeaseToken }) {
+export async function beginProviderAttempt({ attemptId, requestId, attemptNumber, credentialId, credentialLeaseToken }) {
   const attempt = {
-    attempt_id: randomUUID(),
+    attempt_id: attemptId === undefined ? randomUUID() : normalizeUuid(attemptId, 'attemptId'),
     request_id: requireRequestId(requestId),
     attempt_number: requireAttemptNumber(attemptNumber),
     credential_id: normalizeUuid(credentialId, 'credentialId'),

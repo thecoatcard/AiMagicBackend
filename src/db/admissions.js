@@ -165,6 +165,23 @@ export async function claimAdmissionDispatch({ requestId, leaseToken }) {
   );
 }
 
+/**
+ * Atomically records a fresh Redis reservation and claims dispatch in one write.
+ * Used when reservation confirmation and dispatch claim happen back-to-back.
+ */
+export async function claimAdmissionReservationAndDispatch({ requestId, leaseToken }) {
+  const now = new Date();
+  return updateAdmission(
+    { request_id: requireString(requestId, 'requestId', 100), state: ADMISSION_STATES.ADMITTED },
+    {
+      state: ADMISSION_STATES.DISPATCHING,
+      reservation_lease_token: requireString(leaseToken, 'leaseToken', 36),
+      reserved_at: now,
+      dispatch_claimed_at: now,
+    },
+  );
+}
+
 /** Cancels a pending admission or records a terminal outcome after a claim. */
 export async function transitionAdmission({ requestId, from, to }) {
   const id = requireString(requestId, 'requestId', 100);

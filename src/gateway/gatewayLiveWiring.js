@@ -24,11 +24,14 @@ export function createGatewayLiveWiring({
       if (typeof providerModel !== 'string' || !profile.live?.limits || !profile.live?.config) {
         return null;
       }
-      const credentialId = await selectCredential({ product: user.product });
+      const [credentialId, assignedModel] = await Promise.all([
+        selectCredential({ product: user.product }),
+        getAssignedModel(user.product, input.operation),
+      ]);
       if (!credentialId) return null;
       return {
         credentialId,
-        providerModel: await getAssignedModel(user.product, input.operation) ?? providerModel,
+        providerModel: assignedModel ?? providerModel,
         reservation: {
           limits: { ...profile.limits },
           units: { requests: 1, tokens: profile.estimatedTokens, concurrent: 1 },

@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import {
   ADMISSION_STATES as STATE,
   claimAdmissionDispatch,
+  claimAdmissionReservationAndDispatch,
   confirmAdmissionReservation,
   createOrGetAdmission,
   transitionAdmission,
@@ -24,7 +26,8 @@ const ATTEMPT_NUMBER = 1;
 const LEASE_SLACK_MS = 30_000;
 
 const realDeps = {
-  createOrGetAdmission, confirmAdmissionReservation, claimAdmissionDispatch, transitionAdmission,
+  createOrGetAdmission, confirmAdmissionReservation, claimAdmissionDispatch,
+  claimAdmissionReservationAndDispatch, transitionAdmission,
   reserveGatewayQuota, finalizeGatewayReservation, acquireGatewayCredential, releaseGatewayCredential,
   beginProviderAttempt, finishProviderAttempt, appendGatewayUsageEvent,
   createLiveSessionRecord, appendLiveCheckpoint, finishLiveSessionRecord,
@@ -43,6 +46,8 @@ function mustTransition(result) {
  */
 export function createLiveDurability(overrides = {}) {
   const deps = { ...realDeps, ...overrides };
+  const useCombinedClaim = !overrides.confirmAdmissionReservation && !overrides.claimAdmissionDispatch;
+  const useParallelAttemptAndSession = !overrides.beginProviderAttempt;
   const finalizing = new Map();
 
   async function admit({ user, operation, model, tools, idempotencyKey, prepared }) {
@@ -83,33 +88,76 @@ export function createLiveDurability(overrides = {}) {
         return { status: 'denied', requestId, reason: reserved.reason };
       }
       reservationLease = { ...scope, leaseToken: reserved.leaseToken };
-      mustTransition(await deps.confirmAdmissionReservation({ requestId, leaseToken: reserved.leaseToken }));
-      state = STATE.RESERVED;
-      mustTransition(await deps.claimAdmissionDispatch({ requestId, leaseToken: reserved.leaseToken }));
-      state = STATE.DISPATCHING;
-      credentialLease = await deps.acquireGatewayCredential({
-        credentialId: normalizedCredential, product: admission.product, ttlMs: leaseMs,
-      });
+      const claim = async () => {
+        if (useCombinedClaim) {
+          mustTransition(await deps.claimAdmissionReservationAndDispatch({ requestId, leaseToken: reserved.leaseToken }));
+          state = STATE.DISPATCHING;
+          return;
+        }
+        mustTransition(await deps.confirmAdmissionReservation({ requestId, leaseToken: reserved.leaseToken }));
+        state = STATE.RESERVED;
+        mustTransition(await deps.claimAdmissionDispatch({ requestId, leaseToken: reserved.leaseToken }));
+        state = STATE.DISPATCHING;
+      };
+      const [claimResult, credResult] = await Promise.allSettled([
+        claim(),
+        deps.acquireGatewayCredential({
+          credentialId: normalizedCredential, product: admission.product, ttlMs: leaseMs,
+        }),
+      ]);
+      if (credResult.status === 'fulfilled') credentialLease = credResult.value;
+      if (claimResult.status === 'rejected') throw claimResult.reason;
+      if (credResult.status === 'rejected') throw credResult.reason;
       if (!credentialLease) {
         mustTransition(await deps.transitionAdmission({ requestId, from: STATE.DISPATCHING, to: STATE.CANCELLED }));
         await deps.finalizeGatewayReservation(reservationLease);
         return { status: 'unavailable', requestId };
       }
-      const attempt = await deps.beginProviderAttempt({
-        requestId, attemptNumber: ATTEMPT_NUMBER, credentialId: normalizedCredential,
-        credentialLeaseToken: credentialLease.leaseToken,
-      });
-      handle = {
-        sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: normalizedCredential,
-        accountEmail: admission.account_email, installationId: admission.installation_id,
-        product: admission.product, operation, model, tools, limits,
-        ...(prepared.providerModel && { providerModel: prepared.providerModel }),
-        reservationLease, credentialLease,
-      };
-      await deps.createLiveSessionRecord({
-        sessionId: requestId, attemptId: attempt.attempt_id, accountEmail: admission.account_email,
-        installationId: admission.installation_id, product: admission.product, operation, model,
-      });
+      let attempt;
+      if (useParallelAttemptAndSession) {
+        const attemptId = randomUUID();
+        const [attemptResult, sessionResult] = await Promise.allSettled([
+          deps.beginProviderAttempt({
+            attemptId, requestId, attemptNumber: ATTEMPT_NUMBER, credentialId: normalizedCredential,
+            credentialLeaseToken: credentialLease.leaseToken,
+          }),
+          deps.createLiveSessionRecord({
+            sessionId: requestId, attemptId, accountEmail: admission.account_email,
+            installationId: admission.installation_id, product: admission.product, operation, model,
+          }),
+        ]);
+        if (attemptResult.status === 'rejected') {
+          if (sessionResult.status === 'fulfilled') {
+            await deps.finishLiveSessionRecord({ sessionId: requestId, status: STATE.CANCELLED, reason: 'setup_failed' }).catch(() => {});
+          }
+          throw attemptResult.reason;
+        }
+        attempt = attemptResult.value;
+        handle = {
+          sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: normalizedCredential,
+          accountEmail: admission.account_email, installationId: admission.installation_id,
+          product: admission.product, operation, model, tools, limits,
+          ...(prepared.providerModel && { providerModel: prepared.providerModel }),
+          reservationLease, credentialLease,
+        };
+        if (sessionResult.status === 'rejected') throw sessionResult.reason;
+      } else {
+        attempt = await deps.beginProviderAttempt({
+          requestId, attemptNumber: ATTEMPT_NUMBER, credentialId: normalizedCredential,
+          credentialLeaseToken: credentialLease.leaseToken,
+        });
+        handle = {
+          sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: normalizedCredential,
+          accountEmail: admission.account_email, installationId: admission.installation_id,
+          product: admission.product, operation, model, tools, limits,
+          ...(prepared.providerModel && { providerModel: prepared.providerModel }),
+          reservationLease, credentialLease,
+        };
+        await deps.createLiveSessionRecord({
+          sessionId: requestId, attemptId: attempt.attempt_id, accountEmail: admission.account_email,
+          installationId: admission.installation_id, product: admission.product, operation, model,
+        });
+      }
       return { status: 'admitted', handle };
     } catch (error) {
       if (handle) {

@@ -71,11 +71,23 @@ export async function finishLiveSessionRecord({ sessionId, status, reason }) {
   return { status: result.modifiedCount === 1 ? 'finished' : 'not_found_or_already_finished' };
 }
 
+let indexedDb = null;
+let indexPromise = null;
+
 export async function ensureLiveSessionIndexes() {
   const db = await getDb();
-  await Promise.all([
+  if (indexedDb === db && indexPromise) return indexPromise;
+  indexedDb = db;
+  indexPromise = Promise.all([
     db.collection(SESSIONS).createIndex({ account_email: 1, installation_id: 1, created_at: -1 }),
     db.collection(SESSIONS).createIndex({ state: 1, updated_at: 1 }),
     db.collection(CHECKPOINTS).createIndex({ session_id: 1, sequence: 1 }),
-  ]);
+  ]).catch(error => {
+    if (indexedDb === db) {
+      indexedDb = null;
+      indexPromise = null;
+    }
+    throw error;
+  });
+  return indexPromise;
 }

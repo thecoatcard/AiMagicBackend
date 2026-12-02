@@ -24,6 +24,7 @@ import { runDailyRotation, hydrateFromMongoIfNeeded, getYesterdayBoundsIST } fro
 import { ensureInstallationIndexes } from './db/installations.js';
 import { ensureRefreshTokenIndexes } from './db/refreshTokens.js';
 import { ensureGatewayExecutionIndexes } from './gateway/executionIndexes.js';
+import { ensureLiveSessionIndexes } from './db/gatewayLiveSessions.js';
 import { enableGatewayQuotaRecovery } from './redis/gatewayReservation.js';
 import { gatewayQuotaJournal } from './db/gatewayQuotaJournal.js';
 import { startGatewayReconciliation } from './gateway/gatewayReconciliationWorker.js';
@@ -59,6 +60,7 @@ async function bootstrap() {
         ensureInstallationIndexes,
         ensureRefreshTokenIndexes,
         ensureGatewayExecutionIndexes,
+        ensureLiveSessionIndexes,
       ],
       ensureOwner,
       ownerEmail: config.ownerEmail,

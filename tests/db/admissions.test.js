@@ -48,6 +48,7 @@ import {
   ADMISSION_STATES,
   canonicalPayloadHash,
   claimAdmissionDispatch,
+  claimAdmissionReservationAndDispatch,
   confirmAdmissionReservation,
   createOrGetAdmission,
   ensureAdmissionIndexes,
@@ -322,6 +323,26 @@ describe('listGatewayReconciliationCandidates()', () => {
     cursor.toArray.mockRejectedValueOnce(error);
     await expect(listGatewayReconciliationCandidates({ before, limit: 1 })).rejects.toBe(error);
     expect(collection.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+});
+
+describe('claimAdmissionReservationAndDispatch()', () => {
+  it('atomically transitions ADMITTED to DISPATCHING with reservation metadata once', async () => {
+    const { admission } = await createOrGetAdmission(input);
+    const claim = { requestId: admission.request_id, leaseToken: '00000000-0000-4000-8000-000000000001' };
+
+    const first = await claimAdmissionReservationAndDispatch(claim);
+    expect(first).toMatchObject({
+      status: 'transitioned',
+      admission: {
+        request_id: admission.request_id,
+        state: ADMISSION_STATES.DISPATCHING,
+        reservation_lease_token: claim.leaseToken,
+        reserved_at: expect.any(Date),
+        dispatch_claimed_at: expect.any(Date),
+      },
+    });
+    await expect(claimAdmissionReservationAndDispatch(claim)).resolves.toEqual({ status: 'not_found_or_state_changed' });
   });
 });
 

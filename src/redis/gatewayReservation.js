@@ -235,8 +235,8 @@ async function reserveWithRecovery(input) {
     const redis = getRedis();
     const changed = recovery.verifiedClient !== redis;
     if (changed || await redis.exists(keys.ready) === 0) await recoverOnce(redis, changed);
-    await journal.record({ ...entry, attempt });
     const leaseToken = randomUUID();
+    await journal.record({ ...entry, attempt, leaseToken });
     const [allowed, reason] = await evalReserve(
       GUARDED_RESERVE_LUA, [keys.quota, keys.concurrent, keys.reservation, keys.ready], input, leaseToken,
     );
@@ -245,9 +245,6 @@ async function reserveWithRecovery(input) {
       continue;
     }
     if (allowed === 1 && reason === 'reserved') {
-      // Claim the entry again so a concurrent denied attempt cannot have removed
-      // it. A missing token only makes a later recovery hold the lease until expiry.
-      await journal.record({ ...entry, attempt, leaseToken }).catch(() => {});
       return { allowed: true, reason, leaseToken };
     }
     // A replay already owns its journal entry. Any other denial counted nothing.
