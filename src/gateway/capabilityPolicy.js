@@ -155,7 +155,7 @@ export function assertValidGatewayProfiles(profiles) {
   for (const [product, operations] of Object.entries(profiles)) {
     for (const [name, profile] of Object.entries(operations)) {
       const where = `${product}/${name}`;
-      if (!['generate', 'stream', 'embed'].includes(profile.kind)) throw new Error(`${where}: bad kind`);
+      if (!['generate', 'stream', 'embed', 'live'].includes(profile.kind)) throw new Error(`${where}: bad kind`);
       if (!profile.models.length || profile.models.some(alias => typeof profile.providerModels[alias] !== 'string')) {
         throw new Error(`${where}: every alias needs a provider model`);
       }

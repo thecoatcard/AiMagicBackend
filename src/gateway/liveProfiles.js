@@ -60,6 +60,20 @@ const CLASSES = {
       realtimeInputConfig: { automaticActivityDetection: { silenceDurationMs: 600, prefixPaddingMs: 200 } },
     },
   },
+  // AiMagic web chat — full-duplex voice conversation with Gemini Live
+  web_voice: {
+    model: 'live_voice',
+    tools: [],
+    limits: {
+      ...COMMON_LIMITS, maxSessionMs: 10 * 60_000, idleTimeoutMs: 60_000,
+      maxBytesPerSecond: 512 * KIB, maxInputBytesTotal: 32 * MIB,
+    },
+    reservation: { requests: 30, tokens: 600_000, concurrent: 2, estimatedTokens: 30_000 },
+    config: {
+      responseModalities: ['AUDIO'], inputTranscription: true, outputTranscription: true,
+      realtimeInputConfig: { automaticActivityDetection: { silenceDurationMs: 1000, prefixPaddingMs: 200 } },
+    },
+  },
 };
 
 function liveOperation(className) {
@@ -89,6 +103,7 @@ function deepFreeze(value) {
 }
 
 export const LIVE_CAPABILITY_PROFILES = deepFreeze({
+  web: { web_live: liveOperation('web_voice') },
   flow: { flow_live: liveOperation('transcribe') },
   interview: { interview_live: liveOperation('interview') },
   dictation: { dictation_live: liveOperation('transcribe') },

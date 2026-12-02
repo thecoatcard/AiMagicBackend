@@ -174,7 +174,7 @@ describe('Phase 0b + Phase 4 local E2E smoke test (GATEWAY_HTTP_ENABLED=true, GA
   });
 
   it('serves /v1/ai/status and /v1/ai/models for all 4 products with zero raw provider model IDs', async () => {
-    for (const [product, expectLive] of [['web', false], ['flow', true], ['interview', true], ['dictation', true]]) {
+    for (const [product, expectLive] of [['web', true], ['flow', true], ['interview', true], ['dictation', true]]) {
       const headers = { authorization: `Bearer ${v2Token(product)}` };
       const statusRes = await fetch(`${baseUrl}/v1/ai/status`, { headers });
       expect(statusRes.status).toBe(200);
