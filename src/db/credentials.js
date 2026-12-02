@@ -296,6 +296,106 @@ export async function disableCredential(credentialId, reason = 'operator') {
   return result.modifiedCount === 1;
 }
 
+const HARD_QUARANTINE_REASONS = /leaked|revoked/i;
+
+export async function enableGatewayCredential(credentialId) {
+  const id = requireUuid(credentialId, 'credentialId');
+  const collection = (await getDb()).collection(COLLECTION);
+  const record = await collection.findOne(
+    { credential_id: id, owner: 'platform', kind: 'provider_api_key', 'scope.products': 'web' },
+    { ...MAJORITY_PRIMARY, projection: { _id: 0, state: 1, quarantined: 1, quarantine_reason: 1 } },
+  );
+  if (!record) return { enabled: false, reason: 'not_found' };
+  if (record.quarantined && HARD_QUARANTINE_REASONS.test(record.quarantine_reason ?? '')) {
+    return { enabled: false, reason: 'quarantined' };
+  }
+  const result = await collection.updateOne(
+    { credential_id: id, owner: 'platform', kind: 'provider_api_key', 'scope.products': 'web' },
+    {
+      $set: { state: 'active', quarantined: false, updated_at: new Date() },
+      $unset: { quarantine_reason: '', quarantined_at: '', disabled_at: '', disable_reason: '', gateway_cooldown_until: '' },
+    },
+    MAJORITY_WRITE,
+  );
+  if (result?.acknowledged !== true) throw new Error('Gateway credential enable was not acknowledged');
+  return { enabled: true };
+}
+
+export async function disableGatewayCredential(credentialId, reason = 'admin') {
+  const id = requireUuid(credentialId, 'credentialId');
+  const collection = (await getDb()).collection(COLLECTION);
+  const result = await collection.updateOne(
+    { credential_id: id, owner: 'platform', kind: 'provider_api_key', 'scope.products': 'web' },
+    {
+      $set: { state: 'disabled', disabled_at: new Date(), disable_reason: String(reason).slice(0, 64), updated_at: new Date() },
+      $unset: { gateway_cooldown_until: '' },
+    },
+    MAJORITY_WRITE,
+  );
+  if (result?.acknowledged !== true) throw new Error('Gateway credential disable was not acknowledged');
+  return { disabled: result.matchedCount === 1 };
+}
+
+export async function removeGatewayCredential(credentialId) {
+  const id = requireUuid(credentialId, 'credentialId');
+  const collection = (await getDb()).collection(COLLECTION);
+  const record = await collection.findOne(
+    { credential_id: id, owner: 'platform', kind: 'provider_api_key', 'scope.products': 'web' },
+    { ...MAJORITY_PRIMARY, projection: { _id: 0, legacy_state: 1 } },
+  );
+  if (!record) return { removed: false };
+  // Keep staged ciphertext if the key is still active in the legacy pool.
+  if (record.legacy_state && record.legacy_state.status !== 'removed') {
+    const result = await collection.updateOne(
+      { credential_id: id },
+      {
+        $set: { state: 'staged', 'scope.products': [], updated_at: new Date() },
+        $unset: { gateway_lease: '', gateway_cooldown_until: '', gateway_last_test: '' },
+      },
+      MAJORITY_WRITE,
+    );
+    if (result?.acknowledged !== true) throw new Error('Gateway credential demotion was not acknowledged');
+    return { removed: result.matchedCount === 1 };
+  }
+  const result = await collection.deleteOne(
+    { credential_id: id, owner: 'platform', kind: 'provider_api_key', 'scope.products': 'web' },
+    MAJORITY_WRITE,
+  );
+  if (result?.acknowledged !== true) throw new Error('Gateway credential deletion was not acknowledged');
+  return { removed: result.deletedCount === 1 };
+}
+
+export async function recordGatewayCredentialTest(credentialId, { ok, status, category, reason = null, model, latencyMs }) {
+  const id = requireUuid(credentialId, 'credentialId');
+  await (await getDb()).collection(COLLECTION).updateOne(
+    { credential_id: id, owner: 'platform', kind: 'provider_api_key', 'scope.products': 'web' },
+    {
+      $set: {
+        gateway_last_test: {
+          ok: Boolean(ok),
+          status,
+          category,
+          reason: reason ?? null,
+          model,
+          latency_ms: latencyMs ?? 0,
+          tested_at: new Date(),
+        },
+      },
+    },
+    MAJORITY_WRITE,
+  );
+}
+
+export async function clearGatewayCooldowns() {
+  const result = await (await getDb()).collection(COLLECTION).updateMany(
+    { owner: 'platform', kind: 'provider_api_key', 'scope.products': 'web', gateway_cooldown_until: { $exists: true } },
+    { $unset: { gateway_cooldown_until: '' }, $set: { updated_at: new Date() } },
+    MAJORITY_WRITE,
+  );
+  if (result?.acknowledged !== true) throw new Error('Gateway cooldown clear was not acknowledged');
+  return { cleared: result.modifiedCount ?? 0 };
+}
+
 /**
  * Takes a key out of gateway rotation after the provider said the key itself is
  * bad (leaked, permission denied, invalid). Reversible by an operator. Never call

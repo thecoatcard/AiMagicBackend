@@ -12,7 +12,10 @@ import { maskKey } from '../services/orchestrator.js';
 import {
   createEncryptedCredential, createEncryptedLegacyCredential, attachLegacyStateToCredential,
   promoteStagedCredentialToGateway, ensureCredentialIndexes, getActiveCredentialMaterial,
+  enableGatewayCredential, disableGatewayCredential, removeGatewayCredential,
+  recordGatewayCredentialTest, clearGatewayCooldowns,
 } from '../db/credentials.js';
+import { getGatewayCredentialUsageMap } from '../db/gatewayUsageEvents.js';
 import { credentialFingerprint } from '../credentials/envelope.js';
 import { GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
 import { resolveAdminTextModel } from '../gateway/adminTextModel.js';
@@ -155,11 +158,19 @@ export async function keysRoutes(fastify) {
         }
         if (existing) {
           const promoted = await promoteStagedCredentialToGateway({ credentialId: existing.credential_id, products: GATEWAY_PRODUCTS });
+          if (promoted) {
+            await recordGatewayCredentialTest?.(existing.credential_id, {
+              ok: true, status: 200, category: 'healthy', reason: null, model, latencyMs: probe.latencyMs,
+            })?.catch?.(() => {});
+          }
           return promoted
             ? { index: index + 1, status: 'saved', display_hint: existing.metadata?.display_hint ?? null }
             : { index: index + 1, status: 'already_exists', display_hint: existing.metadata?.display_hint ?? null };
         }
         const record = await createEncryptedCredential({ material: key, scope: { products: [...GATEWAY_PRODUCTS] } });
+        await recordGatewayCredentialTest?.(record.credential_id, {
+          ok: true, status: 200, category: 'healthy', reason: null, model, latencyMs: probe.latencyMs,
+        })?.catch?.(() => {});
         return { index: index + 1, status: 'saved', display_hint: record.metadata.display_hint };
       } catch (error) {
         if (error?.code === 11000) return { index: index + 1, status: 'already_exists' };
@@ -249,18 +260,66 @@ export async function keysRoutes(fastify) {
     return { model, saved, results };
   });
 
+function mapGatewayCredentialStatus(record, now = Date.now()) {
+  if (record.quarantined) {
+    const reason = record.quarantine_reason ?? 'quarantined';
+    let status = 'quarantined';
+    if (/leaked/i.test(reason)) status = 'leaked';
+    else if (/revoked/i.test(reason)) status = 'revoked';
+    else if (/restricted|permission/i.test(reason)) status = 'restricted';
+    else if (/invalid/i.test(reason)) status = 'invalid';
+    return { status, reason, cooldownRemainingMs: null };
+  }
+  if (record.state === 'disabled') {
+    return { status: 'disabled', reason: record.disable_reason ?? null, cooldownRemainingMs: null };
+  }
+  const cooldownMs = record.gateway_cooldown_until ? new Date(record.gateway_cooldown_until).getTime() : 0;
+  if (cooldownMs > now) {
+    return { status: 'cooldown', reason: '429_rate_limit', cooldownRemainingMs: cooldownMs - now };
+  }
+  return { status: record.state || 'active', reason: null, cooldownRemainingMs: null };
+}
+
+function formatGatewayLastTest(lastTest) {
+  if (!lastTest) return null;
+  return {
+    ok: Boolean(lastTest.ok),
+    status: lastTest.status,
+    category: lastTest.category ?? (lastTest.ok ? 'healthy' : 'inconclusive'),
+    reason: lastTest.reason ?? null,
+    model: lastTest.model ?? 'unknown',
+    latency_ms: lastTest.latency_ms ?? 0,
+    tested_at: lastTest.tested_at instanceof Date ? lastTest.tested_at.toISOString() : lastTest.tested_at,
+  };
+}
+
   fastify.get('/v1/keys/gateway', async (_request, reply) => {
     reply.header('Cache-Control', 'no-store');
     const records = await (await getDb()).collection('credentials').find(
       { owner: 'platform', kind: 'provider_api_key', 'scope.products': 'web' },
-      { projection: { _id: 0, credential_id: 1, state: 1, quarantined: 1, 'metadata.display_hint': 1, created_at: 1 } },
+      { projection: {
+        _id: 0, credential_id: 1, state: 1, quarantined: 1, quarantine_reason: 1,
+        disable_reason: 1, gateway_cooldown_until: 1, gateway_last_test: 1,
+        'metadata.display_hint': 1, created_at: 1,
+      } },
     ).sort({ created_at: -1 }).limit(500).toArray();
-    return { credentials: records.map(record => ({
-      id: record.credential_id,
-      display_hint: record.metadata?.display_hint ?? 'Credential',
-      status: record.quarantined ? 'quarantined' : record.state,
-      created_at: record.created_at,
-    })) };
+    const usageMap = await getGatewayCredentialUsageMap(records.map(record => record.credential_id));
+    const now = Date.now();
+    return { credentials: records.map(record => {
+      const { status, reason, cooldownRemainingMs } = mapGatewayCredentialStatus(record, now);
+      const lastTest = formatGatewayLastTest(record.gateway_last_test);
+      const usage = usageMap.get(String(record.credential_id).toLowerCase());
+      return {
+        id: record.credential_id,
+        display_hint: record.metadata?.display_hint ?? 'Credential',
+        status,
+        created_at: record.created_at,
+        ...(reason && { reason }),
+        ...(cooldownRemainingMs !== null && { cooldownRemainingMs }),
+        ...(lastTest && { lastTest }),
+        ...(usage && { stats: { calls: usage.calls, success: usage.success, fail: usage.fail } }),
+      };
+    }) };
   });
 
   fastify.post('/v1/keys/gateway/test', {
@@ -301,26 +360,185 @@ export async function keysRoutes(fastify) {
     const byId = new Map(records.map(record => [record.credential_id, record]));
     const results = await mapLimit(request.body.credential_ids, GATEWAY_IMPORT_CONCURRENCY, async id => {
       const record = byId.get(id);
-      if (!record) return { id, status: 'not_found' };
+      if (!record) return { id, status: 'not_found', ok: false, category: 'not_found', model, latency_ms: 0 };
       const display_hint = record.metadata?.display_hint ?? 'Credential';
-      if (record.state !== 'active' || record.quarantined) return { id, display_hint, status: 'inactive' };
+      if (record.state !== 'active' || record.quarantined) {
+        return { id, display_hint, status: 'inactive', ok: false, category: 'inconclusive', model, latency_ms: 0 };
+      }
       const started = Date.now();
       try {
         const key = await getActiveCredentialMaterial(id);
-        if (!key) return { id, display_hint, status: 'inactive' };
+        if (!key) return { id, display_hint, status: 'inactive', ok: false, category: 'inconclusive', model, latency_ms: 0 };
         const probe = await generateContent(key, model, 'Reply OK', { maxOutputTokens: 32 }, 15000,
           { maxResponseBytes: 64 * 1024 });
-        return { id, display_hint, status: probe.status === 200 ? 'healthy' : 'rejected',
-          provider_status: probe.status, latency_ms: Date.now() - started,
-          ...(probe.status !== 200 && { reason: classifyKeyFailure(probe) ??
-            (probe.status === 403 ? 'permission_unclassified' : 'provider_error') }) };
+        const latency_ms = Date.now() - started;
+        const reason = probe.status !== 200
+          ? (classifyKeyFailure(probe) ?? (probe.status === 403 ? 'permission_unclassified' : 'provider_error'))
+          : null;
+        const category = categorizeTestResult(probe.status, reason);
+        await recordGatewayCredentialTest?.(id, {
+          ok: probe.status === 200,
+          status: probe.status,
+          category,
+          reason,
+          model,
+          latencyMs: latency_ms,
+        })?.catch?.(() => {});
+        return {
+          id, display_hint,
+          status: probe.status === 200 ? 'healthy' : 'rejected',
+          ok: probe.status === 200,
+          category,
+          model,
+          provider_status: probe.status,
+          latency_ms,
+          ...(reason && { reason }),
+        };
       } catch {
-        return { id, display_hint, status: 'failed', latency_ms: Date.now() - started };
+        const latency_ms = Date.now() - started;
+        await recordGatewayCredentialTest?.(id, {
+          ok: false,
+          status: 'error',
+          category: 'inconclusive',
+          reason: null,
+          model,
+          latencyMs: latency_ms,
+        })?.catch?.(() => {});
+        return { id, display_hint, status: 'failed', ok: false, category: 'inconclusive', model, latency_ms };
       }
     });
     writeAuditLog({ actorEmail: request.user.email, action: 'gateway_key_test', meta: { model, count: results.length } });
     reply.header('Cache-Control', 'no-store');
     return { model, results };
+  });
+
+  fastify.patch('/v1/keys/gateway/:id/enable', {
+    schema: {
+      params: { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: GATEWAY_CREDENTIAL_ID } } },
+    },
+  }, async (request, reply) => {
+    const result = await enableGatewayCredential(request.params.id);
+    if (!result.enabled) {
+      if (result.reason === 'quarantined') {
+        return reply.code(409).send({
+          error: 'Leaked or revoked gateway credentials are quarantined and cannot be re-enabled',
+          code: 'KEY_QUARANTINED',
+        });
+      }
+      return reply.code(404).send({ error: 'Gateway credential not found' });
+    }
+    writeAuditLog({ actorEmail: request.user.email, action: 'gateway_key_enable', meta: { id: request.params.id } });
+    return { id: request.params.id, status: 'enabled' };
+  });
+
+  fastify.patch('/v1/keys/gateway/:id/disable', {
+    schema: {
+      params: { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: GATEWAY_CREDENTIAL_ID } } },
+    },
+  }, async (request, reply) => {
+    const result = await disableGatewayCredential(request.params.id, 'admin');
+    if (!result.disabled) return reply.code(404).send({ error: 'Gateway credential not found' });
+    writeAuditLog({ actorEmail: request.user.email, action: 'gateway_key_disable', meta: { id: request.params.id } });
+    return { id: request.params.id, status: 'disabled' };
+  });
+
+  fastify.post('/v1/keys/gateway/bulk-enable', {
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false, required: ['credential_ids'],
+        properties: {
+          credential_ids: { type: 'array', minItems: 1, maxItems: 100, uniqueItems: true,
+            items: { type: 'string', pattern: GATEWAY_CREDENTIAL_ID } },
+        },
+      },
+    },
+  }, async (request) => {
+    const results = await mapLimit(request.body.credential_ids, 10, async id => {
+      try {
+        const result = await enableGatewayCredential(id);
+        if (result.enabled) return { id, status: 'enabled' };
+        return { id, status: result.reason === 'quarantined' ? 'quarantined' : 'failed' };
+      } catch {
+        return { id, status: 'failed' };
+      }
+    });
+    writeAuditLog({ actorEmail: request.user.email, action: 'gateway_bulk_key_enable', meta: { count: results.filter(r => r.status === 'enabled').length } });
+    return { results };
+  });
+
+  fastify.post('/v1/keys/gateway/bulk-disable', {
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false, required: ['credential_ids'],
+        properties: {
+          credential_ids: { type: 'array', minItems: 1, maxItems: 100, uniqueItems: true,
+            items: { type: 'string', pattern: GATEWAY_CREDENTIAL_ID } },
+        },
+      },
+    },
+  }, async (request) => {
+    const results = await mapLimit(request.body.credential_ids, 10, async id => {
+      try {
+        const result = await disableGatewayCredential(id, 'admin');
+        return { id, status: result.disabled ? 'disabled' : 'not_found' };
+      } catch {
+        return { id, status: 'failed' };
+      }
+    });
+    writeAuditLog({ actorEmail: request.user.email, action: 'gateway_bulk_key_disable', meta: { count: results.filter(r => r.status === 'disabled').length } });
+    return { results };
+  });
+
+  fastify.post('/v1/keys/gateway/bulk-delete', {
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false, required: ['credential_ids'],
+        properties: {
+          credential_ids: { type: 'array', minItems: 1, maxItems: 100, uniqueItems: true,
+            items: { type: 'string', pattern: GATEWAY_CREDENTIAL_ID } },
+        },
+      },
+    },
+  }, async (request) => {
+    const results = await mapLimit(request.body.credential_ids, 10, async id => {
+      try {
+        return { id, ...await removeGatewayCredential(id) };
+      } catch {
+        return { id, removed: false, error: 'Deletion failed; retry this credential' };
+      }
+    });
+    writeAuditLog({ actorEmail: request.user.email, action: 'gateway_bulk_key_delete', meta: { count: results.filter(r => r.removed).length } });
+    return { results };
+  });
+
+  fastify.post('/v1/keys/gateway/clear-cooldowns', async (request) => {
+    const result = await clearGatewayCooldowns();
+    writeAuditLog({ actorEmail: request.user.email, action: 'gateway_clear_cooldowns', meta: { cleared: result.cleared } });
+    return { status: 'cooldowns_cleared', cleared: result.cleared };
+  });
+
+  fastify.get('/v1/keys/gateway/:id/stats', {
+    schema: {
+      params: { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: GATEWAY_CREDENTIAL_ID } } },
+    },
+  }, async (request, reply) => {
+    const record = await (await getDb()).collection('credentials').findOne(
+      { credential_id: request.params.id, owner: 'platform', kind: 'provider_api_key', 'scope.products': 'web' },
+      { projection: { _id: 0, credential_id: 1, 'metadata.display_hint': 1 } },
+    );
+    if (!record) return reply.code(404).send({ error: 'Gateway credential not found' });
+    const usageMap = await getGatewayCredentialUsageMap([request.params.id]);
+    const stats = usageMap.get(request.params.id.toLowerCase());
+    if (!stats) return reply.code(404).send({ error: 'No usage stats found for this gateway credential' });
+    return {
+      id: record.credential_id,
+      display_hint: record.metadata?.display_hint ?? 'Credential',
+      total_requests: stats.calls,
+      success_count: stats.success,
+      failure_count: stats.fail,
+      avg_latency_ms: stats.avg_latency_ms,
+      last_used: stats.last_used,
+    };
   });
 
   fastify.post('/v1/keys/:key/test', {

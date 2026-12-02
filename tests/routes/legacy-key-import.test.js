@@ -15,6 +15,7 @@ vi.mock('../../src/db/credentials.js', () => ({
   promoteStagedCredentialToGateway: vi.fn(),
   ensureCredentialIndexes: vi.fn(),
   getActiveCredentialMaterial: vi.fn(),
+  recordGatewayCredentialTest: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('../../src/db/apiKeys.js', () => ({
   recordKeyTest: vi.fn().mockResolvedValue(undefined),

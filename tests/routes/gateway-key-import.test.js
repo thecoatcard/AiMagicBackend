@@ -2,8 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 
 vi.mock('../../src/db/client.js', () => ({ getDb: vi.fn() }));
-vi.mock('../../src/db/credentials.js', () => ({
-  createEncryptedCredential: vi.fn(), ensureCredentialIndexes: vi.fn(), getActiveCredentialMaterial: vi.fn(),
+vi.mock('../../src/db/credentials.js', async importOriginal => ({
+  ...(await importOriginal()),
+  createEncryptedCredential: vi.fn(),
+  ensureCredentialIndexes: vi.fn(),
+  getActiveCredentialMaterial: vi.fn(),
+  recordGatewayCredentialTest: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('../../src/services/gemini.js', () => ({ generateContent: vi.fn() }));
 vi.mock('../../src/gateway/adminTextModel.js', () => ({ resolveAdminTextModel: vi.fn() }));

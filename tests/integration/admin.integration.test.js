@@ -29,10 +29,19 @@ describe('Admin Routes Integration', () => {
     const inventoryResponse = await app.inject({ method: 'GET', url: '/v1/keys/gateway', headers });
     const testResponse = await app.inject({ method: 'POST', url: '/v1/keys/gateway/test', headers,
       payload: { credential_ids: ['11111111-1111-4111-8111-111111111111'] } });
+    const enableResponse = await app.inject({ method: 'PATCH', url: '/v1/keys/gateway/11111111-1111-4111-8111-111111111111/enable', headers });
+    const disableResponse = await app.inject({ method: 'PATCH', url: '/v1/keys/gateway/11111111-1111-4111-8111-111111111111/disable', headers });
+    const deleteResponse = await app.inject({ method: 'POST', url: '/v1/keys/gateway/bulk-delete', headers,
+      payload: { credential_ids: ['11111111-1111-4111-8111-111111111111'] } });
+    const statsResponse = await app.inject({ method: 'GET', url: '/v1/keys/gateway/11111111-1111-4111-8111-111111111111/stats', headers });
     expect(importResponse.statusCode).toBe(403);
     expect(legacyImportResponse.statusCode).toBe(403);
     expect(inventoryResponse.statusCode).toBe(403);
     expect(testResponse.statusCode).toBe(403);
+    expect(enableResponse.statusCode).toBe(403);
+    expect(disableResponse.statusCode).toBe(403);
+    expect(deleteResponse.statusCode).toBe(403);
+    expect(statsResponse.statusCode).toBe(403);
   });
 
   describe('credential test and deletion endpoints', () => {

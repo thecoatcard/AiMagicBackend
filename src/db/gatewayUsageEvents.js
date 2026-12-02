@@ -121,10 +121,53 @@ export async function appendGatewayUsageEvent(input) {
   return { status, eventId };
 }
 
+/**
+ * Aggregates gateway attempt stats per credential ID for admin inventory & usage modal.
+ * Returns an empty Map if the collection or aggregate API is unavailable.
+ */
+export async function getGatewayCredentialUsageMap(credentialIds) {
+  const ids = (credentialIds ?? [])
+    .filter(id => typeof id === 'string' && UUID.test(id))
+    .map(id => id.toLowerCase());
+  if (!ids.length) return new Map();
+  try {
+    const collection = (await getDb()).collection(COLLECTION);
+    if (typeof collection?.aggregate !== 'function') return new Map();
+    const rows = await collection.aggregate([
+      { $match: { credential_id: { $in: ids } } },
+      {
+        $group: {
+          _id: '$credential_id',
+          calls: { $sum: 1 },
+          success: { $sum: { $cond: [{ $eq: ['$status', PROVIDER_ATTEMPT_STATES.SUCCEEDED] }, 1, 0] } },
+          fail: { $sum: { $cond: [{ $eq: ['$status', PROVIDER_ATTEMPT_STATES.FAILED] }, 1, 0] } },
+          total_latency: { $sum: { $ifNull: ['$latency_ms', 0] } },
+          latency_count: { $sum: { $cond: [{ $ne: ['$latency_ms', null] }, 1, 0] } },
+          last_used: { $max: '$occurred_at' },
+        },
+      },
+    ]).toArray();
+    const map = new Map();
+    for (const row of rows) {
+      map.set(row._id, {
+        calls: row.calls ?? 0,
+        success: row.success ?? 0,
+        fail: row.fail ?? 0,
+        avg_latency_ms: row.latency_count > 0 ? Math.round(row.total_latency / row.latency_count) : 0,
+        last_used: row.last_used instanceof Date ? row.last_used.toISOString() : (row.last_used ?? null),
+      });
+    }
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+
 export async function ensureGatewayUsageEventIndexes() {
   const collection = (await getDb()).collection(COLLECTION);
   // MongoDB's built-in unique _id index enforces one final event per attempt.
   await collection.createIndex({ account_email: 1, product: 1, occurred_at: -1, _id: -1 });
   // The retention index covers all-product date reads; this covers one product.
   await collection.createIndex({ product: 1, occurred_at: -1, _id: -1 });
+  await collection.createIndex({ credential_id: 1, occurred_at: -1 });
 }
