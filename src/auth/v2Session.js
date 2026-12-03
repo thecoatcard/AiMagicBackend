@@ -1,6 +1,7 @@
 import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
 import { getUser } from '../db/users.js';
+import { getRedis } from '../redis/client.js';
 import { createInstallation, getActiveInstallation, revokeInstallation } from '../db/installations.js';
 import { issueRefreshToken, rotateRefreshToken, revokeRefreshFamily } from '../db/refreshTokens.js';
 
@@ -22,6 +23,8 @@ function signAccessToken({ accountEmail, role, plan, installation }) {
 // Two database reads per request become one per installation every few seconds.
 const authCacheTtlMs = () => Number(process.env.AUTH_CACHE_TTL_MS ?? 15_000);
 const AUTH_CACHE_MAX = 5_000;
+// Redis copy for fast path accounts. A block or revoke is seen after this many seconds at most.
+const SHARED_AUTH_TTL_SECONDS = 120;
 const validAuthCache = new Map();
 
 export function clearInstallationAuthCache() {
@@ -105,6 +108,20 @@ export async function validateInstallationAccessToken(token) {
   const cached = validAuthCache.get(cacheKey);
   if (cached && cached.expires > Date.now()) return cached.result;
   validAuthCache.delete(cacheKey);
+  // Fast path accounts also keep the verified user in Redis, so a cold process or a second instance
+  // does not read MongoDB on the request path.
+  const sharedKey = `gateway:auth:v1:${cacheKey}`;
+  const shared = config.fastPathFor?.(payload.email);
+  if (shared) {
+    const raw = await getRedis().get(sharedKey).catch(() => null);
+    if (raw) {
+      try {
+        const result = JSON.parse(raw);
+        validAuthCache.set(cacheKey, { result, expires: Date.now() + authCacheTtlMs() });
+        return result;
+      } catch { /* fall through to the database */ }
+    }
+  }
   try {
     const [installation, user] = await Promise.all([
       getActiveInstallation(payload.installation_id),
@@ -122,6 +139,7 @@ export async function validateInstallationAccessToken(token) {
       product: installation.product,
       installationId: installation.installation_id,
     };
+    if (shared) getRedis().set(sharedKey, JSON.stringify(result), 'EX', SHARED_AUTH_TTL_SECONDS).catch(() => {});
     if (authCacheTtlMs() > 0) {
       validAuthCache.set(cacheKey, { result, expires: Date.now() + authCacheTtlMs() });
       // Maps keep insertion order, so the first key is the oldest entry.
