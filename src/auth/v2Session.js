@@ -18,6 +18,16 @@ function signAccessToken({ accountEmail, role, plan, installation }) {
   }, config.jwtSecret, { expiresIn: ACCESS_TTL_SECONDS, audience: 'gateway' });
 }
 
+// Only successful checks are kept, so a block or revoke takes effect within this window.
+// Two database reads per request become one per installation every few seconds.
+const authCacheTtlMs = () => Number(process.env.AUTH_CACHE_TTL_MS ?? 15_000);
+const AUTH_CACHE_MAX = 5_000;
+const validAuthCache = new Map();
+
+export function clearInstallationAuthCache() {
+  validAuthCache.clear();
+}
+
 function isActiveUser(user) {
   return Boolean(user && user.status === 'active');
 }
@@ -91,6 +101,10 @@ export async function validateInstallationAccessToken(token) {
   if (payload.typ !== 'gateway_access_v2' || !payload.installation_id || !payload.email || !payload.product) {
     return { valid: false, reason: 'invalid_token' };
   }
+  const cacheKey = `${payload.installation_id}|${payload.email}|${payload.product}`;
+  const cached = validAuthCache.get(cacheKey);
+  if (cached && cached.expires > Date.now()) return cached.result;
+  validAuthCache.delete(cacheKey);
   try {
     const [installation, user] = await Promise.all([
       getActiveInstallation(payload.installation_id),
@@ -100,7 +114,7 @@ export async function validateInstallationAccessToken(token) {
       return { valid: false, reason: 'installation_revoked' };
     }
     if (!isActiveUser(user)) return { valid: false, reason: 'account_unavailable' };
-    return {
+    const result = {
       valid: true,
       email: user.email,
       role: user.role ?? 'user',
@@ -108,6 +122,12 @@ export async function validateInstallationAccessToken(token) {
       product: installation.product,
       installationId: installation.installation_id,
     };
+    if (authCacheTtlMs() > 0) {
+      validAuthCache.set(cacheKey, { result, expires: Date.now() + authCacheTtlMs() });
+      // Maps keep insertion order, so the first key is the oldest entry.
+      while (validAuthCache.size > AUTH_CACHE_MAX) validAuthCache.delete(validAuthCache.keys().next().value);
+    }
+    return result;
   } catch {
     return { valid: false, reason: 'auth_store_unavailable' };
   }

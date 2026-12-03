@@ -82,6 +82,7 @@ describe('createGeminiTextDispatch()', () => {
       retryable: true,
       providerStatus: 429,
       providerErrorClass: 'RATE_LIMITED',
+      providerRateScope: 'minute',
     });
     stores.generate.mockResolvedValue({ status: 503, data: null, parseError: true });
     await expect(dispatch()).resolves.toEqual({

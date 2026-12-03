@@ -83,6 +83,7 @@ describe('createGeminiStreamDispatch()', () => {
 
     expect(await run(sink)).toEqual({
       status: 'FAILED', usage: null, retryable: true, providerStatus: 429, providerErrorClass: 'RATE_LIMITED',
+      providerRateScope: 'minute',
     });
     expect(sink.start).not.toHaveBeenCalled();
     expect(body.destroyed).toBe(true);

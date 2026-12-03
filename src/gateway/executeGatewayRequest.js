@@ -105,9 +105,20 @@ export async function executeGatewayRequest({
   let credentialLease;
   let providerMayHaveRun = false;
   let knownOutcomeCommitted = false;
+  // Per stage milliseconds, logged once per request so slow stages are visible.
+  const timing = { attempts: 0 };
+  const begun = performance.now();
+  let mark = begun;
+  const lap = name => {
+    const now = performance.now();
+    timing[name] = (timing[name] ?? 0) + Math.round(now - mark);
+    mark = now;
+  };
   try {
     await ensureGatewayExecutionIndexes();
+    mark = performance.now();
     const { status, admission } = await createOrGetAdmission(request);
+    lap('admission');
     requestId = admission.request_id;
     if (status === 'replayed') return { status, requestId, state: admission.state };
     if (status === 'conflict') return { status, requestId };
@@ -121,6 +132,7 @@ export async function executeGatewayRequest({
       reservationId: requestId,
     };
     const reserved = await reserveGatewayQuota(scope);
+    lap('reserve');
     if (!reserved.allowed) {
       assertTransition(await transitionAdmission({ requestId, from: STATE.ADMITTED, to: STATE.CANCELLED }));
       return { status: 'denied', requestId, reason: reserved.reason };
@@ -129,8 +141,11 @@ export async function executeGatewayRequest({
     lease = { ...scope, leaseToken };
     assertTransition(await confirmAdmissionReservation({ requestId, leaseToken }));
     assertTransition(await claimAdmissionDispatch({ requestId, leaseToken }));
+    lap('claim');
     let candidate = { credentialId: normalizedCredential, dispatch };
     for (let attemptNumber = 1; attemptNumber <= MAX_ATTEMPTS; attemptNumber++) {
+      timing.attempts = attemptNumber;
+      mark = performance.now();
       const wantedCredential = gatewayUsageScope({ ...request, credentialId: candidate.credentialId }).credential_id;
       credentialLease = await acquireGatewayCredential({
         credentialId: wantedCredential, product: admission.product, ttlMs: maxProviderMs,
@@ -149,6 +164,7 @@ export async function executeGatewayRequest({
         return { status: attemptNumber === 1 ? 'unavailable' : 'failed', requestId };
       }
       const candidateCredential = credentialLease.credentialId;
+      lap('lease');
       // The attempt record and the lease checks do not depend on each other.
       const checkedAt = performance.now();
       const [attempt, [quotaRemaining, credentialRemaining]] = await Promise.all([
@@ -162,6 +178,7 @@ export async function executeGatewayRequest({
         ]),
       ]);
       const remaining = Math.min(quotaRemaining, credentialRemaining) - Math.ceil(performance.now() - checkedAt);
+      lap('prepare');
 
       let outcome = { status: STATE.CANCELLED };
       let latencyMs = null;
@@ -174,6 +191,7 @@ export async function executeGatewayRequest({
           return candidate.dispatch(context);
         }, { requestId, attemptId: attempt.attempt_id, credentialId: candidateCredential, credentialLease, signal: dispatchSignal });
         latencyMs = Math.ceil(performance.now() - started);
+        lap('provider');
       }
 
       let next = null;
@@ -181,7 +199,7 @@ export async function executeGatewayRequest({
         try {
           next = await retry({
             attemptNumber, providerStatus: outcome.providerStatus, providerErrorClass: outcome.providerErrorClass,
-            credentialId: candidateCredential,
+            providerRateScope: outcome.providerRateScope, credentialId: candidateCredential,
           });
         }
         catch { next = null; }
@@ -195,7 +213,9 @@ export async function executeGatewayRequest({
         candidate = next;
         continue;
       }
+      lap('persist');
       assertTransition(await transitionAdmission({ requestId, from: STATE.DISPATCHING, to: outcome.status }));
+      lap('finish');
       knownOutcomeCommitted = outcome.status !== STATE.UNRESOLVED;
       if (outcome.status === STATE.SUCCEEDED) {
         const usage = normalizeGatewayUsage(outcome.usage);
@@ -208,6 +228,7 @@ export async function executeGatewayRequest({
     const status = providerMayHaveRun ? 'unresolved' : 'unavailable';
     return requestId ? { status, requestId } : { status };
   } finally {
+    if (requestId) console.info('[gateway] timing', { requestId, totalMs: Math.round(performance.now() - begun), ...timing });
     if (!providerMayHaveRun || knownOutcomeCommitted) {
       // Exact-token leases expire independently if either store fails.
       const releases = [];

@@ -4,11 +4,16 @@ import { createGeminiStreamDispatch } from './geminiStreamAdapter.js';
 import { createGeminiTextDispatch } from './geminiTextAdapter.js';
 import { isMappedTool } from './geminiRequestOptions.js';
 import { PROVIDER_ERROR_CLASS as ERROR_CLASS } from './providerErrors.js';
+import {
+  coolingKeyIds, coolingModelCount, isKeyCooling, markModelFailed, markRateLimited, orderModels,
+} from './providerHealth.js';
 import { rememberRejectedModel, selectTextModels } from './textModelSelection.js';
 import { decodedBase64Bytes } from './requestContract.js';
 
 // Per model: up to 5 keys, because keys the provider rejects leave rotation.
 const MAX_KEYS_PER_MODEL = 5;
+// A key limited on this many models is out for all of them, so it leaves rotation for a while.
+const KEY_EXHAUSTED_MODELS = 2;
 const KEY_FAILURES = new Set([401, 403, 429]);
 const SERVER_FAILURES = new Set([500, 502, 503, 504]);
 const BAD_KEY_CLASSES = new Set([ERROR_CLASS.KEY_LEAKED, ERROR_CLASS.KEY_PERMISSION, ERROR_CLASS.KEY_INVALID]);
@@ -67,12 +72,17 @@ export function createGatewayWiring({
   cooldownKey = cooldownCredential,
 } = {}) {
   // Acts on the provider error label. Never throws: health upkeep must not fail a request.
-  async function recordKeyHealth(credentialId, errorClass, model) {
+  // A 429 cools only the (key, model) pair. The key itself is cooled in the database
+  // once it is limited on two or more models, which means the key is out, not the model.
+  async function recordKeyHealth(credentialId, errorClass, model, { scope, status, serverRetried } = {}) {
     try {
       if (errorClass === ERROR_CLASS.MODEL_UNSUPPORTED) rememberRejectedModel(model);
       else if (typeof credentialId !== 'string') return;
       else if (BAD_KEY_CLASSES.has(errorClass)) await quarantineKey(credentialId, errorClass);
-      else if (errorClass === ERROR_CLASS.RATE_LIMITED) await cooldownKey(credentialId);
+      else if (errorClass === ERROR_CLASS.RATE_LIMITED) {
+        markRateLimited(credentialId, model, { scope });
+        if (coolingModelCount(credentialId) >= KEY_EXHAUSTED_MODELS) await cooldownKey(credentialId);
+      } else if (SERVER_FAILURES.has(status) && serverRetried) markModelFailed(model);
     } catch {
       // The lease and the cooldown expire on their own, so a missed write only delays the cleanup.
     }
@@ -100,15 +110,24 @@ export function createGatewayWiring({
     ]);
     const configured = assigned ? [assigned, ...fallbacks] : fallbacks;
     const needsInstructionOrTools = Boolean(input.input.systemInstruction) || (input.tools?.length ?? 0) > 0;
-    const models = selectTextModels([...new Set(configured)], { needsInstructionOrTools }).slice(0, 5);
+    // Keep the configured order. A model moves back only while it is failing (see providerHealth.js).
+    const models = orderModels(selectTextModels([...new Set(configured)], { needsInstructionOrTools }).slice(0, 5));
     if (!models.length) return null;
+    // The key picked before the model was known may be cooling for this model. Pick another then.
+    let firstId = credentialId;
+    if (isKeyCooling(firstId, models[0])) {
+      const other = await selectCredential({ product: user.product, excludeIds: [firstId, ...coolingKeyIds(models[0])] });
+      if (other) firstId = other;
+    }
     let modelIndex = 0;
-    let tried = new Set([credentialId]);
+    let tried = new Set([firstId]);
     let serverRetried = false;
     return {
-      first: build(models[0], credentialId),
-      retry: async ({ providerStatus, providerErrorClass, credentialId: failedId }) => {
-        await recordKeyHealth(failedId, providerErrorClass, models[modelIndex]);
+      credentialId: firstId,
+      first: build(models[0], firstId),
+      retry: async ({ providerStatus, providerErrorClass, providerRateScope, credentialId: failedId }) => {
+        await recordKeyHealth(failedId, providerErrorClass, models[modelIndex],
+          { scope: providerRateScope, status: providerStatus, serverRetried });
         let nextId = null;
         // Invalid or unavailable models are not repaired by rotating keys. Try another
         // key for credential, quota and pre-send failures, and once for a 5xx.
@@ -119,7 +138,7 @@ export function createGatewayWiring({
           rotateKey = true;
         }
         if (rotateKey && tried.size < MAX_KEYS_PER_MODEL) {
-          nextId = await selectCredential({ product: user.product, excludeIds: [...tried] });
+          nextId = await selectCredential({ product: user.product, excludeIds: [...new Set([...tried, ...coolingKeyIds(models[modelIndex])])] });
           if (tried.has(nextId)) nextId = null;
         }
         if (!nextId) {
@@ -127,7 +146,9 @@ export function createGatewayWiring({
           if (modelIndex >= models.length) return null;
           tried = new Set();
           serverRetried = false;
-          nextId = await selectCredential({ product: user.product });
+          const cooling = coolingKeyIds(models[modelIndex]);
+          nextId = await selectCredential({ product: user.product, ...(cooling.length && { excludeIds: cooling }) });
+          nextId ??= cooling.length ? await selectCredential({ product: user.product }) : null;
           if (!nextId) return null;
         }
         tried.add(nextId);
@@ -153,6 +174,7 @@ export function createGatewayWiring({
       if (!candidates) return null;
       return {
         ...base,
+        credentialId: candidates.credentialId,
         dispatch: candidates.first.dispatch,
         retry: candidates.retry,
       };
@@ -191,6 +213,7 @@ export function createGatewayWiring({
       if (!candidates) return null;
       return {
         ...base,
+        credentialId: candidates.credentialId,
         limits: { maxEvents, maxEventBytes, maxStreamBytes, drainTimeoutMs },
         createDispatch: candidates.first.createDispatch,
         retry: candidates.retry,

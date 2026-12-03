@@ -54,6 +54,16 @@ export function classifyProviderError(status, data) {
 }
 
 /**
+ * Tells a per-day quota 429 from a per-minute one, so a key that is out for the
+ * day is not probed every minute. Anything unclear counts as per-minute.
+ */
+export function rateLimitScope(data) {
+  let text = '';
+  try { text = JSON.stringify(data?.error ?? '').slice(0, 4000); } catch { /* unreadable body */ }
+  return /PerDay|per day|daily/i.test(text) ? 'day' : 'minute';
+}
+
+/**
  * Reads at most a few KiB of an error body and parses it. Returns null on any
  * problem or if the body is slow, so a stuck error body never delays the retry.
  */

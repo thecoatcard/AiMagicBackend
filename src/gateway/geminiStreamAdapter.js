@@ -1,7 +1,7 @@
 import { getActiveCredentialMaterial } from '../db/credentials.js';
 import { streamGenerateContent } from '../services/gemini.js';
 import { buildProviderOptions } from './geminiRequestOptions.js';
-import { classifyProviderError, isConnectPhaseError, readErrorBody } from './providerErrors.js';
+import { classifyProviderError, isConnectPhaseError, rateLimitScope, readErrorBody } from './providerErrors.js';
 
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -93,10 +93,12 @@ export function createGeminiStreamDispatch({
         console.warn(`[gateway] stream failed: provider_status:${result.status}`, {
           requestId: context.requestId, model: providerModel,
         });
-        const providerErrorClass = classifyProviderError(result.status, await readErrorBody(body));
+        const errorBody = await readErrorBody(body);
+        const providerErrorClass = classifyProviderError(result.status, errorBody);
         return {
           status: 'FAILED', usage: null, retryable: RETRYABLE_PROVIDER_STATUS.has(result.status),
           providerStatus: result.status, providerErrorClass,
+          ...(result.status === 429 && { providerRateScope: rateLimitScope(errorBody) }),
         };
       }
 

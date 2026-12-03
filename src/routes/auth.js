@@ -13,7 +13,7 @@ import { getRedis } from '../redis/client.js';
 import { exchangeSupportGrant, revokeSupportSession } from '../auth/supportImpersonation.js';
 import { recordAuditLog } from '../db/auditLog.js';
 import jwt from 'jsonwebtoken';
-import { createInstallationSession, rotateInstallationSession } from '../auth/v2Session.js';
+import { clearInstallationAuthCache, createInstallationSession, rotateInstallationSession } from '../auth/v2Session.js';
 import { revokeRefreshToken } from '../db/refreshTokens.js';
 import { revokeInstallation } from '../db/installations.js';
 
@@ -226,6 +226,7 @@ export async function authRoutes(fastify) {
     await revokeRefreshToken(request.body.refresh_token, 'logout').catch(() => {});
     if (request.body.installation_id) {
       await revokeInstallation(request.body.installation_id, 'logout').catch(() => {});
+      clearInstallationAuthCache();
     }
     return { logged_out: true };
   });

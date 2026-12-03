@@ -1,5 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { GATEWAY_CAPABILITY_PROFILES as profiles } from '../../src/gateway/capabilityPolicy.js';
+import {
+  isKeyCooling, isModelDemoted, markRateLimited, orderModels, resetProviderHealth,
+} from '../../src/gateway/providerHealth.js';
 import { clearRejectedModels } from '../../src/gateway/textModelSelection.js';
 import { createGatewayWiring, estimateTokens } from '../../src/gateway/gatewayWiring.js';
 import { getActiveCredentialMaterial } from '../../src/db/credentials.js';
@@ -25,6 +28,8 @@ function context(product, operation, input, tools = []) {
 }
 
 describe('gateway wiring', () => {
+  beforeEach(() => resetProviderHealth());
+
   it('applies a task override only to its operation and keeps the text fallback chain', async () => {
     vi.mocked(getActiveCredentialMaterial).mockResolvedValue('fixture');
     vi.mocked(generateContent).mockResolvedValue({ status: 200, data: {
@@ -133,7 +138,7 @@ describe('gateway wiring', () => {
     expect(fresh.credentialId).toBe(ids[0]);
   });
 
-  it('quarantines a key the provider rejected and cools a rate limited key', async () => {
+  it('quarantines a key the provider rejected and cools a key only when it is out on several models', async () => {
     const quarantineKey = vi.fn().mockResolvedValue(true);
     const cooldownKey = vi.fn().mockResolvedValue(true);
     const wiring = createGatewayWiring({ selectCredential: async () => credentialId, quarantineKey, cooldownKey,
@@ -141,12 +146,40 @@ describe('gateway wiring', () => {
     const prepared = await wiring.prepare(context('web', 'web_chat', { text: 'hello' }));
     await prepared.retry({ providerStatus: 403, providerErrorClass: 'KEY_LEAKED', credentialId });
     expect(quarantineKey).toHaveBeenCalledWith(credentialId, 'KEY_LEAKED');
-    await prepared.retry({ providerStatus: 429, providerErrorClass: 'RATE_LIMITED', credentialId });
+    // First 429 cools only the pair (key, model). The key stays usable for other models.
+    const limited = await wiring.prepare(context('web', 'web_chat', { text: 'hello' }));
+    await limited.retry({ providerStatus: 429, providerErrorClass: 'RATE_LIMITED', credentialId });
+    expect(cooldownKey).not.toHaveBeenCalled();
+    expect(isKeyCooling(credentialId, 'model-one')).toBe(true);
+    expect(isKeyCooling(credentialId, 'model-two')).toBe(false);
+    // The retry moved to model-two. A 429 there too means the key itself is out.
+    await limited.retry({ providerStatus: 429, providerErrorClass: 'RATE_LIMITED', credentialId }).catch(() => {});
     expect(cooldownKey).toHaveBeenCalledWith(credentialId);
     await prepared.retry({ providerStatus: 503, providerErrorClass: 'OTHER', credentialId }).catch(() => {});
     await prepared.retry({ providerStatus: 500, credentialId }).catch(() => {});
     expect(quarantineKey).toHaveBeenCalledTimes(1);
     expect(cooldownKey).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the preferred model first and moves it behind only while it is failing', async () => {
+    const other = '2a9f0f2c-9b0e-4b1e-8d5b-3f2f6f7e1a11';
+    expect(orderModels(['model-one', 'model-two'])).toEqual(['model-one', 'model-two']);
+    markRateLimited(credentialId, 'model-one');
+    expect(isModelDemoted('model-one')).toBe(false);
+    markRateLimited(other, 'model-one');
+    expect(isModelDemoted('model-one')).toBe(true);
+    expect(orderModels(['model-one', 'model-two'])).toEqual(['model-two', 'model-one']);
+    resetProviderHealth();
+    expect(orderModels(['model-one', 'model-two'])).toEqual(['model-one', 'model-two']);
+  });
+
+  it('picks another key when the first key is cooling for the first model', async () => {
+    const other = '2a9f0f2c-9b0e-4b1e-8d5b-3f2f6f7e1a11';
+    markRateLimited(credentialId, 'model-one');
+    const select = vi.fn(async ({ excludeIds } = {}) => (excludeIds?.includes(credentialId) ? other : credentialId));
+    const wiring = createGatewayWiring({ selectCredential: select, resolveTextModels: async () => ['model-one'] });
+    const prepared = await wiring.prepare(context('web', 'web_chat', { text: 'hello' }));
+    expect(prepared.credentialId).toBe(other);
   });
 
   it('keeps retrying when the health write fails', async () => {

@@ -1,7 +1,7 @@
 import { getActiveCredentialMaterial } from '../db/credentials.js';
 import { generateContent } from '../services/gemini.js';
 import { buildProviderOptions } from './geminiRequestOptions.js';
-import { classifyProviderError, isConnectPhaseError } from './providerErrors.js';
+import { classifyProviderError, isConnectPhaseError, rateLimitScope } from './providerErrors.js';
 
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -96,6 +96,7 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
         return {
           status: 'FAILED', usage, retryable: RETRYABLE_PROVIDER_STATUS.has(status), providerStatus: status,
           providerErrorClass: classifyProviderError(status, parseError ? null : data),
+          ...(status === 429 && { providerRateScope: rateLimitScope(parseError ? null : data) }),
         };
       }
 
