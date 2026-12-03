@@ -10,7 +10,7 @@ const CLOSE_GRACE_MS = 2000;
 const POLL_MS = 5;
 // Transcript cleanup inside the session. The cleanup starts when the final transcript is complete, using
 // the same signals the client uses (turn complete, or a quiet period), and never blocks the relay.
-const CLEANUP_QUIET_MS = 600;
+const CLEANUP_QUIET_MS = 400;
 const CLEANUP_MAX_MS = 8000;
 const MAX_CLEANED_CHARS = 32_768;
 
