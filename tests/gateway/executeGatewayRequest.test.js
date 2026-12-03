@@ -7,7 +7,6 @@ const stores = vi.hoisted(() => ({
   ensureCredentials: vi.fn(),
   create: vi.fn(),
   reserve: vi.fn(),
-  confirm: vi.fn(),
   claim: vi.fn(),
   begin: vi.fn(),
   remaining: vi.fn(),
@@ -23,8 +22,7 @@ const stores = vi.hoisted(() => ({
 vi.mock('../../src/db/admissions.js', async importOriginal => ({
   ...await importOriginal(),
   createOrGetAdmission: stores.create,
-  confirmAdmissionReservation: stores.confirm,
-  claimAdmissionDispatch: stores.claim,
+  claimAdmissionReservationAndDispatch: stores.claim,
   transitionAdmission: stores.transition,
   ensureAdmissionIndexes: stores.ensureAdmissions,
 }));
@@ -102,7 +100,6 @@ beforeEach(() => {
   stores.ensureCredentials.mockResolvedValue();
   stores.create.mockResolvedValue({ status: 'created', admission: { ...admission, state: 'ADMITTED' } });
   stores.reserve.mockResolvedValue({ allowed: true, reason: 'reserved', leaseToken });
-  stores.confirm.mockResolvedValue({ status: 'transitioned', admission: { ...admission, state: 'RESERVED' } });
   stores.claim.mockResolvedValue({ status: 'transitioned', admission: { ...admission, state: 'DISPATCHING' } });
   stores.begin.mockResolvedValue(attempt);
   stores.remaining.mockResolvedValue(2000);
@@ -139,8 +136,8 @@ describe('executeGatewayRequest()', () => {
     await expect(execute()).resolves.toMatchObject({ status: 'succeeded', requestId, value });
 
     const sequence = [
-      // The first key lease is taken while the admission is confirmed and claimed.
-      stores.create, stores.reserve, stores.acquireCredential, stores.confirm, stores.claim,
+      // The first key lease is taken while the admission is reserved and claimed in one write.
+      stores.create, stores.reserve, stores.acquireCredential, stores.claim,
       stores.begin, stores.remaining, stores.credentialRemaining,
       dispatch, stores.append, stores.finish, stores.transition, stores.release, stores.releaseCredential,
     ];
@@ -156,7 +153,6 @@ describe('executeGatewayRequest()', () => {
       reservationId: requestId,
       ...reservation,
     }));
-    expect(stores.confirm).toHaveBeenCalledWith({ requestId, leaseToken });
     expect(stores.claim).toHaveBeenCalledWith({ requestId, leaseToken });
     expect(stores.remaining).toHaveBeenCalledWith(expect.objectContaining({ reservationId: requestId, leaseToken }));
     expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
@@ -268,7 +264,6 @@ describe('executeGatewayRequest()', () => {
   it.each([
     ['admission insert', stores.create],
     ['quota reservation', stores.reserve],
-    ['reservation confirmation', stores.confirm],
     ['dispatch claim', stores.claim],
     ['attempt insert', stores.begin],
     ['live lease check', stores.remaining],
@@ -286,7 +281,7 @@ describe('executeGatewayRequest()', () => {
     stores.reserve.mockResolvedValueOnce({ allowed: false, reason: 'requests' });
 
     await expect(execute()).resolves.toMatchObject({ status: 'denied', requestId });
-    expect(stores.confirm).not.toHaveBeenCalled();
+    expect(stores.claim).not.toHaveBeenCalled();
     expect(stores.begin).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
   });

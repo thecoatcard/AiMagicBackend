@@ -66,6 +66,9 @@ const READY_KEY = 'gateway:ready:v2';
 // Restored expiries add this margin. The journal stamps times on the app clock
 // before Redis starts its own window, so restoring exactly could end early.
 const RECOVERY_MARGIN_MS = 5000;
+// The ready key is checked at most this often. The reserve script checks it again on every call,
+// so a lost ready key is still caught: the script answers 'recovering' and the next round rebuilds.
+const READY_RECHECK_MS = 5000;
 const GUARDED_RESERVE_LUA = `
   if redis.call('EXISTS', KEYS[4]) == 0 then return {0, 'recovering'} end
   ${RESERVE_GATEWAY_QUOTA_LUA}
@@ -218,7 +221,8 @@ function recoverOnce(redis, force) {
 }
 
 async function reserveWithRecovery(input) {
-  const { journal } = recovery;
+  const state = recovery;
+  const { journal } = state;
   const keys = keysFor(input);
   const entry = {
     id: keys.reservation,
@@ -234,13 +238,17 @@ async function reserveWithRecovery(input) {
   for (let round = 0; round < 2; round++) {
     const redis = getRedis();
     const changed = recovery.verifiedClient !== redis;
-    if (changed || await redis.exists(keys.ready) === 0) await recoverOnce(redis, changed);
+    if (changed || Date.now() - (state.readyCheckedAt ?? 0) >= READY_RECHECK_MS) {
+      if (changed || await redis.exists(keys.ready) === 0) await recoverOnce(redis, changed);
+      state.readyCheckedAt = Date.now();
+    }
     const leaseToken = randomUUID();
     await journal.record({ ...entry, attempt, leaseToken });
     const [allowed, reason] = await evalReserve(
       GUARDED_RESERVE_LUA, [keys.quota, keys.concurrent, keys.reservation, keys.ready], input, leaseToken,
     );
     if (reason === 'recovering') {
+      state.readyCheckedAt = 0;
       await journal.discard(entry.id, attempt).catch(() => {});
       continue;
     }

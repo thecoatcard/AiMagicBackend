@@ -1,7 +1,6 @@
 import {
   ADMISSION_STATES as STATE,
-  claimAdmissionDispatch,
-  confirmAdmissionReservation,
+  claimAdmissionReservationAndDispatch,
   createOrGetAdmission,
   transitionAdmission,
 } from '../db/admissions.js';
@@ -139,8 +138,8 @@ export async function executeGatewayRequest({
     }
     const { leaseToken } = reserved;
     lease = { ...scope, leaseToken };
-    // The first key lease does not depend on the admission state writes, so it is taken
-    // while they run. One database round trip less before the provider call.
+    // The first key lease does not depend on the admission state write, so it is taken
+    // while that write runs. One database round trip less before the provider call.
     const takeLease = async wantedCredential => {
       const first = await acquireGatewayCredential({
         credentialId: wantedCredential, product: admission.product, ttlMs: maxProviderMs,
@@ -154,8 +153,8 @@ export async function executeGatewayRequest({
     const firstWanted = gatewayUsageScope({ ...request, credentialId: normalizedCredential }).credential_id;
     const firstLease = takeLease(firstWanted);
     try {
-      assertTransition(await confirmAdmissionReservation({ requestId, leaseToken }));
-      assertTransition(await claimAdmissionDispatch({ requestId, leaseToken }));
+      // One write records the reservation and claims dispatch: one round trip, not two.
+      assertTransition(await claimAdmissionReservationAndDispatch({ requestId, leaseToken }));
     } catch (error) {
       // The request will not run, so a lease taken in the meantime goes back at once.
       firstLease.then(taken => taken && releaseInBackground([releaseGatewayCredential(taken)]), () => {});
