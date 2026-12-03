@@ -139,7 +139,8 @@ describe('executeGatewayRequest()', () => {
     await expect(execute()).resolves.toMatchObject({ status: 'succeeded', requestId, value });
 
     const sequence = [
-      stores.create, stores.reserve, stores.confirm, stores.claim, stores.acquireCredential,
+      // The first key lease is taken while the admission is confirmed and claimed.
+      stores.create, stores.reserve, stores.acquireCredential, stores.confirm, stores.claim,
       stores.begin, stores.remaining, stores.credentialRemaining,
       dispatch, stores.append, stores.finish, stores.transition, stores.release, stores.releaseCredential,
     ];
@@ -168,6 +169,15 @@ describe('executeGatewayRequest()', () => {
     expect(stores.finish).toHaveBeenCalledWith(expect.objectContaining({ requestId, attemptNumber: 1, state: 'SUCCEEDED' }));
     expect(stores.transition).toHaveBeenCalledWith({ requestId, from: 'DISPATCHING', to: 'SUCCEEDED' });
     expect(stores.release).toHaveBeenCalledWith(expect.objectContaining({ reservationId: requestId, leaseToken }));
+  });
+
+  it('gives back the early key lease when the admission cannot be claimed', async () => {
+    stores.claim.mockResolvedValue({ status: 'conflict' });
+
+    await expect(execute()).resolves.toEqual({ status: 'unavailable', requestId });
+    await flushGatewayReleases();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(stores.releaseCredential).toHaveBeenCalledOnce();
   });
 
   it('does not start an attempt when the credential is leased elsewhere', async () => {

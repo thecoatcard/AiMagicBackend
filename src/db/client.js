@@ -14,6 +14,8 @@ export async function getDb() {
     _connectingPromise = (async () => {
       const client = new MongoClient(config.mongodbUri, {
         maxPoolSize: 100,
+        // Warm connections: a new TLS connection to a remote region costs several round trips.
+        minPoolSize: 5,
         serverSelectionTimeoutMS: 5000,
       });
 

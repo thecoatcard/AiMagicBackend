@@ -139,24 +139,35 @@ export async function executeGatewayRequest({
     }
     const { leaseToken } = reserved;
     lease = { ...scope, leaseToken };
-    assertTransition(await confirmAdmissionReservation({ requestId, leaseToken }));
-    assertTransition(await claimAdmissionDispatch({ requestId, leaseToken }));
+    // The first key lease does not depend on the admission state writes, so it is taken
+    // while they run. One database round trip less before the provider call.
+    const takeLease = async wantedCredential => {
+      const first = await acquireGatewayCredential({
+        credentialId: wantedCredential, product: admission.product, ttlMs: maxProviderMs,
+      });
+      // The picked key may have been taken by another request since it was chosen.
+      // Take any other free key instead of failing. Leases stay exclusive.
+      return first ?? acquireGatewayCredential({
+        product: admission.product, ttlMs: maxProviderMs, excludeIds: [wantedCredential],
+      });
+    };
+    const firstWanted = gatewayUsageScope({ ...request, credentialId: normalizedCredential }).credential_id;
+    const firstLease = takeLease(firstWanted);
+    try {
+      assertTransition(await confirmAdmissionReservation({ requestId, leaseToken }));
+      assertTransition(await claimAdmissionDispatch({ requestId, leaseToken }));
+    } catch (error) {
+      // The request will not run, so a lease taken in the meantime goes back at once.
+      firstLease.then(taken => taken && releaseInBackground([releaseGatewayCredential(taken)]), () => {});
+      throw error;
+    }
     lap('claim');
     let candidate = { credentialId: normalizedCredential, dispatch };
     for (let attemptNumber = 1; attemptNumber <= MAX_ATTEMPTS; attemptNumber++) {
       timing.attempts = attemptNumber;
       mark = performance.now();
       const wantedCredential = gatewayUsageScope({ ...request, credentialId: candidate.credentialId }).credential_id;
-      credentialLease = await acquireGatewayCredential({
-        credentialId: wantedCredential, product: admission.product, ttlMs: maxProviderMs,
-      });
-      // The picked key may have been taken by another request since it was chosen.
-      // Take any other free key instead of failing. Leases stay exclusive.
-      if (!credentialLease) {
-        credentialLease = await acquireGatewayCredential({
-          product: admission.product, ttlMs: maxProviderMs, excludeIds: [wantedCredential],
-        });
-      }
+      credentialLease = attemptNumber === 1 ? await firstLease : await takeLease(wantedCredential);
       if (!credentialLease) {
         const finalState = attemptNumber === 1 ? STATE.CANCELLED : STATE.FAILED;
         assertTransition(await transitionAdmission({ requestId, from: STATE.DISPATCHING, to: finalState }));
