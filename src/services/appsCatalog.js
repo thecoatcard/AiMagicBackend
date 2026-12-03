@@ -66,9 +66,10 @@ async function fetchReleases(repo, { fetchImpl = fetch, token = process.env.GITH
 
 /** Every app with all of its published versions, newest first. A repo that cannot be reached yields an empty list for its apps. */
 export async function listApps(opts = {}) {
+  const failures = new Map();
   const repos = [...new Set(APPS.map((a) => a.repo))];
   const loaded = new Map(await Promise.all(repos.map(async (r) => {
-    try { return [r, await fetchReleases(r, opts)]; } catch { return [r, null]; }
+    try { return [r, await fetchReleases(r, opts)]; } catch (err) { failures.set(r, err?.message ?? String(err)); return [r, null]; }
   })));
   return APPS.map(({ asset, repo, ...app }) => {
     const releases = loaded.get(repo);
@@ -91,7 +92,7 @@ export async function listApps(opts = {}) {
       }
     }
     const versions = [...byVersion.values()].sort((a, b) => cmp(a.version, b.version));
-    return { ...app, repo, latest: versions[0]?.version ?? null, versions, available: releases !== null };
+    return { ...app, repo, latest: versions[0]?.version ?? null, versions, available: releases !== null, error: failures.get(repo) ?? null };
   });
 }
 
