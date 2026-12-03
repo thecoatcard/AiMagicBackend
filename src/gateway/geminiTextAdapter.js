@@ -71,9 +71,12 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
       }
       validContext = true;
       signal.throwIfAborted();
-      const key = credentialLease
-        ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
-        : await getActiveCredentialMaterial(credentialId);
+      // The fast path passes a cached key, so no database read happens here.
+      const key = context.credentialKey !== undefined
+        ? context.credentialKey
+        : credentialLease
+          ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
+          : await getActiveCredentialMaterial(credentialId);
       signal.throwIfAborted();
       if (key === null) {
         console.warn('[gateway] generate failed: credential_not_active', { requestId: context.requestId, model: providerModel });

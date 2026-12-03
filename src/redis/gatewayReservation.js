@@ -127,7 +127,7 @@ function scopeSegment(value, name, maxLength) {
   return encodeURIComponent(requireString(value, name, maxLength));
 }
 
-function keysFor({ accountEmail, installationId, product, reservationId }) {
+export function keysFor({ accountEmail, installationId, product, reservationId }) {
   const scope = [
     encodeURIComponent(requireString(accountEmail, 'accountEmail', 320).toLowerCase()),
     scopeSegment(installationId, 'installationId', 200),

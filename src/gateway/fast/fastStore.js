@@ -1,0 +1,117 @@
+// Redis side of the queue based fast path. One call admits the request (idempotency,
+// quota and concurrency), one pipeline finishes it (state, lease release, persist job).
+// No database is touched here. The persist worker writes the job to MongoDB later.
+import { createHash, randomUUID } from 'node:crypto';
+import { canonicalPayloadHash } from '../../db/admissions.js';
+import { getRedis } from '../../redis/client.js';
+import { FINALIZE_GATEWAY_RESERVATION_LUA, RESERVE_GATEWAY_QUOTA_LUA, keysFor } from '../../redis/gatewayReservation.js';
+
+export const PERSIST_STREAM = 'gateway:persist:v1';
+export const PERSIST_DEAD_STREAM = 'gateway:persist:dead:v1';
+export const REQUEST_TTL_SECONDS = 24 * 60 * 60;
+const STREAM_MAXLEN = 200_000;
+// A request still DISPATCHING after the longest provider time plus this margin is reported as UNRESOLVED.
+const STALE_MARGIN_MS = 60_000;
+
+const requestKey = requestId => `gateway:fast:req:${requestId}`;
+
+// Idempotency first. A replay returns the stored record. A new request then runs the same quota
+// script as the database backed flow and records itself in the same atomic call.
+const RECORD_NEW_REQUEST = `
+  redis.call('SET', KEYS[4], ARGV[10], 'EX', ARGV[13])
+  redis.call('HSET', KEYS[5], 'request_id', ARGV[10], 'payload_hash', ARGV[11], 'state', 'DISPATCHING',
+    'created_ms', ARGV[12], 'meta', ARGV[14])
+  redis.call('EXPIRE', KEYS[5], ARGV[13])
+  return {1, 'reserved'}
+`;
+const RESERVED_RETURN = "return {1, 'reserved'}";
+if (!RESERVE_GATEWAY_QUOTA_LUA.includes(RESERVED_RETURN)) throw new Error('Reserve script changed');
+export const ADMIT_LUA = `
+  local existing = redis.call('GET', KEYS[4])
+  if existing then
+    local record = redis.call('HMGET', 'gateway:fast:req:' .. existing, 'payload_hash', 'state', 'created_ms')
+    return {2, existing, record[1] or '', record[2] or '', record[3] or ''}
+  end
+  ${RESERVE_GATEWAY_QUOTA_LUA.replace(RESERVED_RETURN, RECORD_NEW_REQUEST)}
+`;
+
+function idempotencyKeyFor({ accountEmail, installationId, product, operation, idempotencyKey }) {
+  const scope = [accountEmail.toLowerCase(), installationId, product, operation, idempotencyKey].join('\u0000');
+  return `gateway:fast:idem:${createHash('sha256').update(scope).digest('hex')}`;
+}
+
+function effectiveState(state, createdMs, maxProviderMs) {
+  if (state !== 'DISPATCHING') return state;
+  const age = Date.now() - Number(createdMs);
+  return Number.isFinite(age) && age > maxProviderMs + STALE_MARGIN_MS ? 'UNRESOLVED' : state;
+}
+
+/**
+ * Admits one request with a single Redis round trip.
+ * Returns created (with the quota lease), denied, replayed or conflict.
+ */
+export async function fastAdmit({ request, reservation, maxProviderMs }) {
+  const requestId = randomUUID();
+  const leaseToken = randomUUID();
+  const createdMs = Date.now();
+  const scope = { ...reservation, accountEmail: request.accountEmail, installationId: request.installationId,
+    product: request.product, reservationId: requestId };
+  const keys = keysFor(scope);
+  const payloadHash = canonicalPayloadHash(request.payload);
+  const meta = JSON.stringify({
+    account_email: request.accountEmail.toLowerCase(), installation_id: request.installationId,
+    product: request.product, operation: request.operation, idempotency_key: request.idempotencyKey,
+  });
+  const { limits, units, quotaTtlSeconds, leaseTtlSeconds } = reservation;
+  const reply = await getRedis().eval(
+    ADMIT_LUA, 5, keys.quota, keys.concurrent, keys.reservation, idempotencyKeyFor(request), requestKey(requestId),
+    units.requests, units.tokens, units.concurrent, limits.requests, limits.tokens, limits.concurrent,
+    quotaTtlSeconds, leaseTtlSeconds, leaseToken, requestId, payloadHash, createdMs, REQUEST_TTL_SECONDS, meta,
+  );
+  if (reply[0] === 2) {
+    const [, existingId, existingHash, state, createdMs] = reply;
+    if (existingHash !== payloadHash) return { status: 'conflict', requestId: existingId };
+    return { status: 'replayed', requestId: existingId, state: effectiveState(state, createdMs, maxProviderMs) };
+  }
+  if (reply[0] !== 1) return { status: 'denied', reason: reply[1] };
+  return { status: 'created', requestId, lease: { ...scope, leaseToken }, createdMs, payloadHash };
+}
+
+/**
+ * Finishes a request in one pipeline: releases the quota lease (unless the outcome is unknown),
+ * stores the final state for replays and status reads, and queues the persist job.
+ */
+export function fastFinish({ lease, requestId, state, usage, job, releaseLease }) {
+  const keys = keysFor(lease);
+  const pipeline = getRedis().multi();
+  if (releaseLease) pipeline.eval(FINALIZE_GATEWAY_RESERVATION_LUA, 2, keys.concurrent, keys.reservation, lease.leaseToken);
+  pipeline.hset(requestKey(requestId), 'state', state, 'usage', JSON.stringify(usage ?? null), 'finished_ms', Date.now());
+  pipeline.xadd(PERSIST_STREAM, 'MAXLEN', '~', STREAM_MAXLEN, '*', 'job', JSON.stringify(job));
+  return pipeline.exec().then(results => {
+    const failed = results?.find(([error]) => error);
+    if (failed) throw failed[0];
+  });
+}
+
+/** Safe status of one request for its owner, or null when Redis does not have it. */
+export async function fastReadStatus({ requestId, accountEmail, installationId, product, maxProviderMs }) {
+  const record = await getRedis().hgetall(requestKey(requestId));
+  if (!record?.request_id) return null;
+  let meta;
+  try { meta = JSON.parse(record.meta); } catch { return null; }
+  if (meta.account_email !== accountEmail.toLowerCase() || meta.installation_id !== installationId || meta.product !== product) {
+    return null;
+  }
+  let usage = null;
+  try { usage = record.usage ? JSON.parse(record.usage) : null; } catch { usage = null; }
+  const created = Number(record.created_ms);
+  const finished = Number(record.finished_ms);
+  return {
+    request_id: record.request_id,
+    state: effectiveState(record.state, record.created_ms, maxProviderMs),
+    operation: meta.operation,
+    created_at: new Date(created),
+    updated_at: new Date(Number.isFinite(finished) ? finished : created),
+    usage,
+  };
+}

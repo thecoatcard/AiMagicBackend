@@ -258,6 +258,18 @@ export async function selectGatewayCredentialId({ product, excludeIds = [] }) {
   return requireUuid(rows[Math.floor(Math.random() * rows.length)].credential_id, 'credentialId');
 }
 
+/**
+ * Ids of every active, non-quarantined, non-cooling credential scoped to the product.
+ * Used by the fast path to keep an in-process key ring, so no request reads this.
+ */
+export async function listSelectableGatewayCredentialIds(product) {
+  const rows = await (await getDb()).collection(COLLECTION).find(
+    selectableScope(product),
+    { ...MAJORITY_PRIMARY, projection: { _id: 0, credential_id: 1 } },
+  ).limit(200).toArray();
+  return rows.map(row => requireUuid(row.credential_id, 'credentialId'));
+}
+
 /** Returns a conservative remaining lifetime using MongoDB's clock. */
 export async function getGatewayCredentialLeaseRemainingMs(lease) {
   const filter = liveLeaseFilter(lease);

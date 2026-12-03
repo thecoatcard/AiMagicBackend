@@ -28,6 +28,8 @@ import { ensureLiveSessionIndexes } from './db/gatewayLiveSessions.js';
 import { enableGatewayQuotaRecovery } from './redis/gatewayReservation.js';
 import { gatewayQuotaJournal } from './db/gatewayQuotaJournal.js';
 import { startGatewayReconciliation } from './gateway/gatewayReconciliationWorker.js';
+import { flushFastFinishes } from './gateway/fast/executeFastRequest.js';
+import { startFastPersistWorker } from './gateway/fast/persistWorker.js';
 import { startGatewayKeyHealthSweep } from './gateway/keyHealthSweep.js';
 import { flushGatewayReleases } from './gateway/executeGatewayRequest.js';
 import { isReady, markReady } from './middleware/readiness.js';
@@ -146,6 +148,7 @@ async function bootstrap() {
 
 let stopKeyHealthSweep = () => {};
 let stopGatewayReconciliation = async () => {};
+let stopFastPersistWorker = async () => {};
 
 bootstrap().then(() => {
   // Journal every quota reservation so a failed-over Redis is rebuilt before it admits traffic.
@@ -153,6 +156,11 @@ bootstrap().then(() => {
   stopGatewayReconciliation = startGatewayReconciliation({
     onReport: counts => server.log.info({ counts }, '[Gateway] Reconciliation scan finished'),
   });
+  // Queue based fast path: results reach MongoDB through this worker, never from a request.
+  if (config.fastPathConfigured) {
+    stopFastPersistWorker = startFastPersistWorker({ log: server.log });
+    server.log.info('[Gateway] Fast path persist worker started');
+  }
   markReady();
   // Dead provider keys are removed from rotation at boot and every 30 minutes.
   stopKeyHealthSweep = startGatewayKeyHealthSweep({ onReport: counts => server.log.info({ counts }, '[Gateway] Key health sweep finished') });
@@ -178,6 +186,8 @@ const handleShutdown = async (signal) => {
   await server.close();
   server.log.info('[Server] HTTP listener closed');
   await flushGatewayReleases();
+  await flushFastFinishes();
+  await stopFastPersistWorker();
 
   // 2. Stop the worker (waits for active jobs to finish)
   await stopWorker();

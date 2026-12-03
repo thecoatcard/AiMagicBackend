@@ -1,0 +1,118 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { executeFastRequest, flushFastFinishes } from '../../../src/gateway/fast/executeFastRequest.js';
+
+const credentialA = 'dcb3fcb8-6dfa-4b5e-abe0-2c9b358dba9b';
+const credentialB = '2a9f0f2c-9b0e-4b1e-8d5b-3f2f6f7e1a11';
+const requestId = '7eb7fae2-ad22-4106-831a-8a4945814aa2';
+const request = {
+  accountEmail: 'user@test.com', installationId: 'inst-1', product: 'dictation', operation: 'dictation_cleanup',
+  idempotencyKey: 'key-1', payload: { model: 'text_fast', input: { text: 'hi' }, tools: [] },
+};
+const reservation = { limits: { requests: 10, tokens: 1000, concurrent: 2 }, units: { requests: 1, tokens: 10, concurrent: 1 },
+  quotaTtlSeconds: 60, leaseTtlSeconds: 60 };
+
+let deps;
+let dispatch;
+
+function execute(extra = {}) {
+  return executeFastRequest({ request, reservation, credentialId: credentialA, maxProviderMs: 5000,
+    signal: new AbortController().signal, dispatch, ...extra }, deps);
+}
+
+beforeEach(() => {
+  dispatch = vi.fn().mockResolvedValue({ status: 'SUCCEEDED', value: 'ok', usage: { source: 'observed', inputTokens: 3 } });
+  deps = {
+    admit: vi.fn().mockResolvedValue({ status: 'created', requestId, createdMs: Date.now(), payloadHash: 'h',
+      lease: { ...request, leaseToken: 'lt' } }),
+    finish: vi.fn().mockResolvedValue(undefined),
+    ring: {
+      lease: vi.fn(() => 'token'), release: vi.fn(), select: vi.fn().mockResolvedValue(credentialB),
+      material: vi.fn().mockResolvedValue('secret-key'),
+    },
+  };
+});
+
+describe('executeFastRequest', () => {
+  it('serves a request with one admit and no database access, then queues the result', async () => {
+    await expect(execute()).resolves.toMatchObject({ status: 'succeeded', requestId, value: 'ok',
+      usage: { source: 'observed', input_tokens: 3 } });
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ credentialId: credentialA, credentialKey: 'secret-key' }));
+    await flushFastFinishes();
+    expect(deps.finish).toHaveBeenCalledOnce();
+    const args = deps.finish.mock.calls[0][0];
+    expect(args).toMatchObject({ requestId, state: 'SUCCEEDED', releaseLease: true });
+    expect(args.job).toMatchObject({ request_id: requestId, state: 'SUCCEEDED', operation: 'dictation_cleanup' });
+    expect(args.job.attempts).toHaveLength(1);
+    expect(args.job.attempts[0]).toMatchObject({ credential_id: credentialA, status: 'SUCCEEDED', attempt_number: 1 });
+  });
+
+  it('does not wait for the finish write before returning', async () => {
+    let release;
+    deps.finish.mockReturnValue(new Promise(resolve => { release = resolve; }));
+    await expect(execute()).resolves.toMatchObject({ status: 'succeeded' });
+    release();
+    await flushFastFinishes();
+  });
+
+  it.each([
+    [{ status: 'denied', reason: 'requests' }, { status: 'denied', reason: 'requests' }],
+    [{ status: 'conflict', requestId }, { status: 'conflict', requestId }],
+    [{ status: 'replayed', requestId, state: 'SUCCEEDED' }, { status: 'replayed', requestId, state: 'SUCCEEDED' }],
+  ])('returns %j without dispatching', async (admitted, expected) => {
+    deps.admit.mockResolvedValue(admitted);
+    await expect(execute()).resolves.toEqual(expected);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.finish).not.toHaveBeenCalled();
+  });
+
+  it('is unavailable when Redis fails and nothing was admitted', async () => {
+    deps.admit.mockRejectedValue(new Error('redis down'));
+    await expect(execute()).resolves.toEqual({ status: 'unavailable' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('retries a known failure on the next key and records both attempts', async () => {
+    dispatch.mockResolvedValueOnce({ status: 'FAILED', retryable: true, providerStatus: 429, providerErrorClass: 'RATE_LIMITED' });
+    const second = vi.fn().mockResolvedValue({ status: 'SUCCEEDED', value: 'second', usage: null });
+    const retry = vi.fn().mockResolvedValue({ credentialId: credentialB, dispatch: second });
+    await expect(execute({ retry })).resolves.toMatchObject({ status: 'succeeded', value: 'second' });
+    expect(retry).toHaveBeenCalledWith(expect.objectContaining({ providerStatus: 429, credentialId: credentialA }));
+    await flushFastFinishes();
+    const { job } = deps.finish.mock.calls[0][0];
+    expect(job.attempts.map(item => [item.credential_id, item.status, item.retry_planned ?? false]))
+      .toEqual([[credentialA, 'FAILED', true], [credentialB, 'SUCCEEDED', false]]);
+  });
+
+  it('keeps an unknown outcome fenced and does not release its quota lease', async () => {
+    dispatch.mockRejectedValue(new Error('socket hang up'));
+    await expect(execute()).resolves.toMatchObject({ status: 'unresolved', requestId });
+    await flushFastFinishes();
+    expect(deps.finish.mock.calls[0][0]).toMatchObject({ state: 'UNRESOLVED', releaseLease: false });
+  });
+
+  it('takes another free key when the picked one is leased, and cancels when none is free', async () => {
+    deps.ring.lease.mockReturnValueOnce(null).mockReturnValueOnce('token-b');
+    await expect(execute()).resolves.toMatchObject({ status: 'succeeded' });
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ credentialId: credentialB }));
+    await flushFastFinishes();
+
+    deps.ring.lease.mockReturnValue(null);
+    dispatch.mockClear();
+    await expect(execute()).resolves.toEqual({ status: 'unavailable', requestId });
+    expect(dispatch).not.toHaveBeenCalled();
+    await flushFastFinishes();
+    expect(deps.finish.mock.calls.at(-1)[0]).toMatchObject({ state: 'CANCELLED' });
+  });
+
+  it('tries another key when the credential cannot be read', async () => {
+    deps.ring.material.mockResolvedValueOnce(null);
+    const retry = vi.fn().mockResolvedValue({ credentialId: credentialB, dispatch });
+    await expect(execute({ retry })).resolves.toMatchObject({ status: 'succeeded' });
+    expect(retry).toHaveBeenCalledOnce();
+  });
+
+  it('releases every in-process key lease it took', async () => {
+    await execute();
+    expect(deps.ring.release).toHaveBeenCalledWith(credentialA, 'token');
+  });
+});

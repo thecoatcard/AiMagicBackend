@@ -1,4 +1,6 @@
+import { config } from '../config.js';
 import { cooldownCredential, quarantineCredential, selectGatewayCredentialId } from '../db/credentials.js';
+import { keyRing } from './fast/keyRing.js';
 import { createGeminiEmbedDispatch } from './geminiEmbedAdapter.js';
 import { createGeminiStreamDispatch } from './geminiStreamAdapter.js';
 import { createGeminiTextDispatch } from './geminiTextAdapter.js';
@@ -70,7 +72,11 @@ export function createGatewayWiring({
   resolveTextModels = async defaultModel => [await resolveTextModel(defaultModel)],
   quarantineKey = quarantineCredential,
   cooldownKey = cooldownCredential,
+  // Accounts on the fast path pick keys from the in-process ring, never from the database.
+  fastPathFor = config.fastPathFor ?? (() => false),
+  ring = keyRing,
 } = {}) {
+  const pick = (user, args) => (fastPathFor(user.email) ? ring.select(args) : selectCredential(args));
   // Acts on the provider error label. Never throws: health upkeep must not fail a request.
   // A 429 cools only the (key, model) pair. The key itself is cooled in the database
   // once it is limited on two or more models, which means the key is out, not the model.
@@ -78,7 +84,7 @@ export function createGatewayWiring({
     try {
       if (errorClass === ERROR_CLASS.MODEL_UNSUPPORTED) rememberRejectedModel(model);
       else if (typeof credentialId !== 'string') return;
-      else if (BAD_KEY_CLASSES.has(errorClass)) await quarantineKey(credentialId, errorClass);
+      else if (BAD_KEY_CLASSES.has(errorClass)) { ring.drop(credentialId); await quarantineKey(credentialId, errorClass); }
       else if (errorClass === ERROR_CLASS.RATE_LIMITED) {
         markRateLimited(credentialId, model, { scope });
         if (coolingModelCount(credentialId) >= KEY_EXHAUSTED_MODELS) await cooldownKey(credentialId);
@@ -90,7 +96,7 @@ export function createGatewayWiring({
 
   async function common({ user, profile, input }) {
     if (input.tools?.some(name => !isMappedTool(name))) return null;
-    const credentialId = await selectCredential({ product: user.product });
+    const credentialId = await pick(user, { product: user.product });
     if (!credentialId) return null;
     return {
       credentialId,
@@ -116,7 +122,7 @@ export function createGatewayWiring({
     // The key picked before the model was known may be cooling for this model. Pick another then.
     let firstId = credentialId;
     if (isKeyCooling(firstId, models[0])) {
-      const other = await selectCredential({ product: user.product, excludeIds: [firstId, ...coolingKeyIds(models[0])] });
+      const other = await pick(user, { product: user.product, excludeIds: [firstId, ...coolingKeyIds(models[0])] });
       if (other) firstId = other;
     }
     let modelIndex = 0;
@@ -138,7 +144,7 @@ export function createGatewayWiring({
           rotateKey = true;
         }
         if (rotateKey && tried.size < MAX_KEYS_PER_MODEL) {
-          nextId = await selectCredential({ product: user.product, excludeIds: [...new Set([...tried, ...coolingKeyIds(models[modelIndex])])] });
+          nextId = await pick(user, { product: user.product, excludeIds: [...new Set([...tried, ...coolingKeyIds(models[modelIndex])])] });
           if (tried.has(nextId)) nextId = null;
         }
         if (!nextId) {
@@ -147,8 +153,8 @@ export function createGatewayWiring({
           tried = new Set();
           serverRetried = false;
           const cooling = coolingKeyIds(models[modelIndex]);
-          nextId = await selectCredential({ product: user.product, ...(cooling.length && { excludeIds: cooling }) });
-          nextId ??= cooling.length ? await selectCredential({ product: user.product }) : null;
+          nextId = await pick(user, { product: user.product, ...(cooling.length && { excludeIds: cooling }) });
+          nextId ??= cooling.length ? await pick(user, { product: user.product }) : null;
           if (!nextId) return null;
         }
         tried.add(nextId);

@@ -1,0 +1,186 @@
+import { randomUUID } from 'node:crypto';
+import { ADMISSION_STATES as STATE } from '../../db/admissions.js';
+import { gatewayUsageScope, normalizeGatewayUsage } from '../../db/gatewayUsageEvents.js';
+import { dispatchWithSignal } from '../executeGatewayRequest.js';
+import { fastAdmit, fastFinish } from './fastStore.js';
+import { keyRing } from './keyRing.js';
+
+const MAX_ATTEMPTS = 9;
+const RETRY_BUFFER_MAX = 1_000;
+const RETRY_EVERY_MS = 5_000;
+
+// Finish work runs after the response is ready. The set lets shutdown wait for it.
+const pending = new Set();
+// Jobs whose Redis write failed. They are retried here until Redis answers.
+const retryBuffer = [];
+let retryTimer = null;
+
+function runInBackground(task) {
+  const tracked = task.finally(() => pending.delete(tracked)).catch(() => {});
+  pending.add(tracked);
+}
+
+function scheduleRetry() {
+  if (retryTimer || retryBuffer.length === 0) return;
+  retryTimer = setTimeout(async () => {
+    retryTimer = null;
+    const batch = retryBuffer.splice(0);
+    for (const args of batch) {
+      try { await fastFinish(args); } catch { if (retryBuffer.length < RETRY_BUFFER_MAX) retryBuffer.push(args); }
+    }
+    scheduleRetry();
+  }, RETRY_EVERY_MS);
+  retryTimer.unref?.();
+}
+
+function finishInBackground(deps, args) {
+  runInBackground(Promise.resolve().then(() => deps.finish(args)).catch(() => {
+    if (retryBuffer.length < RETRY_BUFFER_MAX) retryBuffer.push(args);
+    scheduleRetry();
+  }));
+}
+
+/** Waits for finish writes that are still running. Used at shutdown and in tests. */
+export async function flushFastFinishes() {
+  await Promise.allSettled([...pending]);
+  if (retryBuffer.length === 0) return;
+  const batch = retryBuffer.splice(0);
+  await Promise.allSettled(batch.map(args => fastFinish(args)));
+}
+
+function safeUsage(usage) {
+  try { return normalizeGatewayUsage(usage); } catch { return null; }
+}
+
+/**
+ * Queue based executor. Same contract as executeGatewayRequest, but the request path makes no
+ * database call: one Redis admit, the provider call, then the result goes to the persist queue
+ * after the response is ready. Only a known failure before usable output moves to another key or model.
+ */
+export async function executeFastRequest({
+  request, reservation, credentialId, maxProviderMs, signal, dispatch, retry,
+}, deps = { admit: fastAdmit, finish: fastFinish, ring: keyRing }) {
+  const { credential_id: firstCredential } = gatewayUsageScope({ ...request, credentialId });
+  if (!Number.isInteger(maxProviderMs) || maxProviderMs < 1 || maxProviderMs > 2_147_483_647) {
+    throw new TypeError('maxProviderMs must be a valid timeout');
+  }
+  if (typeof dispatch !== 'function') throw new TypeError('A provider adapter is required');
+  if (retry !== undefined && typeof retry !== 'function') throw new TypeError('retry must be a function');
+  if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('signal must be an AbortSignal');
+  if (signal?.aborted) return { status: 'cancelled' };
+
+  const begun = performance.now();
+  const timing = { attempts: 0 };
+  let admitted;
+  let providerMayHaveRun = false;
+  let finalState = null;
+  const attempts = [];
+  let heldLease = null;
+  try {
+    admitted = await deps.admit({ request, reservation, maxProviderMs });
+    timing.admit = Math.round(performance.now() - begun);
+    if (admitted.status === 'conflict') return { status: 'conflict', requestId: admitted.requestId };
+    if (admitted.status === 'replayed') return { status: 'replayed', requestId: admitted.requestId, state: admitted.state };
+    if (admitted.status === 'denied') return { status: 'denied', reason: admitted.reason };
+    const { requestId, lease, createdMs } = admitted;
+    const leaseMs = reservation.leaseTtlSeconds * 1000;
+
+    let candidate = { credentialId: firstCredential, dispatch };
+    let result = null;
+    for (let attemptNumber = 1; attemptNumber <= MAX_ATTEMPTS && !result; attemptNumber++) {
+      timing.attempts = attemptNumber;
+      let id = gatewayUsageScope({ ...request, credentialId: candidate.credentialId }).credential_id;
+      let token = deps.ring.lease(id, maxProviderMs);
+      if (!token) {
+        // The picked key was taken since it was chosen. Take any other free key.
+        const other = await deps.ring.select({ product: request.product, excludeIds: [id] });
+        if (other) { id = other; token = deps.ring.lease(id, maxProviderMs); }
+      }
+      if (!token) {
+        finalState = attemptNumber === 1 ? STATE.CANCELLED : STATE.FAILED;
+        result = { status: attemptNumber === 1 ? 'unavailable' : 'failed', requestId };
+        break;
+      }
+      heldLease = { id, token };
+      const attempt = { attempt_id: randomUUID(), attempt_number: attemptNumber, credential_id: id,
+        started_at: new Date().toISOString() };
+      const key = await deps.ring.material(id).catch(() => null);
+      const remaining = Math.min(maxProviderMs, leaseMs - (Date.now() - createdMs)) - 100;
+
+      let outcome = { status: STATE.CANCELLED };
+      let latencyMs = null;
+      if (key !== null && remaining > 0 && !signal?.aborted) {
+        const timeout = AbortSignal.timeout(remaining);
+        const dispatchSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
+        const started = performance.now();
+        outcome = await dispatchWithSignal(context => {
+          providerMayHaveRun = true;
+          return candidate.dispatch(context);
+        }, { requestId, attemptId: attempt.attempt_id, credentialId: id, credentialKey: key, signal: dispatchSignal });
+        latencyMs = Math.ceil(performance.now() - started);
+        timing.provider = (timing.provider ?? 0) + latencyMs;
+      } else if (key === null) {
+        // The credential cannot be read. Nothing was sent, so another key is safe to try.
+        outcome = { status: STATE.FAILED, retryable: true };
+      }
+
+      let next = null;
+      if (outcome.status === STATE.FAILED && outcome.retryable === true && retry && attemptNumber < MAX_ATTEMPTS && !signal?.aborted) {
+        try {
+          next = await retry({
+            attemptNumber, providerStatus: outcome.providerStatus, providerErrorClass: outcome.providerErrorClass,
+            providerRateScope: outcome.providerRateScope, credentialId: id,
+          });
+        } catch { next = null; }
+        if (next && typeof next.dispatch !== 'function') next = null;
+      }
+      attempts.push({ ...attempt, status: outcome.status, latency_ms: latencyMs, retries: attemptNumber - 1,
+        ...(next && { retry_planned: true }), usage: safeUsage(outcome.usage) });
+      deps.ring.release(id, token);
+      heldLease = null;
+      if (next) { candidate = next; continue; }
+
+      finalState = outcome.status;
+      result = outcome.status === STATE.SUCCEEDED
+        ? { status: 'succeeded', requestId, value: outcome.value,
+            ...(safeUsage(outcome.usage) && { usage: safeUsage(outcome.usage) }) }
+        : { status: outcome.status.toLowerCase(), requestId };
+    }
+    return result ?? { status: 'failed', requestId };
+  } catch {
+    if (!admitted?.requestId) return { status: 'unavailable' };
+    finalState ??= providerMayHaveRun ? STATE.UNRESOLVED : STATE.CANCELLED;
+    return { status: providerMayHaveRun ? 'unresolved' : 'unavailable', requestId: admitted.requestId };
+  } finally {
+    if (heldLease) deps.ring.release(heldLease.id, heldLease.token);
+    if (admitted?.status === 'created') {
+      const state = finalState ?? STATE.CANCELLED;
+      const last = attempts.at(-1);
+      const usage = [...attempts].reverse().find(item => item.status === STATE.SUCCEEDED)?.usage ?? last?.usage ?? null;
+      console.info('[gateway] fast timing', { requestId: admitted.requestId, totalMs: Math.round(performance.now() - begun), ...timing });
+      // Everything below runs after the result is returned, so the response never waits for it.
+      finishInBackground(deps, {
+        lease: admitted.lease,
+        requestId: admitted.requestId,
+        state,
+        usage,
+        // An unknown outcome keeps its quota lease until it expires, like the database backed flow.
+        releaseLease: state !== STATE.UNRESOLVED,
+        job: {
+          request_id: admitted.requestId,
+          account_email: request.accountEmail.toLowerCase(),
+          installation_id: request.installationId,
+          product: request.product,
+          operation: request.operation,
+          idempotency_key: request.idempotencyKey,
+          payload_hash: admitted.payloadHash,
+          state,
+          created_at: new Date(admitted.createdMs).toISOString(),
+          finished_at: new Date().toISOString(),
+          attempts,
+          usage,
+        },
+      });
+    }
+  }
+}

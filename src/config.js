@@ -40,6 +40,16 @@ function gatewayLiveEnabled() {
   return value === 'true';
 }
 
+// GATEWAY_FAST_PATH: "" or "off" (default) keeps the database backed flow. "all" or "1" turns the
+// queue based fast path on for everyone. A comma list of emails turns it on for those accounts only.
+function gatewayFastPath() {
+  const value = (process.env.GATEWAY_FAST_PATH || '').trim().toLowerCase();
+  if (!value || value === 'off' || value === '0' || value === 'false') return () => false;
+  if (value === 'all' || value === '1' || value === 'true') return () => true;
+  const accounts = new Set(value.split(',').map(item => item.trim()).filter(Boolean));
+  return email => typeof email === 'string' && accounts.has(email.toLowerCase());
+}
+
 function legacyQueryTokenDisabled() {
   const value = process.env.LEGACY_QUERY_TOKEN_DISABLED || 'false';
   if (value !== 'true' && value !== 'false') {
@@ -65,6 +75,10 @@ export const config = {
   gatewayHttpEnabled: gatewayHttpEnabled(),
   // Turns on the new /v1/ai/live/sessions and /v1/ai/live/connect WSS relay. Off by default.
   gatewayLiveEnabled: gatewayLiveEnabled(),
+  // True when the queue based fast path serves this account. See docs/LATENCY_AND_KEY_SWITCHING_PLAN.md.
+  fastPathFor: gatewayFastPath(),
+  // True when any account can use the fast path, so the persist worker has to run.
+  fastPathConfigured: !['', 'off', '0', 'false'].includes((process.env.GATEWAY_FAST_PATH || '').trim().toLowerCase()),
   // Phase 6 cutover: globally disables ?token= auth on legacy /v1/* routes (/v1/ai/* always rejects it).
   legacyQueryTokenDisabled: legacyQueryTokenDisabled(),
   geminiKeys: (process.env.GEMINI_KEYS || '').split(',').map(k => k.trim()).filter(Boolean),

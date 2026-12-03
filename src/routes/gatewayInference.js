@@ -1,5 +1,7 @@
 import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
+import { config } from '../config.js';
 import { executeGatewayRequest } from '../gateway/executeGatewayRequest.js';
+import { executeFastRequest } from '../gateway/fast/executeFastRequest.js';
 import { createSseStream } from '../gateway/sseStream.js';
 import { parseGenerateInput } from '../gateway/requestContract.js';
 
@@ -183,7 +185,9 @@ function registerOperation(fastify, kind, profiles, prepare) {
           } }),
         };
       }
-      const result = await executeGatewayRequest({
+      // Accounts on the fast path never touch the database in this request. See fast/executeFastRequest.js.
+      const execute = config.fastPathFor?.(user.email) ? executeFastRequest : executeGatewayRequest;
+      const result = await execute({
         ...execution,
         signal: controller.signal,
         request: admissionRequest,

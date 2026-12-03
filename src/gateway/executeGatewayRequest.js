@@ -24,7 +24,7 @@ function assertTransition(result) {
   if (result.status !== 'transitioned') throw new Error('Gateway request state changed');
 }
 
-async function dispatchWithSignal(dispatch, context) {
+export async function dispatchWithSignal(dispatch, context) {
   const signal = context.signal;
   let onAbort;
   const interrupted = new Promise((_, reject) => {
