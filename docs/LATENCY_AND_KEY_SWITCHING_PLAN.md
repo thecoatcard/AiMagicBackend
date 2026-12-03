@@ -269,3 +269,83 @@ Safety for the real backend and real keys:
 5. Separate pending item: set `GITHUB_TOKEN` on the Render service so the Apps page stops returning 403.
 
 Suggested order: Phase 0, then 2, 3, 4, 5 (code, low cost), with Phase 1 whenever the infra decision is made, because it gives the largest single latency gain.
+
+---
+
+## 10. Measured after the first deploys (2026-12-03, real URL, authenticated)
+
+Account: owner test login, `dictation_cleanup`, real Gemini calls (about 70 in total).
+
+Per request stage cost on the server (one Mongo or Redis round trip is about 236 ms, because the API is in Oregon and the stores are in Mumbai):
+
+| Stage | Before | After commits 75fb3bc and 6bbd37f |
+|---|---|---|
+| admission insert | 236 | 236 |
+| quota reserve | 700 | 468 |
+| confirm + claim | 472 | 237 |
+| first key lease | 0 (parallel) | 0 (parallel) |
+| attempt record | 236 | 236 |
+| usage event + attempt finish | 472 | 472 |
+| admission final state | 236 | 236 |
+| Total DB overhead | about 2.35 s | about 1.9 s |
+
+Provider time is bimodal: 0.8 to 1.9 s for most calls, but 6 to 24 s for some calls on `gemini-3.5-flash-lite` with one attempt and no error. This is the largest single latency source now, and it is on the provider side.
+
+Result of the experiment: `thinkingBudget: 0` makes the model chain answer 502 for every request, so it cannot be a server default.
+
+Gateway throughput on the real URL (authenticated, one account): the per account limit allows 4 concurrent `short` requests, the rest get 429 QUOTA_EXCEEDED (15 of 24 at c=8). Capacity of the whole gateway needs several accounts and a mock upstream.
+
+## 11. Requested architecture: AI first, queue, async persistence
+
+Rules from the owner:
+
+1. The request path only verifies the user and the limit, from Redis (active user cached with a TTL). No database read or write in the request path.
+2. After the AI answer, the result and usage are pushed to a queue.
+3. A background worker persists them to MongoDB.
+4. The request never waits for a database write, read or confirmation from the worker.
+
+### 11.1 Request path (target, 2 Redis round trips before the provider call, 0 database calls)
+
+| Step | Today | Target |
+|---|---|---|
+| Auth (installation, user) | Mongo x2, now cached 15 s in process | Redis hash `auth:{installation}` with TTL, filled by the worker or on login, process cache in front |
+| Idempotency + admission | Mongo insert | One Redis Lua call: idempotency key (SET NX with payload hash) and quota reserve together |
+| Confirm + claim | Mongo write | Removed. State lives in the Redis request record |
+| Provider key lease | Mongo findOneAndUpdate | In-process lease with Redis `SET NX PX` only when more than one instance runs |
+| Credential material | Mongo read + decrypt per attempt | Decrypted key cached in process memory, short TTL, refreshed by the worker |
+| Attempt record, usage event, final state | Mongo x4 | One queue job, written after the response is sent |
+| Quota journal for failover | Mongo write before every reserve | Part of the queue job (async) |
+
+### 11.2 Queue
+
+- Redis Stream `gateway:persist` with a consumer group. Job = one JSON document with admission, attempts, usage event, final state.
+- The route sends the response first, then runs `XADD`. If `XADD` fails, the job goes to an in-process retry buffer (bounded) and a local spool.
+- Worker: reads with `XREADGROUP`, writes to Mongo with idempotent upserts keyed by `request_id` and `attempt_id` (replay safe), then `XACK`. Failed jobs retry with backoff, then go to a dead letter stream and raise an alert metric.
+- Pending entries of a dead consumer are reclaimed with `XAUTOCLAIM`.
+- Backlog metric exposed on `/health/deep`.
+
+### 11.3 What changes for other features
+
+| Feature | Change |
+|---|---|
+| `GET /v1/ai/requests/:id` status | Read Redis request record first, Mongo as fallback after it expires |
+| Reconciliation worker | Scans Redis records that are still `DISPATCHING` after a timeout, then writes the final state |
+| Usage and quota pages | Eventually consistent, delay equals queue lag (target under 5 s) |
+| Live sessions | Same pattern for admit and finalize. Done after text, as a second step |
+
+### 11.4 Risks (decisions needed from the owner)
+
+| Risk | Detail | Proposed handling |
+|---|---|---|
+| Redis becomes the only copy until the worker drains | A Redis data loss or failover loses jobs not yet persisted. Redis Labs free plan has weak persistence | Short drain target, AOF if the plan allows, quota rebuild stays possible from Mongo, accept loss of a few seconds of usage rows in a hard failure |
+| Response sent before the job is queued | A crash in between loses one usage row | Spool to local disk is not durable on Render free. Accept, or queue first (costs one Redis round trip, about 236 ms) |
+| Decrypted provider keys in process memory | Larger blast radius if memory is dumped | TTL 5 min, never logged, same process already decrypts per call |
+| Auth cache | Block and revoke take effect after the TTL | TTL 15 s, explicit invalidate on block, revoke, plan change |
+| Payload conflict detection | Needs the payload hash in the Redis record | Hash stored with the idempotency key |
+
+### 11.5 Rollout
+
+1. Build behind `GATEWAY_FAST_PATH=1` (default off). Old path stays as is, rollback is one env change.
+2. Unit tests for the Lua script, the job writer, the worker replay safety, and the status fallback.
+3. Deploy with the flag off, then turn it on for the owner test account only, compare timings, then for all.
+4. Re-run the authenticated benchmark. Expected server overhead: from about 1.9 s to about 0.5 s (two Redis round trips), plus the provider time.
