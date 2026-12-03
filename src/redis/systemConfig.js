@@ -35,6 +35,8 @@ const DEFAULTS = {
   email_admin_alerts_enabled: '1',
   // Hivemind runtime gate (1=enabled, 0=disabled). Independent of env-based isHivemindEnabled().
   hivemind_enabled:        '1',
+  // Queue based gateway fast path: '1' on for everyone, '0' off, '' follows GATEWAY_FAST_PATH.
+  gateway_fast_path:       '',
 };
 
 /**

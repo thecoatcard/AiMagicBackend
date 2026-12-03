@@ -1,4 +1,6 @@
 import { ObjectId } from 'mongodb';
+import { config } from '../../config.js';
+import { applyFastPathSetting } from '../../gateway/fast/fastPathFlag.js';
 import {
   getAllSystemConfig,
   setSystemConfig,
@@ -33,6 +35,7 @@ export async function adminSystemRoutes(fastify) {
       generation_enabled:      cfg.generation_enabled      === '1',
       registration_enabled:    cfg.registration_enabled    === '1',
       hivemind_enabled:        cfg.hivemind_enabled        !== '0',
+      gateway_fast_path:       cfg.gateway_fast_path ? cfg.gateway_fast_path === '1' : config.fastPathFor('x@x') === true,
       default_per_min:         parseInt(cfg.default_per_min,         10) || 60,
       alert_failure_threshold: parseInt(cfg.alert_failure_threshold, 10) || 10,
       alert_queue_threshold:   parseInt(cfg.alert_queue_threshold,   10) || 100,
@@ -59,6 +62,7 @@ export async function adminSystemRoutes(fastify) {
           generation_enabled:      { type: 'boolean' },
           registration_enabled:    { type: 'boolean' },
           hivemind_enabled:        { type: 'boolean' },
+          gateway_fast_path:       { type: 'boolean' },
           default_per_min:         { type: 'integer', minimum: 1 },
           alert_failure_threshold: { type: 'integer', minimum: 1 },
           alert_queue_threshold:   { type: 'integer', minimum: 1 },
@@ -81,6 +85,7 @@ export async function adminSystemRoutes(fastify) {
       }
     }
     await setSystemConfig(updates);
+    if ('gateway_fast_path' in request.body) applyFastPathSetting(updates.gateway_fast_path);
 
     // Bust all user caches when global per-min limit changes
     if ('default_per_min' in request.body) {

@@ -40,8 +40,10 @@ function gatewayLiveEnabled() {
   return value === 'true';
 }
 
-// GATEWAY_FAST_PATH: "" or "off" (default) keeps the database backed flow. "all" or "1" turns the
-// queue based fast path on for everyone. A comma list of emails turns it on for those accounts only.
+// The owner controls the fast path from the admin system page (system config "gateway_fast_path"),
+// which sets config.fastPathOverride at runtime. Until it is set, GATEWAY_FAST_PATH decides:
+// "" or "off" keeps the database backed flow, "all" or "1" turns it on for everyone,
+// a comma list of emails turns it on for those accounts only.
 function gatewayFastPath() {
   const value = (process.env.GATEWAY_FAST_PATH || '').trim().toLowerCase();
   if (!value || value === 'off' || value === '0' || value === 'false') return () => false;
@@ -49,6 +51,7 @@ function gatewayFastPath() {
   const accounts = new Set(value.split(',').map(item => item.trim()).filter(Boolean));
   return email => typeof email === 'string' && accounts.has(email.toLowerCase());
 }
+const fastPathFromEnv = gatewayFastPath();
 
 function legacyQueryTokenDisabled() {
   const value = process.env.LEGACY_QUERY_TOKEN_DISABLED || 'false';
@@ -75,10 +78,10 @@ export const config = {
   gatewayHttpEnabled: gatewayHttpEnabled(),
   // Turns on the new /v1/ai/live/sessions and /v1/ai/live/connect WSS relay. Off by default.
   gatewayLiveEnabled: gatewayLiveEnabled(),
+  // null follows the environment default. true or false is the owner's choice from the admin system page.
+  fastPathOverride: null,
   // True when the queue based fast path serves this account. See docs/LATENCY_AND_KEY_SWITCHING_PLAN.md.
-  fastPathFor: gatewayFastPath(),
-  // True when any account can use the fast path, so the persist worker has to run.
-  fastPathConfigured: !['', 'off', '0', 'false'].includes((process.env.GATEWAY_FAST_PATH || '').trim().toLowerCase()),
+  fastPathFor: email => (config.fastPathOverride ?? fastPathFromEnv(email)),
   // Phase 6 cutover: globally disables ?token= auth on legacy /v1/* routes (/v1/ai/* always rejects it).
   legacyQueryTokenDisabled: legacyQueryTokenDisabled(),
   geminiKeys: (process.env.GEMINI_KEYS || '').split(',').map(k => k.trim()).filter(Boolean),

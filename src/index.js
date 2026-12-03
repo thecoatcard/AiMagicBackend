@@ -13,6 +13,7 @@ import { getRedis, redisEvents } from './redis/client.js';
 import { syncAllBackups, warmupRedis } from './redis/sync.js';
 import { activeKeysGauge, cooldownKeysGauge, queueSizeGauge, workerActiveGauge } from './metrics/index.js';
 import { notifyAdminQueueBacklog, notifyAdminDailySummary, notifyAdminHighFailureRate } from './services/notifications.js';
+import { startFastPathRefresh } from './gateway/fast/fastPathFlag.js';
 import { loadSystemConfigFromDb, seedPlanLimitsToRedis, getFailureRateCount, getSystemConfig } from './redis/systemConfig.js';
 import { loadModelConfigFromDb } from './redis/modelConfig.js';
 import { ACTIVE_LIST as KEY_ACTIVE_LIST } from './redis/keyPoolNames.js';
@@ -149,6 +150,7 @@ async function bootstrap() {
 let stopKeyHealthSweep = () => {};
 let stopGatewayReconciliation = async () => {};
 let stopFastPersistWorker = async () => {};
+let stopFastPathRefresh = () => {};
 
 bootstrap().then(() => {
   // Journal every quota reservation so a failed-over Redis is rebuilt before it admits traffic.
@@ -157,10 +159,10 @@ bootstrap().then(() => {
     onReport: counts => server.log.info({ counts }, '[Gateway] Reconciliation scan finished'),
   });
   // Queue based fast path: results reach MongoDB through this worker, never from a request.
-  if (config.fastPathConfigured) {
-    stopFastPersistWorker = startFastPersistWorker({ log: server.log });
-    server.log.info('[Gateway] Fast path persist worker started');
-  }
+  // It always runs, so jobs queued before the owner turned the fast path off still reach MongoDB.
+  stopFastPersistWorker = startFastPersistWorker({ log: server.log });
+  stopFastPathRefresh = startFastPathRefresh();
+  server.log.info('[Gateway] Fast path persist worker started');
   markReady();
   // Dead provider keys are removed from rotation at boot and every 30 minutes.
   stopKeyHealthSweep = startGatewayKeyHealthSweep({ onReport: counts => server.log.info({ counts }, '[Gateway] Key health sweep finished') });
@@ -187,6 +189,7 @@ const handleShutdown = async (signal) => {
   server.log.info('[Server] HTTP listener closed');
   await flushGatewayReleases();
   await flushFastFinishes();
+  stopFastPathRefresh();
   await stopFastPersistWorker();
 
   // 2. Stop the worker (waits for active jobs to finish)
