@@ -11,6 +11,7 @@ import { generateRoutes } from './routes/generate.js';
 import { gatewayInferenceRoutes } from './routes/gatewayInference.js';
 import { gatewayUsageRoutes } from './routes/gatewayUsage.js';
 import { gatewayLiveRoutes } from './routes/gatewayLive.js';
+import { createLiveCleanup } from './gateway/live/liveCleanup.js';
 import { gatewayStatusRoutes } from './routes/gatewayStatus.js';
 import { gatewayCapabilitiesRoutes } from './routes/gatewayCapabilities.js';
 import { createGatewayWiring } from './gateway/gatewayWiring.js';
@@ -113,7 +114,7 @@ export function buildServer({ gateway, isReady } = {}) {
     instance.register(gatewayStatusRoutes);
     instance.register(gatewayUsageRoutes);
     // Live stays unavailable until GATEWAY_LIVE_ENABLED=true or the server supplies prepareLive and createUpstream.
-    instance.register(gatewayLiveRoutes, liveGateway);
+    instance.register(gatewayLiveRoutes, { ...liveGateway, cleanup: liveGateway.cleanup ?? createLiveCleanup({ prepare: httpGateway.prepare }) });
     instance.register(streamRoutes);
     instance.register(batchRoutes);
     instance.register(batchStatusRoutes);

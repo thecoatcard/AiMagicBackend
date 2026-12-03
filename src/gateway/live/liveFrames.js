@@ -6,6 +6,7 @@ const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const IMAGE_MIME = new Set(['image/jpeg', 'image/png']);
 const MAX_TOKEN_CHARS = 8192;
 const MAX_TEXT_CHARS = 32_768;
+const MAX_CLEANUP_SYSTEM_CHARS = 16_384;
 
 const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value) &&
   [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -36,9 +37,17 @@ export function parseClientControlFrame(text, { maxMessageBytes }) {
       if (!exactKeys(frame, ['type', 'session_id', 'installation_id']) ||
           !ID.test(frame.session_id ?? '') || !ID.test(frame.installation_id ?? '')) return bad;
       return { ok: true, frame: { type: 'hello', session_id: frame.session_id, installation_id: frame.installation_id } };
-    case 'audio_end':
     case 'close':
       return exactKeys(frame, ['type']) ? { ok: true, frame: { type: frame.type } } : bad;
+    case 'audio_end': {
+      // The client may ask the gateway to clean the final transcript. The instruction is its own prompt text.
+      if (!exactKeys(frame, ['type', 'cleanup'])) return bad;
+      if (frame.cleanup === undefined) return { ok: true, frame: { type: 'audio_end' } };
+      const spec = frame.cleanup;
+      if (!isPlain(spec) || !exactKeys(spec, ['system']) || typeof spec.system !== 'string' ||
+          spec.system.trim().length === 0 || spec.system.length > MAX_CLEANUP_SYSTEM_CHARS) return bad;
+      return { ok: true, frame: { type: 'audio_end', cleanup: { system: spec.system } } };
+    }
     case 'ping':
       if (!exactKeys(frame, ['type', 'id']) || (frame.id !== undefined && !ID.test(frame.id))) return bad;
       return { ok: true, frame: { type: 'ping', ...(frame.id && { id: frame.id }) } };

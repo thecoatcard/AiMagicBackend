@@ -8,6 +8,11 @@ const MAX_CHECKPOINT_FAILURES = 3;
 const MAX_AUTH_FAILURES = 2;
 const CLOSE_GRACE_MS = 2000;
 const POLL_MS = 5;
+// Transcript cleanup inside the session. The cleanup starts when the final transcript is complete, using
+// the same signals the client uses (turn complete, or a quiet period), and never blocks the relay.
+const CLEANUP_QUIET_MS = 600;
+const CLEANUP_MAX_MS = 8000;
+const MAX_CLEANED_CHARS = 32_768;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -65,6 +70,12 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let pendingInbound = 0;
   let inbound = Promise.resolve();
   const pendingCalls = new Map();
+  let cleanupSpec = null;
+  let cleanupState = 'idle'; // idle, running, done
+  let cleanupQuiet = null;
+  let audioEnded = false;
+  let finalAfterEnd = false;
+  let finals = '';
   const queue = [];
   let queuedBytes = 0;
   let pumping = false;
@@ -144,6 +155,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
 
   async function doFinish({ code, errorCode, status, reason, graceful, socketGone = false }) {
     for (const timer of timers) clearInterval(timer);
+    clearTimeout(cleanupQuiet);
     const wasConnecting = phase === 'connecting';
     const wasOpen = phase === 'open';
     phase = 'closing';
@@ -284,6 +296,9 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         return upstream.sendFrame(frame);
       }
       case 'audio_end':
+        audioEnded = true;
+        if (frame.cleanup && deps.cleanup?.supports(handle)) { cleanupSpec = frame.cleanup; armCleanupQuiet(); }
+        return upstream.sendFrame({ type: 'audio_end' });
       case 'video':
       case 'text':
         return upstream.sendFrame(frame);
@@ -314,6 +329,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       session_id: handle.sessionId,
       expires_at: new Date(sessionEndsAt).toISOString(),
       auth_expires_at: new Date(authExp).toISOString(),
+      features: deps.cleanup?.supports(handle) ? ['cleanup'] : [],
       limits: {
         max_audio_frame_bytes: limits.maxAudioFrameBytes,
         max_message_bytes: limits.maxMessageBytes,
@@ -333,6 +349,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     }
     const counters = providerUsageFrom(frame);
     if (counters) { providerUsage = { ...providerUsage, ...counters }; return; }
+    trackCleanup(frame);
     const out = toClientFrame(frame, { maxMessageBytes: limits.maxMessageBytes, toolNames });
     if (!out) return log('live_upstream_frame_dropped', { session_id: handle.sessionId, type: typeof frame?.type === 'string' ? frame.type : 'unknown' });
     if (out.denied) return sendJson({ type: 'warning', code: out.denied });
@@ -343,6 +360,55 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     }
     if (out.json.type === 'tool_cancel') for (const id of out.json.call_ids) pendingCalls.delete(id);
     enqueue(JSON.stringify(out.json));
+  }
+
+  // ---- transcript cleanup ---------------------------------------------------
+
+  function armCleanupQuiet() {
+    clearTimeout(cleanupQuiet);
+    if (!finals.trim()) return;
+    cleanupQuiet = setTimeout(startCleanup, CLEANUP_QUIET_MS);
+    cleanupQuiet.unref?.();
+  }
+
+  function trackCleanup(frame) {
+    if (cleanupState !== 'idle') return;
+    if (frame?.type === 'transcript' && frame.role === 'input' && typeof frame.text === 'string') {
+      if (frame.final === true) {
+        finals = finals && frame.text.startsWith(finals) ? frame.text : finals + frame.text;
+        if (audioEnded) finalAfterEnd = true;
+      } else if (audioEnded) {
+        finalAfterEnd = false;
+      }
+      if (cleanupSpec) armCleanupQuiet();
+    } else if (frame?.type === 'turn_complete' && cleanupSpec && finalAfterEnd) {
+      startCleanup();
+    }
+  }
+
+  function startCleanup() {
+    clearTimeout(cleanupQuiet);
+    const transcript = finals.trim();
+    if (closed || cleanupState !== 'idle' || !cleanupSpec || !transcript) return;
+    cleanupState = 'running';
+    sendJson({ type: 'cleanup_started' });
+    const run = Promise.resolve().then(() => deps.cleanup.run({ handle, system: cleanupSpec.system, transcript }));
+    Promise.race([run, sleep(CLEANUP_MAX_MS).then(() => null)])
+      .catch(() => null)
+      .then(result => {
+        cleanupState = 'done';
+        if (closed) return;
+        const text = result?.text;
+        const usable = typeof text === 'string' && text.trim().length > 0 && text.length <= MAX_CLEANED_CHARS;
+        const usage = result?.usage;
+        const counters = usable && usage ? {
+          ...(Number.isSafeInteger(usage.input_tokens) && { input_tokens: usage.input_tokens }),
+          ...(Number.isSafeInteger(usage.output_tokens) && { output_tokens: usage.output_tokens }),
+        } : {};
+        // A missing text tells the client to stop waiting and clean the transcript itself.
+        sendJson({ type: 'cleaned', source: transcript, text: usable ? text : null,
+          ...(Object.keys(counters).length > 0 && { usage: counters }) });
+      });
   }
 
   // ---- timers: expiry, heartbeat, idle, revocation, checkpoints -------------

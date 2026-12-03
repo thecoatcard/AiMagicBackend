@@ -6,6 +6,19 @@ import { normalizeGatewayUsage } from '../../../src/db/gatewayUsageEvents.js';
 const limits = { maxMessageBytes: 4096 };
 const parse = frame => parseClientControlFrame(typeof frame === 'string' ? frame : JSON.stringify(frame), limits);
 
+describe('audio_end cleanup request', () => {
+  it('accepts a cleanup instruction and keeps only that field', () => {
+    expect(parse({ type: 'audio_end', cleanup: { system: 'Fix punctuation.' } }))
+      .toEqual({ ok: true, frame: { type: 'audio_end', cleanup: { system: 'Fix punctuation.' } } });
+  });
+
+  it('rejects an empty, oversized, extra-field or non-object cleanup', () => {
+    for (const cleanup of [{ system: '  ' }, { system: 'x'.repeat(16_385) }, { system: 'ok', extra: 1 }, 'text', null, { system: 7 }]) {
+      expect(parse(JSON.stringify({ type: 'audio_end', cleanup })).ok).toBe(false);
+    }
+  });
+});
+
 describe('client control frames', () => {
   it('accepts every allowed frame type and rebuilds it from known fields', () => {
     const good = [

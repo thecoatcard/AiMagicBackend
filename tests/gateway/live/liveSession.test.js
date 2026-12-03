@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createLiveDurability } from '../../../src/gateway/live/liveDurability.js';
 import { LIVE_CLOSE, PLACEHOLDER_LIVE_LIMITS } from '../../../src/gateway/live/liveConstants.js';
 import { runLiveSession } from '../../../src/gateway/live/liveSession.js';
@@ -331,6 +331,60 @@ describe('live session', () => {
     t.socket.receiveJson({ type: 'audio_end' });
     await waitFor(() => t.upstream.sent.length === 4);
     expect(t.upstream.sent.map(frame => frame.type)).toEqual(['audio', 'video', 'text', 'audio_end']);
+  });
+
+  describe('transcript cleanup', () => {
+    const cleanupDeps = run => ({ cleanup: { supports: () => true, run } });
+    const say = (t, text) => t.upstream.emit({ type: 'transcript', role: 'input', text, final: true });
+
+    it('cleans the final transcript at turn complete and sends it as one cleaned frame', async () => {
+      const run = vi.fn(async ({ transcript }) => ({ text: `Clean: ${transcript}`, usage: { source: 'observed', input_tokens: 12, output_tokens: 5 } }));
+      const t = await setup({ depsOverride: cleanupDeps(run) });
+      expect(t.socket.frames().find(frame => frame.type === 'ready').features).toEqual(['cleanup']);
+      say(t, 'um hello there');
+      t.socket.receiveJson({ type: 'audio_end', cleanup: { system: 'Fix it.' } });
+      say(t, ' world');
+      t.upstream.emit({ type: 'turn_complete' });
+      await waitFor(() => t.socket.frames().some(frame => frame.type === 'cleaned'));
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(run.mock.calls[0][0]).toMatchObject({ system: 'Fix it.', transcript: 'um hello there world' });
+      expect(t.socket.frames().filter(frame => frame.type === 'cleanup_started')).toHaveLength(1);
+      expect(t.socket.frames().find(frame => frame.type === 'cleaned')).toEqual({ type: 'cleaned', source: 'um hello there world', text: 'Clean: um hello there world', usage: { input_tokens: 12, output_tokens: 5 } });
+    });
+
+    it('starts after a quiet period when the provider sends no turn complete', async () => {
+      const run = vi.fn(async () => ({ text: 'Hello.', usage: null }));
+      const t = await setup({ depsOverride: cleanupDeps(run) });
+      t.socket.receiveJson({ type: 'audio_end', cleanup: { system: 'Fix it.' } });
+      say(t, 'hello');
+      await waitFor(() => t.socket.frames().some(frame => frame.type === 'cleaned'), 2500);
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+
+    it('tells the client to clean it itself when the cleanup fails', async () => {
+      const t = await setup({ depsOverride: cleanupDeps(async () => { throw new Error('provider down'); }) });
+      say(t, 'hello');
+      t.socket.receiveJson({ type: 'audio_end', cleanup: { system: 'Fix it.' } });
+      t.upstream.emit({ type: 'turn_complete' });
+      await waitFor(() => t.socket.frames().some(frame => frame.type === 'cleaned'));
+      expect(t.socket.frames().find(frame => frame.type === 'cleaned')).toEqual({ type: 'cleaned', source: 'hello', text: null });
+    });
+
+    it('does nothing without a cleanup request or when the operation does not support it', async () => {
+      const run = vi.fn(async () => ({ text: 'x', usage: null }));
+      const plain = await setup({ depsOverride: cleanupDeps(run) });
+      say(plain, 'hello');
+      plain.socket.receiveJson({ type: 'audio_end' });
+      plain.upstream.emit({ type: 'turn_complete' });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const unsupported = await setup({ depsOverride: { cleanup: { supports: () => false, run } } });
+      expect(unsupported.socket.frames().find(frame => frame.type === 'ready').features).toEqual([]);
+      say(unsupported, 'hello');
+      unsupported.socket.receiveJson({ type: 'audio_end', cleanup: { system: 'Fix it.' } });
+      unsupported.upstream.emit({ type: 'turn_complete' });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(run).not.toHaveBeenCalled();
+    });
   });
 
   it('drops unknown upstream frames instead of forwarding them', async () => {

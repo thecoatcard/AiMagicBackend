@@ -1,0 +1,50 @@
+// Cleans the final transcript of a Live session inside the gateway, so the client does not send the text
+// back in a second HTTP request. It runs the same text generation as POST /v1/ai/generate (same profile,
+// quota, key rotation and usage records), just from the session instead of a request.
+import { randomUUID } from 'node:crypto';
+import { GATEWAY_CAPABILITY_PROFILES } from '../capabilityPolicy.js';
+import { executeFastRequest } from '../fast/executeFastRequest.js';
+import { executeGatewayRequest } from '../executeGatewayRequest.js';
+import { parseGenerateInput } from '../requestContract.js';
+import { config } from '../../config.js';
+
+// Live operation -> the text operation that cleans its transcripts. Only the products that dictate.
+const CLEANUP_OPERATION = { flow_live: 'flow_cleanup', dictation_live: 'dictation_cleanup' };
+const MODEL = 'text_fast';
+// Same wrapper the client puts around a transcript, so the model sees exactly what the HTTP call would send.
+const TRANSCRIPT_OPEN = '<transcript>';
+const TRANSCRIPT_CLOSE = '</transcript>';
+
+export function createLiveCleanup({ prepare, profiles = GATEWAY_CAPABILITY_PROFILES } = {}) {
+  if (typeof prepare !== 'function') return null;
+  return {
+    supports: handle => Object.hasOwn(CLEANUP_OPERATION, handle.operation) &&
+      Boolean(profiles[handle.product]?.[CLEANUP_OPERATION[handle.operation]]),
+
+    /** Returns { text, usage } or null when it could not be produced (the client then cleans it itself). */
+    async run({ handle, system, transcript, signal }) {
+      const operation = CLEANUP_OPERATION[handle.operation];
+      const profile = profiles[handle.product]?.[operation];
+      if (!profile) return null;
+      const text = `${TRANSCRIPT_OPEN}\n${transcript.split(TRANSCRIPT_CLOSE).join('')}\n${TRANSCRIPT_CLOSE}`;
+      const parsed = parseGenerateInput({ text, systemInstruction: system, temperature: 0 });
+      if (!parsed) return null;
+      const user = { email: handle.accountEmail, installationId: handle.installationId, product: handle.product };
+      const input = { operation, model: MODEL, input: parsed, tools: [] };
+      const prepared = await prepare({ user, profile, input, signal });
+      if (!prepared) return null;
+      const execute = config.fastPathFor?.(user.email) ? executeFastRequest : executeGatewayRequest;
+      const result = await execute({
+        ...prepared,
+        signal,
+        request: {
+          accountEmail: user.email, installationId: user.installationId, product: user.product, operation,
+          idempotencyKey: randomUUID(),
+          payload: { model: MODEL, input: { ...parsed }, tools: [] },
+        },
+      });
+      return result.status === 'succeeded' && typeof result.value === 'string'
+        ? { text: result.value, usage: result.usage ?? null } : null;
+    },
+  };
+}

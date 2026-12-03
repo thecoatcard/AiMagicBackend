@@ -46,7 +46,7 @@ export async function gatewayLiveRoutes(fastify, {
   profiles = GATEWAY_CAPABILITY_PROFILES, prepareLive, createUpstream,
   ticketStore, durability, getLiveSession = getLiveSessionRecord,
   checkAuthorization, validateAccessToken, authExpiryMs, now = Date.now, log,
-  drainGraceMs = 0, onRelay,
+  drainGraceMs = 0, onRelay, cleanup,
 } = {}) {
   const enabled = typeof prepareLive === 'function' && typeof createUpstream === 'function';
   let relay = null;
@@ -62,7 +62,7 @@ export async function gatewayLiveRoutes(fastify, {
     log ??= (event, fields) => fastify.log.warn({ event, ...fields }, 'live gateway');
     relay = attachLiveRelay({
       server: fastify.server, ticketStore, durability, createUpstream, log, drainGraceMs,
-      deps: { now, checkAuthorization, validateAccessToken },
+      deps: { now, checkAuthorization, validateAccessToken, ...(cleanup && { cleanup }) },
     });
     fastify.addHook('onClose', async () => { await relay.close(); });
     onRelay?.(relay);
