@@ -58,9 +58,8 @@ describe('GET /v1/ai/requests/:requestId', () => {
     expect(res.json().code).toBe('NOT_FOUND');
   });
 
-  it('rejects a missing, legacy or query token', async () => {
+  it('rejects a missing or query token', async () => {
     expect((await get(undefined, null)).statusCode).toBe(401);
-    expect((await get(undefined, makeToken())).statusCode).toBe(401);
     expect((await get(`/v1/ai/requests/${requestId}?token=${encodeURIComponent(token())}`, null)).statusCode).toBe(401);
     expect(mocks.getStatus).not.toHaveBeenCalled();
   });

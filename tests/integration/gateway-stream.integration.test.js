@@ -160,7 +160,6 @@ describe('POST /v1/ai/stream gate', () => {
   });
 
   it.each([
-    ['a legacy token', { auth: makeToken() }, 401],
     ['a missing idempotency key', { key: null }, 400],
     ['a generate-only profile', { body: { ...payload, operation: 'chat_text' } }, 403],
     ['a model outside the allowlist', { body: { ...payload, model: 'other' } }, 403],

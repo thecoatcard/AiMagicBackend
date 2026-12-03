@@ -56,10 +56,12 @@ beforeEach(() => {
 });
 
 describe('GET /v1/ai/models and GET /v1/ai/status', () => {
-  it('requires a v2 installation session', async () => {
+  it('accepts web session tokens on AI routes', async () => {
     const legacyToken = makeToken({ email: 'user@test.com', role: 'user' });
-    expect((await appEnabled.inject({ method: 'GET', url: '/v1/ai/models', headers: { authorization: `Bearer ${legacyToken}` } })).statusCode).toBe(401);
-    expect((await appEnabled.inject({ method: 'GET', url: '/v1/ai/status', headers: { authorization: `Bearer ${legacyToken}` } })).statusCode).toBe(401);
+    const modelsRes = await appEnabled.inject({ method: 'GET', url: '/v1/ai/models', headers: { authorization: `Bearer ${legacyToken}` } });
+    expect(modelsRes.statusCode).toBe(200);
+    const statusRes = await appEnabled.inject({ method: 'GET', url: '/v1/ai/status', headers: { authorization: `Bearer ${legacyToken}` } });
+    expect(statusRes.statusCode).toBe(200);
   });
 
   it.each([

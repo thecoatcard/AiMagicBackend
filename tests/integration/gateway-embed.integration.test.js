@@ -110,8 +110,7 @@ describe('POST /v1/ai/embed', () => {
     expectNoAdmission();
   });
 
-  it('denies a legacy session and an inactive installation before preparation', async () => {
-    expect((await post({ token: makeToken() })).statusCode).toBe(401);
+  it('denies an inactive installation before preparation', async () => {
     mocks.getActiveInstallation.mockResolvedValueOnce(null);
     expect((await post()).statusCode).toBe(401);
     expectNoAdmission();

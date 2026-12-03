@@ -106,7 +106,42 @@ export async function authenticate(request, reply) {
   }
 
   if (isAiRoute) {
-    return reply.status(401).send({ error: 'Installation session required', code: 'UNAUTHORIZED' });
+    // Web sessions are valid for AI routes — synthesise a v2-style user with
+    // product 'web' and a stable installation id derived from the email so that
+    // live sessions, capabilities, and usage reporting all work correctly.
+    const result = await validateSession(token);
+    if (!result.valid) {
+      return reply.status(401).send({ error: result.reason, code: 'UNAUTHORIZED' });
+    }
+    let userDoc;
+    try {
+      userDoc = await getUser(result.email);
+    } catch (err) {
+      request.log?.error?.({ err }, '[auth] account lookup failed');
+      return reply.status(503).send({ error: 'Authentication service is unavailable', code: 'UNAVAILABLE' });
+    }
+    if (!userDoc) {
+      return reply.status(401).send({ error: 'account_unavailable', code: 'UNAUTHORIZED' });
+    }
+    if (userDoc?.status === 'blocked') {
+      return reply.status(403).send({ error: 'Account blocked', code: 'ACCOUNT_BLOCKED' });
+    }
+    let role = result.role ?? userDoc?.role ?? 'user';
+    if (config.ownerEmail && result.email === config.ownerEmail) {
+      role = 'owner';
+    }
+    // Derive a stable installation id from email — consistent across sessions.
+    const { createHash } = await import('crypto');
+    const installationId = createHash('sha256').update(`web:${result.email.toLowerCase()}`).digest('hex').slice(0, 36);
+    request.user = {
+      email: result.email,
+      role,
+      plan: userDoc?.plan,
+      installationId,
+      product: 'web',
+      sessionVersion: 'v2',
+    };
+    return;
   }
 
   // ── Normal path: full session validation ─────────────────────────────────

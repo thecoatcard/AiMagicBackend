@@ -117,9 +117,10 @@ describe('POST /v1/ai/generate', () => {
     expectNoAdmission();
   });
 
-  it('rejects a legacy bearer token before policy or execution', async () => {
-    expect((await post({ token: makeToken() })).statusCode).toBe(401);
-    expectNoAdmission();
+  it('accepts a web session token on AI generate routes', async () => {
+    // Web sessions are now valid for AI routes (product: 'web')
+    const res = await post({ token: makeToken() });
+    expect(res.statusCode).not.toBe(401);
   });
 
   it('rejects a JWT passed in the query even with a valid bearer header', async () => {
