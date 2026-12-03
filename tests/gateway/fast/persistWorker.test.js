@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { persistJob } from '../../../src/gateway/fast/persistWorker.js';
+import { normalizeGatewayUsage } from '../../../src/db/gatewayUsageEvents.js';
+import { persistJob, toInputUsage } from '../../../src/gateway/fast/persistWorker.js';
 
 const requestId = '7eb7fae2-ad22-4106-831a-8a4945814aa2';
 const attemptId = 'a1111111-1111-4111-8111-111111111111';
@@ -36,6 +37,13 @@ describe('persistJob', () => {
     expect(options).toEqual({ upsert: true });
     expect(update.$setOnInsert).toMatchObject({ account_email: 'user@test.com', idempotency_key: 'key-1', payload_hash: 'h' });
     expect(update.$set.state).toBe('SUCCEEDED');
+  });
+
+  it('turns stored usage back into the form the usage event writer accepts', () => {
+    const stored = normalizeGatewayUsage({ source: 'observed', inputTokens: 3, outputTokens: 5, cachedInputTokens: 1 });
+    expect(stored).toHaveProperty('input_tokens', 3);
+    expect(normalizeGatewayUsage(toInputUsage(stored))).toEqual(stored);
+    expect(toInputUsage(null)).toBeNull();
   });
 
   it('writes the same documents again without error when the job is replayed', async () => {

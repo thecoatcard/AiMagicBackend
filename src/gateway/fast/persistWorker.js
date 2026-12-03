@@ -13,6 +13,16 @@ const RECLAIM_IDLE_MS = 60_000;
 const RECLAIM_EVERY_MS = 30_000;
 const MAX_DELIVERIES = 5;
 
+// The job carries usage in its stored form (snake_case). The event writer takes the input form (camelCase).
+export function toInputUsage(usage) {
+  if (!usage) return null;
+  const input = { source: usage.source };
+  for (const [key, value] of Object.entries(usage)) {
+    if (key !== 'source') input[key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase())] = value;
+  }
+  return input;
+}
+
 /** Writes one job to MongoDB. Safe to run again for the same job. */
 export async function persistJob(job, { db } = {}) {
   const database = db ?? await getDb();
@@ -62,7 +72,7 @@ export async function persistJob(job, { db } = {}) {
       latencyMs: attempt.latency_ms,
       retries: attempt.retries,
       ...(attempt.retry_planned && { retryPlanned: true }),
-      usage: attempt.usage,
+      usage: toInputUsage(attempt.usage),
     });
     if (event.status === 'conflict') console.warn('[gateway] persist usage event conflict', { requestId: job.request_id });
   }));
