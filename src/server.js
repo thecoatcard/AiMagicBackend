@@ -30,6 +30,7 @@ import { debugRoutes } from './routes/debug.js';
 import { usersRoutes } from './routes/users.js';
 import { ticketsRoutes } from './routes/tickets.js';
 import { toolsRoutes } from './routes/tools.js';
+import { appsRoutes } from './routes/apps.js';
 import { checkMaintenanceMode } from './middleware/systemChecks.js';
 import { adminSystemRoutes } from './routes/admin/system.js';
 import { adminAlertsRoutes } from './routes/admin/alerts.js';
@@ -124,6 +125,8 @@ export function buildServer({ gateway, isReady } = {}) {
     instance.register(ticketsRoutes);
     // tools — active tools visible to all; download tracked; admin CRUD inline
     instance.register(toolsRoutes);
+    // apps — release catalog (all versions) for the downloadable desktop and mobile apps
+    instance.register(appsRoutes);
     // models — listing available models is public for chat settings; admin routes protected inline
     instance.register(modelsRoutes);
     instance.register(modelRecommendationRoutes);
