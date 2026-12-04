@@ -2,6 +2,7 @@ import { config } from '../config.js';
 import { cooldownCredential, quarantineCredential, selectGatewayCredentialId } from '../db/credentials.js';
 import { keyRing } from './fast/keyRing.js';
 import { createGeminiEmbedDispatch } from './geminiEmbedAdapter.js';
+import { createGeminiSpeakDispatch } from './geminiSpeakAdapter.js';
 import { createGeminiStreamDispatch } from './geminiStreamAdapter.js';
 import { createGeminiTextDispatch } from './geminiTextAdapter.js';
 import { isMappedTool } from './geminiRequestOptions.js';
@@ -196,6 +197,20 @@ export function createGatewayWiring({
           providerModel: await getAssignedModel(context.user.product, input.operation) ?? profile.providerModels[input.model],
           texts: input.input.texts,
           dimensions: profile.embed.dimensions,
+          maxResponseBytes: profile.maxResponseBytes,
+        }),
+      };
+    },
+
+    async prepareSpeak(context) {
+      const base = await common(context);
+      if (!base) return null;
+      const { profile, input } = context;
+      return {
+        ...base,
+        dispatch: createGeminiSpeakDispatch({
+          providerModel: profile.providerModels[input.model],
+          text: input.input.text,
           maxResponseBytes: profile.maxResponseBytes,
         }),
       };

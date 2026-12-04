@@ -79,3 +79,14 @@ describe('authorizeGatewayCapability()', () => {
       .toEqual({ allowed: false, reason: 'tool_not_allowed' });
   });
 });
+
+describe('speak profiles', () => {
+  it('lets flow and dictation read text aloud and blocks other products', async () => {
+    const { GATEWAY_CAPABILITY_PROFILES: profiles, authorizeGatewayCapability: authorize } = await import('../../src/gateway/capabilityPolicy.js');
+    const ask = (product, operation, text = 'hi') => authorize({ product, operation, model: 'tts_default', input: { text } }, profiles);
+    expect(ask('flow', 'flow_speak').allowed).toBe(true);
+    expect(ask('dictation', 'dictation_speak').allowed).toBe(true);
+    expect(ask('web', 'flow_speak').allowed).toBe(false);
+    expect(ask('flow', 'flow_speak', 'x'.repeat(4801)).reason).toBe('input_too_large');
+  });
+});

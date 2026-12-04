@@ -14,6 +14,7 @@ const LABEL = /^[a-z][a-z0-9_-]{0,63}$/;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 const MAX_EMBED_TEXTS = 32;
 const MAX_EMBED_DIMENSIONS = 3072;
+const MAX_SPEAK_CHARS = 1200;
 const PENDING = new Set(['ADMITTED', 'RESERVED', 'DISPATCHING']);
 const TERMINAL = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED']);
 const QUOTA_REASONS = new Set(['requests', 'tokens', 'concurrent', 'recovering']);
@@ -32,6 +33,12 @@ function parseBody(body, kind) {
         !Array.from(texts).every(text => typeof text === 'string' && text.trim().length > 0)) return null;
     return { operation, model, input: { texts: [...texts] } };
   }
+  if (kind === 'speak') {
+    const text = input.text;
+    if (Object.keys(input).length !== 1 || Object.hasOwn(body, 'tools') || typeof text !== 'string' ||
+        text.trim().length === 0 || text.length > MAX_SPEAK_CHARS) return null;
+    return { operation, model, input: { text } };
+  }
   const parsedInput = parseGenerateInput(input);
   if (!parsedInput || !Array.isArray(tools) || tools.length > 16 ||
       !Array.from(tools).every(tool => typeof tool === 'string' && LABEL.test(tool)) ||
@@ -48,6 +55,11 @@ function outputFields(kind, payload, value) {
   // A stream success is delivered as events, never as a JSON body.
   if (kind === 'stream') return null;
   if (kind === 'generate') return typeof value === 'string' ? { text: value } : null;
+  if (kind === 'speak') {
+    const { audio, mimeType, sampleRate } = value ?? {};
+    return typeof audio === 'string' && audio.length > 0 && typeof mimeType === 'string' && Number.isInteger(sampleRate)
+      ? { audio, mime_type: mimeType, sample_rate: sampleRate } : null;
+  }
   const vectors = value?.embeddings;
   const dimensions = vectors?.[0]?.length;
   if (!Array.isArray(vectors) || vectors.length !== payload.input.texts.length ||
@@ -101,11 +113,12 @@ function serializeResult(reply, result, kind, payload) {
  * credential selection, and adapter. Preparation performs no provider I/O.
  */
 export async function gatewayInferenceRoutes(fastify, {
-  profiles = GATEWAY_CAPABILITY_PROFILES, prepare, prepareEmbed, prepareStream,
+  profiles = GATEWAY_CAPABILITY_PROFILES, prepare, prepareEmbed, prepareStream, prepareSpeak,
 } = {}) {
   registerOperation(fastify, 'generate', profiles, prepare);
   registerOperation(fastify, 'embed', profiles, prepareEmbed);
   registerOperation(fastify, 'stream', profiles, prepareStream);
+  registerOperation(fastify, 'speak', profiles, prepareSpeak);
 }
 
 // Shared by every operation: session, idempotency key, body and capability policy.
@@ -139,7 +152,9 @@ function admitRequest(request, reply, kind, profiles, prepare) {
     idempotencyKey,
     payload: kind === 'embed'
       ? { model: input.model, input: { texts: [...input.input.texts] } }
-      : { model: input.model, input: { ...input.input }, tools: [...input.tools] },
+      : kind === 'speak'
+        ? { model: input.model, input: { text: input.input.text } }
+        : { model: input.model, input: { ...input.input }, tools: [...input.tools] },
   };
   return { user, input, profile: policy.profile, admissionRequest };
 }
@@ -158,7 +173,7 @@ function streamErrorEvent(result) {
 }
 
 function registerOperation(fastify, kind, profiles, prepare) {
-  fastify.post(`/v1/ai/${kind}`, { bodyLimit: kind === 'embed' ? EMBED_BODY_LIMIT : INLINE_BODY_LIMIT }, async (request, reply) => {
+  fastify.post(`/v1/ai/${kind}`, { bodyLimit: kind === 'embed' || kind === 'speak' ? EMBED_BODY_LIMIT : INLINE_BODY_LIMIT }, async (request, reply) => {
     const admitted = admitRequest(request, reply, kind, profiles, prepare);
     if (!admitted) return reply;
     const { user, input, profile, admissionRequest } = admitted;

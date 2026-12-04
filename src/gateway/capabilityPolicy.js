@@ -26,10 +26,10 @@ function nameSet(list) {
   return names;
 }
 
-export const GATEWAY_POLICY_VERSION = '2026-11-30.2';
+export const GATEWAY_POLICY_VERSION = '2026-12-04.1';
 
 // Server alias -> provider model ID. Clients only ever send the alias.
-const MODEL_IDS = { text_fast: 'gemini-3.5-flash-lite', embed_default: 'gemini-embedding-2' };
+const MODEL_IDS = { text_fast: 'gemini-3.5-flash-lite', embed_default: 'gemini-embedding-2', tts_default: 'gemini-3.1-flash-tts-preview' };
 const TOOL_SEARCH = 'google_search';
 const QUOTA_WINDOW_SECONDS = 3600;
 const KIB = 1024;
@@ -83,6 +83,13 @@ const CLASSES = {
     maxInputBytes: 32 * KIB, maxOutputTokens: 1, maxProviderMs: 30_000, maxResponseBytes: 1024 * KIB,
     embed: { dimensions: 768, maxTexts: 32 },
   },
+  // Read-aloud audio. Text is capped at maxChars, the reply is one WAV clip.
+  speak: {
+    kind: 'speak', model: 'tts_default',
+    limits: { requests: 120, tokens: 400_000, concurrent: 2 },
+    maxInputBytes: 4800, maxOutputTokens: 3000, maxProviderMs: 60_000, maxResponseBytes: 8 * MIB,
+    speak: { maxChars: 1200 },
+  },
 };
 
 function operation(className, tools = []) {
@@ -124,6 +131,7 @@ export const GATEWAY_CAPABILITY_PROFILES = deepFreeze({
     flow_ask: operation('long', [TOOL_SEARCH]),
     flow_cleanup: operation('short'),
     flow_command: operation('short'),
+    flow_speak: operation('speak'),
   },
   interview: {
     interview_chat: operation('stream'),
@@ -134,6 +142,7 @@ export const GATEWAY_CAPABILITY_PROFILES = deepFreeze({
     dictation_cleanup: operation('short'),
     dictation_ask: operation('long', [TOOL_SEARCH]),
     dictation_command: operation('short'),
+    dictation_speak: operation('speak'),
   },
 });
 
@@ -155,7 +164,7 @@ export function assertValidGatewayProfiles(profiles) {
   for (const [product, operations] of Object.entries(profiles)) {
     for (const [name, profile] of Object.entries(operations)) {
       const where = `${product}/${name}`;
-      if (!['generate', 'stream', 'embed', 'live'].includes(profile.kind)) throw new Error(`${where}: bad kind`);
+      if (!['generate', 'stream', 'embed', 'speak', 'live'].includes(profile.kind)) throw new Error(`${where}: bad kind`);
       if (!profile.models.length || profile.models.some(alias => typeof profile.providerModels[alias] !== 'string')) {
         throw new Error(`${where}: every alias needs a provider model`);
       }
@@ -164,7 +173,7 @@ export function assertValidGatewayProfiles(profiles) {
         if (!positiveInt(profile.limits[field])) throw new Error(`${where}: limits.${field}`);
       }
       if (profile.leaseTtlSeconds * 1000 <= profile.maxProviderMs) throw new Error(`${where}: lease too short`);
-      if (profile.kind !== 'embed') {
+      if (profile.kind !== 'embed' && profile.kind !== 'speak') {
         for (const field of CONTEXT_FIELDS) {
           if (!Number.isSafeInteger(profile.context?.[field]) || profile.context[field] < 0) throw new Error(`${where}: context.${field}`);
         }
@@ -172,6 +181,7 @@ export function assertValidGatewayProfiles(profiles) {
       if (profile.kind === 'stream') {
         for (const value of Object.values(profile.stream)) if (!positiveInt(value)) throw new Error(`${where}: stream`);
       }
+      if (profile.kind === 'speak' && !positiveInt(profile.speak?.maxChars)) throw new Error(`${where}: speak`);
       if (profile.kind === 'embed' && !(positiveInt(profile.embed.dimensions) && positiveInt(profile.embed.maxTexts))) {
         throw new Error(`${where}: embed`);
       }

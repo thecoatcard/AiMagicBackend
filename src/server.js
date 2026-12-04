@@ -108,7 +108,7 @@ export function buildServer({ gateway, isReady } = {}) {
     instance.register(gatewayInferenceRoutes, httpGateway);
     instance.register(gatewayCapabilitiesRoutes, {
       ...(liveGateway.profiles && { profiles: liveGateway.profiles }),
-      httpEnabled: typeof httpGateway.prepare === 'function' || typeof httpGateway.prepareStream === 'function' || typeof httpGateway.prepareEmbed === 'function',
+      httpEnabled: typeof httpGateway.prepare === 'function' || typeof httpGateway.prepareStream === 'function' || typeof httpGateway.prepareEmbed === 'function' || typeof httpGateway.prepareSpeak === 'function',
       liveEnabled: typeof liveGateway.prepareLive === 'function' && typeof liveGateway.createUpstream === 'function',
     });
     instance.register(gatewayStatusRoutes);

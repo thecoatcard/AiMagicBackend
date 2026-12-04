@@ -18,6 +18,9 @@ function publicLimits(profile) {
       dimensions: profile.embed.dimensions,
     };
   }
+  if (profile.kind === 'speak') {
+    return { max_input_bytes: profile.maxInputBytes, max_chars: profile.speak.maxChars };
+  }
   return {
     max_input_bytes: profile.maxInputBytes,
     max_output_tokens: profile.maxOutputTokens,
