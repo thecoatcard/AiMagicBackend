@@ -2,8 +2,9 @@ import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
 import { getUser } from '../db/users.js';
 import { getRedis } from '../redis/client.js';
-import { createInstallation, getActiveInstallation, revokeInstallation } from '../db/installations.js';
-import { issueRefreshToken, rotateRefreshToken, revokeRefreshFamily } from '../db/refreshTokens.js';
+import { createInstallation, getActiveInstallation, listActiveInstallations, revokeInstallation } from '../db/installations.js';
+import { getMaxSessionsAdmin, getMaxSessionsUser } from '../redis/systemConfig.js';
+import { issueRefreshToken, rotateRefreshToken, revokeRefreshFamily, revokeRefreshTokensForInstallation } from '../db/refreshTokens.js';
 
 export const ACCESS_TTL_SECONDS = 15 * 60;
 export const REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -35,6 +36,27 @@ function isActiveUser(user) {
   return Boolean(user && user.status === 'active');
 }
 
+/**
+ * Keeps at most the role's session limit (1 user, 3 admin or owner) of active installations for
+ * this account and product. Older ones are revoked and their refresh tokens die with them, so the
+ * previous device is signed out. Other products are never touched: web, flow, dictation and
+ * interview each have their own slot.
+ */
+async function enforceInstallationLimit({ accountEmail, role, product, keep }) {
+  const limit = (role === 'admin' || role === 'owner') ? await getMaxSessionsAdmin() : await getMaxSessionsUser();
+  const active = await listActiveInstallations(accountEmail, product);
+  const stale = active.filter(item => item.installation_id !== keep.installation_id).slice(Math.max(0, limit - 1));
+  for (const old of stale) {
+    await revokeInstallation(old.installation_id, 'superseded');
+    await revokeRefreshTokensForInstallation(old.installation_id, 'superseded');
+  }
+  if (stale.length > 0) {
+    clearInstallationAuthCache();
+    getRedis().del(...stale.map(old => `gateway:auth:v1:${old.installation_id}|${old.account_email}|${old.product}`)).catch(() => {});
+  }
+  return stale.length;
+}
+
 export async function createInstallationSession({ accountEmail, role, plan = 'free', product, platform, version, publicKey = null }) {
   const user = await getUser(accountEmail);
   if (!isActiveUser(user)) throw new Error('ACCOUNT_UNAVAILABLE');
@@ -45,7 +67,9 @@ export async function createInstallationSession({ accountEmail, role, plan = 'fr
       installationId: installation.installation_id,
       ttlSeconds: REFRESH_TTL_SECONDS,
     });
+    const superseded = await enforceInstallationLimit({ accountEmail, role: role ?? user.role ?? 'user', product, keep: installation });
     return {
+      superseded,
       accessToken: signAccessToken({ accountEmail, role: role ?? user.role ?? 'user', plan, installation }),
       accessExpiresIn: ACCESS_TTL_SECONDS,
       refreshToken: refresh.token,

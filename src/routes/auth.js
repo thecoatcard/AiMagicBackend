@@ -1,5 +1,5 @@
 import { createOtpValue, persistOtp, verifyOtp } from '../auth/otp.js';
-import { createSession, invalidateSession } from '../auth/session.js';
+import { createSession, invalidateSession, SESSION_CLIENTS } from '../auth/session.js';
 import { sendEmail } from '../services/email.js';
 // Removed: import { otpTemplate } from '../services/emailTemplates.js';
 
@@ -164,6 +164,7 @@ export async function authRoutes(fastify) {
       return {
         installation_id: session.installation.installation_id,
         product: session.installation.product,
+        superseded_installations: session.superseded,
         access_token: session.accessToken,
         access_expires_in: session.accessExpiresIn,
         refresh_token: session.refreshToken,
@@ -355,6 +356,7 @@ export async function authRoutes(fastify) {
           email: { type: 'string', format: 'email' },
           otp:   { type: 'string', minLength: 6, maxLength: 6, pattern: '^[0-9]{6}$' },
           referralCode: { type: 'string' },
+          client: { type: 'string', enum: SESSION_CLIENTS },
         },
       },
     },
@@ -362,7 +364,7 @@ export async function authRoutes(fastify) {
       // 10 attempts per IP per minute, 10 attempts per email per 10 minutes
       authThrottlePreHandler(request, reply, 'verify', 10, 60, 10, 600),
   }, async (request, reply) => {
-    const { email, otp, referralCode } = request.body;
+    const { email, otp, referralCode, client } = request.body;
 
     const result = await verifyOtp(email, otp);
     let authResult = result;
@@ -396,8 +398,8 @@ export async function authRoutes(fastify) {
 
     const role = userDoc?.role ?? 'user';
 
-    // Create new session — enforces limit (1 for user, 3 for admin/owner)
-    const { token, wasSuperseded } = await createSession(email, role, userDoc?.plan ?? 'free');
+    // Create new session. The limit (1 for user, 3 for admin/owner) applies per client app.
+    const { token, wasSuperseded } = await createSession(email, role, userDoc?.plan ?? 'free', client ?? null);
 
     if (wasSuperseded) {
       notifySessionInvalidated(email);
@@ -417,7 +419,7 @@ export async function authRoutes(fastify) {
     preHandler: authenticate,
   }, async (request) => {
     // Only invalidate THIS session ID (this device), not all of them
-    await invalidateSession(request.user.email, request.user.sessionId);
+    await invalidateSession(request.user.email, request.user.sessionId, request.user.sessionClient);
     return { message: 'Logged out successfully.' };
   });
 

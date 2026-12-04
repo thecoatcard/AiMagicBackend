@@ -110,3 +110,28 @@ describe('invalidateSession()', () => {
     expect(mockRedis.del).toHaveBeenCalled();
   });
 });
+
+describe('per client session slots', () => {
+  beforeEach(() => { vi.clearAllMocks(); mockRedis.eval.mockResolvedValue(0); });
+
+  it('stores each client in its own key so apps do not evict each other', async () => {
+    await createSession('user@test.com', 'user', 'free', 'flow');
+    await createSession('user@test.com', 'user', 'free', 'dictation');
+    const keys = mockRedis.eval.mock.calls.map(call => call[2]);
+    expect(keys).toEqual(['sessions:v2:user@test.com:flow', 'sessions:v2:user@test.com:dictation']);
+  });
+
+  it('keeps the shared key when no client is sent and ignores unknown clients', async () => {
+    await createSession('user@test.com', 'user', 'free');
+    await createSession('user@test.com', 'user', 'free', 'bogus');
+    expect(mockRedis.eval.mock.calls.map(call => call[2])).toEqual(['sessions:v2:user@test.com', 'sessions:v2:user@test.com']);
+  });
+
+  it('validates against the slot named in the token', async () => {
+    const { token } = await createSession('user@test.com', 'user', 'free', 'flow');
+    mockRedis.zscore.mockResolvedValue('1');
+    const result = await validateSession(token);
+    expect(result).toMatchObject({ valid: true, client: 'flow' });
+    expect(mockRedis.zscore.mock.calls.at(-1)[0]).toBe('sessions:v2:user@test.com:flow');
+  });
+});

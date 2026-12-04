@@ -59,11 +59,24 @@ export async function revokeInstallation(installationId, reason = 'operator') {
   return result.modifiedCount === 1;
 }
 
+/**
+ * Active installations of one product for an account, newest first.
+ * The session limit is applied per product (web, flow, dictation, interview).
+ */
+export async function listActiveInstallations(accountEmail, product) {
+  const email = requireValue(accountEmail, 'accountEmail', 320).toLowerCase();
+  return (await getDb()).collection(COLLECTION)
+    .find({ account_email: email, product, state: 'active', revoked_at: null })
+    .sort({ created_at: -1, _id: -1 })
+    .toArray();
+}
+
 export async function ensureInstallationIndexes() {
   const collection = (await getDb()).collection(COLLECTION);
   await Promise.all([
     collection.createIndex({ installation_id: 1 }, { unique: true }),
     collection.createIndex({ account_email: 1, state: 1 }),
+    collection.createIndex({ account_email: 1, product: 1, state: 1, created_at: -1 }),
     collection.createIndex({ revoked_at: 1 }, { sparse: true }),
   ]);
 }

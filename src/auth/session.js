@@ -6,8 +6,17 @@ import { getMaxSessionsUser, getMaxSessionsAdmin } from '../redis/systemConfig.j
 
 const SESSION_PREFIX = 'sessions:v2:'; // Using v2 prefix to avoid collisions with old session keys
 
-function sessionKey(email) {
-  return `${SESSION_PREFIX}${email}`;
+// Each client app gets its own session slot, so signing in to one app never
+// logs the user out of another. No client means the original shared slot.
+export const SESSION_CLIENTS = ['web', 'flow', 'dictation', 'interview', 'extension', 'cli'];
+
+function normalizeClient(client) {
+  return SESSION_CLIENTS.includes(client) ? client : null;
+}
+
+function sessionKey(email, client = null) {
+  const app = normalizeClient(client);
+  return app ? `${SESSION_PREFIX}${email}:${app}` : `${SESSION_PREFIX}${email}`;
 }
 
 // Lua script: atomically ZADD + EXPIRE + ZREMRANGEBYRANK to prevent
@@ -28,18 +37,20 @@ const CREATE_SESSION_LUA = `
  * Create a new session for the user.
  * - Generates a unique sessionId
  * - Stores in a Redis Sorted Set (ZSET) to allow multiple devices
- * - Enforces limits: 3 for admins/owners, 1 for regular users
+ * - Enforces limits per client app: 3 for admins/owners, 1 for regular users
  * - Returns a signed JWT and whether the oldest session was kicked out
  *
  * @param {string} email
  * @param {string} [role='user']
  * @param {string} [plan='free']
+ * @param {string|null} [client] app slot (web, flow, dictation, ...); null keeps the shared slot
  * @returns {{ token: string, wasSuperseded: boolean }}
  */
-export async function createSession(email, role = 'user', plan = 'free') {
+export async function createSession(email, role = 'user', plan = 'free', client = null) {
   const redis = getRedis();
   const sessionId = randomBytes(32).toString('hex');
-  const key = sessionKey(email);
+  const app = normalizeClient(client);
+  const key = sessionKey(email, app);
 
   // Role-based session limits
   const limit = (role === 'admin' || role === 'owner') 
@@ -58,7 +69,7 @@ export async function createSession(email, role = 'user', plan = 'free') {
   const removedCount = await redis.eval(CREATE_SESSION_LUA, 1, key, score, sessionId, ttlSeconds, limit);
 
   const token = jwt.sign(
-    { email, sessionId, role, plan },
+    { email, sessionId, role, plan, ...(app ? { client: app } : {}) },
     config.jwtSecret,
     { expiresIn: config.jwtExpiresIn }
   );
@@ -78,8 +89,8 @@ export async function validateSession(token) {
     return { valid: false, reason: err.name === 'TokenExpiredError' ? 'token_expired' : 'invalid_token' };
   }
 
-  const { email, sessionId, role, plan } = payload;
-  const key = sessionKey(email);
+  const { email, sessionId, role, plan, client } = payload;
+  const key = sessionKey(email, client);
 
   // Check if this specific sessionId still exists in the Sorted Set
   const score = await getRedis().zscore(key, sessionId);
@@ -93,7 +104,7 @@ export async function validateSession(token) {
   // Optional: update timestamp to keep session at the "top" of the stack (sliding window)
   // await getRedis().zadd(key, Date.now(), sessionId);
 
-  return { valid: true, email, sessionId, role: role ?? 'user', plan: plan ?? 'free' };
+  return { valid: true, email, sessionId, client: normalizeClient(client), role: role ?? 'user', plan: plan ?? 'free' };
 }
 
 /**
@@ -101,14 +112,14 @@ export async function validateSession(token) {
  * @param {string} email
  * @param {string} [sessionId] - if provided, only that specific device is logged out.
  *                               if null, ALL devices for this user are logged out.
+ * @param {string|null} [client] - app slot the sessionId belongs to.
  */
-export async function invalidateSession(email, sessionId = null) {
+export async function invalidateSession(email, sessionId = null, client = null) {
   const redis = getRedis();
-  const key = sessionKey(email);
   if (sessionId) {
-    await redis.zrem(key, sessionId);
+    await redis.zrem(sessionKey(email, client), sessionId);
   } else {
-    await redis.del(key);
+    await redis.del(sessionKey(email), ...SESSION_CLIENTS.map(app => sessionKey(email, app)));
   }
 }
 

@@ -28,6 +28,11 @@ const db = vi.hoisted(() => ({
         return { insertedId: record.installation_id ?? record.token_id };
       }),
       findOne: vi.fn(async filter => source.find(record => matches(record, filter)) ?? null),
+      find: vi.fn(filter => ({
+        sort: () => ({
+          toArray: async () => source.filter(record => matches(record, filter)).sort((a, b) => b.created_at - a.created_at),
+        }),
+      })),
       updateOne: vi.fn(async (filter, update) => {
         const record = source.find(item => matches(item, filter));
         if (!record) return { modifiedCount: 0 };
@@ -52,6 +57,13 @@ const db = vi.hoisted(() => ({
 }));
 
 vi.mock('../../src/db/client.js', () => ({ getDb: vi.fn(async () => db) }));
+vi.mock('../../src/redis/client.js', () => ({
+  getRedis: () => ({ get: vi.fn().mockResolvedValue(null), set: vi.fn().mockResolvedValue('OK'), del: vi.fn().mockResolvedValue(1) }),
+}));
+vi.mock('../../src/redis/systemConfig.js', () => ({
+  getMaxSessionsUser: vi.fn().mockResolvedValue(1),
+  getMaxSessionsAdmin: vi.fn().mockResolvedValue(3),
+}));
 vi.mock('../../src/config.js', () => ({ config: { jwtSecret: 'v2-test-secret' } }));
 vi.mock('../../src/db/users.js', () => ({
   getUser: vi.fn(async email => state.users.get(email) ?? null),
@@ -114,6 +126,8 @@ describe('v2 installation session lifecycle', () => {
     expect(state.refreshTokens[0].used_at).toBeInstanceOf(Date);
     expect(state.refreshTokens[0].replaced_by).toBe(state.refreshTokens[1].token_id);
 
+    // Past the short retry grace window a reused token is treated as theft.
+    state.refreshTokens[0].used_at = new Date(Date.now() - 120_000);
     await expect(rotateInstallationSession(initial.refreshToken)).resolves.toEqual({ status: 'replay' });
     expect(state.refreshTokens.every(record => record.revoked_at instanceof Date)).toBe(true);
   });
@@ -128,5 +142,45 @@ describe('v2 installation session lifecycle', () => {
     const next = await createInstallationSession(input);
     state.users.set(input.accountEmail, { ...state.users.get(input.accountEmail), status: 'blocked' });
     expect(await validateInstallationAccessToken(next.accessToken)).toEqual({ valid: false, reason: 'account_unavailable' });
+  });
+});
+
+describe('per product session limit', () => {
+  const login = (product, email = 'user@example.test') => createInstallationSession({ accountEmail: email, role: 'user', product, platform: product === 'web' ? 'web' : 'windows', version: '1.0.0' });
+
+  it('keeps one active login per product and signs the previous device out', async () => {
+    const first = await login('flow');
+    // Same millisecond timestamps would make the order ambiguous in the mock.
+    state.installations[0].created_at = new Date(Date.now() - 1000);
+    const second = await login('flow');
+    expect(second.superseded).toBe(1);
+    expect(await validateInstallationAccessToken(second.accessToken)).toMatchObject({ valid: true });
+    expect(await validateInstallationAccessToken(first.accessToken)).toMatchObject({ valid: false, reason: 'installation_revoked' });
+    expect((await rotateInstallationSession(first.refreshToken)).status).not.toBe('rotated');
+  });
+
+  it('does not log out other apps when one app signs in', async () => {
+    const web = await login('web');
+    const flow = await login('flow');
+    const dictation = await login('dictation');
+    for (const session of [web, flow, dictation]) {
+      expect(await validateInstallationAccessToken(session.accessToken)).toMatchObject({ valid: true });
+    }
+    expect(dictation.superseded).toBe(0);
+  });
+});
+
+describe('refresh token retry after a lost response', () => {
+  it('keeps the session when the same token is retried right away', async () => {
+    const session = await createInstallationSession({ accountEmail: 'user@example.test', role: 'user', product: 'dictation', platform: 'android', version: '1.0.0' });
+    expect((await rotateInstallationSession(session.refreshToken)).status).toBe('rotated');
+    expect((await rotateInstallationSession(session.refreshToken)).status).toBe('rotated');
+  });
+
+  it('still treats a late replay as theft and revokes the family', async () => {
+    const session = await createInstallationSession({ accountEmail: 'user@example.test', role: 'user', product: 'dictation', platform: 'android', version: '1.0.0' });
+    await rotateInstallationSession(session.refreshToken);
+    state.refreshTokens.forEach(record => { if (record.used_at) record.used_at = new Date(Date.now() - 120_000); });
+    expect((await rotateInstallationSession(session.refreshToken)).status).toBe('replay');
   });
 });

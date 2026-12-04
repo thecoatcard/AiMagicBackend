@@ -181,6 +181,7 @@ export async function authenticate(request, reply) {
   request.user = {
     email:     result.email,
     sessionId: result.sessionId,
+    sessionClient: result.client ?? null,
     role,
   };
 }

@@ -3,6 +3,7 @@ import { getDb } from './client.js';
 
 const COLLECTION = 'refresh_tokens';
 const DEFAULT_TTL_SECONDS = 30 * 24 * 60 * 60;
+const REPLAY_GRACE_MS = 30_000;
 
 export function hashRefreshToken(token) {
   if (typeof token !== 'string' || token.length < 32) throw new TypeError('Invalid refresh token');
@@ -60,6 +61,22 @@ export async function rotateRefreshToken(token, { ttlSeconds = DEFAULT_TTL_SECON
 
   if (!current || !current.token_id) {
     const existing = await collection.findOne({ token_hash: tokenHash });
+    // A client can lose the response of a successful rotation (dropped connection, app killed before
+    // saving). Retrying the same token right after is not theft: hand out a fresh sibling and keep the
+    // session, instead of revoking the whole family and logging the device out.
+    if (
+      existing?.family_id && !existing.revoked_at && existing.used_at
+      && existing.expires_at > now && now - existing.used_at <= REPLAY_GRACE_MS
+    ) {
+      const issued = await issueRefreshToken({
+        accountEmail: existing.account_email,
+        installationId: existing.installation_id,
+        familyId: existing.family_id,
+        parentTokenId: existing.token_id,
+        ttlSeconds,
+      });
+      return { status: 'rotated', previous: existing, ...issued };
+    }
     if (existing?.family_id) {
       await collection.updateMany(
         { family_id: existing.family_id, revoked_at: null },
@@ -88,6 +105,15 @@ export async function revokeRefreshFamily(familyId, reason = 'logout') {
   if (typeof familyId !== 'string' || !familyId) throw new TypeError('familyId is required');
   const result = await (await getDb()).collection(COLLECTION).updateMany(
     { family_id: familyId, revoked_at: null },
+    { $set: { revoked_at: new Date(), revocation_reason: reason } },
+  );
+  return result.modifiedCount;
+}
+
+export async function revokeRefreshTokensForInstallation(installationId, reason = 'superseded') {
+  if (typeof installationId !== 'string' || !installationId) throw new TypeError('installationId is required');
+  const result = await (await getDb()).collection(COLLECTION).updateMany(
+    { installation_id: installationId, revoked_at: null },
     { $set: { revoked_at: new Date(), revocation_reason: reason } },
   );
   return result.modifiedCount;
