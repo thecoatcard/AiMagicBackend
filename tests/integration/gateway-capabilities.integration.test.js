@@ -66,9 +66,9 @@ describe('GET /v1/ai/models and GET /v1/ai/status', () => {
 
   it.each([
     ['web', ['web_chat', 'web_generate', 'web_embed', 'web_live'], true],
-    ['flow', ['flow_chat', 'flow_solve', 'flow_ask', 'flow_cleanup', 'flow_command', 'flow_live'], true],
+    ['flow', ['flow_chat', 'flow_solve', 'flow_ask', 'flow_cleanup', 'flow_command', 'flow_live', 'flow_speak'], true],
     ['interview', ['interview_chat', 'interview_answer', 'interview_agent', 'interview_live'], true],
-    ['dictation', ['dictation_cleanup', 'dictation_ask', 'dictation_command', 'dictation_live'], true],
+    ['dictation', ['dictation_cleanup', 'dictation_ask', 'dictation_command', 'dictation_live', 'dictation_speak'], true],
   ])('returns product-scoped capabilities for %s without leaking provider model IDs', async (product, expectedOps, expectLive) => {
     const token = tokenFor(product);
     const modelsRes = await appEnabled.inject({ method: 'GET', url: '/v1/ai/models', headers: { authorization: `Bearer ${token}` } });

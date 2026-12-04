@@ -3,6 +3,7 @@ import { config } from '../config.js';
 import { isLegacyCredentialId, resolveLegacyProviderKey } from '../credentials/legacyProviderKey.js';
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com';
+const POOL_MIN_TIMEOUT_MS = 130_000;
 
 // Shared connection pool — reuses TCP connections across requests
 const pool = new Pool(GEMINI_BASE, {
@@ -11,10 +12,21 @@ const pool = new Pool(GEMINI_BASE, {
   pipelining: 1,
   keepAliveTimeout: 30_000,
   keepAliveMaxTimeout: 60_000,
-  // The longest gateway profile (120s) is below this, and every call has an AbortSignal.
-  headersTimeout: config.requestTimeoutMs,
-  bodyTimeout: config.requestTimeoutMs,
+  // Every call has an AbortSignal, so these only back it up. They must stay above the longest
+  // gateway profile (120s) even when REQUEST_TIMEOUT_MS is set lower for the legacy routes.
+  headersTimeout: Math.max(config.requestTimeoutMs, POOL_MIN_TIMEOUT_MS),
+  bodyTimeout: Math.max(config.requestTimeoutMs, POOL_MIN_TIMEOUT_MS),
 });
+
+/**
+ * One deadline for a provider call. A caller that passes a signal owns its deadline (the gateway
+ * uses the profile's maxProviderMs), so REQUEST_TIMEOUT_MS only applies to callers with no signal.
+ */
+export function deadlineSignal(timeoutMs, signal) {
+  const ms = timeoutMs ?? (signal ? undefined : config.requestTimeoutMs);
+  const timeout = ms === undefined ? undefined : AbortSignal.timeout(ms);
+  return [signal, timeout].filter(Boolean).reduce((all, one) => (all ? AbortSignal.any([all, one]) : one), undefined);
+}
 
 /**
  * Call the Gemini generateContent API.
@@ -43,7 +55,6 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
 
   let statusCode, resBody;
   try {
-    const timeout = AbortSignal.timeout(timeoutMs ?? config.requestTimeoutMs);
     ({ statusCode, body: resBody } = await pool.request({
       method: 'POST',
       path,
@@ -52,7 +63,7 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
         'x-goog-api-key': providerKey
       },
       body,
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: deadlineSignal(timeoutMs, signal),
     }));
   } catch (err) {
     if (isTimeoutError(err)) {
@@ -114,7 +125,6 @@ export async function streamGenerateContent(key, model, prompt, options = {}, ti
 
   let statusCode, bodyStream;
   try {
-    const timeout = AbortSignal.timeout(timeoutMs ?? config.requestTimeoutMs);
     ({ statusCode, body: bodyStream } = await pool.request({
       method: 'POST',
       path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
@@ -123,7 +133,7 @@ export async function streamGenerateContent(key, model, prompt, options = {}, ti
         'x-goog-api-key': providerKey
       },
       body,
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: deadlineSignal(timeoutMs, signal),
     }));
   } catch (err) {
     if (signal?.aborted) throw signal.reason;
