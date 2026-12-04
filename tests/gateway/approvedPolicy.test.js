@@ -86,6 +86,18 @@ describe('approved gateway policy table', () => {
     expect(profiles.web.web_embed.embed).toEqual({ dimensions: 768, maxTexts: 32 });
   });
 
+  it('gives interview room for a Live session plus an answer, its review and a busy hour', () => {
+    // Live, answer and review run together, and every request adds its output cap to the hourly token total.
+    for (const operation of ['interview_chat', 'interview_answer', 'interview_agent']) {
+      const { limits } = profiles.interview[operation];
+      expect(limits.concurrent).toBe(4);
+      expect(limits.tokens).toBeGreaterThanOrEqual(2_000_000);
+      expect(limits.requests).toBeGreaterThanOrEqual(600);
+    }
+    // The counters are shared per product, so Live must fit wherever the text operations do.
+    expect(profiles.interview.interview_chat.limits).toEqual(profiles.interview.interview_answer.limits);
+  });
+
   it('rejects a broken table', () => {
     const broken = { web: { web_chat: { ...profiles.web.web_chat, providerModels: {} } } };
     expect(() => assertValidGatewayProfiles(broken)).toThrow(/provider model/);

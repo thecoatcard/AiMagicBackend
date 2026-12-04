@@ -26,7 +26,7 @@ function nameSet(list) {
   return names;
 }
 
-export const GATEWAY_POLICY_VERSION = '2026-12-04.1';
+export const GATEWAY_POLICY_VERSION = '2026-12-05.1';
 
 // Server alias -> provider model ID. Clients only ever send the alias.
 const MODEL_IDS = { text_fast: 'gemini-3.5-flash-lite', embed_default: 'gemini-embedding-2', tts_default: 'gemini-3.1-flash-tts-preview' };
@@ -92,6 +92,14 @@ const CLASSES = {
   },
 };
 
+// Interview keeps a Live session open while it answers and reviews, so it needs more room than one
+// chat: the Live lease holds one concurrent slot, an answer and its review take two more, and
+// every request adds its full output cap to the hour's token count. The counters are shared by
+// every interview operation, so these limits and the interview_live ones in liveProfiles.js move together.
+const INTERVIEW_LIMITS = { requests: 600, tokens: 2_000_000, concurrent: 4 };
+CLASSES.interviewStream = { ...CLASSES.stream, limits: INTERVIEW_LIMITS };
+CLASSES.interviewLong = { ...CLASSES.long, limits: INTERVIEW_LIMITS };
+
 function operation(className, tools = []) {
   const { model, ...rest } = structuredClone(CLASSES[className]);
   return {
@@ -134,9 +142,9 @@ export const GATEWAY_CAPABILITY_PROFILES = deepFreeze({
     flow_speak: operation('speak'),
   },
   interview: {
-    interview_chat: operation('stream'),
-    interview_answer: operation('long'),
-    interview_agent: operation('long', [TOOL_SEARCH]),
+    interview_chat: operation('interviewStream'),
+    interview_answer: operation('interviewLong'),
+    interview_agent: operation('interviewLong', [TOOL_SEARCH]),
   },
   dictation: {
     dictation_cleanup: operation('short'),

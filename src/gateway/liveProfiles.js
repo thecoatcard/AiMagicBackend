@@ -53,7 +53,8 @@ const CLASSES = {
       ...COMMON_LIMITS, maxSessionMs: 15 * 60_000, idleTimeoutMs: 60_000,
       maxBytesPerSecond: 512 * KIB, maxInputBytesTotal: 32 * MIB,
     },
-    reservation: { requests: 20, tokens: 600_000, concurrent: 2, estimatedTokens: 45_000 },
+    // Interview text requests count in the same hourly totals, so a reconnect must still fit after a busy hour.
+    reservation: { requests: 600, tokens: 2_000_000, concurrent: 4, estimatedTokens: 45_000 },
     config: {
       responseModalities: ['AUDIO'], inputTranscription: true, outputTranscription: true,
       systemInstruction: INTERVIEW_INSTRUCTION, toolDeclarations: [REPORT_QUESTION],
