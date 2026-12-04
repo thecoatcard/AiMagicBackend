@@ -7,6 +7,12 @@ const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_OBSERVED_TOKEN_COUNT = 2_147_483_647;
 const OWN_STOPS = new Set(['STREAM_LIMIT', 'STREAM_DRAIN_TIMEOUT']);
+// Fixed reasons this adapter raises itself. Anything else is logged by error name only, never by message.
+const KNOWN_REASONS = new Set([
+  'Unexpected stream part', 'Invalid Gemini stream', 'Unexpected finish', 'Stream ended without a finish reason',
+  'Missing HTTP result', 'Credential unavailable', 'Client disconnected',
+]);
+const reasonOf = error => (KNOWN_REASONS.has(error?.message) ? error.message : `${error?.name ?? 'Error'}${error?.code ? `:${error.code}` : ''}`);
 const RETRYABLE_PROVIDER_STATUS = new Set([400, 401, 403, 404, 429, 500, 502, 503, 504]);
 const USAGE_NAMES = {
   promptTokenCount: 'inputTokens',
@@ -58,6 +64,7 @@ export function createGeminiStreamDispatch({
     // Failures before the provider request is sent are safe to retry on another key.
     let validContext = false;
     let providerRequestSent = false;
+    let finishReason = null;
     try {
       const { credentialId, credentialLease, signal } = context;
       if (typeof credentialId !== 'string' || !UUID.test(credentialId) || !(signal instanceof AbortSignal)) {
@@ -127,6 +134,7 @@ export function createGeminiStreamDispatch({
           await sink.delta(part.text);
         }
         if (candidate?.finishReason) {
+          finishReason = candidate.finishReason;
           if (!['STOP', 'MAX_TOKENS'].includes(candidate.finishReason)) throw new Error('Unexpected finish');
           finished = true;
         }
@@ -166,6 +174,8 @@ export function createGeminiStreamDispatch({
       }
       // Provider bodies, credential material, storage errors, and abort
       // reasons must never cross the adapter boundary.
+      // The reason is a fixed label or an error name, and the finish reason is a provider enum. No content.
+      console.warn('[gateway] stream unresolved', { requestId: context?.requestId, model: providerModel, reason: reasonOf(error), finishReason });
       throw new Error('Gemini stream dispatch did not confirm an outcome');
     } finally {
       // Stops the upstream request on every exit path, including disconnects.
