@@ -112,13 +112,18 @@ describe('createGeminiStreamDispatch()', () => {
     ['ends without a finish reason', [line(['partial'])]],
     ['contains invalid JSON', ['data: {not json}\n\n']],
     ['echoes the credential', [line([secret], { finishReason: 'STOP' })]],
-    ['ends on a blocked finish reason', [line(['x'], { finishReason: 'SAFETY' })]],
   ])('does not confirm an outcome when the stream %s', async (_name, chunks) => {
     const body = upstreamWith(...chunks);
     stores.stream.mockResolvedValue({ status: 200, bodyStream: body });
 
     await expect(run(makeSink())).rejects.toThrow('Gemini stream dispatch did not confirm an outcome');
     expect(body.destroyed).toBe(true);
+  });
+
+  it('treats a provider refusal as a known failure', async () => {
+    const body = upstreamWith(line(['x'], { finishReason: 'SAFETY' }));
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: body });
+    expect(await run(makeSink())).toEqual({ status: 'FAILED', usage: null });
   });
 
   it('destroys the upstream body when the client sink fails', async () => {

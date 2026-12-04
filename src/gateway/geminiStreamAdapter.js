@@ -118,6 +118,7 @@ export function createGeminiStreamDispatch({
       const decoder = new TextDecoder('utf-8', { fatal: true });
       let usage = null;
       let finished = false;
+      let refused = false;
       let pending = '';
       let received = 0;
 
@@ -135,7 +136,8 @@ export function createGeminiStreamDispatch({
         }
         if (candidate?.finishReason) {
           finishReason = candidate.finishReason;
-          if (!['STOP', 'MAX_TOKENS'].includes(candidate.finishReason)) throw new Error('Unexpected finish');
+          // SAFETY, RECITATION and the like are an answer from the provider, not a lost outcome.
+          if (!['STOP', 'MAX_TOKENS'].includes(candidate.finishReason)) refused = true;
           finished = true;
         }
       }
@@ -162,6 +164,11 @@ export function createGeminiStreamDispatch({
           return { status: 'FAILED', usage };
         }
         throw error;
+      }
+      // A known refusal is a known failure. Output may already be sent, so it is not retried.
+      if (refused) {
+        console.warn('[gateway] stream failed: finish_reason', { requestId: context.requestId, model: providerModel, finishReason });
+        return { status: 'FAILED', usage };
       }
       // An early end without a finish reason is ambiguous, never a success.
       if (!finished) throw new Error('Stream ended without a finish reason');
