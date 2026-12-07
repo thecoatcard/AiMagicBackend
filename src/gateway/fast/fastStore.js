@@ -4,7 +4,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalPayloadHash } from '../../db/admissions.js';
 import { getRedis } from '../../redis/client.js';
-import { FINALIZE_GATEWAY_RESERVATION_LUA, RESERVE_GATEWAY_QUOTA_LUA, keysFor } from '../../redis/gatewayReservation.js';
+import {
+  FINALIZE_GATEWAY_RESERVATION_LUA,
+  RESERVE_GATEWAY_QUOTA_LUA,
+  ensureGatewayQuotaReady,
+  isGatewayQuotaRecoveryEnabled,
+  keysFor,
+} from '../../redis/gatewayReservation.js';
 
 export const PERSIST_STREAM = 'gateway:persist:v1';
 export const PERSIST_DEAD_STREAM = 'gateway:persist:dead:v1';
@@ -31,6 +37,9 @@ export const ADMIT_LUA = `
     local record = redis.call('HMGET', 'gateway:fast:req:' .. existing, 'payload_hash', 'state', 'created_ms')
     return {2, existing, record[1] or '', record[2] or '', record[3] or ''}
   end
+  -- A Redis that lost its state (failover) must be rebuilt from the journal before it counts quota.
+  -- After the replay check so a retried request still sees its stored record.
+  if ARGV[15] == '1' and redis.call('EXISTS', KEYS[6]) == 0 then return {0, 'recovering'} end
   ${RESERVE_GATEWAY_QUOTA_LUA.replace(RESERVED_RETURN, RECORD_NEW_REQUEST)}
 `;
 
@@ -62,11 +71,21 @@ export async function fastAdmit({ request, reservation, maxProviderMs }) {
     product: request.product, operation: request.operation, idempotency_key: request.idempotencyKey,
   });
   const { limits, units, quotaTtlSeconds, leaseTtlSeconds } = reservation;
-  const reply = await getRedis().eval(
-    ADMIT_LUA, 5, keys.quota, keys.concurrent, keys.reservation, idempotencyKeyFor(request), requestKey(requestId),
+  const recoveryFlag = isGatewayQuotaRecoveryEnabled() ? '1' : '0';
+  const admit = () => getRedis().eval(
+    ADMIT_LUA, 6, keys.quota, keys.concurrent, keys.reservation, idempotencyKeyFor(request), requestKey(requestId),
+    keys.ready,
     units.requests, units.tokens, units.concurrent, limits.requests, limits.tokens, limits.concurrent,
     quotaTtlSeconds, leaseTtlSeconds, leaseToken, requestId, payloadHash, createdMs, REQUEST_TTL_SECONDS, meta,
+    recoveryFlag,
   );
+  await ensureGatewayQuotaReady();
+  let reply = await admit();
+  if (reply[0] === 0 && reply[1] === 'recovering') {
+    // The script wrote nothing, so the same ids can be retried once the state is rebuilt.
+    await ensureGatewayQuotaReady({ force: true });
+    reply = await admit();
+  }
   if (reply[0] === 2) {
     const [, existingId, existingHash, state, createdMs] = reply;
     if (existingHash !== payloadHash) return { status: 'conflict', requestId: existingId };

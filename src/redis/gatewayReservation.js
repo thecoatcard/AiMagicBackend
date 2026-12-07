@@ -220,6 +220,22 @@ function recoverOnce(redis, force) {
   return state.inflight;
 }
 
+export function isGatewayQuotaRecoveryEnabled() {
+  return recovery !== undefined;
+}
+
+/**
+ * For callers that run their own reserve script (the fast path). Rebuilds a Redis
+ * client that was not verified yet (failover or failback), and with force also a
+ * client whose ready key is gone. Costs no Redis call when nothing changed.
+ */
+export async function ensureGatewayQuotaReady({ force = false } = {}) {
+  if (!recovery) return;
+  const redis = getRedis();
+  if (recovery.verifiedClient !== redis) return recoverOnce(redis, true);
+  if (force && await redis.exists(READY_KEY) === 0 && recovery) return recoverOnce(redis, false);
+}
+
 async function reserveWithRecovery(input) {
   const state = recovery;
   const { journal } = state;
