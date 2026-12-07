@@ -26,7 +26,7 @@ import { ensureInstallationIndexes } from './db/installations.js';
 import { ensureRefreshTokenIndexes } from './db/refreshTokens.js';
 import { ensureGatewayExecutionIndexes } from './gateway/executionIndexes.js';
 import { ensureLiveSessionIndexes } from './db/gatewayLiveSessions.js';
-import { enableGatewayQuotaRecovery } from './redis/gatewayReservation.js';
+import { enableGatewayQuotaRecovery, ensureGatewayQuotaReady, isGatewayQuotaRecoveryEnabled } from './redis/gatewayReservation.js';
 import { gatewayQuotaJournal } from './db/gatewayQuotaJournal.js';
 import { startGatewayReconciliation } from './gateway/gatewayReconciliationWorker.js';
 import { flushFastFinishes } from './gateway/fast/executeFastRequest.js';
@@ -34,7 +34,7 @@ import { startFastPersistWorker, getPersistBacklog, isPersistBacklogHigh } from 
 import { startGatewayKeyHealthSweep } from './gateway/keyHealthSweep.js';
 import { flushGatewayReleases } from './gateway/executeGatewayRequest.js';
 import { isReady, markReady } from './middleware/readiness.js';
-import { initializePersistence } from './bootstrap.js';
+import { initializePersistence, warmGatewayQuota } from './bootstrap.js';
 
 const server = buildServer({ isReady });
 
@@ -152,9 +152,15 @@ let stopGatewayReconciliation = async () => {};
 let stopFastPersistWorker = async () => {};
 let stopFastPathRefresh = () => {};
 
-bootstrap().then(() => {
+bootstrap().then(async () => {
   // Journal every quota reservation so a failed-over Redis is rebuilt before it admits traffic.
   enableGatewayQuotaRecovery(gatewayQuotaJournal);
+  // Do the first quota check now rather than on the first fast request. Never blocks startup.
+  await warmGatewayQuota({
+    isEnabled: isGatewayQuotaRecoveryEnabled,
+    ensureReady: ensureGatewayQuotaReady,
+    log: server.log,
+  });
   stopGatewayReconciliation = startGatewayReconciliation({
     onReport: counts => server.log.info({ counts }, '[Gateway] Reconciliation scan finished'),
   });
