@@ -3,7 +3,6 @@ import { MongoClient } from 'mongodb';
 import { GATEWAY_CAPABILITY_PROFILES } from '../src/gateway/capabilityPolicy.js';
 
 const CREDENTIAL_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const MAX_CREDENTIAL_IDS = 100;
 
 async function addGatewayProduct() {
   const { values, positionals } = parseArgs({
@@ -13,7 +12,7 @@ async function addGatewayProduct() {
   const [product] = positionals;
   const ids = values.credential ?? [];
   if (positionals.length !== 1 || !Object.hasOwn(GATEWAY_CAPABILITY_PROFILES, product) ||
-      ids.length > MAX_CREDENTIAL_IDS || ids.some(id => id.length !== 36 || !CREDENTIAL_ID.test(id))) {
+      ids.some(id => id.length !== 36 || !CREDENTIAL_ID.test(id))) {
     throw new TypeError('Invalid product or credential IDs');
   }
 

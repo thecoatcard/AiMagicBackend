@@ -21,6 +21,7 @@ let stderr;
 beforeEach(() => {
   vi.resetModules();
   vi.clearAllMocks();
+  updateMany.mockReset();
   vi.stubEnv('MONGODB_URI', 'mongodb://fixture.invalid:27017');
   vi.stubEnv('MONGODB_NAME', database);
   originalArgv = process.argv;
@@ -55,11 +56,13 @@ describe('add-gateway-product CLI', () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
-  it('limits an opt-in to the de-duplicated credential IDs', async () => {
+  it('accepts 101 repeated credential arguments and de-duplicates the selected IDs', async () => {
+    const secondId = '22222222-2222-4222-8222-222222222222';
+    const ids = [...Array(100).fill(credentialId), secondId];
     updateMany.mockResolvedValueOnce({ acknowledged: true, modifiedCount: 0 });
-    await run('api', '--credential', credentialId, '--credential', credentialId);
+    await run('api', ...ids.flatMap(id => ['--credential', id]));
     expect(updateMany).toHaveBeenCalledExactlyOnceWith(
-      { ...activeProviderKeys, credential_id: { $in: [credentialId] } },
+      { ...activeProviderKeys, credential_id: { $in: [credentialId, secondId] } },
       { $addToSet: { 'scope.products': 'api' } },
       { writeConcern: { w: 'majority' } },
     );
@@ -73,8 +76,7 @@ describe('add-gateway-product CLI', () => {
     ['api', 'extra'],
     ['api', '--credential'],
     ['api', '--credential', 'not-a-uuid'],
-    ['api', ...Array.from({ length: 101 }, () => ['--credential', credentialId]).flat()],
-  ])('rejects invalid or oversized command arguments before opening MongoDB (%#)', async (...args) => {
+  ])('rejects invalid command arguments before opening MongoDB (%#)', async (...args) => {
     await run(...args);
     expect(mongoClient).not.toHaveBeenCalled();
     expect(stdout).not.toHaveBeenCalled();
