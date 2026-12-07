@@ -1,6 +1,5 @@
 import { Queue } from 'bullmq';
 import IORedis from 'ioredis';
-import { config } from '../config.js';
 import { redisEvents, getActiveRedisUrl } from '../redis/client.js';
 
 export const QUEUE_NAME = 'gemini-batch';
