@@ -10,7 +10,7 @@ const store = vi.hoisted(() => ({
 
 vi.mock('../../src/db/client.js', () => ({ getDb: async () => ({ collection: store.collection }) }));
 
-import { appendGatewayUsageEvent, ensureGatewayUsageEventIndexes } from '../../src/db/gatewayUsageEvents.js';
+import { appendGatewayUsageEvent, buildGatewayUsageEvent, ensureGatewayUsageEventIndexes } from '../../src/db/gatewayUsageEvents.js';
 
 const input = {
   attemptId: '11111111-1111-4111-8111-111111111111',
@@ -40,6 +40,11 @@ beforeEach(() => {
 });
 
 describe('gateway usage event ledger', () => {
+  it('buildGatewayUsageEvent matches the document appendGatewayUsageEvent inserts', async () => {
+    await appendGatewayUsageEvent(input);
+    expect(buildGatewayUsageEvent(input)).toEqual(store.insertOne.mock.calls[0][0]);
+  });
+
   it('persists only normalized metadata with a majority write', async () => {
     await expect(appendGatewayUsageEvent({
       ...input,

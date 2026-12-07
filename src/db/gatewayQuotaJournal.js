@@ -62,12 +62,32 @@ export async function releaseQuotaReservation(id) {
 
 /** Entries whose quota window or lease may still be live. Fails closed above the cap. */
 export async function listActiveQuotaReservations(now = new Date()) {
-  const rows = await (await collection())
-    .find({ retain_until: { $gt: now } }, { readConcern: { level: 'majority' }, readPreference: 'primary' })
+  const database = await getDb();
+  const readOptions = { readConcern: { level: 'majority' }, readPreference: 'primary' };
+  const rows = await database.collection(COLLECTION)
+    .find({ retain_until: { $gt: now } }, readOptions)
     .limit(MAX_ACTIVE_ENTRIES + 1)
     .toArray();
   if (rows.length > MAX_ACTIVE_ENTRIES) throw new Error('Quota journal is too large to recover safely');
-  return rows;
+  // Fast path requests carry their reservation on gateway_requests instead of the journal.
+  const fast = await database.collection('gateway_requests')
+    .find({ quota_retain_until: { $gt: now } }, readOptions)
+    .limit(MAX_ACTIVE_ENTRIES + 1 - rows.length)
+    .toArray();
+  if (rows.length + fast.length > MAX_ACTIVE_ENTRIES) throw new Error('Quota journal is too large to recover safely');
+  return [...rows, ...fast.map(doc => ({
+    account_email: doc.account_email,
+    installation_id: doc.installation_id,
+    product: doc.product,
+    reservation_id: doc.request_id,
+    units: doc.quota_units,
+    reserved_at: doc.quota_reserved_at,
+    quota_expires_at: doc.quota_expires_at,
+    lease_expires_at: doc.quota_lease_expires_at,
+    retain_until: doc.quota_retain_until,
+    lease_token: doc.quota_lease_token,
+    released_at: doc.quota_released_at,
+  }))];
 }
 
 export const gatewayQuotaJournal = {

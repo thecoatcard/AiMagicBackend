@@ -115,15 +115,16 @@ describe('key inventory security', () => {
 describe('getKey()', () => {
   beforeEach(() => { vi.clearAllMocks(); });
 
-  it('should rpop from active list', async () => {
-    mockRedis.rpop.mockResolvedValue('api-key-1');
+  it('rotates the active list without removing the key', async () => {
+    mockRedis.rpoplpush.mockResolvedValue('api-key-1');
     const key = await getKey();
     expect(key).toBe('api-key-1');
-    expect(mockRedis.rpop).toHaveBeenCalled();
+    expect(mockRedis.rpoplpush).toHaveBeenCalledWith('gemini_keys', 'gemini_keys');
+    expect(mockRedis.rpop).not.toHaveBeenCalled();
   });
 
-  it('should return null when no keys available', async () => {
-    mockRedis.rpop.mockResolvedValue(null);
+  it('returns null when the pool is empty', async () => {
+    mockRedis.rpoplpush.mockResolvedValue(null);
     expect(await getKey()).toBeNull();
   });
 });
@@ -135,6 +136,33 @@ describe('returnKey()', () => {
     mockRedis.eval.mockResolvedValue(1);
     await returnKey('api-key-1');
     expect(mockRedis.eval).toHaveBeenCalled();
+  });
+
+  it('does not add a second copy of a key still in the list', async () => {
+    await returnKey('api-key-1');
+    const [script, numKeys, activeList, cooldownZset] = mockRedis.eval.mock.calls.at(-1);
+    expect(numKeys).toBe(3);
+    expect(activeList).toBe('gemini_keys');
+    expect(cooldownZset).toBe('gemini_keys_cooldown');
+    // The push is gated on the key not already being in the active list.
+    expect(script).toMatch(/LPOS', KEYS\[1\], ARGV\[1\]/);
+    expect(script.indexOf('LPOS')).toBeLessThan(script.indexOf('LPUSH'));
+    expect(script).toMatch(/if exists == false then[\s\S]*LPUSH/);
+  });
+
+  it('a key cooled during use is not put back', async () => {
+    mockRedis.eval.mockResolvedValue(0);
+    await cooldownKey('api-key-1', 60000, '429');
+    await new Promise(resolve => setTimeout(resolve, 0)); // let the background pool-low check settle
+    mockRedis.eval.mockClear();
+    mockRedis.lpush.mockClear();
+    await returnKey('api-key-1');
+    const call = mockRedis.eval.mock.calls.at(-1);
+    // The guard refuses keys present in the cooldown ZSET (ZSCORE on KEYS[2]) before any LPUSH.
+    expect(call[0]).toMatch(/ZSCORE', KEYS\[2\], ARGV\[1\]\) ~= false then return 0/);
+    expect(call[0].indexOf('ZSCORE')).toBeLessThan(call[0].indexOf('LPUSH'));
+    expect(call.slice(1, 5)).toEqual([3, 'gemini_keys', 'gemini_keys_cooldown', 'gemini_key_reverse']);
+    expect(mockRedis.lpush).not.toHaveBeenCalled();
   });
 });
 

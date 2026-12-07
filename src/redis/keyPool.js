@@ -1,4 +1,5 @@
 import { getRedis } from './client.js';
+import { runScript } from './scripts.js';
 import { config } from '../config.js';
 import { notifyAdminKeyPoolLow } from '../services/notifications.js';
 import { upsertApiKey, removeApiKey as removeKeyFromDb, getAllApiKeys, getApiKey, incrementApiKeyStats } from '../db/apiKeys.js';
@@ -49,8 +50,8 @@ const REVERSE_GUARD = `if redis.call('HGET', KEYS[3], ARGV[#ARGV]) ~= ARGV[1] th
 `;
 
 function evalPoolScript(redis, script, keys, key, ...args) {
-  if (!ENCRYPTED) return redis.eval(script, keys.length, ...keys, key, ...args);
-  return redis.eval(REVERSE_GUARD + script, keys.length + 1, ...keys, KEY_REVERSE_MAP, key, ...args, maskKey(key));
+  if (!ENCRYPTED) return runScript(redis, script, keys.length, ...keys, key, ...args);
+  return runScript(redis, REVERSE_GUARD + script, keys.length + 1, ...keys, KEY_REVERSE_MAP, key, ...args, maskKey(key));
 }
 
 /**
@@ -96,18 +97,20 @@ export async function isPoolExhausted() {
 }
 
 /**
- * Pop a key from the active pool (RPOP).
- * Returns null if no keys are available.
+ * Lease a key by rotating the active list (RPOPLPUSH onto itself).
+ * The key moves from the tail to the head but stays in the list while in use,
+ * so concurrent requests never see an empty pool. RPOPLPUSH (not LMOVE) keeps
+ * Redis < 6.2 working. Returns null if no keys are available.
  */
 export async function getKey() {
-  return getRedis().rpop(ACTIVE_LIST);
+  return getRedis().rpoplpush(ACTIVE_LIST, ACTIVE_LIST);
 }
 
 /**
- * Return a key to the active pool (LPUSH).
- * Combined with RPOP in getKey(), this gives round-robin rotation:
- * the just-used key goes to the head while the next pop takes from the tail.
- * Duplicate-safe: only adds if not already present.
+ * Release a key after use. The key never left the active list, so this is a
+ * no-op for it (the LPOS check skips the push, no duplicates). It only re-adds
+ * a key that was removed from the list, and never one that is cooled down,
+ * disabled or removed from the reverse map.
  */
 export async function returnKey(key) {
   const redis = getRedis();
@@ -121,7 +124,7 @@ export async function returnKey(key) {
     end
     return 0
   `;
-  await redis.eval(luaScript, 3, ACTIVE_LIST, COOLDOWN_ZSET, KEY_REVERSE_MAP, key, maskKey(key));
+  await runScript(redis, luaScript, 3, ACTIVE_LIST, COOLDOWN_ZSET, KEY_REVERSE_MAP, key, maskKey(key));
 }
 
 /**

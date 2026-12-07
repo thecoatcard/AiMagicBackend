@@ -19,3 +19,28 @@ describe('initializePersistence', () => {
     expect(ensureOwner).not.toHaveBeenCalled();
   });
 });
+
+describe('warmGatewayQuota', () => {
+  it('rebuilds quota state once at startup when recovery is on', async () => {
+    const { warmGatewayQuota } = await import('../src/bootstrap.js');
+    const ensureReady = vi.fn().mockResolvedValue(undefined);
+    await warmGatewayQuota({ isEnabled: () => true, ensureReady, log: { warn: vi.fn() } });
+    expect(ensureReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('does nothing when recovery is off', async () => {
+    const { warmGatewayQuota } = await import('../src/bootstrap.js');
+    const ensureReady = vi.fn();
+    await warmGatewayQuota({ isEnabled: () => false, ensureReady, log: { warn: vi.fn() } });
+    expect(ensureReady).not.toHaveBeenCalled();
+  });
+
+  it('logs and resolves when Redis or MongoDB fails, so startup is never blocked', async () => {
+    const { warmGatewayQuota } = await import('../src/bootstrap.js');
+    const failure = new Error('journal down');
+    const log = { warn: vi.fn() };
+    await expect(warmGatewayQuota({ isEnabled: () => true, ensureReady: vi.fn().mockRejectedValue(failure), log }))
+      .resolves.toBeUndefined();
+    expect(log.warn).toHaveBeenCalledWith({ err: failure }, expect.any(String));
+  });
+});

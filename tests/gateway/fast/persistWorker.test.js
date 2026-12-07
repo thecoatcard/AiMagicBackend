@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { normalizeGatewayUsage } from '../../../src/db/gatewayUsageEvents.js';
-import { persistJob, toInputUsage } from '../../../src/gateway/fast/persistWorker.js';
+import { buildGatewayUsageEvent, normalizeGatewayUsage } from '../../../src/db/gatewayUsageEvents.js';
+import { PERSIST_DEAD_STREAM, PERSIST_STREAM } from '../../../src/gateway/fast/fastStore.js';
+import { PERSIST_BACKLOG_ALERT, isPersistBacklogHigh, persistJob, persistJobs, processEntries, toInputUsage } from '../../../src/gateway/fast/persistWorker.js';
 
 const requestId = '7eb7fae2-ad22-4106-831a-8a4945814aa2';
 const attemptId = 'a1111111-1111-4111-8111-111111111111';
@@ -15,28 +16,153 @@ const job = {
   usage: null,
 };
 
-function fakeDb() {
-  const calls = [];
-  const collection = name => ({
-    updateOne: vi.fn(async (...args) => { calls.push([name, 'updateOne', ...args]); return { acknowledged: true }; }),
-    insertOne: vi.fn(async (doc) => { calls.push([name, 'insertOne', doc]); return { acknowledged: true }; }),
-    findOne: vi.fn(),
-  });
+const requestId2 = '8eb7fae2-ad22-4106-831a-8a4945814aa3';
+const attemptId2 = 'b2222222-2222-4222-8222-222222222222';
+const job2 = {
+  ...job, request_id: requestId2, idempotency_key: 'key-2',
+  attempts: [{ ...job.attempts[0], attempt_id: attemptId2 }],
+};
+
+function fakeDb({ insertMany, find } = {}) {
   const collections = {};
-  return { calls, collection: name => (collections[name] ??= collection(name)) };
+  const collection = () => ({
+    bulkWrite: vi.fn(async () => ({ acknowledged: true })),
+    insertMany: vi.fn(insertMany ?? (async () => ({ acknowledged: true }))),
+    find: vi.fn(() => ({ toArray: async () => (find ? find() : []) })),
+  });
+  return { collection: name => (collections[name] ??= collection()) };
 }
 
-describe('persistJob', () => {
-  it('upserts the request and attempts and appends one usage event, all keyed for safe replay', async () => {
+const duplicateError = (code = 11000) => Object.assign(new Error('bulk write error'), {
+  code: 11000, writeErrors: [{ code, index: 0 }],
+});
+
+const quotaJob = {
+  ...job,
+  quota: { units: { requests: 1, tokens: 10, concurrent: 1 }, quota_ttl_seconds: 60, lease_ttl_seconds: 120, lease_token: 'tok-1' },
+};
+
+describe('persistJobs quota fields', () => {
+  it('persistJobs stores the quota window on the request', async () => {
     const db = fakeDb();
-    // The usage event writer uses the shared database client, so this test only checks the upserts.
+    await persistJobs([quotaJob], { db });
+    const { update } = db.collection('gateway_requests').bulkWrite.mock.calls[0][0][0].updateOne;
+    const created = new Date(job.created_at);
+    expect(update.$setOnInsert).toMatchObject({
+      quota_units: quotaJob.quota.units, quota_lease_token: 'tok-1', quota_reserved_at: created,
+      quota_expires_at: new Date(created.getTime() + 60_000),
+      quota_lease_expires_at: new Date(created.getTime() + 120_000),
+      quota_retain_until: new Date(created.getTime() + 120_000),
+    });
+    expect(update.$set).toEqual({ state: 'SUCCEEDED', updated_at: new Date(job.finished_at), quota_released_at: new Date(job.finished_at) });
+  });
+
+  it('keeps the lease of an unresolved fast request', async () => {
+    const db = fakeDb();
+    await persistJobs([{ ...quotaJob, state: 'UNRESOLVED' }], { db });
+    const { update } = db.collection('gateway_requests').bulkWrite.mock.calls[0][0][0].updateOne;
+    expect(update.$set).not.toHaveProperty('quota_released_at');
+    expect(update.$setOnInsert).toHaveProperty('quota_retain_until');
+  });
+});
+
+describe('persistJobs', () => {
+  it('writes each collection once for a batch', async () => {
+    const db = fakeDb();
+    await persistJobs([job, job2], { db });
+
+    const requests = db.collection('gateway_requests').bulkWrite;
+    expect(requests).toHaveBeenCalledTimes(1);
+    const [requestOps] = requests.mock.calls[0];
+    expect(requestOps).toHaveLength(2);
+    expect(requestOps[0].updateOne.filter).toEqual({ request_id: requestId });
+    expect(requestOps[0].updateOne.upsert).toBe(true);
+    expect(requestOps[0].updateOne.update.$setOnInsert).toMatchObject({
+      request_id: requestId, account_email: 'user@test.com', installation_id: 'inst-1', product: 'dictation',
+      operation: 'dictation_cleanup', idempotency_key: 'key-1', payload_hash: 'h', created_at: new Date(job.created_at),
+    });
+    expect(requestOps[0].updateOne.update.$set).toEqual({ state: 'SUCCEEDED', updated_at: new Date(job.finished_at) });
+
+    const attempts = db.collection('gateway_provider_attempts').bulkWrite;
+    expect(attempts).toHaveBeenCalledTimes(1);
+    const [attemptOps] = attempts.mock.calls[0];
+    expect(attemptOps).toHaveLength(2);
+    expect(attemptOps[0].updateOne.filter).toEqual({ request_id: requestId, attempt_number: 1 });
+    expect(attemptOps[0].updateOne.update.$setOnInsert).toEqual({
+      attempt_id: attemptId, request_id: requestId, attempt_number: 1, credential_id: credentialId,
+      created_at: new Date(job.attempts[0].started_at),
+    });
+    expect(attemptOps[0].updateOne.update.$set).toEqual({
+      state: 'SUCCEEDED', updated_at: new Date(job.finished_at), finished_at: new Date(job.finished_at),
+    });
+
+    const events = db.collection('gateway_usage_events').insertMany;
+    expect(events).toHaveBeenCalledTimes(1);
+    const [docs, options] = events.mock.calls[0];
+    expect(docs).toHaveLength(2);
+    expect(docs[0]._id).toBe(`attempt-final:${attemptId}`);
+    expect(options).toEqual({ ordered: false, writeConcern: { w: 'majority' } });
+  });
+
+  it('builds the usage event with the shared builder', async () => {
+    const db = fakeDb();
+    await persistJobs([job], { db });
+    const [docs] = db.collection('gateway_usage_events').insertMany.mock.calls[0];
+    expect(docs[0]).toEqual(buildGatewayUsageEvent({
+      attemptId, requestId, credentialId, accountEmail: 'user@test.com', product: 'dictation',
+      operation: 'dictation_cleanup', status: 'SUCCEEDED', occurredAt: new Date(job.finished_at),
+      latencyMs: 900, retries: 0, usage: { source: 'observed', inputTokens: 3 },
+    }));
+  });
+
+  it('skips the attempt and event writes for jobs without attempts', async () => {
+    const db = fakeDb();
     await persistJob({ ...job, attempts: [] }, { db });
-    const [name, op, filter, update, options] = db.calls[0];
-    expect([name, op]).toEqual(['gateway_requests', 'updateOne']);
-    expect(filter).toEqual({ request_id: requestId });
-    expect(options).toEqual({ upsert: true });
-    expect(update.$setOnInsert).toMatchObject({ account_email: 'user@test.com', idempotency_key: 'key-1', payload_hash: 'h' });
-    expect(update.$set.state).toBe('SUCCEEDED');
+    expect(db.collection('gateway_requests').bulkWrite).toHaveBeenCalledTimes(1);
+    expect(db.collection('gateway_provider_attempts').bulkWrite).not.toHaveBeenCalled();
+    expect(db.collection('gateway_usage_events').insertMany).not.toHaveBeenCalled();
+  });
+
+  it('writes the same operations again when the job is replayed', async () => {
+    const db = fakeDb();
+    await persistJob(job, { db });
+    await persistJob(job, { db });
+    const { mock } = db.collection('gateway_requests').bulkWrite;
+    expect(mock.calls).toHaveLength(2);
+    expect(mock.calls[0]).toEqual(mock.calls[1]);
+  });
+
+  it('treats an existing identical usage event as already written', async () => {
+    const event = buildGatewayUsageEvent({
+      attemptId, requestId, credentialId, accountEmail: 'user@test.com', product: 'dictation',
+      operation: 'dictation_cleanup', status: 'SUCCEEDED', occurredAt: new Date(job.finished_at),
+      latencyMs: 900, retries: 0, usage: { source: 'observed', inputTokens: 3 },
+    });
+    const db = fakeDb({ insertMany: async () => { throw duplicateError(); }, find: () => [event] });
+    await expect(persistJobs([job], { db })).resolves.toBeUndefined();
+    const [filter, options] = db.collection('gateway_usage_events').find.mock.calls[0];
+    expect(filter).toEqual({ _id: { $in: [`attempt-final:${attemptId}`] } });
+    expect(options).toEqual({ readConcern: { level: 'majority' }, readPreference: 'primary' });
+  });
+
+  it('logs a conflicting usage event without failing the batch', async () => {
+    const log = { warn: vi.fn() };
+    const db = fakeDb({
+      insertMany: async () => { throw duplicateError(); },
+      find: () => [{ _id: `attempt-final:${attemptId}`, status: 'FAILED' }],
+    });
+    await expect(persistJobs([job], { db, log })).resolves.toBeUndefined();
+    expect(log.warn).toHaveBeenCalledWith('[gateway] persist usage event conflict', { requestId });
+  });
+
+  it('fails when a duplicate usage event is not majority committed yet', async () => {
+    const db = fakeDb({ insertMany: async () => { throw duplicateError(); }, find: () => [] });
+    await expect(persistJobs([job], { db })).rejects.toThrow('not majority committed');
+  });
+
+  it('rethrows a usage event write error that is not a duplicate', async () => {
+    const db = fakeDb({ insertMany: async () => { throw duplicateError(121); } });
+    await expect(persistJobs([job], { db })).rejects.toMatchObject({ writeErrors: [{ code: 121 }] });
   });
 
   it('turns stored usage back into the form the usage event writer accepts', () => {
@@ -45,12 +171,59 @@ describe('persistJob', () => {
     expect(normalizeGatewayUsage(toInputUsage(stored))).toEqual(stored);
     expect(toInputUsage(null)).toBeNull();
   });
+});
 
-  it('writes the same documents again without error when the job is replayed', async () => {
-    const db = fakeDb();
-    await persistJob({ ...job, attempts: [] }, { db });
-    await persistJob({ ...job, attempts: [] }, { db });
-    expect(db.calls.filter(call => call[0] === 'gateway_requests')).toHaveLength(2);
-    expect(db.calls[0].slice(2)).toEqual(db.calls[1].slice(2));
+function fakeRedis() {
+  const chain = { xack: vi.fn(() => chain), xdel: vi.fn(() => chain), xadd: vi.fn(() => chain), exec: vi.fn(async () => []) };
+  return { chain, multi: vi.fn(() => chain), xpending: vi.fn(async () => []) };
+}
+
+const entry = (id, value = job) => [id, ['job', typeof value === 'string' ? value : JSON.stringify(value)]];
+
+describe('processEntries', () => {
+  it('acks every entry in one transaction when the batch succeeds', async () => {
+    const redis = fakeRedis();
+    const persistMany = vi.fn(async () => {});
+    const persistOne = vi.fn();
+    await processEntries(redis, [entry('1-0'), entry('2-0'), entry('3-0')], { persistMany, persistOne, log: {} });
+    expect(persistMany).toHaveBeenCalledTimes(1);
+    expect(persistMany.mock.calls[0][0]).toHaveLength(3);
+    expect(persistOne).not.toHaveBeenCalled();
+    expect(redis.multi).toHaveBeenCalledTimes(1);
+    expect(redis.chain.xack).toHaveBeenCalledWith(PERSIST_STREAM, 'gateway-persist', '1-0', '2-0', '3-0');
+    expect(redis.chain.xdel).toHaveBeenCalledWith(PERSIST_STREAM, '1-0', '2-0', '3-0');
+    expect(redis.chain.exec).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to one job at a time when the batch write fails', async () => {
+    const redis = fakeRedis();
+    const persistMany = vi.fn(async () => { throw new Error('mongo down'); });
+    const persistOne = vi.fn(async (value) => { if (value.idempotency_key === 'bad') throw new Error('still failing'); });
+    const log = { warn: vi.fn(), error: vi.fn() };
+    await processEntries(redis, [entry('1-0'), entry('2-0', { ...job, idempotency_key: 'bad' }), entry('3-0')],
+      { persistMany, persistOne, log });
+    expect(persistOne).toHaveBeenCalledTimes(3);
+    const acked = redis.chain.xack.mock.calls.map(call => call[2]);
+    expect(acked).toEqual(['1-0', '3-0']);
+    expect(log.warn).toHaveBeenCalledWith('[gateway] persist job failed, will retry', { id: '2-0', deliveries: 1 });
+  });
+
+  it('sends an unreadable entry straight to the dead stream', async () => {
+    const redis = fakeRedis();
+    const persistMany = vi.fn(async () => {});
+    await processEntries(redis, [entry('1-0'), entry('2-0', 'not json'), entry('3-0')],
+      { persistMany, persistOne: vi.fn(), log: { error: vi.fn() } });
+    expect(redis.chain.xadd).toHaveBeenCalledTimes(1);
+    expect(redis.chain.xadd.mock.calls[0][0]).toBe(PERSIST_DEAD_STREAM);
+    expect(persistMany.mock.calls[0][0]).toHaveLength(2);
+    expect(redis.chain.xack).toHaveBeenCalledWith(PERSIST_STREAM, 'gateway-persist', '1-0', '3-0');
+  });
+});
+
+describe('isPersistBacklogHigh', () => {
+  it('is true only when the stream is longer than the alert threshold', () => {
+    expect(isPersistBacklogHigh({ length: PERSIST_BACKLOG_ALERT })).toBe(false);
+    expect(isPersistBacklogHigh({ length: PERSIST_BACKLOG_ALERT + 1 })).toBe(true);
+    expect(isPersistBacklogHigh({ length: null })).toBe(false);
   });
 });

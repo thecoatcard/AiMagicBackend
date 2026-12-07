@@ -46,6 +46,14 @@ describe('executeFastRequest', () => {
     expect(args.job.attempts[0]).toMatchObject({ credential_id: credentialA, status: 'SUCCEEDED', attempt_number: 1 });
   });
 
+  it('the persist job carries the quota reservation', async () => {
+    await execute();
+    await flushFastFinishes();
+    expect(deps.finish.mock.calls[0][0].job.quota).toEqual({
+      units: reservation.units, quota_ttl_seconds: 60, lease_ttl_seconds: 60, lease_token: 'lt',
+    });
+  });
+
   it('does not wait for the finish write before returning', async () => {
     let release;
     deps.finish.mockReturnValue(new Promise(resolve => { release = resolve; }));

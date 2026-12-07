@@ -7,6 +7,19 @@ import { notifyAdminWorkerFailure } from '../services/notifications.js';
 import { queueWaitDuration } from '../metrics/index.js';
 import { redisEvents, getActiveRedisUrl } from '../redis/client.js';
 import { refundQuota } from '../middleware/rateLimiter.js';
+import { CREDENTIALS_UNAVAILABLE_CODE } from '../credentials/credentialFailure.js';
+
+// Failures a queue-level retry cannot fix (the orchestrator already retried).
+export const NON_RETRYABLE_CODES = new Set([
+  'NO_MODELS',
+  'NO_IMAGE_MODELS',
+  'POOL_EXHAUSTED',
+  'NO_KEYS',
+  'RETRIES_EXHAUSTED',
+  'DEADLINE_EXCEEDED',
+  'EMPTY_RESPONSE',
+  CREDENTIALS_UNAVAILABLE_CODE,
+]);
 
 function makeRedisConnection() {
   const url = getActiveRedisUrl();
@@ -40,7 +53,7 @@ export function startWorker(concurrency = 5) {
       const result = await runGenerate({ prompt, model, options, requestId, userEmail });
 
       if (result.error) {
-        if (result.httpStatus === 400 || result.httpStatus === 401 || result.httpStatus === 403) {
+        if (NON_RETRYABLE_CODES.has(result.code) || (result.httpStatus >= 400 && result.httpStatus < 500)) {
           throw new UnrecoverableError(result.error);
         }
         throw new Error(result.error);

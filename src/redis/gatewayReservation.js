@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { getRedis } from './client.js';
+import { runScript } from './scripts.js';
 
 const REDIS_TIME_MS = `
   local time = redis.call('TIME')
@@ -175,7 +176,8 @@ export async function reserveGatewayQuota(input) {
 }
 
 function evalReserve(script, keyNames, { limits, units, quotaTtlSeconds, leaseTtlSeconds }, leaseToken) {
-  return getRedis().eval(
+  return runScript(
+    getRedis(),
     script,
     keyNames.length,
     ...keyNames,
@@ -218,6 +220,22 @@ function recoverOnce(redis, force) {
     state.verifiedClient = redis;
   })().finally(() => { state.inflight = undefined; });
   return state.inflight;
+}
+
+export function isGatewayQuotaRecoveryEnabled() {
+  return recovery !== undefined;
+}
+
+/**
+ * For callers that run their own reserve script (the fast path). Rebuilds a Redis
+ * client that was not verified yet (failover or failback), and with force also a
+ * client whose ready key is gone. Costs no Redis call when nothing changed.
+ */
+export async function ensureGatewayQuotaReady({ force = false } = {}) {
+  if (!recovery) return;
+  const redis = getRedis();
+  if (recovery.verifiedClient !== redis) return recoverOnce(redis, true);
+  if (force && await redis.exists(READY_KEY) === 0 && recovery) return recoverOnce(redis, false);
 }
 
 async function reserveWithRecovery(input) {
@@ -306,8 +324,8 @@ async function recoverQuotaState({ listActive }, redis) {
         leaseLive ? String(entry.lease_expires_at.getTime() + RECOVERY_MARGIN_MS) : '',
       );
     }
-    await redis.eval(
-      RESTORE_SCOPE_LUA, 3 + entries.length, keys.ready, keys.quota, keys.concurrent,
+    await runScript(
+      redis, RESTORE_SCOPE_LUA, 3 + entries.length, keys.ready, keys.quota, keys.concurrent,
       ...entries.map(({ marker }) => marker), ...argv,
     );
   }
@@ -317,7 +335,8 @@ async function recoverQuotaState({ listActive }, redis) {
 function runLeaseScript(script, input) {
   const keys = keysFor(input);
   const leaseToken = requireString(input.leaseToken, 'leaseToken', 36);
-  return getRedis().eval(
+  return runScript(
+    getRedis(),
     script,
     2,
     keys.concurrent,

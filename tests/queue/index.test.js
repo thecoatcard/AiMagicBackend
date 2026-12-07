@@ -21,7 +21,8 @@ vi.mock('../../src/redis/client.js', () => ({
   getActiveRedisUrl: vi.fn().mockReturnValue('redis://localhost:6379'),
 }));
 
-import { getQueue, closeQueue, QUEUE_NAME } from '../../src/queue/index.js';
+import { getQueue, closeQueue, QUEUE_NAME, QUEUE_ATTEMPTS } from '../../src/queue/index.js';
+import { Queue } from 'bullmq';
 
 describe('queue/index', () => {
   beforeEach(() => { vi.clearAllMocks(); });
@@ -40,5 +41,13 @@ describe('queue/index', () => {
     const queue = getQueue();
     await closeQueue();
     expect(queue.close).toHaveBeenCalledOnce();
+  });
+
+  it('queue jobs default to 2 attempts', async () => {
+    await closeQueue();
+    getQueue();
+    expect(QUEUE_ATTEMPTS).toBe(2);
+    const opts = Queue.mock.calls.at(-1)[1];
+    expect(opts.defaultJobOptions.attempts).toBe(2);
   });
 });

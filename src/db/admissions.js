@@ -237,5 +237,7 @@ export async function ensureAdmissionIndexes() {
     collection.createIndex({ state: 1, updated_at: 1 }),
     collection.createIndex({ state: 1, updated_at: 1, request_id: 1 }),
     collection.createIndex({ account_email: 1, installation_id: 1, created_at: -1 }),
+    // Quota recovery reads fast path reservations that may still be live.
+    collection.createIndex({ quota_retain_until: 1 }, { partialFilterExpression: { quota_retain_until: { $exists: true } } }),
   ]);
 }

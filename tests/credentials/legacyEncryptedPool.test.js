@@ -142,9 +142,9 @@ describe('transport key resolution', () => {
 
 describe('encrypted Redis pool', () => {
   it('uses its own namespace so legacy raw-key lists stay untouched', async () => {
-    mockRedis.rpop.mockResolvedValue(ID);
+    mockRedis.rpoplpush.mockResolvedValue(ID);
     expect(await getKey()).toBe(ID);
-    expect(mockRedis.rpop).toHaveBeenCalledWith('gemini_creds');
+    expect(mockRedis.rpoplpush).toHaveBeenCalledWith('gemini_creds', 'gemini_creds');
   });
 
   it('refuses raw key imports and environment reseeding', async () => {
