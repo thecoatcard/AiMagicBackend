@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { buildGatewayUsageEvent, normalizeGatewayUsage } from '../../../src/db/gatewayUsageEvents.js';
 import { PERSIST_DEAD_STREAM, PERSIST_STREAM } from '../../../src/gateway/fast/fastStore.js';
-import { persistJob, persistJobs, processEntries, toInputUsage } from '../../../src/gateway/fast/persistWorker.js';
+import { PERSIST_BACKLOG_ALERT, isPersistBacklogHigh, persistJob, persistJobs, processEntries, toInputUsage } from '../../../src/gateway/fast/persistWorker.js';
 
 const requestId = '7eb7fae2-ad22-4106-831a-8a4945814aa2';
 const attemptId = 'a1111111-1111-4111-8111-111111111111';
@@ -188,5 +188,13 @@ describe('processEntries', () => {
     expect(redis.chain.xadd.mock.calls[0][0]).toBe(PERSIST_DEAD_STREAM);
     expect(persistMany.mock.calls[0][0]).toHaveLength(2);
     expect(redis.chain.xack).toHaveBeenCalledWith(PERSIST_STREAM, 'gateway-persist', '1-0', '3-0');
+  });
+});
+
+describe('isPersistBacklogHigh', () => {
+  it('is true only when the stream is longer than the alert threshold', () => {
+    expect(isPersistBacklogHigh({ length: PERSIST_BACKLOG_ALERT })).toBe(false);
+    expect(isPersistBacklogHigh({ length: PERSIST_BACKLOG_ALERT + 1 })).toBe(true);
+    expect(isPersistBacklogHigh({ length: null })).toBe(false);
   });
 });

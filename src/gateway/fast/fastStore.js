@@ -9,7 +9,6 @@ import { FINALIZE_GATEWAY_RESERVATION_LUA, RESERVE_GATEWAY_QUOTA_LUA, keysFor } 
 export const PERSIST_STREAM = 'gateway:persist:v1';
 export const PERSIST_DEAD_STREAM = 'gateway:persist:dead:v1';
 export const REQUEST_TTL_SECONDS = 24 * 60 * 60;
-const STREAM_MAXLEN = 200_000;
 // A request still DISPATCHING after the longest provider time plus this margin is reported as UNRESOLVED.
 const STALE_MARGIN_MS = 60_000;
 
@@ -86,7 +85,9 @@ export function fastFinish({ lease, requestId, state, usage, job, releaseLease }
   const pipeline = getRedis().multi();
   if (releaseLease) pipeline.eval(FINALIZE_GATEWAY_RESERVATION_LUA, 2, keys.concurrent, keys.reservation, lease.leaseToken);
   pipeline.hset(requestKey(requestId), 'state', state, 'usage', JSON.stringify(usage ?? null), 'finished_ms', Date.now());
-  pipeline.xadd(PERSIST_STREAM, 'MAXLEN', '~', STREAM_MAXLEN, '*', 'job', JSON.stringify(job));
+  // No MAXLEN: a cap would drop jobs MongoDB has not written yet. The worker XDELs acked entries,
+  // so the stream length is the unpersisted backlog (watched by the persist backlog alert).
+  pipeline.xadd(PERSIST_STREAM, '*', 'job', JSON.stringify(job));
   return pipeline.exec().then(results => {
     const failed = results?.find(([error]) => error);
     if (failed) throw failed[0];

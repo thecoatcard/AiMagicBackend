@@ -135,6 +135,13 @@ export async function persistJobs(jobs, { db, log = console } = {}) {
 /** Writes one job to MongoDB. Safe to run again for the same job. */
 export const persistJob = (job, options) => persistJobs([job], options);
 
+// Stream length above this means Mongo writes are falling behind; Redis memory grows with it.
+export const PERSIST_BACKLOG_ALERT = 10_000;
+
+export function isPersistBacklogHigh(backlog) {
+  return backlog.length !== null && backlog.length > PERSIST_BACKLOG_ALERT;
+}
+
 /** Stream length and unacknowledged entries, for health checks. Never throws. */
 export async function getPersistBacklog() {
   try {
