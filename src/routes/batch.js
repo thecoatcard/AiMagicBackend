@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { getQueue, QUEUE_ATTEMPTS } from '../queue/index.js';
+import { getQueue } from '../queue/index.js';
 import { checkBatchRateLimit, refundQuota } from '../middleware/rateLimiter.js';
 import { createBatch } from '../db/batches.js';
 
@@ -38,7 +38,8 @@ export async function batchRoutes(fastify) {
       return {
         name: `batch-${batchId}-${i}`,
         data: { prompt, model, options, requestId, batchId, prompt_index: i, userEmail: request.user?.email },
-        opts: { jobId: requestId, attempts: QUEUE_ATTEMPTS },
+        // No attempts here: the queue's defaultJobOptions (QUEUE_ATTEMPTS) apply to every job.
+        opts: { jobId: requestId },
       };
     });
 

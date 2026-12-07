@@ -19,7 +19,7 @@ vi.mock('../../src/redis/modelConfig.js', () => ({
   ALL_SUPPORTED_MODELS: [],
   getActiveFallbackModels: vi.fn(async () => []),
 }));
-vi.mock('../../src/queue/index.js', () => ({ QUEUE_ATTEMPTS: 2, getQueue: vi.fn(() => ({ addBulk: vi.fn(async () => []), add: vi.fn(async () => ({})) })) }));
+vi.mock('../../src/queue/index.js', () => ({ getQueue: vi.fn(() => ({ addBulk: vi.fn(async () => []), add: vi.fn(async () => ({})) })) }));
 vi.mock('../../src/db/batches.js', () => ({ createBatch: vi.fn(async () => ({})) }));
 vi.mock('../../src/redis/keyPool.js', () => ({}));
 vi.mock('../../src/credentials/credentialFailure.js', () => ({}));
