@@ -190,6 +190,71 @@ describe('developer key cache', () => {
     expect((await reader.lookupKey('unrelated')).account.status).toBe('active');
   });
 
+  it('rejects an old Redis entry after account invalidation even if its account set was evicted', async () => {
+    const redis = fakeRedis();
+    const cache = createKeyCache({ getRedis: () => redis });
+    start(cache);
+    await tick();
+
+    expect((await cache.lookupKey('hash')).account.status).toBe('active');
+    redis.values.delete('developer:account:' + EMAIL);
+    getUser.mockResolvedValue({ ...user, status: 'blocked' });
+    await cache.invalidateAccount(EMAIL);
+
+    expect(redis.values.has('developer:key:hash')).toBe(true);
+    expect((await cache.lookupKey('hash')).account.status).toBe('blocked');
+  });
+
+  it('invalidates both Redis endpoints when the writer has failed over ahead of the reader', async () => {
+    const primary = fakeRedis();
+    const backup = fakeRedis();
+    const createStandbyRedis = vi.fn(() => ({ ...primary, disconnect: vi.fn() }));
+    const writer = createKeyCache({
+      getRedis: () => backup,
+      getStandbyRedisUrls: () => ['primary', 'primary'],
+      createStandbyRedis,
+    });
+    const reader = createKeyCache({ getRedis: () => primary });
+    start(writer);
+    start(reader);
+    await tick();
+
+    expect((await reader.lookupKey('old-key')).revoked).toBe(false);
+    expect((await writer.lookupKey('old-key')).revoked).toBe(false);
+    findDeveloperKeyByHash.mockResolvedValue({ ...record, revoked_at: expiry });
+    await writer.invalidateKey('old-key');
+
+    expect(createStandbyRedis).toHaveBeenCalledExactlyOnceWith('primary');
+    expect(createStandbyRedis.mock.results[0].value.disconnect).toHaveBeenCalledOnce();
+    expect(primary.values.has('developer:key:old-key')).toBe(false);
+    expect(backup.values.has('developer:key:old-key')).toBe(false);
+    expect((await reader.lookupKey('old-key')).revoked).toBe(true);
+  });
+
+  it('bounds a stalled standby operation without delaying publication to the healthy endpoint', async () => {
+    const primary = fakeRedis();
+    const stalled = { eval: vi.fn(() => new Promise(() => {})), disconnect: vi.fn() };
+    const writer = createKeyCache({
+      getRedis: () => primary,
+      getStandbyRedisUrls: () => ['standby'],
+      createStandbyRedis: () => stalled,
+    });
+    const reader = createKeyCache({ getRedis: () => primary });
+    start(reader);
+    await tick();
+    expect((await reader.lookupKey('hash')).revoked).toBe(false);
+
+    vi.useFakeTimers();
+    findDeveloperKeyByHash.mockResolvedValue({ ...record, revoked_at: expiry });
+    const failure = expect(writer.invalidateKey('hash')).rejects.toThrow(/^Developer key cache invalidation failed$/);
+    expect((await reader.lookupKey('hash')).revoked).toBe(true);
+    expect(stalled.disconnect).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(750);
+    await failure;
+    expect(stalled.disconnect).toHaveBeenCalledOnce();
+  });
+
   it('subscriber connection has auto-pipelining off', async () => {
     const redis = fakeRedis();
     start(createKeyCache({ getRedis: () => redis }));
@@ -313,13 +378,20 @@ describe('developer key cache', () => {
   });
 });
 
-const fixture = process.env.DEVELOPER_TEST_REDIS_URL;
-it.skipIf(!fixture)('runs the key cache scripts and cross-instance invalidation on real Redis', async () => {
+const primaryFixture = process.env.GATEWAY_TEST_REDIS_URL;
+const backupFixture = process.env.GATEWAY_TEST_FAILOVER_REDIS_URL;
+
+function assertLocalFixture(fixture) {
   const url = new URL(fixture);
   expect(url.protocol).toBe('redis:');
   expect(url.hostname).toBe('127.0.0.1');
   expect(url.port).toBeTruthy();
-  const redis = new Redis(fixture, { enableAutoPipelining: true, lazyConnect: true });
+  expect(Boolean(url.username || url.password)).toBe(false);
+}
+
+it.skipIf(!primaryFixture)('runs the key cache scripts and cross-instance invalidation on real Redis', async () => {
+  assertLocalFixture(primaryFixture);
+  const redis = new Redis(primaryFixture, { enableAutoPipelining: true, lazyConnect: true });
   const id = randomUUID();
   const hash = 'hash-' + id;
   const accountEmail = id + '@example.test';
@@ -356,5 +428,53 @@ it.skipIf(!fixture)('runs the key cache scripts and cross-instance invalidation 
     probe?.disconnect();
     await redis.del('developer:key:' + hash, 'developer:account:' + accountEmail);
     await redis.quit();
+  }
+});
+
+it.skipIf(!primaryFixture || !backupFixture)('propagates to a reader on the other Redis endpoint within one second', async () => {
+  assertLocalFixture(primaryFixture);
+  assertLocalFixture(backupFixture);
+  expect(new URL(primaryFixture).port).not.toBe(new URL(backupFixture).port);
+  const primary = new Redis(primaryFixture, { lazyConnect: true });
+  const backup = new Redis(backupFixture, { lazyConnect: true });
+  const id = randomUUID();
+  const hash = 'hash-' + id;
+  const accountEmail = id + '@example.test';
+  const accountRecord = { ...record, account_email: accountEmail };
+  findDeveloperKeyByHash.mockResolvedValue(accountRecord);
+
+  try {
+    await Promise.all([primary.connect(), backup.connect()]);
+    const reader = createKeyCache({ getRedis: () => primary });
+    const writer = createKeyCache({ getRedis: () => backup, getStandbyRedisUrls: () => [primaryFixture] });
+    start(reader);
+    start(writer);
+    await vi.waitFor(async () => {
+      expect((await reader.lookupKey(hash)).revoked).toBe(false);
+      expect((await writer.lookupKey(hash)).revoked).toBe(false);
+      expect(await primary.exists('developer:key:' + hash)).toBe(1);
+      expect(await backup.exists('developer:key:' + hash)).toBe(1);
+    });
+
+    findDeveloperKeyByHash.mockResolvedValue({ ...accountRecord, revoked_at: expiry });
+    let updated = vi.waitFor(async () => {
+      expect((await reader.lookupKey(hash)).revoked).toBe(true);
+    }, { timeout: 1000 });
+    await Promise.all([writer.invalidateKey(hash), updated]);
+
+    // Simulate index eviction on the peer while its Redis key and L1 entry are hot.
+    await primary.del('developer:account:' + accountEmail);
+    getUser.mockResolvedValue({ ...user, status: 'blocked' });
+    updated = vi.waitFor(async () => {
+      expect((await reader.lookupKey(hash)).account.status).toBe('blocked');
+    }, { timeout: 1000 });
+    await Promise.all([writer.invalidateAccount(accountEmail), updated]);
+    expect(await backup.exists('developer:account:' + accountEmail)).toBe(0);
+  } finally {
+    for (const stop of active.splice(0)) stop();
+    await Promise.allSettled([primary, backup].map(async redis => {
+      try { await redis.del('developer:key:' + hash, 'developer:account:' + accountEmail); }
+      finally { redis.disconnect(); }
+    }));
   }
 });

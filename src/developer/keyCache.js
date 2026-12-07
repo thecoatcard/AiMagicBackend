@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import Redis from 'ioredis';
+import { config } from '../config.js';
 import { findDeveloperKeyByHash } from '../db/developerApiKeys.js';
 import { getUser } from '../db/users.js';
-import { getRedis as getActiveRedis, redisEvents as activeRedisEvents } from '../redis/client.js';
+import { getActiveRedisUrl, getRedis as getActiveRedis, redisEvents as activeRedisEvents } from '../redis/client.js';
 import { runScript } from '../redis/scripts.js';
 
 const CHANNEL = 'developer:keys:invalidate';
@@ -13,9 +15,10 @@ const MEMORY_TTL_MS = 30_000;
 const REDIS_TTL_SECONDS = 300;
 const MAX_MEMORY_ENTRIES = 10_000;
 const SUBSCRIBER_RETRY_MS = 1000;
+const INVALIDATION_TIMEOUT_MS = 750;
 
 // Epochs fence off entries from before a subscriber gap or Redis failover.
-// Revisions fence any Mongo fill that began before a targeted invalidation.
+// Revisions also reject old L2 entries when a targeted deletion misses an evicted account index.
 const RESET = `
 -- developer key cache: reset
 redis.call('SET', KEYS[1], ARGV[1])
@@ -26,7 +29,7 @@ return 1
 
 const FILL = `
 -- developer key cache: fill
-if redis.call('GET', KEYS[1]) ~= ARGV[1] or (redis.call('GET', KEYS[2]) or '') ~= ARGV[2] then
+if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2] then
   return 0
 end
 redis.call('SADD', KEYS[4], ARGV[4])
@@ -50,6 +53,33 @@ return 1
 
 function parseJson(raw) {
   try { return JSON.parse(raw); } catch { return null; }
+}
+
+function openStandbyRedis(url) {
+  const redis = new Redis(url, {
+    lazyConnect: true,
+    connectTimeout: INVALIDATION_TIMEOUT_MS,
+    enableReadyCheck: false,
+    retryStrategy: () => null,
+  });
+  // Transport errors can include connection details. Report failures at the call site.
+  redis.on('error', () => {});
+  return redis;
+}
+
+async function withInvalidationDeadline(publish) {
+  let timeout;
+  try {
+    await Promise.race([
+      publish(),
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('Redis invalidation timed out')), INVALIDATION_TIMEOUT_MS);
+        timeout.unref();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function lookupInMongo(hash) {
@@ -80,7 +110,13 @@ async function lookupInMongo(hash) {
 }
 
 /** Creates an isolated L1 and subscriber, with injectable Redis and clock. */
-export function createKeyCache({ getRedis = getActiveRedis, redisEvents, now = Date.now } = {}) {
+export function createKeyCache({
+  getRedis = getActiveRedis,
+  getStandbyRedisUrls = () => [],
+  createStandbyRedis = openStandbyRedis,
+  redisEvents,
+  now = Date.now,
+} = {}) {
   const memory = new Map();
   let cacheRedis = null;
   let localRevision = 0;
@@ -124,9 +160,9 @@ export function createKeyCache({ getRedis = getActiveRedis, redisEvents, now = D
         break;
       }
       if (atRevision !== localRevision) continue;
-      if (!epoch) break;
+      if (!epoch || !revision) break;
       const cached = parseJson(raw);
-      if (cached?.epoch === epoch && cached.value?.account) {
+      if (cached?.epoch === epoch && cached.revision === revision && cached.value?.account) {
         return remember(hash, { accountEmail: cached.value.accountEmail, value: cached.value });
       }
 
@@ -137,7 +173,7 @@ export function createKeyCache({ getRedis = getActiveRedis, redisEvents, now = D
       let written;
       try {
         written = await runScript(redis, FILL, 4, EPOCH, REVISION, key, ACCOUNT_PREFIX + entry.accountEmail,
-          epoch, revision ?? '', JSON.stringify({ epoch, value: entry.value }), hash, REDIS_TTL_SECONDS);
+          epoch, revision, JSON.stringify({ epoch, revision, value: entry.value }), hash, REDIS_TTL_SECONDS);
       } catch {
         break;
       }
@@ -150,12 +186,30 @@ export function createKeyCache({ getRedis = getActiveRedis, redisEvents, now = D
 
   async function invalidate(message, target, prefix = '') {
     dropMemory(message);
-    try {
-      await runScript(getRedis(), INVALIDATE, 2, REVISION, target,
-        randomUUID(), CHANNEL, JSON.stringify(message), prefix);
-    } catch {
-      reconnect();
-      // Redis errors can carry command arguments containing cached hashes.
+    const revision = randomUUID();
+    const payload = JSON.stringify(message);
+    const publish = redis => runScript(redis, INVALIDATE, 2, REVISION, target, revision, CHANNEL, payload, prefix);
+
+    // Processes can choose different active endpoints. Update reachable peers in parallel.
+    async function publishToStandbys() {
+      const results = await Promise.allSettled([...new Set(getStandbyRedisUrls())].map(async url => {
+        const redis = createStandbyRedis(url);
+        try {
+          await withInvalidationDeadline(() => publish(redis));
+        } finally {
+          redis.disconnect();
+        }
+      }));
+      return results.every(result => result.status === 'fulfilled');
+    }
+
+    const [active, standbys] = await Promise.allSettled([
+      withInvalidationDeadline(() => publish(getRedis())),
+      publishToStandbys(),
+    ]);
+    if (active.status === 'rejected') reconnect();
+    if (active.status === 'rejected' || standbys.status === 'rejected' || !standbys.value) {
+      // Redis errors can carry URLs and command arguments containing cached hashes.
       throw new Error('Developer key cache invalidation failed');
     }
   }
@@ -256,6 +310,13 @@ export function createKeyCache({ getRedis = getActiveRedis, redisEvents, now = D
 }
 
 // Wiring is lazy so importing authentication or mutation code doesn't start Redis.
-const keyCache = createKeyCache();
+const keyCache = createKeyCache({
+  getStandbyRedisUrls() {
+    const urls = config.redisUrls ?? [];
+    if (urls.length < 2) return [];
+    const activeUrl = getActiveRedisUrl();
+    return urls.filter(url => url !== activeUrl);
+  },
+});
 export const { lookupKey, invalidateKey, invalidateAccount } = keyCache;
 export const startKeyInvalidationSubscriber = () => keyCache.startKeyInvalidationSubscriber(activeRedisEvents);
