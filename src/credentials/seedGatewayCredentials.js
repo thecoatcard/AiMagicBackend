@@ -1,7 +1,10 @@
 import { countActiveGatewayCredentials, createEncryptedCredential } from '../db/credentials.js';
 
-// Products the gateway serves. Matches the products accepted by db/installations.js.
-export const GATEWAY_PRODUCTS = Object.freeze(['web', 'flow', 'dictation', 'interview']);
+// Default credential scopes match the products accepted by db/installations.js.
+export const DEFAULT_GATEWAY_PRODUCTS = Object.freeze(['web', 'flow', 'dictation', 'interview']);
+
+// The gateway also serves the developer API with explicitly scoped provider keys.
+export const GATEWAY_PRODUCTS = Object.freeze([...DEFAULT_GATEWAY_PRODUCTS, 'api']);
 
 /**
  * First-run bootstrap for the AI gateway. The gateway only uses envelope-encrypted
@@ -12,7 +15,7 @@ export const GATEWAY_PRODUCTS = Object.freeze(['web', 'flow', 'dictation', 'inte
  */
 export async function seedGatewayCredentials({
   keys,
-  products = GATEWAY_PRODUCTS,
+  products = DEFAULT_GATEWAY_PRODUCTS,
   countActive = countActiveGatewayCredentials,
   create = createEncryptedCredential,
 }) {
