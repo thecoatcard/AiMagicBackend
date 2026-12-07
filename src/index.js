@@ -6,6 +6,7 @@ import { ensureTicketIndexes, ensureTicketTextIndex } from './db/tickets.js';
 import { ensureToolsIndexes } from './db/tools.js';
 import { ensureWhitelistIndexes } from './db/whitelist.js';
 import { ensureAuditLogIndexes } from './db/auditLog.js';
+import { ensureDeveloperApiKeyIndexes } from './db/developerApiKeys.js';
 import { seedGatewayCredentials } from './credentials/seedGatewayCredentials.js';
 import { startWorker, stopWorker } from './queue/worker.js';
 import { getQueue, closeQueue } from './queue/index.js';
@@ -59,6 +60,7 @@ async function bootstrap() {
         ensureTicketTextIndex,
         ensureWhitelistIndexes,
         ensureAuditLogIndexes,
+        ensureDeveloperApiKeyIndexes,
         ensureToolsIndexes,
         ensureInstallationIndexes,
         ensureRefreshTokenIndexes,
