@@ -37,6 +37,35 @@ const duplicateError = (code = 11000) => Object.assign(new Error('bulk write err
   code: 11000, writeErrors: [{ code, index: 0 }],
 });
 
+const quotaJob = {
+  ...job,
+  quota: { units: { requests: 1, tokens: 10, concurrent: 1 }, quota_ttl_seconds: 60, lease_ttl_seconds: 120, lease_token: 'tok-1' },
+};
+
+describe('persistJobs quota fields', () => {
+  it('persistJobs stores the quota window on the request', async () => {
+    const db = fakeDb();
+    await persistJobs([quotaJob], { db });
+    const { update } = db.collection('gateway_requests').bulkWrite.mock.calls[0][0][0].updateOne;
+    const created = new Date(job.created_at);
+    expect(update.$setOnInsert).toMatchObject({
+      quota_units: quotaJob.quota.units, quota_lease_token: 'tok-1', quota_reserved_at: created,
+      quota_expires_at: new Date(created.getTime() + 60_000),
+      quota_lease_expires_at: new Date(created.getTime() + 120_000),
+      quota_retain_until: new Date(created.getTime() + 120_000),
+    });
+    expect(update.$set).toEqual({ state: 'SUCCEEDED', updated_at: new Date(job.finished_at), quota_released_at: new Date(job.finished_at) });
+  });
+
+  it('keeps the lease of an unresolved fast request', async () => {
+    const db = fakeDb();
+    await persistJobs([{ ...quotaJob, state: 'UNRESOLVED' }], { db });
+    const { update } = db.collection('gateway_requests').bulkWrite.mock.calls[0][0][0].updateOne;
+    expect(update.$set).not.toHaveProperty('quota_released_at');
+    expect(update.$setOnInsert).toHaveProperty('quota_retain_until');
+  });
+});
+
 describe('persistJobs', () => {
   it('writes each collection once for a batch', async () => {
     const db = fakeDb();

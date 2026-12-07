@@ -50,6 +50,36 @@ describe('gateway quota journal', () => {
     expect(collection.updateOne.mock.calls[0][1].$set).toHaveProperty('released_at');
   });
 
+  it('listActiveQuotaReservations merges fast path requests in journal form', async () => {
+    const now = new Date('2026-12-08T10:00:00Z');
+    const journalRow = { _id: 'j1', reservation_id: 'jr' };
+    const created = new Date('2026-12-08T09:59:50Z');
+    const fastDoc = {
+      request_id: 'fr', account_email: 'a@example.test', installation_id: 'b', product: 'c',
+      quota_units: { requests: 1, tokens: 10, concurrent: 1 }, quota_lease_token: 'tok', quota_reserved_at: created,
+      quota_expires_at: new Date('2026-12-08T10:00:20Z'), quota_lease_expires_at: new Date('2026-12-08T10:00:00Z'),
+      quota_retain_until: new Date('2026-12-08T10:00:20Z'), quota_released_at: new Date('2026-12-08T09:59:55Z'),
+    };
+    collection.find
+      .mockReturnValueOnce({ limit: () => ({ toArray: async () => [journalRow] }) })
+      .mockReturnValueOnce({ limit: () => ({ toArray: async () => [fastDoc] }) });
+    const rows = await listActiveQuotaReservations(now);
+    expect(collection.find.mock.calls[1][0]).toEqual({ quota_retain_until: { $gt: now } });
+    expect(rows).toEqual([journalRow, {
+      account_email: 'a@example.test', installation_id: 'b', product: 'c', reservation_id: 'fr',
+      units: fastDoc.quota_units, reserved_at: created, quota_expires_at: fastDoc.quota_expires_at,
+      lease_expires_at: fastDoc.quota_lease_expires_at, retain_until: fastDoc.quota_retain_until,
+      lease_token: 'tok', released_at: fastDoc.quota_released_at,
+    }]);
+  });
+
+  it('listActiveQuotaReservations fails closed when the combined total passes the cap', async () => {
+    collection.find
+      .mockReturnValueOnce({ limit: () => ({ toArray: async () => new Array(60_000).fill({}) }) })
+      .mockReturnValueOnce({ limit: () => ({ toArray: async () => new Array(40_001).fill({}) }) });
+    await expect(listActiveQuotaReservations()).rejects.toThrow('too large');
+  });
+
   it('refuses to recover from an oversized journal', async () => {
     collection.find.mockReturnValue({ limit: () => ({ toArray: async () => new Array(100_001).fill({}) }) });
     await expect(listActiveQuotaReservations()).rejects.toThrow('too large');

@@ -25,9 +25,29 @@ export function toInputUsage(usage) {
 }
 
 // One place that turns a job into its gateway_requests upsert, so fields added later stay in one spot.
+function quotaFields(job, created, finished) {
+  const { quota } = job;
+  if (!quota) return { onInsert: {}, set: {} };
+  const quotaExpiresAt = new Date(created.getTime() + quota.quota_ttl_seconds * 1000);
+  const leaseExpiresAt = new Date(created.getTime() + quota.lease_ttl_seconds * 1000);
+  return {
+    onInsert: {
+      quota_units: quota.units,
+      quota_lease_token: quota.lease_token,
+      quota_reserved_at: created,
+      quota_expires_at: quotaExpiresAt,
+      quota_lease_expires_at: leaseExpiresAt,
+      quota_retain_until: new Date(Math.max(quotaExpiresAt.getTime(), leaseExpiresAt.getTime())),
+    },
+    // An unknown outcome keeps its lease until it expires.
+    set: job.state !== 'UNRESOLVED' ? { quota_released_at: finished } : {},
+  };
+}
+
 function requestOperation(job) {
   const created = new Date(job.created_at);
   const finished = new Date(job.finished_at);
+  const quota = quotaFields(job, created, finished);
   return {
     updateOne: {
       filter: { request_id: job.request_id },
@@ -41,8 +61,9 @@ function requestOperation(job) {
           idempotency_key: job.idempotency_key,
           payload_hash: job.payload_hash,
           created_at: created,
+          ...quota.onInsert,
         },
-        $set: { state: job.state, updated_at: finished },
+        $set: { state: job.state, updated_at: finished, ...quota.set },
       },
       upsert: true,
     },
