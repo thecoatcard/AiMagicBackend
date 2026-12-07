@@ -7,6 +7,7 @@ import { ensureToolsIndexes } from './db/tools.js';
 import { ensureWhitelistIndexes } from './db/whitelist.js';
 import { ensureAuditLogIndexes } from './db/auditLog.js';
 import { ensureDeveloperApiKeyIndexes } from './db/developerApiKeys.js';
+import { startKeyInvalidationSubscriber } from './developer/keyCache.js';
 import { seedGatewayCredentials } from './credentials/seedGatewayCredentials.js';
 import { startWorker, stopWorker } from './queue/worker.js';
 import { getQueue, closeQueue } from './queue/index.js';
@@ -153,6 +154,7 @@ let stopKeyHealthSweep = () => {};
 let stopGatewayReconciliation = async () => {};
 let stopFastPersistWorker = async () => {};
 let stopFastPathRefresh = () => {};
+let developerKeySubscriber;
 
 bootstrap().then(async () => {
   // Journal every quota reservation so a failed-over Redis is rebuilt before it admits traffic.
@@ -171,6 +173,9 @@ bootstrap().then(async () => {
   stopFastPersistWorker = startFastPersistWorker({ log: server.log });
   stopFastPathRefresh = startFastPathRefresh();
   server.log.info('[Gateway] Fast path persist worker started');
+  if (config.developerApiEnabled) {
+    developerKeySubscriber = startKeyInvalidationSubscriber();
+  }
   markReady();
   // Dead provider keys are removed from rotation at boot and every 30 minutes.
   stopKeyHealthSweep = startGatewayKeyHealthSweep({ onReport: counts => server.log.info({ counts }, '[Gateway] Key health sweep finished') });
@@ -206,6 +211,7 @@ const handleShutdown = async (signal) => {
   await stopGatewayReconciliation();
 
   // 3. Close Redis and MongoDB connections
+  developerKeySubscriber?.stop();
   const redis = getRedis();
   await redis.quit();
   server.log.info('[Redis] Connection closed');
