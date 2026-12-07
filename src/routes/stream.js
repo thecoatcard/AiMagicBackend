@@ -29,6 +29,7 @@ import {
 
 export async function streamRoutes(fastify) {
   fastify.post('/v1/generate/stream', {
+    bodyLimit: 20 * 1024 * 1024, // base64 images and files
     preHandler: checkUserRateLimit,
     schema: {
       body: {

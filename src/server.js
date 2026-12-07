@@ -55,8 +55,8 @@ export function buildServer({ gateway, isReady } = {}) {
 
   const fastify = Fastify({
     logger: buildLoggerOptions(),
-    // Allow up to 20 MB bodies to support base64-encoded image uploads
-    bodyLimit: 20 * 1024 * 1024,
+    // 1 MiB default; routes that accept base64 attachments set their own larger bodyLimit
+    bodyLimit: 1024 * 1024,
   });
 
   if (isReady) fastify.addHook('onRequest', createReadinessGate(isReady));

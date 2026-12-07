@@ -5,6 +5,7 @@ import { createBatch } from '../db/batches.js';
 
 export async function batchRoutes(fastify) {
   fastify.post('/v1/generate/batch', {
+    bodyLimit: 5 * 1024 * 1024,
     preHandler: checkBatchRateLimit,
     schema: {
       body: {
