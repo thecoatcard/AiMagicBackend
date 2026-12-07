@@ -25,6 +25,7 @@ import {
   createDeveloperKey,
   ensureDeveloperApiKeyIndexes,
   findDeveloperKeyByHash,
+  listAdminDeveloperKeys,
   listDeveloperKeys,
   revokeDeveloperKey,
   rotateDeveloperKey,
@@ -200,6 +201,61 @@ describe.skipIf(!uri)('developer API key concurrency with standalone MongoDB', (
     await db?.dropDatabase();
     await client?.close();
   });
+
+  it('paginates logical keys across accounts and joins only stored account metadata', async () => {
+    const premiumEmail = 'beta@example.org';
+    const freeEmail = 'free@example.org';
+    const legacyEmail = 'legacy@example.org';
+    await db.collection('users').insertMany([
+      { email: premiumEmail, plan: 'premium', developer_api_access: true, previous_otp: 'test-only-otp' },
+      { email: freeEmail, plan: 'free', developer_api_access: true },
+      { email: legacyEmail, plan: 'free' },
+    ]);
+    const { record: original } = await issue(premiumEmail, 'Rotating key');
+    const { record: replacement } = await rotateDeveloperKey({ accountEmail: premiumEmail, keyId: original.key_id });
+    const { record: revoked } = await issue(freeEmail);
+    await revokeDeveloperKey({ accountEmail: freeEmail, keyId: revoked.key_id });
+    const { record: orphan } = await issue('orphan@example.org');
+    const { record: legacy } = await issue(legacyEmail);
+
+    const col = db.collection(collectionName);
+    const at = day => new Date('2026-01-0' + day + 'T00:00:00Z');
+    await Promise.all([
+      col.updateOne({ key_id: replacement.key_id }, {
+        $set: { created_at: at(4), 'history.0.created_at': at(2), 'history.0.revoked_at': at(4) },
+      }),
+      col.updateOne({ key_id: revoked.key_id }, { $set: { created_at: at(3), revoked_at: at(5) } }),
+      col.updateOne({ key_id: orphan.key_id }, { $set: { created_at: at(1) } }),
+      col.updateOne({ key_id: legacy.key_id }, { $set: { created_at: at(1) } }),
+    ]);
+
+    const firstPage = await listAdminDeveloperKeys({ limit: 2, skip: 0 });
+    expect(firstPage.map(row => row.key_id)).toEqual([replacement.key_id, revoked.key_id]);
+    expect(firstPage[1]).toMatchObject({ plan: 'free', developer_api_access: true, revoked_at: at(5) });
+    const secondPage = await listAdminDeveloperKeys({ limit: 3, skip: 2 });
+    expect(secondPage.map(row => row.key_id)).toEqual([original.key_id, ...[orphan.key_id, legacy.key_id].sort()]);
+    expect(secondPage.find(row => row.key_id === orphan.key_id)).toMatchObject({ plan: null, developer_api_access: false });
+    expect(secondPage.find(row => row.key_id === legacy.key_id)).toMatchObject({ plan: 'free', developer_api_access: false });
+    expect(await listAdminDeveloperKeys({ email: premiumEmail.toUpperCase(), limit: 2, skip: 1 })).toEqual([{
+      key_id: original.key_id,
+      account_email: premiumEmail,
+      name: original.name,
+      prefix: original.prefix,
+      scopes: original.scopes,
+      created_at: at(2),
+      last_used_at: null,
+      revoked_at: at(4),
+      plan: 'premium',
+      developer_api_access: true,
+    }]);
+    for (const row of [...firstPage, ...secondPage]) {
+      expect(Object.keys(row).sort()).toEqual([
+        'account_email', 'created_at', 'developer_api_access', 'key_id', 'last_used_at',
+        'name', 'plan', 'prefix', 'revoked_at', 'scopes',
+      ]);
+    }
+  });
+
 
   it('allows only ten concurrent creates, even for the same email in different cases', async () => {
     const results = await Promise.allSettled(Array.from({ length: 20 }, (_, i) =>

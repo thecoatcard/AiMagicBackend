@@ -39,6 +39,7 @@ import { adminAlertsRoutes } from './routes/admin/alerts.js';
 import { adminHealthRoutes } from './routes/admin/health.js';
 import { adminGatewayUsageRoutes } from './routes/admin/gatewayUsage.js';
 import { adminGatewayKeyRoutes } from './routes/admin/gatewayKeys.js';
+import { adminDeveloperKeyRoutes } from './routes/admin/developerKeys.js';
 import { createReadinessGate } from './middleware/readiness.js';
 import { adminAuditRoutes } from './routes/admin/audit.js';
 import { adminToolsRoutes } from './routes/admin/tools.js';
@@ -163,6 +164,7 @@ export function buildServer({ gateway, isReady } = {}) {
       owner.register(adminAuditRoutes);
       owner.register(adminToolsRoutes);
       owner.register(adminAnnouncementsRoutes);
+      owner.register(adminDeveloperKeyRoutes);
     });
   });
 

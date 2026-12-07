@@ -85,6 +85,70 @@ export async function listDeveloperKeys(accountEmail) {
   return records.sort((first, second) => second.created_at - first.created_at);
 }
 
+export async function listAdminDeveloperKeys({ email, limit, skip }) {
+  const filter = email === undefined ? {} : { account_email: normalizeEmail(email) };
+  const collection = (await getDb()).collection(COLLECTION);
+  // Expand rotated history before paging and join account metadata for the resulting page.
+  return collection.aggregate([
+    { $match: filter },
+    {
+      $project: {
+        account_email: 1,
+        name: 1,
+        scopes: 1,
+        keys: {
+          $concatArrays: [
+            [{
+              key_id: '$key_id',
+              prefix: '$prefix',
+              created_at: '$created_at',
+              last_used_at: '$last_used_at',
+              revoked_at: '$revoked_at',
+            }],
+            { $ifNull: ['$history', []] },
+          ],
+        },
+      },
+    },
+    { $unwind: '$keys' },
+    {
+      $project: {
+        _id: 0,
+        account_email: 1,
+        name: 1,
+        scopes: 1,
+        key_id: '$keys.key_id',
+        prefix: '$keys.prefix',
+        created_at: '$keys.created_at',
+        last_used_at: { $ifNull: ['$keys.last_used_at', null] },
+        revoked_at: { $ifNull: ['$keys.revoked_at', null] },
+      },
+    },
+    { $sort: { created_at: -1, key_id: 1 } },
+    { $skip: skip },
+    { $limit: limit },
+    {
+      $lookup: {
+        from: 'users',
+        localField: 'account_email',
+        foreignField: 'email',
+        pipeline: [
+          { $project: { _id: 0, plan: 1, developer_api_access: 1 } },
+          { $limit: 1 },
+        ],
+        as: 'account',
+      },
+    },
+    {
+      $set: {
+        plan: { $ifNull: [{ $first: '$account.plan' }, null] },
+        developer_api_access: { $eq: [{ $first: '$account.developer_api_access' }, true] },
+      },
+    },
+    { $unset: 'account' },
+  ]).toArray();
+}
+
 export async function findDeveloperKeyByHash(hash) {
   if (typeof hash !== 'string' || !hash) return null;
   const collection = (await getDb()).collection(COLLECTION);
