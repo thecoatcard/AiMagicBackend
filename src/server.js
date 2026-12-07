@@ -45,7 +45,7 @@ import { adminAnnouncementsRoutes } from './routes/admin/announcements.js';
 import { announcementsRoutes } from './routes/announcements.js';
 import { referralRoutes } from './routes/referrals.js';
 import { config } from './config.js';
-import { serializeRequestForLog } from './logging/requestSerializer.js';
+import { buildLoggerOptions } from './logging/loggerOptions.js';
 
 
 // `isReady` is optional. When given, /v1/* answers 503 until it returns true.
@@ -54,13 +54,7 @@ export function buildServer({ gateway, isReady } = {}) {
   mkdirSync('uploads/tickets', { recursive: true });
 
   const fastify = Fastify({
-    logger: {
-      serializers: { req: serializeRequestForLog },
-      transport: {
-        target: 'pino-pretty',
-        options: { colorize: true },
-      },
-    },
+    logger: buildLoggerOptions(),
     // Allow up to 20 MB bodies to support base64-encoded image uploads
     bodyLimit: 20 * 1024 * 1024,
   });
