@@ -61,6 +61,20 @@ function legacyQueryTokenDisabled() {
   return value === 'true';
 }
 
+function developerApiFlag(name) {
+  const value = process.env[name] || 'false';
+  if (value !== 'true' && value !== 'false') {
+    throw new Error(`${name} must be "true" or "false"`);
+  }
+  return value === 'true';
+}
+
+const developerApiEnabled = developerApiFlag('DEVELOPER_API_ENABLED');
+const developerKeyPepper = process.env.DEVELOPER_KEY_PEPPER || null;
+if (developerApiEnabled && (!developerKeyPepper || developerKeyPepper.length < 32)) {
+  throw new Error('DEVELOPER_KEY_PEPPER must be at least 32 characters when DEVELOPER_API_ENABLED is true');
+}
+
 export const config = {
   port: parseInt(process.env.PORT || '3000', 10),
   redisUrls: [
@@ -84,6 +98,9 @@ export const config = {
   fastPathFor: email => (config.fastPathOverride ?? fastPathFromEnv(email)),
   // Phase 6 cutover: globally disables ?token= auth on legacy /v1/* routes (/v1/ai/* always rejects it).
   legacyQueryTokenDisabled: legacyQueryTokenDisabled(),
+  developerApiEnabled,
+  developerApiPublic: developerApiFlag('DEVELOPER_API_PUBLIC'),
+  developerKeyPepper,
   geminiKeys: (process.env.GEMINI_KEYS || '').split(',').map(k => k.trim()).filter(Boolean),
   defaultModel: process.env.DEFAULT_MODEL || 'gemini-3.1-flash-lite-preview',
   cooldownMs: parseInt(process.env.COOLDOWN_MS || '60000', 10),
