@@ -96,18 +96,20 @@ export async function isPoolExhausted() {
 }
 
 /**
- * Pop a key from the active pool (RPOP).
- * Returns null if no keys are available.
+ * Lease a key by rotating the active list (RPOPLPUSH onto itself).
+ * The key moves from the tail to the head but stays in the list while in use,
+ * so concurrent requests never see an empty pool. RPOPLPUSH (not LMOVE) keeps
+ * Redis < 6.2 working. Returns null if no keys are available.
  */
 export async function getKey() {
-  return getRedis().rpop(ACTIVE_LIST);
+  return getRedis().rpoplpush(ACTIVE_LIST, ACTIVE_LIST);
 }
 
 /**
- * Return a key to the active pool (LPUSH).
- * Combined with RPOP in getKey(), this gives round-robin rotation:
- * the just-used key goes to the head while the next pop takes from the tail.
- * Duplicate-safe: only adds if not already present.
+ * Release a key after use. The key never left the active list, so this is a
+ * no-op for it (the LPOS check skips the push, no duplicates). It only re-adds
+ * a key that was removed from the list, and never one that is cooled down,
+ * disabled or removed from the reverse map.
  */
 export async function returnKey(key) {
   const redis = getRedis();

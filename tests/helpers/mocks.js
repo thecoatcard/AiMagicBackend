@@ -79,6 +79,7 @@ export function createMockRedis() {
     lrange: vi.fn().mockResolvedValue([]),
     lpush: vi.fn().mockResolvedValue(1),
     rpop: vi.fn().mockResolvedValue(null),
+    rpoplpush: vi.fn().mockResolvedValue(null),
     lrem: vi.fn().mockResolvedValue(0),
     zadd: vi.fn().mockResolvedValue(1),
     zrem: vi.fn().mockResolvedValue(1),
