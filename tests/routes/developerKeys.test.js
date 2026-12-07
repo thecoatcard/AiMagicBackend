@@ -1,3 +1,4 @@
+import { Writable } from 'node:stream';
 import jwt from 'jsonwebtoken';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../../src/config.js';
@@ -36,7 +37,17 @@ vi.mock('../../src/redis/systemConfig.js', async importOriginal => ({
   ...await importOriginal(),
   isMaintenanceMode: vi.fn().mockResolvedValue(false),
 }));
-vi.mock('../../src/logging/loggerOptions.js', () => ({ buildLoggerOptions: () => false }));
+const logRows = vi.hoisted(() => []);
+vi.mock('../../src/logging/loggerOptions.js', () => ({
+  buildLoggerOptions: () => ({
+    stream: new Writable({
+      write(chunk, _encoding, done) {
+        logRows.push(JSON.parse(chunk.toString()));
+        done();
+      },
+    }),
+  }),
+}));
 
 const keysUrl = '/v1/developer/keys';
 const usageUrl = '/v1/developer/usage';
@@ -64,13 +75,14 @@ describe('Developer API console routes', () => {
   let app;
   let headers;
   let stored;
+  let serviceReady;
 
   function send(method, url = keysUrl, payload) {
     return app.inject({ method, url, headers, payload });
   }
 
   beforeAll(async () => {
-    app = buildServer();
+    app = buildServer({ isReady: () => serviceReady });
     await app.ready();
     headers = { authorization: 'Bearer ' + jwt.sign({ email }, config.jwtSecret) };
   });
@@ -78,6 +90,8 @@ describe('Developer API console routes', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    logRows.length = 0;
+    serviceReady = true;
     config.developerApiEnabled = true;
     config.developerApiPublic = false;
     validateSession.mockResolvedValue({ valid: true, email, role: 'user', sessionId: 'console-session', client: 'web' });
@@ -200,7 +214,8 @@ describe('Developer API console routes', () => {
     expect(writeAuditLog).not.toHaveBeenCalled();
   });
 
-  it('returns 404 on every console route while disabled, before auth or body validation', async () => {
+  it.each([true, false])('returns 404 on disabled console routes before auth or validation (ready=%s)', async ready => {
+    serviceReady = ready;
     config.developerApiEnabled = false;
     for (const [method, url] of [
       ['GET', keysUrl], ['POST', keysUrl], ['POST', keysUrl + '/original-id/rotate'],
@@ -216,6 +231,86 @@ describe('Developer API console routes', () => {
     expect((await app.inject({ method: 'GET', url: keysUrl })).statusCode).toBe(401);
     expect((await app.inject({ method: 'GET', url: usageUrl })).statusCode).toBe(401);
     expect((await send('GET', usageUrl)).statusCode).toBe(501);
+  });
+
+  it.each([
+    ['create', createDeveloperKey, 'POST', keysUrl, { name: 'CI' }],
+    ['list', listDeveloperKeys, 'GET', keysUrl],
+    ['rotate', rotateDeveloperKey, 'POST', keysUrl + '/original-id/rotate'],
+    ['revoke', revokeDeveloperKey, 'DELETE', keysUrl + '/original-id'],
+    ['console account lookup', getUser, 'GET', keysUrl],
+  ])('does not expose database errors from %s in responses or logs', async (operation, storage, method, url, payload) => {
+    const privateDetails = 'test-only-db.index hash=synthetic-internal-hash';
+    const databaseError = Object.assign(new Error('E11000 duplicate key: ' + privateDetails), {
+      code: 11000,
+      keyValue: { hash: 'synthetic-internal-hash' },
+    });
+    if (operation === 'console account lookup') {
+      getUser.mockResolvedValueOnce({ email, status: 'active' });
+    }
+    storage.mockRejectedValueOnce(databaseError);
+
+    const response = await send(method, url, payload);
+
+    expect(response.statusCode).toBe(500);
+    expect(response.body.includes(privateDetails)).toBe(false);
+    expect(JSON.stringify(logRows).includes('synthetic-internal-hash')).toBe(false);
+    expect(response.json()).toEqual({ error: 'Developer API console request failed', code: 'INTERNAL_ERROR' });
+  });
+
+  it('keeps auth storage failures generic in the response and request log', async () => {
+    const privateDetails = 'test-only-auth-db.storage-details';
+    getUser.mockRejectedValueOnce(new Error(privateDetails));
+
+    const response = await send('GET');
+
+    expect(response.statusCode).toBe(503);
+    expect(response.body.includes(privateDetails)).toBe(false);
+    expect(JSON.stringify(logRows).includes(privateDetails)).toBe(false);
+  });
+
+  it('preserves a safe 400 response for malformed JSON', async () => {
+    const response = await app.inject({
+      method: 'POST',
+      url: keysUrl,
+      headers: { ...headers, 'content-type': 'application/json' },
+      payload: '{"name":',
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({
+      error: 'Bad Request',
+      code: 'FST_ERR_CTP_INVALID_JSON_BODY',
+      message: 'Invalid console request',
+      statusCode: 400,
+    });
+    expect(createDeveloperKey).not.toHaveBeenCalled();
+  });
+
+  it('preserves a safe 400 response for a schema validation error', async () => {
+    const response = await send('GET', usageUrl + '?key_id=first&key_id=second');
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({
+      error: 'Bad Request',
+      code: 'FST_ERR_VALIDATION',
+      message: 'Invalid console request',
+      statusCode: 400,
+    });
+  });
+
+  it('returns startup readiness for enabled console routes and other /v1 routes', async () => {
+    serviceReady = false;
+    const enabled = await send('GET');
+    expect(enabled.statusCode).toBe(503);
+    expect(enabled.headers['retry-after']).toBe('5');
+    expect(enabled.json().code).toBe('SERVICE_STARTING');
+
+    config.developerApiEnabled = false;
+    const unrelated = await send('GET', '/v1/users/me');
+    expect(unrelated.statusCode).toBe(503);
+    expect(unrelated.json().code).toBe('SERVICE_STARTING');
+    expect(validateSession).not.toHaveBeenCalled();
   });
 
   it('audits each successful change with only the key ID and prefix', async () => {

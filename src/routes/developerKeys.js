@@ -1,3 +1,4 @@
+import { STATUS_CODES } from 'node:http';
 import { config } from '../config.js';
 import { writeAuditLog } from '../db/auditLog.js';
 import {
@@ -37,6 +38,7 @@ const commonErrors = {
   401: errorResponse,
   403: errorResponse,
   404: errorResponse,
+  500: errorResponse,
   503: errorResponse,
   default: errorResponse,
 };
@@ -76,7 +78,32 @@ function keyNotFound(reply) {
   return reply.code(404).send({ error: 'Developer API key not found', code: 'NOT_FOUND' });
 }
 
+function handleConsoleError(error, request, reply) {
+  const { code, statusCode } = error;
+  const invalidRequest = code === 'FST_ERR_VALIDATION' || /^FST_ERR_CTP_/.test(code);
+  if (invalidRequest && statusCode >= 400 && statusCode < 500) {
+    return reply.code(statusCode).send({
+      error: STATUS_CODES[statusCode],
+      code,
+      message: 'Invalid console request',
+      statusCode,
+    });
+  }
+
+  request.log.error('[Developer API] Console request failed');
+  return reply.code(500).send({ error: 'Developer API console request failed', code: 'INTERNAL_ERROR' });
+}
+
 export async function developerKeyRoutes(fastify) {
+  fastify.setErrorHandler(handleConsoleError);
+  // The inherited session hook can log an account lookup error before sending its own response.
+  fastify.setChildLoggerFactory((logger, bindings, options) => logger.child(bindings, {
+    ...options,
+    serializers: { ...options.serializers, err: () => undefined },
+  }));
+  fastify.addHook('onRoute', route => {
+    route.config = { ...route.config, developerApiFeature: true };
+  });
   fastify.addHook('onRequest', async (_request, reply) => {
     if (!config.developerApiEnabled) {
       return reply.code(404).send({ error: 'Not Found', code: 'NOT_FOUND' });

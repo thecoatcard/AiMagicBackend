@@ -49,7 +49,7 @@ import { config } from './config.js';
 import { buildLoggerOptions } from './logging/loggerOptions.js';
 
 
-// `isReady` is optional. When given, /v1/* answers 503 until it returns true.
+// When provided, isReady gates enabled /v1 routes until startup completes.
 export function buildServer({ gateway, isReady } = {}) {
   mkdirSync('uploads/payments', { recursive: true });
   mkdirSync('uploads/tickets', { recursive: true });
@@ -60,7 +60,14 @@ export function buildServer({ gateway, isReady } = {}) {
     bodyLimit: 1024 * 1024,
   });
 
-  if (isReady) fastify.addHook('onRequest', createReadinessGate(isReady));
+  if (isReady) {
+    const readinessGate = createReadinessGate(isReady);
+    fastify.addHook('onRequest', async (request, reply) => {
+      // Let the feature's own onRequest hook return 404 before startup readiness.
+      if (!config.developerApiEnabled && request.routeOptions.config?.developerApiFeature) return;
+      return readinessGate(request, reply);
+    });
+  }
 
   fastify.register(sensible);
   fastify.register(multipart, {
