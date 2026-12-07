@@ -1,4 +1,4 @@
-import { writeAuditLog } from '../../db/auditLog.js';
+import { recordAuditLog } from '../../db/auditLog.js';
 import { listAdminDeveloperKeys, revokeDeveloperKey } from '../../db/developerApiKeys.js';
 import { setDeveloperApiAccess } from '../../db/users.js';
 import { invalidateAccount, invalidateKey } from '../../developer/keyCache.js';
@@ -30,6 +30,16 @@ async function invalidateAfterUpdate(invalidate, value, log) {
   }
 }
 
+async function finishMutation({ audit, invalidate, target, log }) {
+  // Both effects start after the write commits. Cache invalidation can run while the audit insert is pending.
+  await Promise.all([
+    recordAuditLog(audit).catch(() => {
+      log.warn('[Developer API] Admin audit insert failed after update');
+    }),
+    invalidateAfterUpdate(invalidate, target, log),
+  ]);
+}
+
 export async function adminDeveloperKeyRoutes(fastify) {
   configureDeveloperRouteScope(fastify, 'admin');
 
@@ -54,7 +64,7 @@ export async function adminDeveloperKeyRoutes(fastify) {
     const { limit, skip } = request.query;
     const email = request.query.email?.toLowerCase();
     const keys = await listAdminDeveloperKeys({ email, limit, skip });
-    writeAuditLog({
+    await recordAuditLog({
       actorEmail: request.user.email,
       action: 'developer_key.admin_list',
       targetEmail: email ?? null,
@@ -73,13 +83,17 @@ export async function adminDeveloperKeyRoutes(fastify) {
       return reply.code(404).send({ error: 'Developer API key not found', code: 'NOT_FOUND' });
     }
 
-    writeAuditLog({
-      actorEmail: request.user.email,
-      action: 'developer_key.admin_revoke',
-      targetEmail: record.account_email,
-      meta: { key_id: record.key_id, prefix: record.prefix },
+    await finishMutation({
+      audit: {
+        actorEmail: request.user.email,
+        action: 'developer_key.admin_revoke',
+        targetEmail: record.account_email,
+        meta: { key_id: record.key_id, prefix: record.prefix },
+      },
+      invalidate: invalidateKey,
+      target: record.hash,
+      log: request.log,
     });
-    await invalidateAfterUpdate(invalidateKey, record.hash, request.log);
     return reply.code(204).send();
   });
 
@@ -106,13 +120,17 @@ export async function adminDeveloperKeyRoutes(fastify) {
       return reply.code(404).send({ error: 'Account not found', code: 'NOT_FOUND' });
     }
 
-    writeAuditLog({
-      actorEmail: request.user.email,
-      action: 'developer_key.admin_access',
-      targetEmail: email,
-      meta: { enabled },
+    await finishMutation({
+      audit: {
+        actorEmail: request.user.email,
+        action: 'developer_key.admin_access',
+        targetEmail: email,
+        meta: { enabled },
+      },
+      invalidate: invalidateAccount,
+      target: email,
+      log: request.log,
     });
-    await invalidateAfterUpdate(invalidateAccount, email, request.log);
     return reply.code(204).send();
   });
 }

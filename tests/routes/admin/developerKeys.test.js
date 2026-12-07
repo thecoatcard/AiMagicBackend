@@ -3,7 +3,7 @@ import jwt from 'jsonwebtoken';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { validateSession } from '../../../src/auth/session.js';
 import { config } from '../../../src/config.js';
-import { writeAuditLog } from '../../../src/db/auditLog.js';
+import { getDb } from '../../../src/db/client.js';
 import {
   createDeveloperKey, listAdminDeveloperKeys, revokeDeveloperKey,
 } from '../../../src/db/developerApiKeys.js';
@@ -37,6 +37,11 @@ vi.mock('../../../src/developer/keyCache.js', () => ({
 vi.mock('../../../src/redis/systemConfig.js', async importOriginal => ({
   ...await importOriginal(),
   isMaintenanceMode: vi.fn().mockResolvedValue(false),
+}));
+const auditInsert = vi.hoisted(() => vi.fn());
+vi.mock('../../../src/db/client.js', async importOriginal => ({
+  ...await importOriginal(),
+  getDb: vi.fn(),
 }));
 const logRows = vi.hoisted(() => []);
 vi.mock('../../../src/logging/loggerOptions.js', () => ({
@@ -87,6 +92,13 @@ describe('admin Developer API routes', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     logRows.length = 0;
+    getDb.mockResolvedValue({
+      collection(name) {
+        expect(name).toBe('audit_log');
+        return { insertOne: auditInsert };
+      },
+    });
+    auditInsert.mockResolvedValue({ acknowledged: true });
     ready = true;
     config.developerApiEnabled = true;
     config.developerApiPublic = false;
@@ -117,10 +129,11 @@ describe('admin Developer API routes', () => {
       keys: [{ ...key, created_at: key.created_at.toISOString(), plan: 'premium', developer_api_access: false }],
     });
     expect(listAdminDeveloperKeys).toHaveBeenCalledExactlyOnceWith({ email: accountEmail, limit: 5, skip: 2 });
-    expect(writeAuditLog).toHaveBeenCalledExactlyOnceWith({
-      actorEmail: ownerEmail,
+    expect(auditInsert).toHaveBeenCalledExactlyOnceWith({
+      actor_email: ownerEmail,
+      created_at: expect.any(Date),
       action: 'developer_key.admin_list',
-      targetEmail: accountEmail,
+      target_email: accountEmail,
       meta: { limit: 5, skip: 2 },
     });
     expect(JSON.stringify(logRows)).not.toContain(hash);
@@ -129,7 +142,7 @@ describe('admin Developer API routes', () => {
   it('defaults listing to a bounded page across accounts', async () => {
     expect((await send('GET', keysUrl)).json()).toEqual({ keys: [] });
     expect(listAdminDeveloperKeys).toHaveBeenCalledExactlyOnceWith({ email: undefined, limit: 50, skip: 0 });
-    expect(writeAuditLog).toHaveBeenCalledWith(expect.objectContaining({ targetEmail: null }));
+    expect(auditInsert).toHaveBeenCalledWith(expect.objectContaining({ target_email: null }));
   });
 
   it('rejects unsupported pagination and a non-boolean allowlist value', async () => {
@@ -141,7 +154,7 @@ describe('admin Developer API routes', () => {
     }
     expect(listAdminDeveloperKeys).not.toHaveBeenCalled();
     expect(setDeveloperApiAccess).not.toHaveBeenCalled();
-    expect(writeAuditLog).not.toHaveBeenCalled();
+    expect(auditInsert).not.toHaveBeenCalled();
   });
 
   it('revokes any account key, invalidates its hash and audits only its ID and prefix', async () => {
@@ -152,10 +165,11 @@ describe('admin Developer API routes', () => {
     expect(revokeDeveloperKey).toHaveBeenCalledExactlyOnceWith({ accountEmail: null, keyId: key.key_id });
     expect(invalidateKey).toHaveBeenCalledExactlyOnceWith(hash);
     expect(invalidateKey.mock.invocationCallOrder[0]).toBeGreaterThan(revokeDeveloperKey.mock.invocationCallOrder[0]);
-    expect(writeAuditLog).toHaveBeenCalledExactlyOnceWith({
-      actorEmail: ownerEmail,
+    expect(auditInsert).toHaveBeenCalledExactlyOnceWith({
+      actor_email: ownerEmail,
+      created_at: expect.any(Date),
       action: 'developer_key.admin_revoke',
-      targetEmail: accountEmail,
+      target_email: accountEmail,
       meta: { key_id: key.key_id, prefix: key.prefix },
     });
     expect(JSON.stringify(logRows)).not.toContain(hash);
@@ -169,10 +183,11 @@ describe('admin Developer API routes', () => {
     expect(setDeveloperApiAccess).toHaveBeenCalledExactlyOnceWith(accountEmail, true);
     expect(invalidateAccount).toHaveBeenCalledExactlyOnceWith(accountEmail);
     expect(invalidateAccount.mock.invocationCallOrder[0]).toBeGreaterThan(setDeveloperApiAccess.mock.invocationCallOrder[0]);
-    expect(writeAuditLog).toHaveBeenCalledExactlyOnceWith({
-      actorEmail: ownerEmail,
+    expect(auditInsert).toHaveBeenCalledExactlyOnceWith({
+      actor_email: ownerEmail,
+      created_at: expect.any(Date),
       action: 'developer_key.admin_access',
-      targetEmail: accountEmail,
+      target_email: accountEmail,
       meta: { enabled: true },
     });
     expect((await send('POST', '/v1/developer/keys', { name: 'CI' }, accountEmail)).statusCode).toBe(201);
@@ -196,7 +211,7 @@ describe('admin Developer API routes', () => {
     expect((await send('PUT', accessUrl, { enabled: true })).statusCode).toBe(404);
     expect(invalidateKey).not.toHaveBeenCalled();
     expect(invalidateAccount).not.toHaveBeenCalled();
-    expect(writeAuditLog).not.toHaveBeenCalled();
+    expect(auditInsert).not.toHaveBeenCalled();
   });
 
   it.each(['user', 'admin'])('denies every operation for the %s role', async role => {
@@ -208,7 +223,7 @@ describe('admin Developer API routes', () => {
     expect(listAdminDeveloperKeys).not.toHaveBeenCalled();
     expect(revokeDeveloperKey).not.toHaveBeenCalled();
     expect(setDeveloperApiAccess).not.toHaveBeenCalled();
-    expect(writeAuditLog).not.toHaveBeenCalled();
+    expect(auditInsert).not.toHaveBeenCalled();
   });
 
   it.each([true, false])('returns 404 before authentication or readiness when disabled (ready=%s)', async serviceReady => {
@@ -219,7 +234,7 @@ describe('admin Developer API routes', () => {
       expect((await app.inject({ method, url: url + '?limit=0' })).statusCode).toBe(404);
     }
     expect(validateSession).not.toHaveBeenCalled();
-    expect(writeAuditLog).not.toHaveBeenCalled();
+    expect(auditInsert).not.toHaveBeenCalled();
   });
 
   it('returns readiness before owner authentication when enabled and starting', async () => {
@@ -245,9 +260,72 @@ describe('admin Developer API routes', () => {
     expect(response.statusCode).toBe(status);
     expect(response.body).not.toContain(hash);
     expect(JSON.stringify(logRows)).not.toContain(hash);
-    expect(writeAuditLog).not.toHaveBeenCalled();
+    expect(auditInsert).not.toHaveBeenCalled();
   });
 
+
+  it.each([
+    ['GET', keysUrl, undefined, 200, null],
+    ['DELETE', revokeUrl, undefined, 204, invalidateKey],
+    ['PUT', accessUrl, { enabled: true }, 204, invalidateAccount],
+  ])('waits for the audit insert on %s while allowing mutation invalidation to start', async (method, url, payload, status, invalidate) => {
+    const auditStarted = Promise.withResolvers();
+    const releaseAudit = Promise.withResolvers();
+    auditInsert.mockImplementationOnce(() => {
+      auditStarted.resolve();
+      return releaseAudit.promise;
+    });
+    let finished = false;
+    const pending = send(method, url, payload).then(response => {
+      finished = true;
+      return response;
+    });
+
+    try {
+      expect(await Promise.race([
+        auditStarted.promise.then(() => 'audit started'),
+        pending.then(() => 'response sent'),
+      ])).toBe('audit started');
+      await new Promise(resolve => setImmediate(resolve));
+      expect(finished).toBe(false);
+      if (invalidate) expect(invalidate).toHaveBeenCalledOnce();
+    } finally {
+      releaseAudit.resolve();
+    }
+
+    expect((await pending).statusCode).toBe(status);
+  });
+
+  it('fails a list with a generic error if its audit insert rejects', async () => {
+    listAdminDeveloperKeys.mockResolvedValueOnce([key]);
+    auditInsert.mockRejectedValueOnce(new Error('audit insert failed: ' + hash));
+
+    const response = await send('GET', keysUrl);
+
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toEqual({ error: 'Developer API admin request failed', code: 'INTERNAL_ERROR' });
+    expect(JSON.stringify(logRows)).not.toContain(hash);
+  });
+
+  it.each([
+    ['DELETE', revokeUrl, undefined, revokeDeveloperKey, invalidateKey, hash],
+    ['PUT', accessUrl, { enabled: false }, setDeveloperApiAccess, invalidateAccount, accountEmail],
+  ])('preserves a committed %s and invalidates its cache when the audit insert rejects', async (method, url, payload, update, invalidate, target) => {
+    auditInsert.mockRejectedValueOnce(new Error('audit insert failed: ' + hash));
+
+    const response = await send(method, url, payload);
+
+    expect(response.statusCode).toBe(204);
+    expect(response.body).toBe('');
+    expect(auditInsert).toHaveBeenCalledOnce();
+    expect(auditInsert.mock.invocationCallOrder[0]).toBeGreaterThan(update.mock.invocationCallOrder[0]);
+    expect(invalidate).toHaveBeenCalledExactlyOnceWith(target);
+    expect(logRows).toContainEqual(expect.objectContaining({
+      level: 40,
+      msg: '[Developer API] Admin audit insert failed after update',
+    }));
+    expect(JSON.stringify(logRows)).not.toContain(hash);
+  });
   it.each([
     [invalidateKey, 'DELETE', revokeUrl, undefined],
     [invalidateAccount, 'PUT', accessUrl, { enabled: true }],
@@ -257,7 +335,7 @@ describe('admin Developer API routes', () => {
     const response = await send(method, url, payload);
 
     expect(response.statusCode).toBe(204);
-    expect(writeAuditLog).toHaveBeenCalledOnce();
+    expect(auditInsert).toHaveBeenCalledOnce();
     expect(logRows).toContainEqual(expect.objectContaining({ level: 40, msg: expect.stringContaining('cache invalidation failed') }));
     expect(JSON.stringify(logRows)).not.toContain(hash);
   });
