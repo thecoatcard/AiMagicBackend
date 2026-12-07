@@ -93,6 +93,11 @@ function toFinalEvent(input) {
   };
 }
 
+/** The document appendGatewayUsageEvent inserts, for callers that write events in bulk. */
+export function buildGatewayUsageEvent(input) {
+  return toFinalEvent(input);
+}
+
 /**
  * Appends one terminal HTTP usage event for an existing provider attempt.
  * The caller must use the same finalization timestamp and counters on retry.
