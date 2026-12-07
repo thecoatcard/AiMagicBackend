@@ -4,7 +4,7 @@ import { hostname } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import { getDb } from '../../db/client.js';
 import { buildGatewayUsageEvent } from '../../db/gatewayUsageEvents.js';
-import { getRedis } from '../../redis/client.js';
+import { getRedis, redisEvents } from '../../redis/client.js';
 import { PERSIST_DEAD_STREAM, PERSIST_STREAM } from './fastStore.js';
 
 const GROUP = 'gateway-persist';
@@ -262,6 +262,12 @@ export function startFastPersistWorker({ log = console, persistMany = persistJob
     await processEntries(redis, (reply?.[1] ?? []).filter(([, fields]) => fields), { persistMany, persistOne, log });
   }
 
+  // A failover can switch the shared client while the old instance stays healthy, so this
+  // connection would never error and the worker would keep reading the old stream. Closing it
+  // makes the loop reopen on the current getRedis().
+  const onFailover = () => connection?.disconnect();
+  redisEvents.on('failover', onFailover);
+
   const loop = (async () => {
     while (!stopped) {
       try {
@@ -285,6 +291,7 @@ export function startFastPersistWorker({ log = console, persistMany = persistJob
 
   return async function stop() {
     stopped = true;
+    redisEvents.off('failover', onFailover);
     connection?.disconnect();
     await loop.catch(() => {});
   };
