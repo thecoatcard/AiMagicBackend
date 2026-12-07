@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { getRedis } from './client.js';
+import { runScript } from './scripts.js';
 
 const REDIS_TIME_MS = `
   local time = redis.call('TIME')
@@ -175,7 +176,8 @@ export async function reserveGatewayQuota(input) {
 }
 
 function evalReserve(script, keyNames, { limits, units, quotaTtlSeconds, leaseTtlSeconds }, leaseToken) {
-  return getRedis().eval(
+  return runScript(
+    getRedis(),
     script,
     keyNames.length,
     ...keyNames,
@@ -322,8 +324,8 @@ async function recoverQuotaState({ listActive }, redis) {
         leaseLive ? String(entry.lease_expires_at.getTime() + RECOVERY_MARGIN_MS) : '',
       );
     }
-    await redis.eval(
-      RESTORE_SCOPE_LUA, 3 + entries.length, keys.ready, keys.quota, keys.concurrent,
+    await runScript(
+      redis, RESTORE_SCOPE_LUA, 3 + entries.length, keys.ready, keys.quota, keys.concurrent,
       ...entries.map(({ marker }) => marker), ...argv,
     );
   }
@@ -333,7 +335,8 @@ async function recoverQuotaState({ listActive }, redis) {
 function runLeaseScript(script, input) {
   const keys = keysFor(input);
   const leaseToken = requireString(input.leaseToken, 'leaseToken', 36);
-  return getRedis().eval(
+  return runScript(
+    getRedis(),
     script,
     2,
     keys.concurrent,

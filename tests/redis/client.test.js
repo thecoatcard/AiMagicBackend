@@ -63,4 +63,10 @@ describe('redis failover', () => {
     expect(retryStrategy(6)).toBeGreaterThan(0);
     expect(retryStrategy(7)).toBeGreaterThan(0);
   });
+
+  it('redis clients are created with auto-pipelining', async () => {
+    const { getRedis } = await import('../../src/redis/client.js');
+    getRedis();
+    expect(redisMocks.clients[0].options.enableAutoPipelining).toBe(true);
+  });
 });

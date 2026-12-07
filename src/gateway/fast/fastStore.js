@@ -4,6 +4,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalPayloadHash } from '../../db/admissions.js';
 import { getRedis } from '../../redis/client.js';
+import { runScript } from '../../redis/scripts.js';
 import {
   FINALIZE_GATEWAY_RESERVATION_LUA,
   RESERVE_GATEWAY_QUOTA_LUA,
@@ -72,8 +73,8 @@ export async function fastAdmit({ request, reservation, maxProviderMs }) {
   });
   const { limits, units, quotaTtlSeconds, leaseTtlSeconds } = reservation;
   const recoveryFlag = isGatewayQuotaRecoveryEnabled() ? '1' : '0';
-  const admit = () => getRedis().eval(
-    ADMIT_LUA, 6, keys.quota, keys.concurrent, keys.reservation, idempotencyKeyFor(request), requestKey(requestId),
+  const admit = () => runScript(
+    getRedis(), ADMIT_LUA, 6, keys.quota, keys.concurrent, keys.reservation, idempotencyKeyFor(request), requestKey(requestId),
     keys.ready,
     units.requests, units.tokens, units.concurrent, limits.requests, limits.tokens, limits.concurrent,
     quotaTtlSeconds, leaseTtlSeconds, leaseToken, requestId, payloadHash, createdMs, REQUEST_TTL_SECONDS, meta,

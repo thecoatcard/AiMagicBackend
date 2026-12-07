@@ -1,4 +1,5 @@
 import { getRedis } from './client.js';
+import { runScript } from './scripts.js';
 import { config } from '../config.js';
 import { notifyAdminKeyPoolLow } from '../services/notifications.js';
 import { upsertApiKey, removeApiKey as removeKeyFromDb, getAllApiKeys, getApiKey, incrementApiKeyStats } from '../db/apiKeys.js';
@@ -49,8 +50,8 @@ const REVERSE_GUARD = `if redis.call('HGET', KEYS[3], ARGV[#ARGV]) ~= ARGV[1] th
 `;
 
 function evalPoolScript(redis, script, keys, key, ...args) {
-  if (!ENCRYPTED) return redis.eval(script, keys.length, ...keys, key, ...args);
-  return redis.eval(REVERSE_GUARD + script, keys.length + 1, ...keys, KEY_REVERSE_MAP, key, ...args, maskKey(key));
+  if (!ENCRYPTED) return runScript(redis, script, keys.length, ...keys, key, ...args);
+  return runScript(redis, REVERSE_GUARD + script, keys.length + 1, ...keys, KEY_REVERSE_MAP, key, ...args, maskKey(key));
 }
 
 /**
@@ -123,7 +124,7 @@ export async function returnKey(key) {
     end
     return 0
   `;
-  await redis.eval(luaScript, 3, ACTIVE_LIST, COOLDOWN_ZSET, KEY_REVERSE_MAP, key, maskKey(key));
+  await runScript(redis, luaScript, 3, ACTIVE_LIST, COOLDOWN_ZSET, KEY_REVERSE_MAP, key, maskKey(key));
 }
 
 /**
