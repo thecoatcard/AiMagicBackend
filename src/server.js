@@ -29,6 +29,7 @@ import { batchStatusRoutes, queueRoutes } from './routes/queue.js';
 import { metricsRoutes, prometheusMetricsRoutes } from './routes/metrics.js';
 import { debugRoutes } from './routes/debug.js';
 import { usersRoutes } from './routes/users.js';
+import { developerKeyRoutes } from './routes/developerKeys.js';
 import { ticketsRoutes } from './routes/tickets.js';
 import { toolsRoutes } from './routes/tools.js';
 import { appsRoutes } from './routes/apps.js';
@@ -116,6 +117,7 @@ export function buildServer({ gateway, isReady } = {}) {
     instance.register(analyticsRoutes);
     // users — /v1/users/me open; admin sub-routes protected inline
     instance.register(usersRoutes);
+    instance.register(developerKeyRoutes);
     // tickets — ownership checked inline; admin-only mutate routes protected inline
     instance.register(ticketsRoutes);
     // tools — active tools visible to all; download tracked; admin CRUD inline
