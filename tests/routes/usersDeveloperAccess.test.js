@@ -5,7 +5,7 @@ const { config, invalidateAccount, users } = vi.hoisted(() => ({
   config: { developerApiEnabled: true },
   invalidateAccount: vi.fn(),
   users: {
-    findOne: vi.fn(), updateOne: vi.fn(), updateMany: vi.fn(), deleteOne: vi.fn(), countDocuments: vi.fn(),
+    find: vi.fn(), findOne: vi.fn(), updateOne: vi.fn(), updateMany: vi.fn(), deleteOne: vi.fn(), countDocuments: vi.fn(),
   },
 }));
 
@@ -24,7 +24,7 @@ vi.mock('../../src/db/auditLog.js', () => ({ recordAuditLog: vi.fn(), writeAudit
 
 import { usersRoutes } from '../../src/routes/users.js';
 import { referralRoutes } from '../../src/routes/referrals.js';
-import { setDeveloperApiAccess } from '../../src/db/users.js';
+import { bulkUpdateUsers, revertExpiredPremiums, setDeveloperApiAccess } from '../../src/db/users.js';
 
 describe('developer key cache invalidation on user routes', () => {
   const app = Fastify();
@@ -87,6 +87,31 @@ describe('developer key cache invalidation on user routes', () => {
     expect(response.statusCode).toBe(200);
     expect(users.updateMany).toHaveBeenCalledExactlyOnceWith({ email: { $in: emails } }, { $set: { status: 'blocked' } });
     expect(invalidateAccount.mock.calls).toEqual([[email], ['other@example.test']]);
+  });
+
+  it('evicts normalized bulk candidates even when Mongo cannot confirm the write result', async () => {
+    const emails = [email, email.toUpperCase(), 'other@example.test'];
+    const mongoError = new Error('bulk write interrupted');
+    users.updateMany.mockRejectedValueOnce(mongoError);
+
+    await expect(bulkUpdateUsers(emails, { status: 'blocked' })).rejects.toBe(mongoError);
+
+    expect(users.updateMany).toHaveBeenCalledExactlyOnceWith({ email: { $in: emails } }, { $set: { status: 'blocked' } });
+    expect(invalidateAccount.mock.calls).toEqual([[email], ['other@example.test']]);
+  });
+
+  it('evicts confirmed and possibly reverted accounts if an expiry write is interrupted', async () => {
+    const emails = [email, 'renewed@example.test', 'interrupted@example.test', 'unattempted@example.test'];
+    const mongoError = new Error('expiry write interrupted');
+    users.find.mockReturnValue({ toArray: async () => emails.map(email => ({ email })) });
+    users.updateOne.mockResolvedValueOnce({ modifiedCount: 1 })
+      .mockResolvedValueOnce({ modifiedCount: 0 })
+      .mockRejectedValueOnce(mongoError);
+
+    await expect(revertExpiredPremiums()).rejects.toBe(mongoError);
+
+    expect(users.updateOne).toHaveBeenCalledTimes(3);
+    expect(invalidateAccount.mock.calls).toEqual([[email], ['interrupted@example.test']]);
   });
 
   it('invalidates the receiver after a successful premium gift', async () => {

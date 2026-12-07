@@ -8,6 +8,7 @@ vi.mock('../../src/db/developerApiKeys.js', () => ({ findDeveloperKeyByHash: vi.
 vi.mock('../../src/db/users.js', () => ({ getUser: vi.fn() }));
 
 import { createKeyCache } from '../../src/developer/keyCache.js';
+import { canUseDeveloperApi } from '../../src/developer/access.js';
 import { findDeveloperKeyByHash } from '../../src/db/developerApiKeys.js';
 import { getUser } from '../../src/db/users.js';
 
@@ -95,6 +96,21 @@ afterEach(() => {
 });
 
 describe('developer key cache', () => {
+  it('preserves the distinction between a malformed expiry and indefinite premium', async () => {
+    const cache = createKeyCache();
+    getUser.mockResolvedValueOnce({ ...user, premium_expires_at: 'invalid' });
+    getUser.mockResolvedValueOnce({ ...user, premium_expires_at: 'invalid', role: 'owner' });
+    getUser.mockResolvedValueOnce({ ...user, premium_expires_at: null });
+
+    const { account: malformed } = await cache.lookupKey('malformed');
+    const { account: staff } = await cache.lookupKey('staff');
+    const { account: indefinite } = await cache.lookupKey('indefinite');
+
+    expect(canUseDeveloperApi(malformed, { publicAccess: false })).toEqual({ allowed: false, code: 'premium_required' });
+    expect(canUseDeveloperApi(staff, { publicAccess: false })).toEqual({ allowed: true });
+    expect(canUseDeveloperApi(indefinite, { publicAccess: false })).toEqual({ allowed: true });
+  });
+
   it('serves from memory within 30 seconds', async () => {
     const redis = fakeRedis();
     let time = 0;

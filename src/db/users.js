@@ -374,7 +374,11 @@ export async function revertExpiredPremiums() {
         $set: { plan: 'free' },
         $unset: { premium_expires_at: '', 'limits.max_requests_per_day': '' },
       }
-    );
+    ).catch(async error => {
+      // Earlier writes committed, and Mongo may have applied the interrupted write too.
+      await invalidateDeveloperAccounts([...emails, user.email]);
+      throw error;
+    });
     if (result.modifiedCount) emails.push(user.email);
   }
   return { reverted: emails.length, emails };
@@ -533,7 +537,11 @@ export async function bulkUpdateUsers(emails, update, unset = null) {
   const result = await db.collection('users').updateMany(
     { email: { $in: emails } },
     op
-  );
+  ).catch(async error => {
+    // A failed multi-document write can still have changed some candidates.
+    await invalidateDeveloperAccounts(emails);
+    throw error;
+  });
   // Mongo gives a total modified count, so evict every candidate after a change.
   if (result.modifiedCount) await invalidateDeveloperAccounts(emails);
   return { matched: result.matchedCount, modified: result.modifiedCount };

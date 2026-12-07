@@ -89,6 +89,7 @@ async function lookupInMongo(hash) {
   const accountEmail = record.account_email;
   const user = await getUser(accountEmail);
   if (!user) return { accountEmail, value: null };
+  const expiresAt = user.premium_expires_at;
 
   return {
     accountEmail,
@@ -102,8 +103,8 @@ async function lookupInMongo(hash) {
         role: user.role ?? null,
         status: user.status ?? null,
         developerApiAccess: user.developer_api_access === true,
-        // ISO string or null in every tier. Authorization checks it on each request.
-        premiumExpiresAt: user.premium_expires_at == null ? null : new Date(user.premium_expires_at).toISOString(),
+        // An empty string preserves invalid dates, while null represents indefinite premium.
+        premiumExpiresAt: expiresAt == null ? null : (new Date(expiresAt).toJSON() ?? ''),
       },
     },
   };
