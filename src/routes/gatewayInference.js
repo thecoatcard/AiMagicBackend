@@ -207,7 +207,7 @@ function registerOperation(fastify, kind, profiles, prepare) {
           } }),
         };
       }
-      // Accounts on the fast path never touch the database in this request. See fast/executeFastRequest.js.
+      // The fast path queues result persistence and uses the same provider pool when enforced.
       const execute = fastPathEnabled ? executeFastRequest : executeGatewayRequest;
       const result = await execute({
         ...execution,

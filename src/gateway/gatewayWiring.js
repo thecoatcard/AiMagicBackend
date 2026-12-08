@@ -73,17 +73,18 @@ export function createGatewayWiring({
   resolveTextModels = async defaultModel => [await resolveTextModel(defaultModel)],
   quarantineKey = quarantineCredential,
   cooldownKey = cooldownCredential,
-  // Accounts on the fast path pick keys from the in-process ring, never from the database.
+  // Outside shared-pool enforcement, fast-path requests pick from the in-process ring.
   fastPathFor = config.fastPathFor ?? (() => false),
   ring = keyRing,
   providerLog,
 } = {}) {
   function pick(user, args, fastPathEnabled = fastPathFor(user.email)) {
+    if (config.gatewaySharedPoolMode === 'enforce') return selectCredential(args);
     if (user.product === 'api') return ring.selectCached(args);
     return fastPathEnabled ? ring.select(args) : selectCredential(args);
   }
   function persistKeyHealth(product, credentialId, write) {
-    if (product !== 'api') return write();
+    if (product !== 'api' || config.gatewaySharedPoolMode === 'enforce') return write();
     ring.blockApi(credentialId, Promise.resolve().then(write));
   }
   // Acts on the provider error label. Never throws: health upkeep must not fail a request.

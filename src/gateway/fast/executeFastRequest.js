@@ -54,9 +54,10 @@ function safeUsage(usage) {
 }
 
 /**
- * Queue based executor. Same contract as executeGatewayRequest, but the request path makes no
- * database call: one Redis admit, the provider call, then the result goes to the persist queue
- * after the response is ready. Only a known failure before usable output moves to another key or model.
+ * Queue based executor. When shared quota is enabled, admission can use a durable journal.
+ * Shared-pool enforcement also leases the provider credential in MongoDB. The result goes
+ * to the persist queue after the response is ready. Only a known failure before usable
+ * output moves to another key or model.
  */
 export async function executeFastRequest({
   request, reservation, credentialId, maxProviderMs, signal, dispatch, retry,
@@ -112,8 +113,8 @@ export async function executeFastRequest({
       heldLease = { id, token, durable };
       const attempt = { attempt_id: randomUUID(), attempt_number: attemptNumber, credential_id: id,
         started_at: new Date().toISOString() };
-      const cached = api ? deps.ring.cachedMaterial(id) : await deps.ring.material(id).catch(() => null);
-      const key = cached ?? (durable ? await pool.read(durable).catch(() => null) : null);
+      const key = durable ? await pool.read(durable).catch(() => null)
+        : api ? deps.ring.cachedMaterial(id) : await deps.ring.material(id).catch(() => null);
       const providerRemaining = maxProviderMs - (durable ? Math.ceil(performance.now() - leaseStarted) : 0);
       const remaining = Math.min(providerRemaining, leaseMs - (Date.now() - createdMs)) - 100;
 
