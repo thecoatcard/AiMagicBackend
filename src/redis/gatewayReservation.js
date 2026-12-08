@@ -332,7 +332,8 @@ async function reserveWithRecovery(input) {
       state.readyCheckedAt = Date.now();
     }
     const leaseToken = randomUUID();
-    await journal.record({ ...entry, attempt, leaseToken, ...(bucket !== undefined && { sharedQuotaBucket: bucket }) });
+    const inserted = await journal.record({ ...entry, attempt, leaseToken, ...(bucket !== undefined && { sharedQuotaBucket: bucket }) });
+    if (!inserted) return { allowed: false, reason: 'replayed' };
     const [allowed, reason, serverBucket] = await evalReserve(
       GUARDED_RESERVE_LUA, [keys.quota, keys.concurrent, keys.reservation, keys.ready],
       { ...input, sharedQuotaBucket: bucket }, leaseToken,

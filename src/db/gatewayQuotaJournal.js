@@ -23,9 +23,8 @@ async function collection() {
 /**
  * Durable intent for one Redis quota reservation. It is written before Redis is
  * touched, so a lost Redis instance can be rebuilt without ever under-counting.
- * Replays of the same reservation keep the first entry's timing. Each caller
- * stamps its own `attempt`, and only that attempt may discard the entry, so a
- * denied attempt cannot delete the entry of a concurrent admitted one.
+ * The first attempt owns the timing and lease token. Only that attempt can
+ * discard the entry when Redis confirms it did not admit the request.
  */
 export async function recordQuotaReservation({
   id, accountEmail, installationId, product, reservationId, units, quotaTtlSeconds, leaseTtlSeconds,
@@ -39,8 +38,9 @@ export async function recordQuotaReservation({
   const entries = await collection();
   await ensureIndexes(entries);
   const result = await entries.updateOne({ _id: id }, {
-    $set: { attempt, ...(leaseToken && { lease_token: leaseToken }) },
     $setOnInsert: {
+      attempt,
+      ...(leaseToken && { lease_token: leaseToken }),
       account_email: accountEmail,
       installation_id: installationId,
       product,
@@ -55,6 +55,7 @@ export async function recordQuotaReservation({
     },
   }, { upsert: true, ...MAJORITY_WRITE });
   if (result?.acknowledged !== true) throw new Error('Quota journal write was not acknowledged');
+  return result.upsertedCount === 1;
 }
 
 export async function discardQuotaReservation(id, attempt) {

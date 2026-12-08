@@ -31,12 +31,7 @@ function memoryJournal() {
   return {
     listActive: vi.fn(async now => [...rows.values()].filter(row => row.retain_until > now)),
     record: async e => {
-      const existing = rows.get(e.id);
-      if (existing) {
-        existing.attempt = e.attempt;
-        if (e.leaseToken) existing.lease_token = e.leaseToken;
-        return;
-      }
+      if (rows.has(e.id)) return false;
       const reservedAt = new Date();
       const quotaExpiresAt = new Date(reservedAt.getTime() + e.quotaTtlSeconds * 1000);
       const leaseExpiresAt = new Date(reservedAt.getTime() + e.leaseTtlSeconds * 1000);
@@ -50,6 +45,7 @@ function memoryJournal() {
         attempt: e.attempt,
         ...(e.leaseToken && { lease_token: e.leaseToken }),
       });
+      return true;
     },
     discard: async (id, attempt) => { if (rows.get(id)?.attempt === attempt) rows.delete(id); },
     release: async id => { const row = rows.get(id); if (row) row.released_at = new Date(); },
