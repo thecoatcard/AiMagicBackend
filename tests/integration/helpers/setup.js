@@ -163,7 +163,10 @@ vi.mock('../../../src/db/users.js', () => ({
     return { ...mockUserDoc, email };
   }),
   getPublicUser: vi.fn(async email => ({ ...mockUserDoc, email })),
-  getOrCreateUser: vi.fn(async (email) => ({ email, role: 'user', plan: 'free' })),
+  getOrCreateUser: vi.fn(async (email) => ({ ...mockUserDoc, email,
+    ...(email === mockAdminDoc.email && mockAdminDoc),
+    ...(email === mockOwnerDoc.email && mockOwnerDoc),
+  })),
   listUsers: vi.fn(async () => ({ users: [mockUserDoc], total: 1 })),
   listUsersFiltered: vi.fn(async () => ({ users: [mockUserDoc], total: 1 })),
   getUserStats: vi.fn(async () => ({ total: 10, active: 8, blocked: 2 })),
@@ -304,10 +307,11 @@ vi.mock('../../../src/auth/otp.js', () => ({
 }));
 
 vi.mock('../../../src/auth/session.js', () => ({
-  SESSION_CLIENTS: ['web', 'flow', 'dictation', 'interview', 'extension', 'cli'],
-  createSession: vi.fn(async (email, role) => ({
+  ADMIN_MOBILE_CLIENT: 'admin-mobile',
+  SESSION_CLIENTS: ['web', 'flow', 'dictation', 'interview', 'extension', 'cli', 'admin-mobile'],
+  createSession: vi.fn(async (email, role, plan, client) => ({
     token: jwt.sign(
-      { email, sessionId: 'new-session-id', role, plan: 'free' },
+      { email, sessionId: 'new-session-id', role, plan, client },
       'test-secret-for-integration',
       { expiresIn: '1h' },
     ),
@@ -317,7 +321,7 @@ vi.mock('../../../src/auth/session.js', () => ({
   validateSession: vi.fn(async (token) => {
     try {
       const payload = jwt.verify(token, 'test-secret-for-integration');
-      return { valid: true, email: payload.email, sessionId: payload.sessionId, role: payload.role, plan: payload.plan };
+      return { valid: true, email: payload.email, sessionId: payload.sessionId, role: payload.role, plan: payload.plan, client: payload.client ?? null };
     } catch {
       return { valid: false, reason: 'invalid_token' };
     }

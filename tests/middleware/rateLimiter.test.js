@@ -32,7 +32,7 @@ describe('checkUserRateLimit()', () => {
     reply = createMockReply();
     getUser.mockResolvedValue({ email: 'user@test.com', plan: 'free', limits: {} });
     mockRedis.get.mockResolvedValue(null);
-    mockRedis.eval.mockResolvedValue([1, 60]);
+    mockRedis.eval.mockResolvedValue([1, 60, 1, 86400]); // min=1 OK, day=1 OK
   });
 
   it('should bypass rate limit for admin users', async () => {
@@ -49,27 +49,25 @@ describe('checkUserRateLimit()', () => {
   });
 
   it('should allow request within rate limit', async () => {
-    mockRedis.eval.mockResolvedValue([1, 60]);
+    mockRedis.eval.mockResolvedValue([1, 60, 1, 86400]);
     await checkUserRateLimit(request, reply);
     expect(reply.status).not.toHaveBeenCalled();
   });
 
   it('should return 429 when per-minute limit exceeded', async () => {
-    mockRedis.eval.mockResolvedValueOnce([-1, 45]);
+    mockRedis.eval.mockResolvedValueOnce([-1, 45, 0, 0]);
     await checkUserRateLimit(request, reply);
     expect(reply.status).toHaveBeenCalledWith(429);
     expect(reply._body.code).toBe('RATE_LIMIT_EXCEEDED');
   });
 
   it('should return 429 when daily limit exceeded', async () => {
-    mockRedis.eval
-      .mockResolvedValueOnce([1, 60])   // per-minute OK
-      .mockResolvedValueOnce([-1, 3600]); // daily exceeded
+    mockRedis.eval.mockResolvedValueOnce([1, 60, -1, 3600]); // min OK, daily exceeded
     await checkUserRateLimit(request, reply);
     expect(reply.status).toHaveBeenCalledWith(429);
     expect(reply._body.code).toBe('DAILY_LIMIT_EXCEEDED');
-    expect(mockRedis.eval).toHaveBeenCalledTimes(3);
-    expect(mockRedis.eval.mock.calls[2].slice(1)).toEqual([1, 'rate:user@test.com:min', 1]);
+    // Single eval call with both keys and limits
+    expect(mockRedis.eval).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -85,7 +83,7 @@ describe('checkBatchRateLimit()', () => {
     reply = createMockReply();
     getUser.mockResolvedValue({ email: 'user@test.com', plan: 'free', limits: {} });
     mockRedis.get.mockResolvedValue(null);
-    mockRedis.eval.mockResolvedValue([3, 60]);
+    mockRedis.eval.mockResolvedValue([3, 60, 3, 86400]); // batch of 3 OK
   });
 
   it('should bypass for admin and count batch prompts', async () => {
@@ -95,21 +93,21 @@ describe('checkBatchRateLimit()', () => {
   });
 
   it('should return 429 when batch exceeds per-minute limit', async () => {
-    mockRedis.eval.mockResolvedValueOnce([-1, 30]);
+    mockRedis.eval.mockResolvedValueOnce([-1, 30, 0, 0]);
     await checkBatchRateLimit(request, reply);
     expect(reply.status).toHaveBeenCalledWith(429);
   });
 
   it('should roll back the minute counter when the daily batch limit rejects', async () => {
-    mockRedis.eval
-      .mockResolvedValueOnce([3, 60])
-      .mockResolvedValueOnce([-1, 3600])
-      .mockResolvedValueOnce(1);
+    // Combined script returns [minCount, minTtl, dayCount, dayTtl]
+    // daily exceeded → min count was incremented then rolled back inside Lua
+    mockRedis.eval.mockResolvedValueOnce([3, 60, -1, 3600]);
 
     await checkBatchRateLimit(request, reply);
 
     expect(reply.status).toHaveBeenCalledWith(429);
-    expect(mockRedis.eval.mock.calls[2].slice(1)).toEqual([1, 'rate:user@test.com:min', 3]);
+    // Single eval call — rollback happens inside the Lua script
+    expect(mockRedis.eval).toHaveBeenCalledTimes(1);
   });
 });
 

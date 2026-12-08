@@ -44,6 +44,42 @@ describe('Auth Integration', () => {
     });
   });
 
+  describe('Admin mobile sessions', () => {
+    it('issues a fresh scoped code and grants staff a dedicated session', async () => {
+      const { persistOtp, verifyOtp } = await import('../../src/auth/otp.js');
+      const login = await app.inject({
+        method: 'POST', url: '/auth/login',
+        payload: { email: 'admin@test.com', client: 'admin-mobile' },
+      });
+      expect(login.statusCode).toBe(200);
+      expect(login.json().session_client).toBe('admin-mobile');
+      expect(persistOtp).toHaveBeenLastCalledWith('admin@test.com', '123456', 'admin-mobile');
+
+      const verified = await app.inject({
+        method: 'POST', url: '/auth/verify',
+        payload: { email: 'admin@test.com', otp: '123456', client: 'admin-mobile' },
+      });
+      expect(verified.statusCode).toBe(200);
+      expect(verifyOtp).toHaveBeenLastCalledWith('admin@test.com', '123456', 'admin-mobile');
+      const headers = { authorization: `Bearer ${verified.json().token}` };
+      expect((await app.inject({ url: '/auth/me', headers })).json().role).toBe('admin');
+      expect((await app.inject({ url: '/v1/ai/models', headers })).statusCode).toBe(403);
+    });
+
+    it('denies an ordinary user and rejects a stale admin role', async () => {
+      const login = await app.inject({
+        method: 'POST', url: '/auth/login',
+        payload: { email: 'user@test.com', client: 'admin-mobile' },
+      });
+      expect(login.statusCode).toBe(403);
+
+      const token = makeToken({ role: 'admin', client: 'admin-mobile' });
+      const response = await app.inject({ url: '/auth/me', headers: { authorization: `Bearer ${token}` } });
+      expect(response.statusCode).toBe(401);
+      expect(response.json().code).toBe('STAFF_ACCESS_REVOKED');
+    });
+  });
+
   // ── POST /auth/verify ──────────────────────────────────────────────────────
   describe('POST /auth/verify', () => {
     it('should accept { email, otp } and return { token, message }', async () => {

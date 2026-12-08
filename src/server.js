@@ -45,6 +45,7 @@ import { adminAnnouncementsRoutes } from './routes/admin/announcements.js';
 import { announcementsRoutes } from './routes/announcements.js';
 import { referralRoutes } from './routes/referrals.js';
 import { config } from './config.js';
+import { getGatewayTokenLimits } from './redis/systemConfig.js';
 import { serializeRequestForLog } from './logging/requestSerializer.js';
 
 
@@ -103,7 +104,7 @@ export function buildServer({ gateway, isReady } = {}) {
     // ── User + Admin endpoints ───────────────────────────────────────────────
     // generate, stream, batch — rate-limited per user (via route-level preHandler)
     instance.register(generateRoutes);
-    const httpGateway = gateway ?? (config.gatewayHttpEnabled ? createGatewayWiring({ getAssignedModel, resolveTextModels: resolveAdminTextModels }) : {});
+    const httpGateway = gateway ?? (config.gatewayHttpEnabled ? createGatewayWiring({ getAssignedModel, resolveTextModels: resolveAdminTextModels, getTokenLimitOverrides: getGatewayTokenLimits }) : {});
     const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring({ getAssignedModel }) : {});
     instance.register(gatewayInferenceRoutes, httpGateway);
     instance.register(gatewayCapabilitiesRoutes, {

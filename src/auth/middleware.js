@@ -1,4 +1,5 @@
-import { validateSession } from './session.js';
+import { ADMIN_MOBILE_CLIENT, validateSession } from './session.js';
+import { mobileStaffRole } from './roles.js';
 import { getUser } from '../db/users.js';
 import { config } from '../config.js';
 import jwt from 'jsonwebtoken';
@@ -53,6 +54,9 @@ export async function authenticate(request, reply) {
 
   if (isAiRoute && rawPayload.impersonated) {
     return reply.status(403).send({ error: 'Support sessions cannot use AI', code: 'FORBIDDEN' });
+  }
+  if (isAiRoute && rawPayload.client === ADMIN_MOBILE_CLIENT) {
+    return reply.status(403).send({ error: 'Staff mobile sessions cannot use the AI gateway', code: 'FORBIDDEN' });
   }
 
   if (rawPayload.typ === 'gateway_access_v2') {
@@ -169,7 +173,12 @@ export async function authenticate(request, reply) {
   }
 
   // Determine role: JWT → DB fallback → default 'user'
-  let role = result.role ?? userDoc?.role ?? 'user';
+  let role = result.client === ADMIN_MOBILE_CLIENT
+    ? mobileStaffRole(result.email, userDoc, config.ownerEmail)
+    : result.role ?? userDoc?.role ?? 'user';
+  if (!role) {
+    return reply.status(401).send({ error: 'Staff access was revoked', code: 'STAFF_ACCESS_REVOKED' });
+  }
 
   // Owner override: always gets 'owner' role regardless of DB or JWT state.
   // Emergency safeguard for an existing, non-blocked owner account. Older

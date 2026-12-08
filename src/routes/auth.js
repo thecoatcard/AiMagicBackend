@@ -1,5 +1,6 @@
 import { createOtpValue, persistOtp, verifyOtp } from '../auth/otp.js';
-import { createSession, invalidateSession, SESSION_CLIENTS } from '../auth/session.js';
+import { ADMIN_MOBILE_CLIENT, createSession, invalidateSession, SESSION_CLIENTS } from '../auth/session.js';
+import { mobileStaffRole } from '../auth/roles.js';
 import { sendEmail } from '../services/email.js';
 // Removed: import { otpTemplate } from '../services/emailTemplates.js';
 
@@ -279,6 +280,7 @@ export async function authRoutes(fastify) {
         required: ['email'],
         properties: {
           email: { type: 'string', format: 'email' },
+          client: { type: 'string' },
         },
       },
     },
@@ -286,7 +288,8 @@ export async function authRoutes(fastify) {
       // 5 requests per IP per minute, 3 OTPs per email per 10 minutes
       authThrottlePreHandler(request, reply, 'login', 5, 60, 3, 600),
   }, async (request, reply) => {
-    const { email } = request.body;
+    const mobile = request.body.client === ADMIN_MOBILE_CLIENT;
+    const email = mobile ? request.body.email.toLowerCase() : request.body.email;
 
     // Check if registration/login is enabled
     const registrationOn = await isRegistrationEnabled();
@@ -307,13 +310,16 @@ export async function authRoutes(fastify) {
     }
 
     const existingUser = await getUser(email);
+    if (mobile && !mobileStaffRole(email, existingUser, config.ownerEmail)) {
+      return reply.code(403).send({ error: 'A staff account is required', code: 'FORBIDDEN' });
+    }
     const isNewUser = !existingUser;
 
     let otp = null;
     let isPrevious = false;
 
     // If opted-in, check if there's a valid previous OTP to reuse
-    if (existingUser?.allow_previous_otp && existingUser.previous_otp) {
+    if (!mobile && existingUser?.allow_previous_otp && existingUser.previous_otp) {
       const now = new Date();
       const expiry = existingUser.previous_otp_expires_at ? new Date(existingUser.previous_otp_expires_at) : null;
       if (expiry && expiry > now) {
@@ -336,13 +342,15 @@ export async function authRoutes(fastify) {
     }
 
     // Email succeeded → persist OTP to Redis.
-    await persistOtp(email, otp);
+    if (mobile) await persistOtp(email, otp, ADMIN_MOBILE_CLIENT);
+    else await persistOtp(email, otp);
 
     return { 
       message: isPrevious 
         ? 'Your previous OTP has been sent to your email. It remains valid for the 3-day window.'
         : 'OTP sent to your email. It expires in 10 minutes.',
-      isNewUser 
+      isNewUser,
+      ...(mobile && { session_client: ADMIN_MOBILE_CLIENT }),
     };
   });
 
@@ -364,14 +372,15 @@ export async function authRoutes(fastify) {
       // 10 attempts per IP per minute, 10 attempts per email per 10 minutes
       authThrottlePreHandler(request, reply, 'verify', 10, 60, 10, 600),
   }, async (request, reply) => {
-    const { email, otp, referralCode, client } = request.body;
-
-    const result = await verifyOtp(email, otp);
+    const { otp, referralCode, client } = request.body;
+    const mobile = client === ADMIN_MOBILE_CLIENT;
+    const email = mobile ? request.body.email.toLowerCase() : request.body.email;
+    const result = mobile ? await verifyOtp(email, otp, ADMIN_MOBILE_CLIENT) : await verifyOtp(email, otp);
     let authResult = result;
 
     // If OTP is invalid, check if user has previous OTP enabled and it matches
     // Guard against too_many_attempts lockout bypass
-    if (!authResult.valid && result.reason !== 'too_many_attempts') {
+    if (!mobile && !authResult.valid && result.reason !== 'too_many_attempts') {
       const user = await getUser(email);
       if (user?.allow_previous_otp && user.previous_otp === otp) {
         const now = new Date();
@@ -388,15 +397,20 @@ export async function authRoutes(fastify) {
       return { error: authResult.reason, code: 'OTP_INVALID' };
     }
 
+    if (mobile && !mobileStaffRole(email, await getUser(email), config.ownerEmail)) {
+      return reply.code(403).send({ error: 'A staff account is required', code: 'FORBIDDEN' });
+    }
+
     // Upsert user document — creates with role:'user' if first login
     const userDoc = await getOrCreateUser(email, referralCode);
 
     // If they logged in with a FRESH OTP, update their previous_otp for next time
-    if (!authResult.isPrevious) {
+    if (!mobile && !authResult.isPrevious) {
       await updatePreviousOtp(email, otp);
     }
 
-    const role = userDoc?.role ?? 'user';
+    const role = mobile ? mobileStaffRole(email, userDoc, config.ownerEmail) : userDoc?.role ?? 'user';
+    if (!role) return reply.code(403).send({ error: 'A staff account is required', code: 'FORBIDDEN' });
 
     // Create new session. The limit (1 for user, 3 for admin/owner) applies per client app.
     const { token, wasSuperseded } = await createSession(email, role, userDoc?.plan ?? 'free', client ?? null);

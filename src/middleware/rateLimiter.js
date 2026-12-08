@@ -6,34 +6,38 @@ import { getDefaultPerMin, getPlanDailyLimit } from '../redis/systemConfig.js';
 
 const LIMITS_CACHE_TTL_S  = 300; // 5-minute cache for user rate-limit data
 
-// Lua script: atomically check limit BEFORE incrementing.
-// Returns [newCount, ttl]. If limit would be exceeded, returns [-1, ttl] without incrementing.
-// Re-applies EXPIRE whenever the key has no TTL (TTL == -1) — guards against
-// keys that exist without a TTL (manual ops, prior crash) which would otherwise
-// permanently lock out the user.
-const RATE_LIMIT_LUA = `
-  local key = KEYS[1]
-  local limit = tonumber(ARGV[1])
-  local ttl_s = tonumber(ARGV[2])
-  local incr = tonumber(ARGV[3])
-  local current = tonumber(redis.call('GET', key) or '0')
-  if current + incr > limit then
+// Combined atomic rate-limit check: min + day in ONE Lua round-trip.
+// KEYS[1] = min key, KEYS[2] = day key
+// ARGV[1] = maxPerMin, ARGV[2] = maxPerDay, ARGV[3] = incr
+// Returns { minCount, minTtl, dayCount, dayTtl }.
+// A count of -1 means that limit was exceeded (not incremented).
+const ATOMIC_RATE_CHECK_LUA = `
+  local function checked(key, limit, ttl_s, incr)
+    local current = tonumber(redis.call('GET', key) or '0')
+    if current + incr > limit then
+      local t = redis.call('TTL', key)
+      return -1, (t > 0 and t) or ttl_s
+    end
+    local newVal = redis.call('INCRBY', key, incr)
     local t = redis.call('TTL', key)
-    return {-1, t > 0 and t or ttl_s}
+    if t < 0 then
+      redis.call('EXPIRE', key, ttl_s)
+      t = ttl_s
+    end
+    return newVal, t
   end
-  local newVal = redis.call('INCRBY', key, incr)
-  local t = redis.call('TTL', key)
-  if t < 0 then
-    redis.call('EXPIRE', key, ttl_s)
-    t = ttl_s
+  local minCount, minTtl = checked(KEYS[1], tonumber(ARGV[1]), 60, tonumber(ARGV[3]))
+  if minCount == -1 then
+    return {minCount, minTtl, 0, 0}
   end
-  return {newVal, t}
-`;
-
-const ROLLBACK_COUNTER_LUA = `
-  local v = redis.call('DECRBY', KEYS[1], tonumber(ARGV[1]))
-  if v < 0 then redis.call('SET', KEYS[1], 0) end
-  return 1
+  local dayCount, dayTtl = checked(KEYS[2], tonumber(ARGV[2]), 86400, tonumber(ARGV[3]))
+  if dayCount == -1 then
+    redis.call('DECRBY', KEYS[1], tonumber(ARGV[3]))
+    if tonumber(redis.call('GET', KEYS[1]) or '0') < 0 then
+      redis.call('SET', KEYS[1], 0)
+    end
+  end
+  return {minCount, minTtl, dayCount, dayTtl}
 `;
 
 function recordUsage(promise) {
@@ -65,8 +69,9 @@ export async function checkUserRateLimit(request, reply) {
   const minKey = `rate:${email}:min`;
   const dayKey = `rate:${email}:day`;
 
-  // Atomic check-then-increment for per-minute limit
-  const [minCount, minTtl] = await redis.eval(RATE_LIMIT_LUA, 1, minKey, maxPerMin, 60, 1);
+  // Atomic check-then-increment for BOTH limits in one Redis round-trip
+  const [minCount, minTtl, dayCount, dayTtl] = await redis.eval(
+    ATOMIC_RATE_CHECK_LUA, 2, minKey, dayKey, maxPerMin, maxPerDay, 1);
 
   if (minCount === -1) {
     reply.status(429).send({
@@ -77,14 +82,7 @@ export async function checkUserRateLimit(request, reply) {
     return;
   }
 
-  // Atomic check-then-increment for daily limit
-  const [dayCount, dayTtl] = await redis.eval(RATE_LIMIT_LUA, 1, dayKey, maxPerDay, 86400, 1);
-
   if (dayCount === -1) {
-    await redis.eval(ROLLBACK_COUNTER_LUA, 1, minKey, 1);
-    // Don't re-fire the quota notification — the 80%-tier warning already
-    // fired on the request that crossed the threshold. Blocked requests
-    // just return 429.
     reply.status(429).send({
       error:            `Daily quota exceeded: max ${maxPerDay} requests per day (${cached.plan ?? 'free'} plan)`,
       code:             'DAILY_LIMIT_EXCEEDED',
@@ -121,8 +119,9 @@ export async function checkBatchRateLimit(request, reply) {
   const minKey = `rate:${email}:min`;
   const dayKey = `rate:${email}:day`;
 
-  // Atomic check-then-increment for per-minute limit
-  const [minCount, minTtl] = await redis.eval(RATE_LIMIT_LUA, 1, minKey, maxPerMin, 60, count);
+  // Atomic check-then-increment for BOTH limits in one Redis round-trip
+  const [minCount, minTtl, dayCount, dayTtl] = await redis.eval(
+    ATOMIC_RATE_CHECK_LUA, 2, minKey, dayKey, maxPerMin, maxPerDay, count);
 
   if (minCount === -1) {
     reply.status(429).send({
@@ -133,13 +132,7 @@ export async function checkBatchRateLimit(request, reply) {
     return;
   }
 
-  // Atomic check-then-increment for daily limit
-  const [dayCount, dayTtl] = await redis.eval(RATE_LIMIT_LUA, 1, dayKey, maxPerDay, 86400, count);
-
   if (dayCount === -1) {
-    await redis.eval(ROLLBACK_COUNTER_LUA, 1, minKey, count);
-    // Don't re-fire the quota notification — the 80%-tier warning already
-    // fired on the request that crossed the threshold.
     reply.status(429).send({
       error:            `Daily quota exceeded: max ${maxPerDay} requests per day (${cached.plan ?? 'free'} plan)`,
       code:             'DAILY_LIMIT_EXCEEDED',

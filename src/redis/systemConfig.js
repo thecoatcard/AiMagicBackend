@@ -37,6 +37,9 @@ const DEFAULTS = {
   hivemind_enabled:        '1',
   // Queue based gateway fast path: '1' on for everyone, '0' off, '' follows GATEWAY_FAST_PATH.
   gateway_fast_path:       '',
+  // Per-product gateway token limit overrides (JSON object: { "web": 500000, "flow": 300000, ... }).
+  // Absent/empty = use hardcoded defaults from capabilityPolicy.js.
+  gateway_token_limits:    '',
 };
 
 /**
@@ -255,4 +258,27 @@ export async function bustAllUserCaches() {
   }
 
   return keysToDelete.length;
+}
+
+/**
+ * Get per-product gateway token limit overrides.
+ * Returns null when no override is set, so callers fall back to hardcoded defaults.
+ * @returns {Record<string, number> | null} e.g. { web: 500000, flow: 300000 }
+ */
+export async function getGatewayTokenLimits() {
+  const raw = await getSystemConfig('gateway_token_limits');
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const limits = {};
+      for (const [product, value] of Object.entries(parsed)) {
+        if (typeof product === 'string' && Number.isFinite(value) && value >= 1) {
+          limits[product] = Math.round(value);
+        }
+      }
+      return Object.keys(limits).length > 0 ? limits : null;
+    }
+  } catch { /* stored JSON is invalid; treat as no override */ }
+  return null;
 }

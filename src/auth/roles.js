@@ -1,3 +1,9 @@
+export function mobileStaffRole(email, user, ownerEmail) {
+  if (!user || user.status === 'blocked') return null;
+  if (email === ownerEmail) return 'owner';
+  return user.role === 'admin' || user.role === 'owner' ? user.role : null;
+}
+
 /**
  * Fastify preHandler — restricts access to admin or owner role.
  * Must run after authenticate() which sets request.user.

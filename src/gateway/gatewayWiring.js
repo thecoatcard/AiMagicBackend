@@ -76,6 +76,9 @@ export function createGatewayWiring({
   // Accounts on the fast path pick keys from the in-process ring, never from the database.
   fastPathFor = config.fastPathFor ?? (() => false),
   ring = keyRing,
+  // Async function returning per-product token limit overrides, e.g. () => ({ web: 500000 }).
+  // Called on every prepare to read live system config. Returns null/{} for no overrides.
+  getTokenLimitOverrides = async () => ({}),
 } = {}) {
   const pick = (user, args) => (fastPathFor(user.email) ? ring.select(args) : selectCredential(args));
   // Acts on the provider error label. Never throws: health upkeep must not fail a request.
@@ -99,10 +102,12 @@ export function createGatewayWiring({
     if (input.tools?.some(name => !isMappedTool(name))) return null;
     const credentialId = await pick(user, { product: user.product });
     if (!credentialId) return null;
+    const overrides = await getTokenLimitOverrides();
+    const tokenLimit = overrides?.[user.product] ?? profile.limits.tokens;
     return {
       credentialId,
       reservation: {
-        limits: { ...profile.limits },
+        limits: { ...profile.limits, tokens: tokenLimit },
         units: { requests: 1, tokens: estimateTokens(profile, input.input), concurrent: 1 },
         quotaTtlSeconds: profile.quotaTtlSeconds,
         leaseTtlSeconds: profile.leaseTtlSeconds,

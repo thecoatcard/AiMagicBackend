@@ -3,7 +3,7 @@ import { getUser } from '../db/users.js';
 import { requireAdmin, requireOwner } from '../auth/roles.js';
 import { getDailyUsage } from '../middleware/rateLimiter.js';
 import { PLANS } from '../config/plans.js';
-import { getPlanDailyLimit } from '../redis/systemConfig.js';
+import { getPlanDailyLimit, getGatewayTokenLimits } from '../redis/systemConfig.js';
 import { GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
 
 const DEFAULT_LIMIT = 50;
@@ -17,17 +17,18 @@ const SERVICE_LABELS = {
 };
 const SERVICE_ORDER = ['web', 'flow', 'dictation', 'interview', 'legacy'];
 
-function policyCeilingForProduct(product) {
+async function policyCeilingForProduct(product, overrides) {
   const ops = GATEWAY_CAPABILITY_PROFILES[product];
   if (!ops) return null;
   const entries = Object.values(ops);
   const reqs = entries.map(op => op.limits?.requests).filter(Number.isFinite);
   const tokens = entries.map(op => op.limits?.tokens).filter(Number.isFinite);
   if (!reqs.length || !tokens.length) return null;
+  const overriddenTokens = overrides?.[product] ?? Math.max(...tokens);
   return {
     min_requests: Math.min(...reqs),
     max_requests: Math.max(...reqs),
-    tokens: Math.max(...tokens),
+    tokens: overriddenTokens,
   };
 }
 
@@ -421,7 +422,7 @@ export async function analyticsRoutes(fastify) {
     const todaySince = new Date(now - 24 * 60 * 60 * 1000);
     const hourSince = new Date(now - 60 * 60 * 1000);
 
-    const [user, dailyUsage, gatewayRows, legacyRows] = await Promise.all([
+    const [user, dailyUsage, gatewayRows, legacyRows, tokenOverrides] = await Promise.all([
       isPrivileged ? Promise.resolve(null) : getUser(email).catch(() => null),
       isPrivileged ? Promise.resolve({ used: 0, reset_in_seconds: null }) : getDailyUsage(email).catch(() => ({ used: 0, reset_in_seconds: null })),
       db.collection('gateway_usage_events').aggregate([
@@ -460,6 +461,7 @@ export async function analyticsRoutes(fastify) {
           },
         },
       ], { maxTimeMS: 3000 }).toArray().catch(() => []),
+      getGatewayTokenLimits(),
     ]);
 
     const plan = isPrivileged ? request.user.role : (user?.plan ?? 'free');
@@ -480,7 +482,7 @@ export async function analyticsRoutes(fastify) {
         observed_tokens: 0,
         estimated_tokens: 0,
         last_used: null,
-        hourly_limit: policyCeilingForProduct(service),
+        hourly_limit: await policyCeilingForProduct(service, tokenOverrides),
         operations: [],
       });
     }
@@ -503,7 +505,7 @@ export async function analyticsRoutes(fastify) {
           observed_tokens: 0,
           estimated_tokens: 0,
           last_used: null,
-          hourly_limit: policyCeilingForProduct(product),
+          hourly_limit: await policyCeilingForProduct(product, tokenOverrides),
           operations: [],
         });
       }

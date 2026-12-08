@@ -5,6 +5,7 @@ import {
   getAllSystemConfig,
   setSystemConfig,
   bustAllUserCaches,
+  getGatewayTokenLimits,
 } from '../../redis/systemConfig.js';
 import { PLANS, ASSIGNABLE_PLANS } from '../../config/plans.js';
 import {
@@ -48,6 +49,7 @@ export async function adminSystemRoutes(fastify) {
       payment_upi_2:           cfg.payment_upi_2 || '',
       payment_qr_path:         cfg.payment_qr_path || '',
       payment_qr_file_id:      cfg.payment_qr_file_id || '',
+      gateway_token_limits:    cfg.gateway_token_limits ? JSON.parse(cfg.gateway_token_limits) : null,
     };
   });
 
@@ -71,6 +73,12 @@ export async function adminSystemRoutes(fastify) {
           gen_max_tokens:          { oneOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }] },
           max_sessions_user:       { type: 'integer', minimum: 1 },
           max_sessions_admin:      { type: 'integer', minimum: 1 },
+          gateway_token_limits:    {
+            oneOf: [
+              { type: 'object' },
+              { type: 'null' },
+            ],
+          },
         },
         additionalProperties: false,
       },
@@ -78,7 +86,14 @@ export async function adminSystemRoutes(fastify) {
   }, async (request) => {
     const updates = {};
     for (const [k, v] of Object.entries(request.body)) {
-      if (v === null) {
+      if (k === 'gateway_token_limits') {
+        // Handle null → reset to ''; object → JSON.stringify
+        if (v === null || (typeof v === 'object' && Object.keys(v).length === 0)) {
+          updates[k] = '';
+        } else if (typeof v === 'object') {
+          updates[k] = JSON.stringify(v);
+        }
+      } else if (v === null) {
         updates[k] = '';
       } else {
         updates[k] = typeof v === 'boolean' ? (v ? '1' : '0') : String(v);

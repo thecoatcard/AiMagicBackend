@@ -6,12 +6,12 @@ const OTP_PREFIX = 'otp:';
 const OTP_ATTEMPTS_PREFIX = 'otp_attempts:';
 const MAX_ATTEMPTS = 5;
 
-function otpKey(email) {
-  return `${OTP_PREFIX}${email}`;
+function otpKey(email, scope) {
+  return scope ? `${OTP_PREFIX}${scope}:${email}` : `${OTP_PREFIX}${email}`;
 }
 
-function attemptsKey(email) {
-  return `${OTP_ATTEMPTS_PREFIX}${email}`;
+function attemptsKey(email, scope) {
+  return scope ? `${OTP_ATTEMPTS_PREFIX}${scope}:${email}` : `${OTP_ATTEMPTS_PREFIX}${email}`;
 }
 
 /**
@@ -26,15 +26,15 @@ export function createOtpValue() {
  * Does NOT reset the attempts counter (preserves lockout across resends).
  * The attempts counter is given the same TTL so it expires with the OTP window.
  */
-export async function persistOtp(email, otp) {
+export async function persistOtp(email, otp, scope) {
   const ttlSeconds = Math.ceil(config.otpTtlMs / 1000);
   const redis = getRedis();
 
   // Set OTP with TTL. Ensure attempts key has a TTL bounded by the OTP window
   // so attempts naturally expire (instead of growing forever or being reset).
-  await redis.set(otpKey(email), otp, 'EX', ttlSeconds);
+  await redis.set(otpKey(email, scope), otp, 'EX', ttlSeconds);
   // EXPIRE is a no-op if the key doesn't exist; harmless if no attempts yet.
-  await redis.expire(attemptsKey(email), ttlSeconds);
+  await redis.expire(attemptsKey(email, scope), ttlSeconds);
 }
 
 /**
@@ -56,7 +56,7 @@ export async function generateOtp(email) {
  * Uses a Lua script to make read-compare-delete atomic, preventing a
  * race where two concurrent requests both validate the same OTP.
  */
-export async function verifyOtp(email, otp) {
+export async function verifyOtp(email, otp, scope) {
   const redis = getRedis();
 
   // Atomic Lua script:
@@ -87,8 +87,8 @@ export async function verifyOtp(email, otp) {
   const result = await redis.eval(
     luaScript,
     2,
-    otpKey(email),
-    attemptsKey(email),
+    otpKey(email, scope),
+    attemptsKey(email, scope),
     String(otp),
     String(MAX_ATTEMPTS),
   );
