@@ -48,6 +48,7 @@ import { announcementsRoutes } from './routes/announcements.js';
 import { referralRoutes } from './routes/referrals.js';
 import { config } from './config.js';
 import { buildLoggerOptions } from './logging/loggerOptions.js';
+import { safeNotFoundHandler, safeRouterErrors } from './logging/routingErrors.js';
 
 
 // When provided, isReady gates enabled /v1 routes until startup completes.
@@ -57,9 +58,12 @@ export function buildServer({ gateway, isReady } = {}) {
 
   const fastify = Fastify({
     logger: buildLoggerOptions(),
+    routerOptions: safeRouterErrors,
     // 1 MiB default; routes that accept base64 attachments set their own larger bodyLimit
     bodyLimit: 1024 * 1024,
   });
+
+  fastify.setNotFoundHandler(safeNotFoundHandler);
 
   if (isReady) {
     const readinessGate = createReadinessGate(isReady);
