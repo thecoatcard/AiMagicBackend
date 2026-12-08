@@ -2,9 +2,11 @@ import { writeAuditLog } from '../db/auditLog.js';
 import {
   createDeveloperKey, listDeveloperKeys, revokeDeveloperKey, rotateDeveloperKey,
 } from '../db/developerApiKeys.js';
+import { summarizeDeveloperUsage } from '../db/gatewayUsageReads.js';
 import { getUser } from '../db/users.js';
 import { canUseDeveloperApi } from '../developer/access.js';
 import { invalidateKey } from '../developer/keyCache.js';
+import { USAGE_MAX_RANGE_DAYS } from '../developer/limits.js';
 import { configureDeveloperRouteScope } from './developerRouteScope.js';
 
 const keyProperties = {
@@ -23,6 +25,23 @@ const keyMetadata = requiredObject({
   revoked_at: nullableDate,
 });
 const disclosedKey = requiredObject({ key: { type: 'string' }, ...keyProperties });
+const DAY_MS = 24 * 60 * 60 * 1000;
+const usageDate = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
+const usageCount = { type: 'integer', minimum: 0 };
+const usageResponse = requiredObject({
+  timezone: { type: 'string', const: 'UTC' },
+  days: {
+    type: 'array',
+    items: requiredObject({
+      date: usageDate,
+      key_id: keyProperties.key_id,
+      requests: usageCount,
+      prompt_tokens: usageCount,
+      completion_tokens: usageCount,
+      errors: usageCount,
+    }),
+  },
+});
 const errorResponse = {
   type: 'object',
   required: ['error'],
@@ -75,6 +94,12 @@ async function invalidateChangedKey(hash, log) {
 
 function keyNotFound(reply) {
   return reply.code(404).send({ error: 'Developer API key not found', code: 'NOT_FOUND' });
+}
+
+function utcDay(value) {
+  const iso = `${value}T00:00:00.000Z`;
+  const date = new Date(iso);
+  return Number.isFinite(date.getTime()) && date.toISOString() === iso ? date : null;
 }
 
 export async function developerKeyRoutes(fastify) {
@@ -174,15 +199,28 @@ export async function developerKeyRoutes(fastify) {
     schema: {
       querystring: {
         type: 'object',
+        required: ['from', 'to'],
         properties: {
-          from: { type: 'string' },
-          to: { type: 'string' },
-          key_id: { type: 'string' },
+          from: usageDate,
+          to: usageDate,
+          key_id: { type: 'string', minLength: 1 },
         },
       },
-      response: { 400: errorResponse, 501: errorResponse, ...commonErrors },
+      response: { 200: usageResponse, 400: errorResponse, ...commonErrors },
     },
-  }, async (_request, reply) => {
-    return reply.code(501).send({ error: 'Developer API usage is not available yet', code: 'NOT_IMPLEMENTED' });
+    preHandler: requireDeveloperAccess,
+  }, async (request, reply) => {
+    const { from, to, key_id: keyId } = request.query;
+    const start = utcDay(from);
+    const lastDay = utcDay(to);
+    if (!start || !lastDay || lastDay < start || lastDay - start >= USAGE_MAX_RANGE_DAYS * DAY_MS) {
+      return reply.code(400).send({
+        error: `from and to must be UTC dates within an inclusive range of at most ${USAGE_MAX_RANGE_DAYS} days`,
+        code: 'INVALID_REQUEST',
+      });
+    }
+    const end = new Date(lastDay.getTime() + DAY_MS);
+    const days = await summarizeDeveloperUsage(request.user.email, { start, end, keyId });
+    return { timezone: 'UTC', days };
   });
 }

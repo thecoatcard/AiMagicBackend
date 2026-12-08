@@ -55,6 +55,7 @@ function requestOperation(job) {
         $setOnInsert: {
           request_id: job.request_id,
           account_email: job.account_email,
+          ...(job.api_key_id && { api_key_id: job.api_key_id }),
           installation_id: job.installation_id,
           product: job.product,
           operation: job.operation,
@@ -96,6 +97,7 @@ function usageEvent(job, attempt) {
     requestId: job.request_id,
     credentialId: attempt.credential_id,
     accountEmail: job.account_email,
+    apiKeyId: job.api_key_id,
     product: job.product,
     operation: job.operation,
     status: attempt.status,

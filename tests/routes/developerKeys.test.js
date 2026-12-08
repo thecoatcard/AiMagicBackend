@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import jwt from 'jsonwebtoken';
+import { MongoClient } from 'mongodb';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../../src/config.js';
 import { buildServer } from '../../src/server.js';
@@ -10,6 +12,14 @@ import {
 } from '../../src/db/developerApiKeys.js';
 import { getUser } from '../../src/db/users.js';
 import { invalidateKey } from '../../src/developer/keyCache.js';
+
+const { usageAggregate, usageCollection } = vi.hoisted(() => ({
+  usageAggregate: vi.fn(), usageCollection: vi.fn(),
+}));
+vi.mock('../../src/db/client.js', async importOriginal => ({
+  ...await importOriginal(),
+  getDb: async () => ({ collection: usageCollection }),
+}));
 
 vi.mock('../../src/auth/session.js', async importOriginal => ({
   ...await importOriginal(),
@@ -51,6 +61,8 @@ vi.mock('../../src/logging/loggerOptions.js', () => ({
 
 const keysUrl = '/v1/developer/keys';
 const usageUrl = '/v1/developer/usage';
+const usageWindow = usageUrl + '?from=2026-12-01&to=2026-12-31';
+const mongoUrl = process.env.GATEWAY_TEST_MONGO_URL;
 const email = 'developer@example.test';
 const original = {
   key_id: 'original-id',
@@ -94,6 +106,8 @@ describe('Developer API console routes', () => {
     serviceReady = true;
     config.developerApiEnabled = true;
     config.developerApiPublic = false;
+    usageCollection.mockReturnValue({ aggregate: usageAggregate });
+    usageAggregate.mockReturnValue({ toArray: async () => [] });
     validateSession.mockResolvedValue({ valid: true, email, role: 'user', sessionId: 'console-session', client: 'web' });
     getUser.mockResolvedValue({ email, role: 'user', status: 'active', plan: 'premium', developer_api_access: true });
     stored = [{ ...original }];
@@ -227,10 +241,111 @@ describe('Developer API console routes', () => {
     expect(getUser).not.toHaveBeenCalled();
   });
 
-  it('requires session authentication when enabled and registers the usage placeholder', async () => {
+  it('requires an eligible session for usage when enabled', async () => {
     expect((await app.inject({ method: 'GET', url: keysUrl })).statusCode).toBe(401);
-    expect((await app.inject({ method: 'GET', url: usageUrl })).statusCode).toBe(401);
-    expect((await send('GET', usageUrl)).statusCode).toBe(501);
+    expect((await app.inject({ method: 'GET', url: usageWindow })).statusCode).toBe(401);
+    getUser.mockResolvedValue({ email, status: 'active', plan: 'free' });
+    const response = await send('GET', usageWindow);
+    expect(response.statusCode).toBe(403);
+    expect(response.json().code).toBe('premium_required');
+    expect(usageAggregate).not.toHaveBeenCalled();
+  });
+
+  it('returns UTC usage grouped by date and API key for a 31-day inclusive window', async () => {
+    const days = [
+      { date: '2026-12-01', key_id: original.key_id, requests: 2, prompt_tokens: 13, completion_tokens: 5, errors: 1 },
+      { date: '2026-12-01', key_id: replacement.key_id, requests: 1, prompt_tokens: 7, completion_tokens: 4, errors: 0 },
+      { date: '2026-12-31', key_id: original.key_id, requests: 1, prompt_tokens: 0, completion_tokens: 0, errors: 0 },
+    ];
+    usageAggregate.mockReturnValueOnce({ toArray: async () => days.map(({ date, key_id, ...counts }) => ({
+      _id: { date, key_id }, ...counts,
+    })) });
+    const response = await send('GET', usageWindow);
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ timezone: 'UTC', days });
+    expect(usageCollection).toHaveBeenCalledWith('gateway_usage_events');
+    const [pipeline] = usageAggregate.mock.calls[0];
+    const groups = pipeline.filter(stage => stage.$group).map(stage => stage.$group._id);
+    expect(groups[0]).toMatchObject({ key_id: '$api_key_id', request_id: '$request_id' });
+    expect(groups[1]).toEqual({ date: '$_id.date', key_id: '$_id.key_id' });
+    expect(pipeline[0].$match).toMatchObject({
+      account_email: email,
+      product: 'api',
+      api_key_id: { $exists: true },
+      occurred_at: { $gte: new Date('2026-12-01T00:00:00Z'), $lt: new Date('2027-01-01T00:00:00Z') },
+    });
+  });
+
+  it('scopes the key filter to the authenticated account and API product', async () => {
+    const response = await send('GET', usageWindow
+      + '&key_id=foreign-id&account_email=other%40example.test&product=web');
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ timezone: 'UTC', days: [] });
+    expect(usageAggregate.mock.calls[0][0][0].$match).toMatchObject({
+      account_email: email, product: 'api', api_key_id: 'foreign-id',
+    });
+  });
+
+  it.skipIf(!mongoUrl)('aggregates actual attempt events without leaking or double-counting requests', async () => {
+    const url = new URL(mongoUrl);
+    if (url.protocol !== 'mongodb:' || url.hostname !== '127.0.0.1' || !url.port ||
+        url.username || url.password || url.search || url.hash) {
+      throw new Error('Use a disposable loopback MongoDB fixture with an explicit port');
+    }
+    const client = new MongoClient(mongoUrl, { serverSelectionTimeoutMS: 3000 });
+    const db = client.db('developer_usage_test_' + randomUUID());
+    const collection = db.collection('gateway_usage_events');
+    const firstDay = {
+      account_email: email, product: 'api', api_key_id: original.key_id, request_id: 'retried',
+      occurred_at: new Date('2026-12-01T00:00:00Z'),
+    };
+    const observed = { source: 'observed', input_tokens: 3, output_tokens: 2 };
+    try {
+      await client.connect();
+      await collection.insertMany([
+        { ...firstDay, status: 'FAILED', retry_planned: true, usage: observed },
+        { ...firstDay, status: 'SUCCEEDED', usage: { ...observed, input_tokens: 10, output_tokens: 5 } },
+        { ...firstDay, request_id: 'failed', status: 'FAILED', usage: { source: 'estimated', input_tokens: 999 } },
+        { ...firstDay, request_id: 'uncertain', status: 'UNRESOLVED', usage: null },
+        { ...firstDay, request_id: 'cancelled', status: 'CANCELLED', usage: null },
+        { ...firstDay, request_id: 'other-key', api_key_id: replacement.key_id, status: 'SUCCEEDED', usage: observed },
+        { ...firstDay, request_id: 'foreign', account_email: 'other@example.test', status: 'SUCCEEDED', usage: observed },
+        { ...firstDay, request_id: 'other-product', product: 'web', status: 'SUCCEEDED', usage: observed },
+        { account_email: email, product: 'api', request_id: 'legacy', occurred_at: firstDay.occurred_at, status: 'SUCCEEDED' },
+        { ...firstDay, request_id: 'last-moment', occurred_at: new Date('2026-12-31T23:59:59.999Z'), status: 'SUCCEEDED' },
+        { ...firstDay, request_id: 'outside', occurred_at: new Date('2027-01-01T00:00:00Z'), status: 'SUCCEEDED' },
+      ], { writeConcern: { w: 'majority' } });
+      usageCollection.mockReturnValue(collection);
+
+      const days = [
+        { date: '2026-12-01', key_id: original.key_id, requests: 4, prompt_tokens: 13, completion_tokens: 7, errors: 3 },
+        { date: '2026-12-01', key_id: replacement.key_id, requests: 1, prompt_tokens: 3, completion_tokens: 2, errors: 0 },
+        { date: '2026-12-31', key_id: original.key_id, requests: 1, prompt_tokens: 0, completion_tokens: 0, errors: 0 },
+      ];
+      const all = await send('GET', usageWindow);
+      expect(all.statusCode).toBe(200);
+      expect(all.json()).toEqual({ timezone: 'UTC', days });
+
+      const filtered = await send('GET', usageUrl + '?from=2026-12-01&to=2026-12-01&key_id=' + replacement.key_id);
+      expect(filtered.statusCode).toBe(200);
+      expect(filtered.json()).toEqual({ timezone: 'UTC', days: [days[1]] });
+    } finally {
+      try { await db.dropDatabase(); } finally { await client.close(); }
+    }
+  });
+
+  it.each([
+    '',
+    '?from=2026-12-01',
+    '?from=2026-12-01&to=2027-01-01',
+    '?from=2026-12-02&to=2026-12-01',
+    '?from=2026-02-29&to=2026-03-01',
+    '?from=2026-12-1&to=2026-12-02',
+    '?from=2026-12-01T00%3A00%3A00Z&to=2026-12-02',
+  ])('rejects an invalid calendar window %s before querying usage', async query => {
+    expect((await send('GET', usageUrl + query)).statusCode).toBe(400);
+    expect(usageAggregate).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -288,7 +403,7 @@ describe('Developer API console routes', () => {
   });
 
   it('preserves a safe 400 response for a schema validation error', async () => {
-    const response = await send('GET', usageUrl + '?key_id=first&key_id=second');
+    const response = await send('GET', usageWindow + '&key_id=first&key_id=second');
 
     expect(response.statusCode).toBe(400);
     expect(response.json()).toEqual({

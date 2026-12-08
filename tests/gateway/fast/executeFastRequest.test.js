@@ -42,8 +42,17 @@ describe('executeFastRequest', () => {
     const args = deps.finish.mock.calls[0][0];
     expect(args).toMatchObject({ requestId, state: 'SUCCEEDED', releaseLease: true });
     expect(args.job).toMatchObject({ request_id: requestId, state: 'SUCCEEDED', operation: 'dictation_cleanup' });
+    expect(args.job).not.toHaveProperty('api_key_id');
     expect(args.job.attempts).toHaveLength(1);
     expect(args.job.attempts[0]).toMatchObject({ credential_id: credentialA, status: 'SUCCEEDED', attempt_number: 1 });
+  });
+
+  it('carries the developer API key ID on the persist job', async () => {
+    const apiKeyId = '0f58fea4-8b51-41ad-861b-5b4ffa62ec7d';
+    await expect(execute({ request: { ...request, product: 'api', operation: 'api_chat', apiKeyId } }))
+      .resolves.toMatchObject({ status: 'succeeded' });
+    await flushFastFinishes();
+    expect(deps.finish.mock.calls[0][0].job).toHaveProperty('api_key_id', apiKeyId);
   });
 
   it('the persist job carries the quota reservation', async () => {

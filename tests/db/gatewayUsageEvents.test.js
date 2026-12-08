@@ -45,6 +45,12 @@ describe('gateway usage event ledger', () => {
     expect(buildGatewayUsageEvent(input)).toEqual(store.insertOne.mock.calls[0][0]);
   });
 
+  it('copies the developer API key ID when one is supplied', () => {
+    const apiKeyId = '0f58fea4-8b51-41ad-861b-5b4ffa62ec7d';
+    expect(buildGatewayUsageEvent({ ...input, product: 'api', apiKeyId })).toHaveProperty('api_key_id', apiKeyId);
+    expect(buildGatewayUsageEvent(input)).not.toHaveProperty('api_key_id');
+  });
+
   it('persists only normalized metadata with a majority write', async () => {
     await expect(appendGatewayUsageEvent({
       ...input,
@@ -142,5 +148,14 @@ describe('gateway usage event ledger', () => {
       account_email: 1, product: 1, occurred_at: -1, _id: -1,
     });
     expect(store.createIndex).toHaveBeenCalledWith({ product: 1, occurred_at: -1, _id: -1 });
+  });
+
+  it('creates the partial API key and date index', async () => {
+    await ensureGatewayUsageEventIndexes();
+
+    expect(store.createIndex).toHaveBeenCalledWith(
+      { api_key_id: 1, occurred_at: -1 },
+      { partialFilterExpression: { api_key_id: { $exists: true } } },
+    );
   });
 });

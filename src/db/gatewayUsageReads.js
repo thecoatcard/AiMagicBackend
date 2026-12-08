@@ -1,4 +1,5 @@
 import { getDb } from './client.js';
+import { PROVIDER_ATTEMPT_STATES } from './providerAttempts.js';
 
 const READ_OPTIONS = { readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: 3000 };
 const MAX_WINDOW_MS = 31 * 24 * 60 * 60 * 1000;
@@ -157,4 +158,55 @@ export async function summarizeGatewayUsage(scope, { from, to } = {}) {
     }
   }
   return summary;
+}
+
+function sumObserved(counter) {
+  return { $sum: { $cond: [{ $eq: ['$usage.source', 'observed'] }, `$usage.${counter}`, 0] } };
+}
+
+/** Aggregates attributed API requests within a half-open UTC window. */
+export async function summarizeDeveloperUsage(accountEmail, { start, end, keyId }) {
+  const scope = scopedFilter({ accountEmail, product: 'api' });
+  const collection = (await getDb()).collection('gateway_usage_events');
+  const rows = await collection.aggregate([
+    {
+      $match: {
+        ...scope,
+        api_key_id: keyId ?? { $exists: true },
+        occurred_at: { $gte: start, $lt: end },
+      },
+    },
+    {
+      $group: {
+        _id: {
+          date: { $dateToString: { date: '$occurred_at', format: '%Y-%m-%d', timezone: 'UTC' } },
+          key_id: '$api_key_id',
+          request_id: '$request_id',
+        },
+        // A successful attempt is terminal. Earlier failed attempts can still have observed usage.
+        succeeded: { $max: { $cond: [{ $eq: ['$status', PROVIDER_ATTEMPT_STATES.SUCCEEDED] }, 1, 0] } },
+        prompt_tokens: sumObserved('input_tokens'),
+        completion_tokens: sumObserved('output_tokens'),
+      },
+    },
+    {
+      $group: {
+        _id: { date: '$_id.date', key_id: '$_id.key_id' },
+        requests: { $sum: 1 },
+        prompt_tokens: { $sum: '$prompt_tokens' },
+        completion_tokens: { $sum: '$completion_tokens' },
+        errors: { $sum: { $subtract: [1, '$succeeded'] } },
+      },
+    },
+    { $sort: { '_id.date': 1, '_id.key_id': 1 } },
+  ], READ_OPTIONS).toArray();
+
+  return rows.map(row => ({
+    date: row._id.date,
+    key_id: row._id.key_id,
+    requests: safeCount(row.requests),
+    prompt_tokens: safeCount(row.prompt_tokens),
+    completion_tokens: safeCount(row.completion_tokens),
+    errors: safeCount(row.errors),
+  }));
 }
