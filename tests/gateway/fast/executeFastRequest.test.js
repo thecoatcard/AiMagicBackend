@@ -107,6 +107,20 @@ describe('executeFastRequest', () => {
     expect(deps.finish.mock.calls[0][0]).toMatchObject({ state: 'UNRESOLVED', releaseLease: false });
   });
 
+  it('returns the quota slot when an app client explicitly disconnects from a stream', async () => {
+    const client = new AbortController();
+    dispatch.mockImplementationOnce(async ({ signal }) => {
+      client.abort();
+      expect(signal.aborted).toBe(true);
+      return { status: 'SUCCEEDED', value: 'late response' };
+    });
+    await expect(execute({ signal: client.signal, releaseConcurrencyOnDisconnect: true }))
+      .resolves.toMatchObject({ status: 'unresolved', requestId });
+    await flushFastFinishes();
+    expect(deps.finish.mock.calls[0][0]).toMatchObject({ state: 'UNRESOLVED', releaseLease: true,
+      job: { quota_released: true } });
+  });
+
   it('keeps the unresolved API stream quota lease on provider timeout', async () => {
     dispatch.mockImplementation(({ signal }) => new Promise((_resolve, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });

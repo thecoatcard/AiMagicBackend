@@ -91,6 +91,7 @@ function serializeResult(reply, result, kind, payload) {
     case 'conflict':
       return sendProblem(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This key was already used with a different payload', requestId);
     case 'denied':
+      if (result.reason === 'concurrent') reply.header('Retry-After', '1');
       return reply.code(429).send({
         code: 'QUOTA_EXCEEDED',
         error: 'Gateway quota exceeded for this request',
@@ -205,6 +206,7 @@ function registerOperation(fastify, kind, profiles, prepare) {
       const execute = fastPathEnabled ? executeFastRequest : executeGatewayRequest;
       const result = await execute({
         ...execution,
+        releaseConcurrencyOnDisconnect: kind === 'stream',
         signal: controller.signal,
         request: admissionRequest,
       });
