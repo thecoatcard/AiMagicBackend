@@ -16,6 +16,7 @@ import { syncAllBackups, warmupRedis } from './redis/sync.js';
 import { activeKeysGauge, cooldownKeysGauge, gatewayPersistBacklogGauge, queueSizeGauge, workerActiveGauge } from './metrics/index.js';
 import { notifyAdminQueueBacklog, notifyAdminDailySummary, notifyAdminHighFailureRate } from './services/notifications.js';
 import { startFastPathRefresh } from './gateway/fast/fastPathFlag.js';
+import { startApiKeyRingRefresh } from './gateway/fast/keyRing.js';
 import { loadSystemConfigFromDb, seedPlanLimitsToRedis, getFailureRateCount, getSystemConfig } from './redis/systemConfig.js';
 import { loadModelConfigFromDb } from './redis/modelConfig.js';
 import { ACTIVE_LIST as KEY_ACTIVE_LIST } from './redis/keyPoolNames.js';
@@ -153,6 +154,7 @@ let stopGatewayReconciliation = async () => {};
 let stopFastPersistWorker = async () => {};
 let stopFastPathRefresh = () => {};
 let developerKeySubscriber;
+let stopApiKeyRingRefresh = () => {};
 
 bootstrap().then(async () => {
   // Journal every quota reservation so a failed-over Redis is rebuilt before it admits traffic.
@@ -173,6 +175,7 @@ bootstrap().then(async () => {
   server.log.info('[Gateway] Fast path persist worker started');
   if (config.developerApiEnabled) {
     developerKeySubscriber = startKeyInvalidationSubscriber();
+    stopApiKeyRingRefresh = startApiKeyRingRefresh();
   }
   markReady();
   // Dead provider keys are removed from rotation at boot and every 30 minutes.
@@ -193,6 +196,7 @@ const handleShutdown = async (signal) => {
   if (shuttingDown) return;
   shuttingDown = true;
   stopKeyHealthSweep();
+  stopApiKeyRingRefresh();
   server.log.info(`[OS] Received ${signal} — starting graceful shutdown...`);
   
   // 1. Stop taking NEW HTTP requests first

@@ -55,15 +55,13 @@ export function createRoutingStore({ collection = async () => (await getDb()).co
       const doc = !hot || Date.now() >= expires ? await refresh() : hot;
       return doc.assignments?.[routeKey(product, operation)] ?? null;
     },
-    async getApiAssignedModel(product, operation) {
+    getApiAssignedModel(product, operation) {
       const now = Date.now();
-      if (hot && now >= expires && now >= apiRefreshAfter) {
-        // A warm API request keeps using the last routing snapshot during a refresh.
+      if (now >= expires && now >= apiRefreshAfter) {
         apiRefreshAfter = now + cacheMs;
         void refresh().catch(() => {});
       }
-      const doc = hot ?? await refresh();
-      return doc.assignments?.[routeKey(product, operation)] ?? null;
+      return hot?.assignments?.[routeKey(product, operation)] ?? null;
     },
     async patch(change) {
       if (!object(change) || Object.keys(change).some(k => !['import_models','assignments'].includes(k))) throw bad();

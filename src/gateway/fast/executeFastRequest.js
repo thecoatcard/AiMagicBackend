@@ -69,6 +69,7 @@ export async function executeFastRequest({
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('signal must be an AbortSignal');
   if (signal?.aborted) return { status: 'cancelled' };
 
+  const api = request.product === 'api';
   const begun = performance.now();
   const timing = { attempts: 0 };
   let admitted;
@@ -93,7 +94,8 @@ export async function executeFastRequest({
       let token = deps.ring.lease(id, maxProviderMs);
       if (!token) {
         // The picked key was taken since it was chosen. Take any other free key.
-        const other = await deps.ring.select({ product: request.product, excludeIds: [id] });
+        const selection = { product: request.product, excludeIds: [id] };
+        const other = api ? deps.ring.selectCached(selection) : await deps.ring.select(selection);
         if (other) { id = other; token = deps.ring.lease(id, maxProviderMs); }
       }
       if (!token) {
@@ -104,7 +106,7 @@ export async function executeFastRequest({
       heldLease = { id, token };
       const attempt = { attempt_id: randomUUID(), attempt_number: attemptNumber, credential_id: id,
         started_at: new Date().toISOString() };
-      const key = await deps.ring.material(id).catch(() => null);
+      const key = api ? deps.ring.cachedMaterial(id) : await deps.ring.material(id).catch(() => null);
       const remaining = Math.min(maxProviderMs, leaseMs - (Date.now() - createdMs)) - 100;
 
       let outcome = { status: STATE.CANCELLED };

@@ -12,15 +12,19 @@ import { GATEWAY_CAPABILITY_PROFILES } from '../../src/gateway/capabilityPolicy.
 import { flushFastFinishes } from '../../src/gateway/fast/executeFastRequest.js';
 import { PERSIST_STREAM } from '../../src/gateway/fast/fastStore.js';
 import { createKeyRing, keyRing } from '../../src/gateway/fast/keyRing.js';
-import { batchEmbedContents, streamGenerateContent } from '../../src/services/gemini.js';
+import { batchEmbedContents, generateContent, streamGenerateContent } from '../../src/services/gemini.js';
 import { keysFor } from '../../src/redis/gatewayReservation.js';
 
 const mocks = vi.hoisted(() => ({
-  admit: vi.fn(), finish: vi.fn(), ring: { lease: vi.fn(), material: vi.fn(), release: vi.fn(), select: vi.fn() },
-  redis: null,
+  admit: vi.fn(), finish: vi.fn(), ring: {
+    lease: vi.fn(), material: vi.fn(), release: vi.fn(), select: vi.fn(),
+    selectCached: vi.fn(), cachedMaterial: vi.fn(), blockApi: vi.fn(), drop: vi.fn(),
+  },
+  redis: null, quotaRedis: null, routingRead: vi.fn(async () => ({})),
+  quarantineKey: vi.fn(),
 }));
 vi.mock('../../src/redis/client.js', async original => ({
-  ...await original(), getRedis: () => mocks.redis ?? { status: 'end' },
+  ...await original(), getRedis: () => mocks.quotaRedis ?? mocks.redis ?? { status: 'end' },
 }));
 vi.mock('../../src/gateway/fast/fastStore.js', async original => {
   const actual = await original();
@@ -31,9 +35,16 @@ vi.mock('../../src/gateway/fast/fastStore.js', async original => {
   };
 });
 vi.mock('../../src/gateway/fast/keyRing.js', async original => ({ ...await original(), keyRing: mocks.ring }));
-vi.mock('../../src/gateway/modelRouting.js', async original => ({ ...await original(), getApiAssignedModel: async () => null }));
+vi.mock('../../src/gateway/modelRouting.js', async original => {
+  const actual = await original();
+  const routing = actual.createRoutingStore({ collection: async () => ({ findOne: mocks.routingRead }) });
+  return { ...actual, getApiAssignedModel: routing.getApiAssignedModel };
+});
+vi.mock('../../src/db/credentials.js', async original => ({
+  ...await original(), quarantineCredential: mocks.quarantineKey,
+}));
 vi.mock('../../src/services/gemini.js', async original => ({
-  ...await original(), batchEmbedContents: vi.fn(), streamGenerateContent: vi.fn(),
+  ...await original(), batchEmbedContents: vi.fn(), generateContent: vi.fn(), streamGenerateContent: vi.fn(),
 }));
 
 const prefix = '/api/v1';
@@ -70,6 +81,10 @@ const gateway = {
     }),
   })),
 };
+
+function useRing(ring) {
+  for (const name of Object.keys(keyRing)) keyRing[name].mockImplementation(ring[name]);
+}
 
 function prepared(profile) {
   return {
@@ -160,6 +175,10 @@ beforeEach(() => {
   keyRing.lease.mockReset().mockReturnValue('local-lease');
   keyRing.material.mockReset().mockResolvedValue(upstreamDetail);
   keyRing.release.mockReset();
+  keyRing.selectCached.mockReset();
+  keyRing.cachedMaterial.mockReset().mockReturnValue(upstreamDetail);
+  keyRing.blockApi.mockReset();
+  keyRing.drop.mockReset();
 });
 
 afterAll(async () => {
@@ -315,6 +334,37 @@ describe('Developer API inference routes', () => {
     }
   });
 
+  it('uses the same CORS policy for canonical, escaped and absolute request targets', async () => {
+    const origin = config.corsOrigins.find(value => value && value !== '*');
+    const address = app.server.listening ? 'http://127.0.0.1:' + app.server.address().port
+      : await app.listen({ host: '127.0.0.1', port: 0 });
+    async function send(method, url, headers) {
+      // Unlike inject(), this sends an absolute request target on the wire verbatim.
+      const client = httpRequest(address, { method, path: url, headers, agent: false, signal: AbortSignal.timeout(3000) });
+      const received = once(client, 'response');
+      client.end();
+      const [response] = await received;
+      for await (const _chunk of response) { /* Drain so the fixture closes the socket. */ }
+      return response;
+    }
+
+    for (const url of ['/api/v1/m%6Fdels?fixture=1', '/%61pi/%76%31/models', 'http://local.example/%61pi/v1/models']) {
+      const response = await send('GET', url, { origin });
+      expect(response.statusCode).toBe(401);
+      expect(response.headers['access-control-allow-origin']).toBeUndefined();
+      const preflight = await send('OPTIONS', url, { origin, 'access-control-request-method': 'GET' });
+      expect(preflight.headers['access-control-allow-origin']).toBeUndefined();
+    }
+    for (const url of ['/api/v1/openapi%2Ejson?fixture=1', 'http://local.example/%61pi/v1/openapi%2Eyaml']) {
+      const response = await send('OPTIONS', url, {
+        origin: 'https://external.example', 'access-control-request-method': 'GET',
+      });
+      expect(response.statusCode).toBe(204);
+      expect(response.headers['access-control-allow-origin']).toBe('*');
+      expect(response.headers['access-control-allow-credentials']).toBeUndefined();
+    }
+  });
+
   it('returns readiness 503 only when enabled and hides every inference route when disabled', async () => {
     ready = false;
     const response = await inject(app, '/models', all.key);
@@ -341,7 +391,109 @@ describe('Developer API inference routes', () => {
   });
 });
 
+describe('Developer API production cache reads', () => {
+  it('answers 503 while the API provider ID and material caches are still hydrating', async () => {
+    const listed = Promise.withResolvers();
+    const material = Promise.withResolvers();
+    const ring = createKeyRing({ listIds: () => listed.promise, loadMaterial: () => material.promise });
+    const server = buildServer({ developerApi: { lookupKey } });
+    useRing(ring);
+    const warming = ring.refreshApi();
+    try {
+      const cold = await inject(server, '/chat/completions', all.key, chat);
+      expect(cold.statusCode).toBe(503);
+      listed.resolve([credentialId]);
+      const notDecrypted = await inject(server, '/chat/completions', all.key, chat);
+      expect(notDecrypted.statusCode).toBe(503);
+      expect(generateContent).not.toHaveBeenCalled();
+    } finally {
+      listed.resolve([credentialId]);
+      material.resolve(upstreamDetail);
+      await warming;
+      await server.close();
+    }
+  });
+
+  it('dispatches and retries while a cold routing read and quarantine write are pending', async () => {
+    const secondId = '5fe966cb-76ff-4289-835b-adee7625b888';
+    const routing = Promise.withResolvers();
+    const quarantine = Promise.withResolvers();
+    mocks.routingRead.mockReturnValueOnce(routing.promise);
+    mocks.quarantineKey.mockReturnValueOnce(quarantine.promise);
+    const ring = createKeyRing({
+      listIds: async () => [credentialId, secondId], loadMaterial: async id => 'test-provider-material-' + id,
+    });
+    await ring.refreshApi();
+    useRing(ring);
+    vi.mocked(generateContent).mockResolvedValueOnce({ status: 401, data: {} }).mockResolvedValueOnce({
+      status: 200, data: { candidates: [{ content: { parts: [{ text: 'retried' }] }, finishReason: 'STOP' }] },
+    });
+    const server = buildServer({ developerApi: { lookupKey } });
+    try {
+      const result = await inject(server, '/chat/completions', all.key, chat);
+      expect(result.statusCode).toBe(200);
+      expect(result.json().choices[0].message.content).toBe('retried');
+      expect(mocks.routingRead).toHaveBeenCalledOnce();
+      expect(mocks.quarantineKey).toHaveBeenCalledExactlyOnceWith(credentialId, 'KEY_INVALID');
+      expect(generateContent).toHaveBeenCalledTimes(2);
+    } finally {
+      routing.resolve({});
+      quarantine.resolve(true);
+      await server.close();
+    }
+  });
+});
+
 describe('Developer API streams', () => {
+  it('returns JSON after a provider deadline even when Redis stalls before SSE starts', async () => {
+    const pending = Promise.withResolvers();
+    const readQuota = vi.fn(() => pending.promise);
+    const settledStart = Promise.withResolvers();
+    mocks.quotaRedis = {
+      status: 'ready',
+      set: async () => null,
+      multi() {
+        return {
+          incr() { return this; }, expire() { return this; }, exec: async () => [[null, 1], [null, 1]],
+          get() { this.exec = readQuota; return this; }, pttl() { return this; },
+        };
+      },
+    };
+    gateway.prepareStream.mockImplementationOnce(async ({ profile }) => ({
+      ...prepared(profile), limits, maxProviderMs: 120,
+      createDispatch: sink => async () => {
+        try {
+          await sink.start(requestId, upstreamDetail);
+          settledStart.resolve('wrote SSE');
+          return { status: 'SUCCEEDED', usage };
+        } catch (error) {
+          settledStart.resolve('cancelled');
+          throw error;
+        }
+      },
+    }));
+    const address = app.server.listening ? 'http://127.0.0.1:' + app.server.address().port
+      : await app.listen({ host: '127.0.0.1', port: 0 });
+    const { client, responded } = connect(address, all.key, { ...chat, stream: true });
+    client.setTimeout(1000, () => client.destroy(new Error('No response before the test deadline')));
+    try {
+      const response = await responded;
+      expect(response.statusCode).toBe(503);
+      expect(response.headers['content-type']).toContain('application/json');
+      expect(response.headers['x-ratelimit-remaining-tokens']).toBe('0');
+      let body = '';
+      for await (const chunk of response) body += chunk.toString();
+      expect(JSON.parse(body).error.code).toBe('service_unavailable');
+      pending.resolve([[null, '7,9'], [null, 10_000]]);
+      expect(await settledStart.promise).toBe('cancelled');
+      expect(readQuota).toHaveBeenCalledOnce();
+    } finally {
+      pending.resolve([[null, '7,9'], [null, 10_000]]);
+      client.destroy();
+      mocks.quotaRedis = null;
+    }
+  });
+
   it.each([false, true])('writes the role, deltas, stop, optional usage (%s) and DONE last', async includeUsage => {
     const result = await inject(app, '/chat/completions', all.key, { ...chat, stream: true, stream_options: { include_usage: includeUsage } });
     expect(result.statusCode).toBe(200);
@@ -470,10 +622,8 @@ describe.skipIf(!fixtureUrl)('Developer API with real account quota and key RPM'
     const upstream = new PassThrough();
     const listIds = vi.fn(async product => product === 'api' ? [credentialId] : []);
     const ring = createKeyRing({ listIds, loadMaterial: async () => upstreamDetail });
-    keyRing.select.mockImplementation(ring.select);
-    keyRing.material.mockImplementation(ring.material);
-    keyRing.lease.mockImplementation(ring.lease);
-    keyRing.release.mockImplementation(ring.release);
+    await ring.refreshApi();
+    useRing(ring);
     let providerSignal;
     vi.mocked(streamGenerateContent).mockImplementationOnce(async (_key, _model, _text, _options, _timeout, { signal }) => {
       providerSignal = signal;
@@ -530,7 +680,7 @@ describe.skipIf(!fixtureUrl)('Developer API with real account quota and key RPM'
   });
 
   it('uses the leased ring material for embeddings on the production route', async () => {
-    keyRing.select.mockResolvedValue(credentialId);
+    keyRing.selectCached.mockReturnValue(credentialId);
     const vectors = [0.15, 0.25].map(value => Array.from({ length: 768 }, () => value));
     vi.mocked(batchEmbedContents).mockResolvedValueOnce({
       status: 200, data: { embeddings: vectors.map(values => ({ values })) },
@@ -540,8 +690,9 @@ describe.skipIf(!fixtureUrl)('Developer API with real account quota and key RPM'
       const response = await inject(productionApp, '/embeddings', all.key, { model: embeddingModel, input: ['first', 'second'] });
       expect(response.statusCode).toBe(200);
       expect(response.json().data.map(item => item.embedding)).toEqual(vectors);
-      expect(keyRing.select).toHaveBeenCalledExactlyOnceWith({ product: 'api' });
-      expect(keyRing.material).toHaveBeenCalledExactlyOnceWith(credentialId);
+      expect(keyRing.selectCached).toHaveBeenCalledExactlyOnceWith({ product: 'api' });
+      expect(keyRing.cachedMaterial).toHaveBeenCalledExactlyOnceWith(credentialId);
+      expect(keyRing.material).not.toHaveBeenCalled();
       expect(batchEmbedContents).toHaveBeenCalledOnce();
     } finally {
       await flushFastFinishes();

@@ -78,18 +78,29 @@ export function createGatewayWiring({
   ring = keyRing,
   providerLog,
 } = {}) {
-  const pick = (user, args) => (fastPathFor(user.email) ? ring.select(args) : selectCredential(args));
+  function pick(user, args) {
+    if (user.product === 'api') return ring.selectCached(args);
+    return fastPathFor(user.email) ? ring.select(args) : selectCredential(args);
+  }
+  function persistKeyHealth(product, credentialId, write) {
+    if (product !== 'api') return write();
+    ring.blockApi(credentialId, Promise.resolve().then(write));
+  }
   // Acts on the provider error label. Never throws: health upkeep must not fail a request.
   // A 429 cools only the (key, model) pair. The key itself is cooled in the database
   // once it is limited on two or more models, which means the key is out, not the model.
-  async function recordKeyHealth(credentialId, errorClass, model, { scope, status, serverRetried } = {}) {
+  async function recordKeyHealth(product, credentialId, errorClass, model, { scope, status, serverRetried } = {}) {
     try {
       if (errorClass === ERROR_CLASS.MODEL_UNSUPPORTED) rememberRejectedModel(model);
       else if (typeof credentialId !== 'string') return;
-      else if (BAD_KEY_CLASSES.has(errorClass)) { ring.drop(credentialId); await quarantineKey(credentialId, errorClass); }
-      else if (errorClass === ERROR_CLASS.RATE_LIMITED) {
+      else if (BAD_KEY_CLASSES.has(errorClass)) {
+        ring.drop(credentialId);
+        await persistKeyHealth(product, credentialId, () => quarantineKey(credentialId, errorClass));
+      } else if (errorClass === ERROR_CLASS.RATE_LIMITED) {
         markRateLimited(credentialId, model, { scope });
-        if (coolingModelCount(credentialId) >= KEY_EXHAUSTED_MODELS) await cooldownKey(credentialId);
+        if (coolingModelCount(credentialId) >= KEY_EXHAUSTED_MODELS) {
+          await persistKeyHealth(product, credentialId, () => cooldownKey(credentialId));
+        }
       } else if (SERVER_FAILURES.has(status) && serverRetried) markModelFailed(model);
     } catch {
       // The lease and the cooldown expire on their own, so a missed write only delays the cleanup.
@@ -134,7 +145,7 @@ export function createGatewayWiring({
       credentialId: firstId,
       first: build(models[0], firstId),
       retry: async ({ providerStatus, providerErrorClass, providerRateScope, credentialId: failedId }) => {
-        await recordKeyHealth(failedId, providerErrorClass, models[modelIndex],
+        await recordKeyHealth(user.product, failedId, providerErrorClass, models[modelIndex],
           { scope: providerRateScope, status: providerStatus, serverRetried });
         let nextId = null;
         // Invalid or unavailable models are not repaired by rotating keys. Try another

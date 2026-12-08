@@ -19,6 +19,7 @@ export function createOpenAiSseStream({ reply, signal, limits, model, created, i
   if (limits.maxEvents < terminalEvents + 2) throw new TypeError('maxEvents must leave room for terminal frames');
 
   const res = reply.raw;
+  const startController = new AbortController();
   let lastEventId = 0;
   let bytes = 0;
   let id;
@@ -58,8 +59,11 @@ export function createOpenAiSseStream({ reply, signal, limits, model, created, i
 
     async start(requestId) {
       if (started) return;
-      await beforeStart?.();
-      if (!isOpen()) throw signal.reason ?? streamError('CLIENT_DISCONNECTED', 'Client disconnected');
+      if (finishing) throw streamError('STREAM_CLOSED', 'Stream is closed');
+      const startSignal = AbortSignal.any([signal, startController.signal]);
+      await beforeStart?.(startSignal);
+      startSignal.throwIfAborted();
+      if (res.headersSent || !isOpen()) throw streamError('STREAM_CLOSED', 'Stream is closed');
       id = 'chatcmpl-' + requestId;
       started = true;
       reply.hijack();
@@ -101,6 +105,8 @@ export function createOpenAiSseStream({ reply, signal, limits, model, created, i
     },
 
     destroy() {
+      finishing = true;
+      startController.abort();
       if (started && !res.destroyed) res.destroy();
     },
   };

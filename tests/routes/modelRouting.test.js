@@ -55,23 +55,27 @@ describe('owner Gemini catalog and routing', () => {
     expect(await store.getAssignedModel('flow','flow_live')).toBeNull();
   });
 
-  it('awaits a cold API routing read and serves warm assignments during an expired refresh', async () => {
-    const dbRead = vi.fn().mockResolvedValueOnce({ assignments: { 'api/api_chat': 'initial-model' } });
+  it('returns the default cold and the last API assignment during an expired refresh', async () => {
+    const cold = Promise.withResolvers();
     const pending = Promise.withResolvers();
-    dbRead.mockReturnValueOnce(pending.promise);
+    const dbRead = vi.fn().mockReturnValueOnce(cold.promise).mockReturnValueOnce(pending.promise);
     const store = createRoutingStore({ collection: async () => ({ findOne: dbRead }) });
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
     try {
-      expect(await store.getApiAssignedModel('api', 'api_chat')).toBe('initial-model');
+      expect(store.getApiAssignedModel('api', 'api_chat')).toBeNull();
+      expect(store.getApiAssignedModel('api', 'api_chat')).toBeNull();
+      const firstOrdinaryRead = store.getAssignedModel('api', 'api_chat');
+      cold.resolve({ assignments: { 'api/api_chat': 'initial-model' } });
+      expect(await firstOrdinaryRead).toBe('initial-model');
       clock.mockReturnValue(5000);
-      expect(await store.getApiAssignedModel('api', 'api_chat')).toBe('initial-model');
-      expect(await store.getApiAssignedModel('api', 'api_chat')).toBe('initial-model');
-      expect(dbRead).toHaveBeenCalledTimes(2);
+      expect(store.getApiAssignedModel('api', 'api_chat')).toBe('initial-model');
+      expect(store.getApiAssignedModel('api', 'api_chat')).toBe('initial-model');
 
       const ordinaryRead = store.getAssignedModel('api', 'api_chat');
       pending.resolve({ assignments: { 'api/api_chat': 'new-model' } });
       expect(await ordinaryRead).toBe('new-model');
-      expect(await store.getApiAssignedModel('api', 'api_chat')).toBe('new-model');
+      expect(store.getApiAssignedModel('api', 'api_chat')).toBe('new-model');
+      expect(dbRead).toHaveBeenCalledTimes(2);
     } finally {
       clock.mockRestore();
     }

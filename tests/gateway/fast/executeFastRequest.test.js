@@ -27,7 +27,7 @@ beforeEach(() => {
     finish: vi.fn().mockResolvedValue(undefined),
     ring: {
       lease: vi.fn(() => 'token'), release: vi.fn(), select: vi.fn().mockResolvedValue(credentialB),
-      material: vi.fn().mockResolvedValue('secret-key'),
+      material: vi.fn().mockResolvedValue('secret-key'), cachedMaterial: vi.fn().mockReturnValue('secret-key'),
     },
   };
 });

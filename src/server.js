@@ -52,6 +52,24 @@ import { buildLoggerOptions } from './logging/loggerOptions.js';
 import { safeNotFoundHandler, safeRouterErrors } from './logging/routingErrors.js';
 
 
+function corsPath(request) {
+  const matched = request.routeOptions.url;
+  if (matched && !matched.includes('*')) return matched;
+
+  // The wildcard preflight has no matched endpoint. Match the router's
+  // unreserved character decoding without converting encoded path separators.
+  try {
+    const url = request.url;
+    const path = url.startsWith('/') ? url.split(/[?#]/, 1)[0] : new URL(url).pathname;
+    return path.replace(/%[\da-f]{2}/gi, escape => {
+      const character = String.fromCharCode(Number.parseInt(escape.slice(1), 16));
+      return /^[a-z0-9._~-]$/i.test(character) ? character : escape;
+    });
+  } catch {
+    return '';
+  }
+}
+
 // When provided, isReady gates enabled /v1 and Developer API routes until startup completes.
 export function buildServer({ gateway, developerApi, isReady } = {}) {
   mkdirSync('uploads/payments', { recursive: true });
@@ -91,7 +109,7 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
   };
   fastify.register(cors, {
     delegator(request, done) {
-      const path = request.url.split('?', 1)[0];
+      const path = corsPath(request);
       if (path === '/api/v1/openapi.json' || path === '/api/v1/openapi.yaml') return done(null, { origin: '*', methods: ['GET', 'HEAD'] });
       if (path === '/api/v1' || path.startsWith('/api/v1/')) return done(null, { origin: false });
       return done(null, appCors);

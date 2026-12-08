@@ -19,6 +19,8 @@ import { chatSchema, embeddingsSchema, modelsSchema } from './developerApiSchema
 
 const PRODUCT = 'api';
 const CHAT_BODY_LIMIT = 20 * 1024 * 1024;
+const QUOTA_HEADER_TIMEOUT_MS = 75;
+const quotaHeaderSnapshot = Symbol('quotaHeaderSnapshot');
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 const CONTEXT_DENIALS = new Set(['input_too_large', 'history_too_long', 'attachment_not_allowed']);
 const MODEL_CREATED = 1796688000; // 2026-12-08, the version 1 model catalog date.
@@ -39,24 +41,37 @@ function setTokenHeaders(reply, { limit, remaining, resetSeconds }) {
   reply.header('x-ratelimit-reset-tokens', String(resetSeconds) + 's');
 }
 
-async function addAccountQuotaHeaders(request, reply) {
+async function readAccountQuota(request) {
   const user = request.user;
   if (!user || request.raw.destroyed && !request.raw.complete) return;
   const limit = ACCOUNT_LIMITS.tokens;
+  let timer;
   try {
     const redis = getRedis();
     if (redis.status !== 'ready') return;
     const { quota } = keysFor({
       accountEmail: user.email, installationId: user.installationId, product: PRODUCT, reservationId: 'rate-headers',
     });
-    const [[readError, value], [ttlError, ttl]] = await redis.multi().get(quota).pttl(quota).exec();
+    const results = await Promise.race([
+      redis.multi().get(quota).pttl(quota).exec(),
+      new Promise(resolve => { timer = setTimeout(resolve, QUOTA_HEADER_TIMEOUT_MS); }),
+    ]);
+    if (!results) return;
+    const [[readError, value], [ttlError, ttl]] = results;
     if (readError || ttlError) return;
     const count = value === null ? 0 : Number(/^\d+,(\d+)$/.exec(value)?.[1]);
     if (!Number.isSafeInteger(count)) return;
-    setTokenHeaders(reply, { limit, remaining: Math.max(0, limit - count), resetSeconds: Math.ceil(Math.max(0, ttl) / 1000) });
+    return { limit, remaining: Math.max(0, limit - count), resetSeconds: Math.ceil(Math.max(0, ttl) / 1000) };
   } catch {
     // The snapshot is advisory. Admission is authoritative even if Redis cannot answer this read.
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+async function addAccountQuotaHeaders(request, reply, signal) {
+  const snapshot = await (request[quotaHeaderSnapshot] ??= readAccountQuota(request));
+  if (snapshot && !signal?.aborted) setTokenHeaders(reply, snapshot);
 }
 
 async function applyKeyRate(request, reply) {
@@ -194,7 +209,7 @@ function registerInference(fastify, kind, { profiles, prepare, prepareStream, pr
         sse = createOpenAiSseStream({
           reply, signal: controller.signal, limits: prepared.limits, model, created,
           includeUsage: request.body.stream_options?.include_usage === true,
-          beforeStart: () => addAccountQuotaHeaders(request, reply),
+          beforeStart: signal => addAccountQuotaHeaders(request, reply, signal),
         });
       }
       const result = await executeFastRequest({
@@ -204,9 +219,11 @@ function registerInference(fastify, kind, { profiles, prepare, prepareStream, pr
         if (result.status === 'succeeded') return await sse.finish('completed', { usage: result.usage });
         return await sse.finish('error', resultError(result).error);
       }
+      sse?.destroy();
       if (!controller.signal.aborted) return serializeResult(reply, result, kind, { model, created });
     } catch {
       if (sse?.started) return await sse.finish('error', ERRORS.serviceUnavailable());
+      sse?.destroy();
       if (!controller.signal.aborted) return openaiError(reply, 503, ERRORS.serviceUnavailable());
     } finally {
       reply.raw.removeListener('close', onClose);
