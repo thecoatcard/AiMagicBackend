@@ -6,6 +6,7 @@ COPY package*.json ./
 RUN npm ci --omit=dev
 
 COPY --chown=node:node src/ ./src/
+COPY --chown=node:node docs/api/GUIDE.md ./docs/api/GUIDE.md
 RUN mkdir -p uploads/payments uploads/tickets \
     && chown -R node:node uploads
 

@@ -76,28 +76,40 @@ export function createGatewayWiring({
   // Accounts on the fast path pick keys from the in-process ring, never from the database.
   fastPathFor = config.fastPathFor ?? (() => false),
   ring = keyRing,
+  providerLog,
 } = {}) {
-  const pick = (user, args) => (fastPathFor(user.email) ? ring.select(args) : selectCredential(args));
+  function pick(user, args, fastPathEnabled = fastPathFor(user.email)) {
+    if (user.product === 'api') return ring.selectCached(args);
+    return fastPathEnabled ? ring.select(args) : selectCredential(args);
+  }
+  function persistKeyHealth(product, credentialId, write) {
+    if (product !== 'api') return write();
+    ring.blockApi(credentialId, Promise.resolve().then(write));
+  }
   // Acts on the provider error label. Never throws: health upkeep must not fail a request.
   // A 429 cools only the (key, model) pair. The key itself is cooled in the database
   // once it is limited on two or more models, which means the key is out, not the model.
-  async function recordKeyHealth(credentialId, errorClass, model, { scope, status, serverRetried } = {}) {
+  async function recordKeyHealth(product, credentialId, errorClass, model, { scope, status, serverRetried } = {}) {
     try {
       if (errorClass === ERROR_CLASS.MODEL_UNSUPPORTED) rememberRejectedModel(model);
       else if (typeof credentialId !== 'string') return;
-      else if (BAD_KEY_CLASSES.has(errorClass)) { ring.drop(credentialId); await quarantineKey(credentialId, errorClass); }
-      else if (errorClass === ERROR_CLASS.RATE_LIMITED) {
+      else if (BAD_KEY_CLASSES.has(errorClass)) {
+        ring.drop(credentialId);
+        await persistKeyHealth(product, credentialId, () => quarantineKey(credentialId, errorClass));
+      } else if (errorClass === ERROR_CLASS.RATE_LIMITED) {
         markRateLimited(credentialId, model, { scope });
-        if (coolingModelCount(credentialId) >= KEY_EXHAUSTED_MODELS) await cooldownKey(credentialId);
+        if (coolingModelCount(credentialId) >= KEY_EXHAUSTED_MODELS) {
+          await persistKeyHealth(product, credentialId, () => cooldownKey(credentialId));
+        }
       } else if (SERVER_FAILURES.has(status) && serverRetried) markModelFailed(model);
     } catch {
       // The lease and the cooldown expire on their own, so a missed write only delays the cleanup.
     }
   }
 
-  async function common({ user, profile, input }) {
+  async function common({ user, profile, input, fastPathEnabled }) {
     if (input.tools?.some(name => !isMappedTool(name))) return null;
-    const credentialId = await pick(user, { product: user.product });
+    const credentialId = await pick(user, { product: user.product }, fastPathEnabled);
     if (!credentialId) return null;
     return {
       credentialId,
@@ -111,7 +123,7 @@ export function createGatewayWiring({
     };
   }
 
-  async function textCandidates({ user, profile, input, credentialId, build }) {
+  async function textCandidates({ user, profile, input, credentialId, build, fastPathEnabled }) {
     const [assigned, fallbacks] = await Promise.all([
       getAssignedModel(user.product, input.operation), resolveTextModels(profile.providerModels[input.model]),
     ]);
@@ -123,7 +135,7 @@ export function createGatewayWiring({
     // The key picked before the model was known may be cooling for this model. Pick another then.
     let firstId = credentialId;
     if (isKeyCooling(firstId, models[0])) {
-      const other = await pick(user, { product: user.product, excludeIds: [firstId, ...coolingKeyIds(models[0])] });
+      const other = await pick(user, { product: user.product, excludeIds: [firstId, ...coolingKeyIds(models[0])] }, fastPathEnabled);
       if (other) firstId = other;
     }
     let modelIndex = 0;
@@ -133,7 +145,7 @@ export function createGatewayWiring({
       credentialId: firstId,
       first: build(models[0], firstId),
       retry: async ({ providerStatus, providerErrorClass, providerRateScope, credentialId: failedId }) => {
-        await recordKeyHealth(failedId, providerErrorClass, models[modelIndex],
+        await recordKeyHealth(user.product, failedId, providerErrorClass, models[modelIndex],
           { scope: providerRateScope, status: providerStatus, serverRetried });
         let nextId = null;
         // Invalid or unavailable models are not repaired by rotating keys. Try another
@@ -145,7 +157,7 @@ export function createGatewayWiring({
           rotateKey = true;
         }
         if (rotateKey && tried.size < MAX_KEYS_PER_MODEL) {
-          nextId = await pick(user, { product: user.product, excludeIds: [...new Set([...tried, ...coolingKeyIds(models[modelIndex])])] });
+          nextId = await pick(user, { product: user.product, excludeIds: [...new Set([...tried, ...coolingKeyIds(models[modelIndex])])] }, fastPathEnabled);
           if (tried.has(nextId)) nextId = null;
         }
         if (!nextId) {
@@ -154,8 +166,8 @@ export function createGatewayWiring({
           tried = new Set();
           serverRetried = false;
           const cooling = coolingKeyIds(models[modelIndex]);
-          nextId = await pick(user, { product: user.product, ...(cooling.length && { excludeIds: cooling }) });
-          nextId ??= cooling.length ? await pick(user, { product: user.product }) : null;
+          nextId = await pick(user, { product: user.product, ...(cooling.length && { excludeIds: cooling }) }, fastPathEnabled);
+          nextId ??= cooling.length ? await pick(user, { product: user.product }, fastPathEnabled) : null;
           if (!nextId) return null;
         }
         tried.add(nextId);
@@ -168,14 +180,17 @@ export function createGatewayWiring({
     async prepare(context) {
       const base = await common(context);
       if (!base) return null;
-      const { profile, input, user } = context;
+      const { profile, input, user, fastPathEnabled } = context;
       const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
+        fastPathEnabled,
         build: (providerModel, credentialId) => ({ credentialId, dispatch: createGeminiTextDispatch({
           providerModel,
           text: input.input.text,
           maxOutputTokens: profile.maxOutputTokens,
           maxResponseBytes: profile.maxResponseBytes,
           request: requestExtras(input),
+          useCachedCredential: user.product === 'api',
+          log: providerLog,
         }) }),
       });
       if (!candidates) return null;
@@ -198,6 +213,8 @@ export function createGatewayWiring({
           texts: input.input.texts,
           dimensions: profile.embed.dimensions,
           maxResponseBytes: profile.maxResponseBytes,
+          useCachedCredential: context.user.product === 'api',
+          log: providerLog,
         }),
       };
     },
@@ -219,9 +236,10 @@ export function createGatewayWiring({
     async prepareStream(context) {
       const base = await common(context);
       if (!base) return null;
-      const { profile, input, user } = context;
+      const { profile, input, user, fastPathEnabled } = context;
       const { maxEvents, maxEventBytes, maxStreamBytes, drainTimeoutMs, maxUpstreamBytes, maxLineBytes } = profile.stream;
       const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
+        fastPathEnabled,
         build: (providerModel, credentialId) => ({ credentialId, createDispatch: createGeminiStreamDispatch({
           providerModel,
           text: input.input.text,
@@ -229,6 +247,8 @@ export function createGatewayWiring({
           maxUpstreamBytes,
           maxLineBytes,
           request: requestExtras(input),
+          useCachedCredential: user.product === 'api',
+          log: providerLog,
         }) }),
       });
       if (!candidates) return null;

@@ -14,8 +14,8 @@ function inputFor(profile) {
 }
 
 describe('approved gateway policy table', () => {
-  it('covers the four accepted products and passes the schema check', () => {
-    expect(Object.keys(profiles).sort()).toEqual(['dictation', 'flow', 'interview', 'web']);
+  it('covers the five accepted products and passes the schema check', () => {
+    expect(Object.keys(profiles).sort()).toEqual(['api', 'dictation', 'flow', 'interview', 'web']);
     expect(() => assertValidGatewayProfiles(profiles)).not.toThrow();
   });
 

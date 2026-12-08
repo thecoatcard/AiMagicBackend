@@ -3,6 +3,7 @@ import { mkdirSync } from 'fs';
 import sensible from '@fastify/sensible';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
+import swagger from '@fastify/swagger';
 import { authenticate } from './auth/middleware.js';
 import { requireAdmin, requireOwner } from './auth/roles.js';
 import { authRoutes } from './routes/auth.js';
@@ -16,7 +17,7 @@ import { gatewayStatusRoutes } from './routes/gatewayStatus.js';
 import { gatewayCapabilitiesRoutes } from './routes/gatewayCapabilities.js';
 import { createGatewayWiring } from './gateway/gatewayWiring.js';
 import { resolveAdminTextModels } from './gateway/adminTextModel.js';
-import { getAssignedModel } from './gateway/modelRouting.js';
+import { getAssignedModel, getApiAssignedModel } from './gateway/modelRouting.js';
 import { createGatewayLiveWiring } from './gateway/gatewayLiveWiring.js';
 import { systemRoutes } from './routes/system.js';
 import { keysRoutes } from './routes/keys.js';
@@ -29,6 +30,9 @@ import { batchStatusRoutes, queueRoutes } from './routes/queue.js';
 import { metricsRoutes, prometheusMetricsRoutes } from './routes/metrics.js';
 import { debugRoutes } from './routes/debug.js';
 import { usersRoutes } from './routes/users.js';
+import { developerKeyRoutes } from './routes/developerKeys.js';
+import { developerApiRoutes } from './routes/developerApi.js';
+import { developerOpenApiOptions, developerOpenApiRoutes } from './developer/openapi.js';
 import { ticketsRoutes } from './routes/tickets.js';
 import { toolsRoutes } from './routes/tools.js';
 import { appsRoutes } from './routes/apps.js';
@@ -38,6 +42,7 @@ import { adminAlertsRoutes } from './routes/admin/alerts.js';
 import { adminHealthRoutes } from './routes/admin/health.js';
 import { adminGatewayUsageRoutes } from './routes/admin/gatewayUsage.js';
 import { adminGatewayKeyRoutes } from './routes/admin/gatewayKeys.js';
+import { adminDeveloperKeyRoutes } from './routes/admin/developerKeys.js';
 import { createReadinessGate } from './middleware/readiness.js';
 import { adminAuditRoutes } from './routes/admin/audit.js';
 import { adminToolsRoutes } from './routes/admin/tools.js';
@@ -46,20 +51,49 @@ import { announcementsRoutes } from './routes/announcements.js';
 import { referralRoutes } from './routes/referrals.js';
 import { config } from './config.js';
 import { buildLoggerOptions } from './logging/loggerOptions.js';
+import { safeNotFoundHandler, safeRouterErrors } from './logging/routingErrors.js';
 
 
-// `isReady` is optional. When given, /v1/* answers 503 until it returns true.
-export function buildServer({ gateway, isReady } = {}) {
+function corsPath(request) {
+  const matched = request.routeOptions.url;
+  if (matched && !matched.includes('*')) return matched;
+
+  // The wildcard preflight has no matched endpoint. Match the router's
+  // unreserved character decoding without converting encoded path separators.
+  try {
+    const url = request.url;
+    const path = url.startsWith('/') ? url.split(/[?#]/, 1)[0] : new URL(url).pathname;
+    return path.replace(/%[\da-f]{2}/gi, escape => {
+      const character = String.fromCharCode(Number.parseInt(escape.slice(1), 16));
+      return /^[a-z0-9._~-]$/i.test(character) ? character : escape;
+    });
+  } catch {
+    return '';
+  }
+}
+
+// When provided, isReady gates enabled /v1 and Developer API routes until startup completes.
+export function buildServer({ gateway, developerApi, isReady } = {}) {
   mkdirSync('uploads/payments', { recursive: true });
   mkdirSync('uploads/tickets', { recursive: true });
 
   const fastify = Fastify({
     logger: buildLoggerOptions(),
+    routerOptions: safeRouterErrors,
     // 1 MiB default; routes that accept base64 attachments set their own larger bodyLimit
     bodyLimit: 1024 * 1024,
   });
 
-  if (isReady) fastify.addHook('onRequest', createReadinessGate(isReady));
+  fastify.setNotFoundHandler(safeNotFoundHandler);
+
+  if (isReady) {
+    const readinessGate = createReadinessGate(isReady);
+    fastify.addHook('onRequest', async (request, reply) => {
+      // Let the feature's own onRequest hook return 404 before startup readiness.
+      if (request.routeOptions.config?.developerApiFeature && !config.developerApiEnabled) return;
+      return readinessGate(request, reply);
+    });
+  }
 
   fastify.register(sensible);
   fastify.register(multipart, {
@@ -68,17 +102,41 @@ export function buildServer({ gateway, isReady } = {}) {
       files: 1,
     },
   });
-  fastify.register(cors, {
+  const appCors = {
     origin: config.corsOrigins,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
     exposedHeaders: ['Content-Disposition', 'Content-Length'],
     credentials: true,
+  };
+  fastify.register(cors, {
+    delegator(request, done) {
+      const path = corsPath(request);
+      if (path === '/api/v1/openapi.json' || path === '/api/v1/openapi.yaml') return done(null, { origin: '*', methods: ['GET', 'HEAD'] });
+      if (path === '/api/v1' || path.startsWith('/api/v1/')) return done(null, { origin: false });
+      return done(null, appCors);
+    },
   });
+
+  fastify.register(swagger, developerOpenApiOptions);
 
   // Public routes — no auth required
   fastify.register(healthRoutes);
   fastify.register(authRoutes);
+  fastify.register(developerOpenApiRoutes, { prefix: '/api/v1' });
+  const apiGateway = developerApi?.gateway ?? createGatewayWiring({
+    getAssignedModel: getApiAssignedModel,
+    resolveTextModels: resolveAdminTextModels,
+    fastPathFor: () => true,
+    providerLog: {
+      warn(_message, { requestId }) {
+        fastify.log.warn({ requestId }, 'Developer API provider dispatch did not complete');
+      },
+    },
+  });
+  fastify.register(developerApiRoutes, {
+    prefix: '/api/v1', gateway: apiGateway, lookupKey: developerApi?.lookupKey, isReady,
+  });
 
   // Internal scrape endpoint uses a dedicated bearer secret; /v1/metrics stays
   // inside the owner-authenticated route group below.
@@ -116,6 +174,7 @@ export function buildServer({ gateway, isReady } = {}) {
     instance.register(analyticsRoutes);
     // users — /v1/users/me open; admin sub-routes protected inline
     instance.register(usersRoutes);
+    instance.register(developerKeyRoutes);
     // tickets — ownership checked inline; admin-only mutate routes protected inline
     instance.register(ticketsRoutes);
     // tools — active tools visible to all; download tracked; admin CRUD inline
@@ -154,6 +213,7 @@ export function buildServer({ gateway, isReady } = {}) {
       owner.register(adminAuditRoutes);
       owner.register(adminToolsRoutes);
       owner.register(adminAnnouncementsRoutes);
+      owner.register(adminDeveloperKeyRoutes);
     });
   });
 

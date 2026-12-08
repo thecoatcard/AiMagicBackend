@@ -1,11 +1,13 @@
 import { config } from './config.js';
 import { buildServer } from './server.js';
 import { getDb, closeDb } from './db/client.js';
-import { ensureUserIndexes, ensureOwner, revertExpiredPremiums } from './db/users.js';
+import { ensureUserIndexes, ensureOwner } from './db/users.js';
 import { ensureTicketIndexes, ensureTicketTextIndex } from './db/tickets.js';
 import { ensureToolsIndexes } from './db/tools.js';
 import { ensureWhitelistIndexes } from './db/whitelist.js';
 import { ensureAuditLogIndexes } from './db/auditLog.js';
+import { ensureDeveloperApiKeyIndexes } from './db/developerApiKeys.js';
+import { startKeyInvalidationSubscriber } from './developer/keyCache.js';
 import { seedGatewayCredentials } from './credentials/seedGatewayCredentials.js';
 import { startWorker, stopWorker } from './queue/worker.js';
 import { getQueue, closeQueue } from './queue/index.js';
@@ -14,13 +16,12 @@ import { syncAllBackups, warmupRedis } from './redis/sync.js';
 import { activeKeysGauge, cooldownKeysGauge, gatewayPersistBacklogGauge, queueSizeGauge, workerActiveGauge } from './metrics/index.js';
 import { notifyAdminQueueBacklog, notifyAdminDailySummary, notifyAdminHighFailureRate } from './services/notifications.js';
 import { startFastPathRefresh } from './gateway/fast/fastPathFlag.js';
+import { startApiKeyRingRefresh } from './gateway/fast/keyRing.js';
 import { loadSystemConfigFromDb, seedPlanLimitsToRedis, getFailureRateCount, getSystemConfig } from './redis/systemConfig.js';
 import { loadModelConfigFromDb } from './redis/modelConfig.js';
 import { ACTIVE_LIST as KEY_ACTIVE_LIST } from './redis/keyPoolNames.js';
 import { syncApiKeysWithDb, seedKeysFromEnv, restoreExpiredKeys, getPoolStats } from './redis/keyPool.js';
-import { invalidateUserLimitsCache } from './middleware/rateLimiter.js';
-import { invalidateSession } from './auth/session.js';
-import { writeAuditLog } from './db/auditLog.js';
+import { cleanupExpiredSubscriptions } from './services/expiredSubscriptions.js';
 import { runDailyRotation, hydrateFromMongoIfNeeded, getYesterdayBoundsIST } from './services/dailySnapshot.js';
 import { ensureInstallationIndexes } from './db/installations.js';
 import { ensureRefreshTokenIndexes } from './db/refreshTokens.js';
@@ -59,6 +60,7 @@ async function bootstrap() {
         ensureTicketTextIndex,
         ensureWhitelistIndexes,
         ensureAuditLogIndexes,
+        ensureDeveloperApiKeyIndexes,
         ensureToolsIndexes,
         ensureInstallationIndexes,
         ensureRefreshTokenIndexes,
@@ -151,6 +153,8 @@ let stopKeyHealthSweep = () => {};
 let stopGatewayReconciliation = async () => {};
 let stopFastPersistWorker = async () => {};
 let stopFastPathRefresh = () => {};
+let developerKeySubscriber;
+let stopApiKeyRingRefresh = () => {};
 
 bootstrap().then(async () => {
   // Journal every quota reservation so a failed-over Redis is rebuilt before it admits traffic.
@@ -169,12 +173,16 @@ bootstrap().then(async () => {
   stopFastPersistWorker = startFastPersistWorker({ log: server.log });
   stopFastPathRefresh = startFastPathRefresh();
   server.log.info('[Gateway] Fast path persist worker started');
+  if (config.developerApiEnabled) {
+    developerKeySubscriber = startKeyInvalidationSubscriber();
+    stopApiKeyRingRefresh = startApiKeyRingRefresh();
+  }
   markReady();
   // Dead provider keys are removed from rotation at boot and every 30 minutes.
   stopKeyHealthSweep = startGatewayKeyHealthSweep({ onReport: counts => server.log.info({ counts }, '[Gateway] Key health sweep finished') });
   server.log.info('[Bootstrap] Ready, /v1/* is now served');
   // Startup cleanups wait for bootstrap, as they did before.
-  cleanupExpiredSubscriptions();
+  cleanupExpiredSubscriptions(server.log);
   cleanupOldLogs();
 }).catch(err => {
   server.log.error({ err }, '[Fatal] Bootstrap failed');
@@ -188,6 +196,7 @@ const handleShutdown = async (signal) => {
   if (shuttingDown) return;
   shuttingDown = true;
   stopKeyHealthSweep();
+  stopApiKeyRingRefresh();
   server.log.info(`[OS] Received ${signal} — starting graceful shutdown...`);
   
   // 1. Stop taking NEW HTTP requests first
@@ -204,6 +213,7 @@ const handleShutdown = async (signal) => {
   await stopGatewayReconciliation();
 
   // 3. Close Redis and MongoDB connections
+  developerKeySubscriber?.stop();
   const redis = getRedis();
   await redis.quit();
   server.log.info('[Redis] Connection closed');
@@ -333,38 +343,8 @@ scheduleDailySummary();
 // Daily Redis rotation — fires at 12:00 AM IST (18:30 UTC)
 scheduleDailyRotation();
 
-// Premium Expiry Cleanup — runs once on startup and then every hour
-async function cleanupExpiredSubscriptions() {
-  try {
-    const { reverted, emails = [] } = await revertExpiredPremiums();
-    if (reverted > 0) {
-      server.log.info({ count: reverted }, '[Subscriptions] Auto-downgraded expired premium accounts');
-      // Invalidate Redis caches for these users
-      await Promise.all(emails.map(email => invalidateUserLimitsCache(email).catch(() => {})));
-
-      // Invalidate active sessions so JWTs encoding the stale plan='premium'
-      // can no longer be used. Each call is wrapped so one failure doesn't
-      // stop the loop.
-      await Promise.all(emails.map(email =>
-        invalidateSession(email).catch(err => {
-          server.log.warn({ err, email }, '[Subscriptions] Failed to invalidate session for downgraded user');
-        })
-      ));
-
-      // Write to audit log
-      writeAuditLog({
-        actorEmail: 'system-worker',
-        action:     'auto_downgrade',
-        meta:       { emails, count: reverted, reason: 'expiry' },
-      });
-    }
-  } catch (err) {
-    server.log.error({ err }, '[Subscriptions] Cleanup task failed');
-  }
-}
-
 // First run happens once bootstrap is ready, then every hour
-setInterval(cleanupExpiredSubscriptions, 60 * 60 * 1000);
+setInterval(() => cleanupExpiredSubscriptions(server.log), 60 * 60 * 1000);
 
 // Log Cleanup — delete high-volume request/error logs older than 15 days.
 // FIX-4: `daily_snapshots` is the only long-term historical record and must

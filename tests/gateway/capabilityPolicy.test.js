@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { authorizeGatewayCapability } from '../../src/gateway/capabilityPolicy.js';
+import { ACCOUNT_LIMITS } from '../../src/developer/limits.js';
+import {
+  assertValidGatewayProfiles, authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES,
+} from '../../src/gateway/capabilityPolicy.js';
 
 const profiles = {
   web: {
@@ -77,6 +80,37 @@ describe('authorizeGatewayCapability()', () => {
     expect(authorizeGatewayCapability({ ...request, tools: [] }, policy)).toEqual({ allowed: true, profile });
     expect(authorizeGatewayCapability({ ...request, tools: null }, policy))
       .toEqual({ allowed: false, reason: 'tool_not_allowed' });
+  });
+});
+
+describe('developer API profiles', () => {
+  it('allows api_chat, api_generate and api_embed only, without tools', () => {
+    const api = GATEWAY_CAPABILITY_PROFILES.api;
+    expect(Object.keys(api).sort()).toEqual(['api_chat', 'api_embed', 'api_generate']);
+    for (const [operation, profile] of Object.entries(api)) {
+      const input = profile.kind === 'embed' ? { texts: ['hello'] } : { text: 'hello' };
+      const request = { product: 'api', operation, model: profile.models[0], input };
+      expect(authorizeGatewayCapability(request)).toEqual({ allowed: true, profile });
+      expect(authorizeGatewayCapability({ ...request, tools: ['google_search'] }))
+        .toEqual({ allowed: false, reason: 'tool_not_allowed' });
+      expect(authorizeGatewayCapability({ ...request, product: 'web' }))
+        .toEqual({ allowed: false, reason: 'policy_unavailable' });
+    }
+    expect(authorizeGatewayCapability({ product: 'api', operation: 'web_chat', model: 'text_fast' }))
+      .toEqual({ allowed: false, reason: 'policy_unavailable' });
+  });
+
+  it('uses account limits on all API operations and shares the alias output cap', () => {
+    const { api, web } = GATEWAY_CAPABILITY_PROFILES;
+    for (const profile of Object.values(api)) expect(profile.limits).toEqual(ACCOUNT_LIMITS);
+    expect(api.api_chat.maxOutputTokens).toBe(8192);
+    expect(api.api_generate.maxOutputTokens).toBe(8192);
+    expect(web.web_generate.maxOutputTokens).toBe(4096);
+  });
+
+  it('validates the profile table including the API product', () => {
+    expect(GATEWAY_CAPABILITY_PROFILES).toHaveProperty('api');
+    expect(assertValidGatewayProfiles(GATEWAY_CAPABILITY_PROFILES)).toBe(GATEWAY_CAPABILITY_PROFILES);
   });
 });
 

@@ -37,6 +37,9 @@ const DEFAULTS = {
   hivemind_enabled:        '1',
   // Queue based gateway fast path: '1' on for everyone, '0' off, '' follows GATEWAY_FAST_PATH.
   gateway_fast_path:       '',
+  // Developer API runtime gates may narrow the deployment env gates, never widen them.
+  developer_api_enabled:   '1',
+  developer_api_public:    '0',
 };
 
 /**
@@ -155,6 +158,7 @@ export async function loadSystemConfigFromDb(client) {
     if (flat.length > 0) {
       await redis.hset(CONFIG_KEY, ...flat);
     }
+    clearSystemConfigCache();
     return true;
   }
   return false;

@@ -1,5 +1,6 @@
 import { getDb } from './client.js';
 import { randomBytes } from 'crypto';
+import { invalidateDeveloperAccounts } from '../developer/invalidateAccounts.js';
 
 /**
  * Generate a unique 8-character hex referral code.
@@ -128,6 +129,7 @@ export async function listUsers({ limit = 50, skip = 0 } = {}) {
 export async function setUserRole(email, role) {
   const db = await getDb();
   const result = await db.collection('users').updateOne({ email }, { $set: { role } });
+  if (result.modifiedCount) await invalidateDeveloperAccounts([email]);
   return result.matchedCount > 0;
 }
 
@@ -137,6 +139,14 @@ export async function setUserRole(email, role) {
 export async function setUserStatus(email, status) {
   const db = await getDb();
   const result = await db.collection('users').updateOne({ email }, { $set: { status } });
+  if (result.modifiedCount) await invalidateDeveloperAccounts([email]);
+  return result.matchedCount > 0;
+}
+
+/** Set the beta allowlist flag. Returns false if the user was not found. */
+export async function setDeveloperApiAccess(email, enabled) {
+  const db = await getDb();
+  const result = await db.collection('users').updateOne({ email }, { $set: { developer_api_access: enabled } });
   return result.matchedCount > 0;
 }
 
@@ -209,6 +219,7 @@ export async function setUserPlan(email, plan, expiresAt = null) {
   }
 
   const result = await col.updateOne({ email }, update);
+  if (result.modifiedCount) await invalidateDeveloperAccounts([email]);
   
   if (result.matchedCount > 0 && plan === 'premium') {
     // If this user just became premium, check if their referrer deserves a reward
@@ -270,7 +281,10 @@ export async function checkAndRewardReferrer(referrerEmail) {
           $unset: { 'limits.max_requests_per_day': '' }
         }
       );
-      if (award.modifiedCount) console.info(`[Referrals] Rewarded Free user ${referrerEmail} with 1 month premium for reaching ${premiumReferralsCount} premium referrals.`);
+      if (award.modifiedCount) {
+        await invalidateDeveloperAccounts([referrerEmail]);
+        console.info(`[Referrals] Rewarded Free user ${referrerEmail} with 1 month premium for reaching ${premiumReferralsCount} premium referrals.`);
+      }
     }
   }
 }
@@ -301,8 +315,9 @@ export async function giftPremium(giverEmail, receiverEmail) {
   );
   if (!debit.modifiedCount) throw new Error('You have no gifts available.');
 
+  let result;
   try {
-    const result = await col.updateOne(
+    result = await col.updateOne(
       { email: receiverEmail },
       {
         $set: {
@@ -322,7 +337,6 @@ export async function giftPremium(giverEmail, receiverEmail) {
       { upsert: true }
     );
 
-    return result.matchedCount > 0 || result.upsertedCount > 0;
   } catch (err) {
     // Rollback giver's gift count if receiver update fails
     await col.updateOne(
@@ -331,6 +345,8 @@ export async function giftPremium(giverEmail, receiverEmail) {
     ).catch(() => {});
     throw err;
   }
+  if (result.modifiedCount || result.upsertedCount) await invalidateDeveloperAccounts([receiverEmail]);
+  return result.matchedCount > 0 || result.upsertedCount > 0;
 }
 
 
@@ -358,7 +374,11 @@ export async function revertExpiredPremiums() {
         $set: { plan: 'free' },
         $unset: { premium_expires_at: '', 'limits.max_requests_per_day': '' },
       }
-    );
+    ).catch(async error => {
+      // Earlier writes committed, and Mongo may have applied the interrupted write too.
+      await invalidateDeveloperAccounts([...emails, user.email]);
+      throw error;
+    });
     if (result.modifiedCount) emails.push(user.email);
   }
   return { reverted: emails.length, emails };
@@ -401,6 +421,7 @@ export function decrementUserUsage(email, count = 1) {
 export async function deleteUser(email) {
   const db = await getDb();
   const result = await db.collection('users').deleteOne({ email });
+  if (result.deletedCount) await invalidateDeveloperAccounts([email]);
   return result.deletedCount > 0;
 }
 
@@ -434,7 +455,7 @@ export async function getReferrals(email) {
 export async function ensureOwner(email) {
   if (!email) return;
   const db = await getDb();
-  await db.collection('users').updateOne(
+  const result = await db.collection('users').updateOne(
     { email },
     {
       $set: { role: 'owner', status: 'active' },
@@ -446,6 +467,7 @@ export async function ensureOwner(email) {
     },
     { upsert: true }
   );
+  if (result.modifiedCount || result.upsertedCount) await invalidateDeveloperAccounts([email]);
 }
 
 /**
@@ -515,7 +537,13 @@ export async function bulkUpdateUsers(emails, update, unset = null) {
   const result = await db.collection('users').updateMany(
     { email: { $in: emails } },
     op
-  );
+  ).catch(async error => {
+    // A failed multi-document write can still have changed some candidates.
+    await invalidateDeveloperAccounts(emails);
+    throw error;
+  });
+  // Mongo gives a total modified count, so evict every candidate after a change.
+  if (result.modifiedCount) await invalidateDeveloperAccounts(emails);
   return { matched: result.matchedCount, modified: result.modifiedCount };
 }
 

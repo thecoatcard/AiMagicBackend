@@ -29,12 +29,39 @@ export function createRoutingStore({ collection = async () => (await getDb()).co
       default_model: defaults.get(route.default_model) ?? route.default_model,
       selected_model: doc.assignments?.[routeKey(route.product, route.operation)] ?? null })) };
   }
-  let hot = null, expires = 0;
+  const cacheMs = 3000;
+  let hot = null;
+  let expires = 0;
+  let refreshing = null;
+  let apiRefreshAfter = 0;
+
+  function refresh() {
+    if (refreshing) return refreshing;
+    const pending = read().then(doc => {
+      if (refreshing === pending) {
+        hot = doc;
+        expires = Date.now() + cacheMs;
+      }
+      return doc;
+    }).finally(() => {
+      if (refreshing === pending) refreshing = null;
+    });
+    refreshing = pending;
+    return pending;
+  }
   return {
     async getRouting() { return view(await read()); },
     async getAssignedModel(product, operation) {
-      if (!hot || Date.now() >= expires) { hot = await read(); expires = Date.now() + 3000; }
-      return hot.assignments?.[routeKey(product, operation)] ?? null;
+      const doc = !hot || Date.now() >= expires ? await refresh() : hot;
+      return doc.assignments?.[routeKey(product, operation)] ?? null;
+    },
+    getApiAssignedModel(product, operation) {
+      const now = Date.now();
+      if (now >= expires && now >= apiRefreshAfter) {
+        apiRefreshAfter = now + cacheMs;
+        void refresh().catch(() => {});
+      }
+      return hot?.assignments?.[routeKey(product, operation)] ?? null;
     },
     async patch(change) {
       if (!object(change) || Object.keys(change).some(k => !['import_models','assignments'].includes(k))) throw bad();
@@ -76,11 +103,14 @@ export function createRoutingStore({ collection = async () => (await getDb()).co
         if (err.code !== 11000) throw err;
         saved = await col.findOneAndUpdate({ _id: configId }, update, options);
       }
-      hot = null;
+      // Fence off a read started before this administrative update.
+      refreshing = null;
+      expires = 0;
+      apiRefreshAfter = 0;
       return view(saved);
     },
   };
 }
 
 export const modelRouting = createRoutingStore();
-export const getAssignedModel = modelRouting.getAssignedModel;
+export const { getAssignedModel, getApiAssignedModel } = modelRouting;

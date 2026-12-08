@@ -69,6 +69,7 @@ export async function executeFastRequest({
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('signal must be an AbortSignal');
   if (signal?.aborted) return { status: 'cancelled' };
 
+  const api = request.product === 'api';
   const begun = performance.now();
   const timing = { attempts: 0 };
   let admitted;
@@ -93,7 +94,8 @@ export async function executeFastRequest({
       let token = deps.ring.lease(id, maxProviderMs);
       if (!token) {
         // The picked key was taken since it was chosen. Take any other free key.
-        const other = await deps.ring.select({ product: request.product, excludeIds: [id] });
+        const selection = { product: request.product, excludeIds: [id] };
+        const other = api ? deps.ring.selectCached(selection) : await deps.ring.select(selection);
         if (other) { id = other; token = deps.ring.lease(id, maxProviderMs); }
       }
       if (!token) {
@@ -104,7 +106,7 @@ export async function executeFastRequest({
       heldLease = { id, token };
       const attempt = { attempt_id: randomUUID(), attempt_number: attemptNumber, credential_id: id,
         started_at: new Date().toISOString() };
-      const key = await deps.ring.material(id).catch(() => null);
+      const key = api ? deps.ring.cachedMaterial(id) : await deps.ring.material(id).catch(() => null);
       const remaining = Math.min(maxProviderMs, leaseMs - (Date.now() - createdMs)) - 100;
 
       let outcome = { status: STATE.CANCELLED };
@@ -155,6 +157,10 @@ export async function executeFastRequest({
     if (heldLease) deps.ring.release(heldLease.id, heldLease.token);
     if (admitted?.status === 'created') {
       const state = finalState ?? STATE.CANCELLED;
+      // The API client has explicitly closed the stream. Keep its ambiguous outcome and
+      // quota charge, but its concurrency slot can be reused after the provider is aborted.
+      const disconnectedStream = request.product === 'api' && request.operation === 'api_chat' && signal?.aborted;
+      const releaseAmbiguousLease = state === STATE.UNRESOLVED && disconnectedStream;
       const last = attempts.at(-1);
       const usage = [...attempts].reverse().find(item => item.status === STATE.SUCCEEDED)?.usage ?? last?.usage ?? null;
       console.info('[gateway] fast timing', { requestId: admitted.requestId, totalMs: Math.round(performance.now() - begun), ...timing });
@@ -164,11 +170,11 @@ export async function executeFastRequest({
         requestId: admitted.requestId,
         state,
         usage,
-        // An unknown outcome keeps its quota lease until it expires, like the database backed flow.
-        releaseLease: state !== STATE.UNRESOLVED,
+        releaseLease: state !== STATE.UNRESOLVED || releaseAmbiguousLease,
         job: {
           request_id: admitted.requestId,
           account_email: request.accountEmail.toLowerCase(),
+          ...(request.apiKeyId && { api_key_id: request.apiKeyId }),
           installation_id: request.installationId,
           product: request.product,
           operation: request.operation,
@@ -179,6 +185,7 @@ export async function executeFastRequest({
           finished_at: new Date().toISOString(),
           attempts,
           usage,
+          ...(releaseAmbiguousLease && { quota_released: true }),
           // Lets quota recovery rebuild this reservation if Redis is lost while the request is in flight.
           quota: {
             units: reservation.units,

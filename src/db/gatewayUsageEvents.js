@@ -84,6 +84,7 @@ function toFinalEvent(input) {
     attempt_id: attemptId,
     request_id: requireUuid(input.requestId, 'requestId'),
     ...gatewayUsageScope(input),
+    ...(input.apiKeyId && { api_key_id: input.apiKeyId }),
     status: input.status,
     occurred_at: new Date(input.occurredAt),
     latency_ms: input.latencyMs == null ? null : requireCount(input.latencyMs, 'latencyMs'),
@@ -175,4 +176,8 @@ export async function ensureGatewayUsageEventIndexes() {
   // The retention index covers all-product date reads; this covers one product.
   await collection.createIndex({ product: 1, occurred_at: -1, _id: -1 });
   await collection.createIndex({ credential_id: 1, occurred_at: -1 });
+  await collection.createIndex(
+    { api_key_id: 1, occurred_at: -1 },
+    { partialFilterExpression: { api_key_id: { $exists: true } } },
+  );
 }

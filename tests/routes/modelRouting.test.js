@@ -55,6 +55,32 @@ describe('owner Gemini catalog and routing', () => {
     expect(await store.getAssignedModel('flow','flow_live')).toBeNull();
   });
 
+  it('returns the default cold and the last API assignment during an expired refresh', async () => {
+    const cold = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const dbRead = vi.fn().mockReturnValueOnce(cold.promise).mockReturnValueOnce(pending.promise);
+    const store = createRoutingStore({ collection: async () => ({ findOne: dbRead }) });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      expect(store.getApiAssignedModel('api', 'api_chat')).toBeNull();
+      expect(store.getApiAssignedModel('api', 'api_chat')).toBeNull();
+      const firstOrdinaryRead = store.getAssignedModel('api', 'api_chat');
+      cold.resolve({ assignments: { 'api/api_chat': 'initial-model' } });
+      expect(await firstOrdinaryRead).toBe('initial-model');
+      clock.mockReturnValue(5000);
+      expect(store.getApiAssignedModel('api', 'api_chat')).toBe('initial-model');
+      expect(store.getApiAssignedModel('api', 'api_chat')).toBe('initial-model');
+
+      const ordinaryRead = store.getAssignedModel('api', 'api_chat');
+      pending.resolve({ assignments: { 'api/api_chat': 'new-model' } });
+      expect(await ordinaryRead).toBe('new-model');
+      expect(store.getApiAssignedModel('api', 'api_chat')).toBe('new-model');
+      expect(dbRead).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('rejects unknown models, operations, incompatible models and unsupported patch shapes without writes', async () => {
     const { store, col } = fixture();
     const target = { product:'flow', operation:'flow_live', model:models[0].id };

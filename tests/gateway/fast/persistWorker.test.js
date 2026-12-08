@@ -67,6 +67,32 @@ describe('persistJobs quota fields', () => {
 });
 
 describe('persistJobs', () => {
+  it('stores an explicit release on an unresolved API request for quota recovery', async () => {
+    const db = fakeDb();
+    await persistJobs([{
+      ...quotaJob, product: 'api', operation: 'api_chat', state: 'UNRESOLVED', quota_released: true,
+    }], { db });
+    const { update } = db.collection('gateway_requests').bulkWrite.mock.calls[0][0][0].updateOne;
+    expect(update.$set).toMatchObject({ state: 'UNRESOLVED', quota_released_at: new Date(job.finished_at) });
+    expect(update.$setOnInsert.quota_units).toEqual(quotaJob.quota.units);
+  });
+
+  it('stores the API key ID on the request and every attempt usage event', async () => {
+    const db = fakeDb();
+    const api_key_id = '0f58fea4-8b51-41ad-861b-5b4ffa62ec7d';
+    await persistJob({
+      ...job, product: 'api', operation: 'api_chat', api_key_id,
+      attempts: [
+        { ...job.attempts[0], status: 'FAILED', retry_planned: true },
+        { ...job.attempts[0], attempt_id: attemptId2, attempt_number: 2, retries: 1 },
+      ],
+    }, { db });
+    const { update } = db.collection('gateway_requests').bulkWrite.mock.calls[0][0][0].updateOne;
+    const [events] = db.collection('gateway_usage_events').insertMany.mock.calls[0];
+    expect(update.$setOnInsert).toHaveProperty('api_key_id', api_key_id);
+    expect(events.map(event => event.api_key_id)).toEqual([api_key_id, api_key_id]);
+  });
+
   it('writes each collection once for a batch', async () => {
     const db = fakeDb();
     await persistJobs([job, job2], { db });
@@ -82,6 +108,7 @@ describe('persistJobs', () => {
       operation: 'dictation_cleanup', idempotency_key: 'key-1', payload_hash: 'h', created_at: new Date(job.created_at),
     });
     expect(requestOps[0].updateOne.update.$set).toEqual({ state: 'SUCCEEDED', updated_at: new Date(job.finished_at) });
+    expect(requestOps[0].updateOne.update.$setOnInsert).not.toHaveProperty('api_key_id');
 
     const attempts = db.collection('gateway_provider_attempts').bulkWrite;
     expect(attempts).toHaveBeenCalledTimes(1);
@@ -101,6 +128,7 @@ describe('persistJobs', () => {
     const [docs, options] = events.mock.calls[0];
     expect(docs).toHaveLength(2);
     expect(docs[0]._id).toBe(`attempt-final:${attemptId}`);
+    expect(docs[0]).not.toHaveProperty('api_key_id');
     expect(options).toEqual({ ordered: false, writeConcern: { w: 'majority' } });
   });
 
