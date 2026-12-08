@@ -14,6 +14,13 @@ export function configureDeveloperRouteScope(fastify, surface, { skipPaths = [] 
       });
     }
 
+    if (Number.isInteger(statusCode) && statusCode >= 400 && statusCode < 500) {
+      return reply.code(statusCode).send({
+        error: STATUS_CODES[statusCode],
+        code: code || 'REQUEST_FAILED',
+      });
+    }
+
     const label = surface[0].toUpperCase() + surface.slice(1);
     request.log.error('[Developer API] ' + label + ' request failed');
     return reply.code(500).send({ error: 'Developer API ' + surface + ' request failed', code: 'INTERNAL_ERROR' });

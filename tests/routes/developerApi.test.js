@@ -14,6 +14,7 @@ import { PERSIST_STREAM } from '../../src/gateway/fast/fastStore.js';
 import { createKeyRing, keyRing } from '../../src/gateway/fast/keyRing.js';
 import { batchEmbedContents, generateContent, streamGenerateContent } from '../../src/services/gemini.js';
 import { keysFor } from '../../src/redis/gatewayReservation.js';
+import { clearSystemConfigCache } from '../../src/redis/systemConfig.js';
 
 const mocks = vi.hoisted(() => ({
   admit: vi.fn(), finish: vi.fn(), ring: {
@@ -24,7 +25,9 @@ const mocks = vi.hoisted(() => ({
   quarantineKey: vi.fn(), rateCheck: vi.fn(),
 }));
 vi.mock('../../src/redis/client.js', async original => ({
-  ...await original(), getRedis: () => mocks.quotaRedis ?? mocks.redis ?? { status: 'end' },
+  ...await original(), getRedis: () => mocks.quotaRedis ?? mocks.redis ?? {
+    status: 'end', hget: async () => null,
+  },
 }));
 vi.mock('../../src/gateway/fast/fastStore.js', async original => {
   const actual = await original();
@@ -167,6 +170,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  clearSystemConfigCache();
   ready = true;
   config.developerApiEnabled = true;
   lookupKey.mockClear();
@@ -470,6 +474,7 @@ describe('Developer API streams', () => {
     const settledStart = Promise.withResolvers();
     mocks.quotaRedis = {
       status: 'ready',
+      hget: async () => null,
       set: async () => null,
       multi() {
         return {

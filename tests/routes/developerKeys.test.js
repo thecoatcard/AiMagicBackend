@@ -46,6 +46,7 @@ vi.mock('../../src/developer/keyCache.js', () => ({
 vi.mock('../../src/redis/systemConfig.js', async importOriginal => ({
   ...await importOriginal(),
   isMaintenanceMode: vi.fn().mockResolvedValue(false),
+  getSystemConfigCached: vi.fn().mockResolvedValue('1'),
 }));
 const logRows = vi.hoisted(() => []);
 vi.mock('../../src/logging/loggerOptions.js', () => ({

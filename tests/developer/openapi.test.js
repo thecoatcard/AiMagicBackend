@@ -4,6 +4,11 @@ import { config } from '../../src/config.js';
 import { DEVELOPER_MODELS } from '../../src/developer/models.js';
 import { buildServer } from '../../src/server.js';
 
+vi.mock('../../src/redis/systemConfig.js', async original => ({
+  ...await original(),
+  getSystemConfigCached: vi.fn().mockResolvedValue('1'),
+}));
+
 const prefix = '/api/v1';
 const inference = [];
 const lookupKey = vi.fn();

@@ -37,6 +37,7 @@ vi.mock('../../../src/developer/keyCache.js', () => ({
 vi.mock('../../../src/redis/systemConfig.js', async importOriginal => ({
   ...await importOriginal(),
   isMaintenanceMode: vi.fn().mockResolvedValue(false),
+  getSystemConfigCached: vi.fn().mockResolvedValue('1'),
 }));
 const auditInsert = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/db/client.js', async importOriginal => ({

@@ -7,6 +7,11 @@ import { config } from '../../src/config.js';
 import { generateApiKey, hashApiKey } from '../../src/developer/apiKeys.js';
 import { buildServer } from '../../src/server.js';
 
+vi.mock('../../src/redis/systemConfig.js', async original => ({
+  ...await original(),
+  getSystemConfigCached: vi.fn().mockResolvedValue('1'),
+}));
+
 const state = vi.hoisted(() => ({
   admit: vi.fn(), finish: vi.fn(), ring: {
     lease: vi.fn(() => 'sdk-test-token'), cachedMaterial: vi.fn(() => 'sdk-private-material'),
