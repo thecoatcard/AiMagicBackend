@@ -67,6 +67,16 @@ describe('persistJobs quota fields', () => {
 });
 
 describe('persistJobs', () => {
+  it('stores an explicit release on an unresolved API request for quota recovery', async () => {
+    const db = fakeDb();
+    await persistJobs([{
+      ...quotaJob, product: 'api', operation: 'api_chat', state: 'UNRESOLVED', quota_released: true,
+    }], { db });
+    const { update } = db.collection('gateway_requests').bulkWrite.mock.calls[0][0][0].updateOne;
+    expect(update.$set).toMatchObject({ state: 'UNRESOLVED', quota_released_at: new Date(job.finished_at) });
+    expect(update.$setOnInsert.quota_units).toEqual(quotaJob.quota.units);
+  });
+
   it('writes each collection once for a batch', async () => {
     const db = fakeDb();
     await persistJobs([job, job2], { db });

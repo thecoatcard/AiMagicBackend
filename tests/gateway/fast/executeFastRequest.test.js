@@ -98,6 +98,20 @@ describe('executeFastRequest', () => {
     expect(deps.finish.mock.calls[0][0]).toMatchObject({ state: 'UNRESOLVED', releaseLease: false });
   });
 
+  it('keeps the unresolved API stream quota lease on provider timeout', async () => {
+    dispatch.mockImplementation(({ signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }));
+    const apiRequest = { ...request, product: 'api', operation: 'api_chat' };
+    const routeController = new AbortController();
+    await expect(execute({ request: apiRequest, maxProviderMs: 120, signal: routeController.signal }))
+      .resolves.toMatchObject({ status: 'unresolved', requestId });
+    expect(routeController.signal.aborted).toBe(false);
+    await flushFastFinishes();
+    expect(deps.finish.mock.calls[0][0]).toMatchObject({ state: 'UNRESOLVED', releaseLease: false });
+    expect(deps.finish.mock.calls[0][0].job).not.toHaveProperty('quota_released');
+  });
+
   it('takes another free key when the picked one is leased, and cancels when none is free', async () => {
     deps.ring.lease.mockReturnValueOnce(null).mockReturnValueOnce('token-b');
     await expect(execute()).resolves.toMatchObject({ status: 'succeeded' });

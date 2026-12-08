@@ -45,7 +45,7 @@ function positive(value, name, max) {
  * Only first-candidate visible text and bounded usage counters leave the adapter.
  */
 export function createGeminiStreamDispatch({
-  providerModel, text, maxOutputTokens, maxUpstreamBytes, maxLineBytes, request,
+  providerModel, text, maxOutputTokens, maxUpstreamBytes, maxLineBytes, request, log = console,
 }) {
   if (typeof providerModel !== 'string' || !MODEL_ID.test(providerModel)) {
     throw new TypeError('providerModel must be a Gemini model identifier');
@@ -80,7 +80,7 @@ export function createGeminiStreamDispatch({
           : await getActiveCredentialMaterial(credentialId);
       signal.throwIfAborted();
       if (key === null) {
-        console.warn('[gateway] stream failed: credential_not_active', { requestId: context.requestId, model: providerModel });
+        log.warn('[gateway] stream failed: credential_not_active', { requestId: context.requestId, model: providerModel });
         return { status: 'FAILED', usage: null, retryable: true };
       }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
@@ -100,7 +100,7 @@ export function createGeminiStreamDispatch({
       // only picks a label from a short enum, then the body is dropped.
       if (result.status !== 200) {
         // Status and model only. The body may echo request content.
-        console.warn(`[gateway] stream failed: provider_status:${result.status}`, {
+        log.warn(`[gateway] stream failed: provider_status:${result.status}`, {
           requestId: context.requestId, model: providerModel,
         });
         const errorBody = await readErrorBody(body);
@@ -160,14 +160,14 @@ export function createGeminiStreamDispatch({
       } catch (error) {
         // Our own bounds stop the upstream request and are a known failure.
         if (OWN_STOPS.has(error?.code)) {
-          console.warn(`[gateway] stream failed: ${error.code.toLowerCase()}`, { requestId: context.requestId, model: providerModel });
+          log.warn(`[gateway] stream failed: ${error.code.toLowerCase()}`, { requestId: context.requestId, model: providerModel });
           return { status: 'FAILED', usage };
         }
         throw error;
       }
       // A known refusal is a known failure. Output may already be sent, so it is not retried.
       if (refused) {
-        console.warn('[gateway] stream failed: finish_reason', { requestId: context.requestId, model: providerModel, finishReason });
+        log.warn('[gateway] stream failed: finish_reason', { requestId: context.requestId, model: providerModel, finishReason });
         return { status: 'FAILED', usage };
       }
       // An early end without a finish reason is ambiguous, never a success.
@@ -176,13 +176,13 @@ export function createGeminiStreamDispatch({
     } catch (error) {
       // Never sent, or failed while connecting (no response yet): a retry is safe.
       if ((validContext && !providerRequestSent) || (!body && isConnectPhaseError(error))) {
-        console.warn('[gateway] stream failed: before_provider_response', { requestId: context?.requestId, model: providerModel });
+        log.warn('[gateway] stream failed: before_provider_response', { requestId: context?.requestId, model: providerModel });
         return { status: 'FAILED', usage: null, retryable: true };
       }
       // Provider bodies, credential material, storage errors, and abort
       // reasons must never cross the adapter boundary.
       // The reason is a fixed label or an error name, and the finish reason is a provider enum. No content.
-      console.warn('[gateway] stream unresolved', { requestId: context?.requestId, model: providerModel, reason: reasonOf(error), finishReason });
+      log.warn('[gateway] stream unresolved', { requestId: context?.requestId, model: providerModel, reason: reasonOf(error), finishReason });
       throw new Error('Gemini stream dispatch did not confirm an outcome');
     } finally {
       // Stops the upstream request on every exit path, including disconnects.

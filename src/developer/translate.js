@@ -136,21 +136,21 @@ function tokenCount(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-export function gatewayResultToChatCompletion(result, { model, created }) {
-  const { requestId, value, usage } = result;
+export function chatUsage(usage) {
   const prompt_tokens = tokenCount(usage?.input_tokens) ?? 0;
   const completion_tokens = tokenCount(usage?.output_tokens) ?? 0;
+  return { prompt_tokens, completion_tokens, total_tokens: tokenCount(usage?.total_tokens) ?? prompt_tokens + completion_tokens };
+}
+
+export function gatewayResultToChatCompletion(result, { model, created }) {
+  const { requestId, value, usage } = result;
   return {
     id: 'chatcmpl-' + requestId,
     object: 'chat.completion',
     created,
     model,
     choices: [{ index: 0, message: { role: 'assistant', content: value }, finish_reason: 'stop' }],
-    usage: {
-      prompt_tokens,
-      completion_tokens,
-      total_tokens: tokenCount(usage?.total_tokens) ?? prompt_tokens + completion_tokens,
-    },
+    usage: chatUsage(usage),
   };
 }
 

@@ -55,6 +55,28 @@ describe('owner Gemini catalog and routing', () => {
     expect(await store.getAssignedModel('flow','flow_live')).toBeNull();
   });
 
+  it('awaits a cold API routing read and serves warm assignments during an expired refresh', async () => {
+    const dbRead = vi.fn().mockResolvedValueOnce({ assignments: { 'api/api_chat': 'initial-model' } });
+    const pending = Promise.withResolvers();
+    dbRead.mockReturnValueOnce(pending.promise);
+    const store = createRoutingStore({ collection: async () => ({ findOne: dbRead }) });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      expect(await store.getApiAssignedModel('api', 'api_chat')).toBe('initial-model');
+      clock.mockReturnValue(5000);
+      expect(await store.getApiAssignedModel('api', 'api_chat')).toBe('initial-model');
+      expect(await store.getApiAssignedModel('api', 'api_chat')).toBe('initial-model');
+      expect(dbRead).toHaveBeenCalledTimes(2);
+
+      const ordinaryRead = store.getAssignedModel('api', 'api_chat');
+      pending.resolve({ assignments: { 'api/api_chat': 'new-model' } });
+      expect(await ordinaryRead).toBe('new-model');
+      expect(await store.getApiAssignedModel('api', 'api_chat')).toBe('new-model');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('rejects unknown models, operations, incompatible models and unsupported patch shapes without writes', async () => {
     const { store, col } = fixture();
     const target = { product:'flow', operation:'flow_live', model:models[0].id };

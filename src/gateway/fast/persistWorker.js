@@ -39,8 +39,8 @@ function quotaFields(job, created, finished) {
       quota_lease_expires_at: leaseExpiresAt,
       quota_retain_until: new Date(Math.max(quotaExpiresAt.getTime(), leaseExpiresAt.getTime())),
     },
-    // An unknown outcome keeps its lease until it expires.
-    set: job.state !== 'UNRESOLVED' ? { quota_released_at: finished } : {},
+    // Record explicit releases so recovery keeps the quota charge without reviving the lease.
+    set: job.state !== 'UNRESOLVED' || job.quota_released === true ? { quota_released_at: finished } : {},
   };
 }
 

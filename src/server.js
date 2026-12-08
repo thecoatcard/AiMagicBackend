@@ -16,7 +16,7 @@ import { gatewayStatusRoutes } from './routes/gatewayStatus.js';
 import { gatewayCapabilitiesRoutes } from './routes/gatewayCapabilities.js';
 import { createGatewayWiring } from './gateway/gatewayWiring.js';
 import { resolveAdminTextModels } from './gateway/adminTextModel.js';
-import { getAssignedModel } from './gateway/modelRouting.js';
+import { getAssignedModel, getApiAssignedModel } from './gateway/modelRouting.js';
 import { createGatewayLiveWiring } from './gateway/gatewayLiveWiring.js';
 import { systemRoutes } from './routes/system.js';
 import { keysRoutes } from './routes/keys.js';
@@ -30,6 +30,7 @@ import { metricsRoutes, prometheusMetricsRoutes } from './routes/metrics.js';
 import { debugRoutes } from './routes/debug.js';
 import { usersRoutes } from './routes/users.js';
 import { developerKeyRoutes } from './routes/developerKeys.js';
+import { developerApiRoutes } from './routes/developerApi.js';
 import { ticketsRoutes } from './routes/tickets.js';
 import { toolsRoutes } from './routes/tools.js';
 import { appsRoutes } from './routes/apps.js';
@@ -51,8 +52,8 @@ import { buildLoggerOptions } from './logging/loggerOptions.js';
 import { safeNotFoundHandler, safeRouterErrors } from './logging/routingErrors.js';
 
 
-// When provided, isReady gates enabled /v1 routes until startup completes.
-export function buildServer({ gateway, isReady } = {}) {
+// When provided, isReady gates enabled /v1 and Developer API routes until startup completes.
+export function buildServer({ gateway, developerApi, isReady } = {}) {
   mkdirSync('uploads/payments', { recursive: true });
   mkdirSync('uploads/tickets', { recursive: true });
 
@@ -81,17 +82,38 @@ export function buildServer({ gateway, isReady } = {}) {
       files: 1,
     },
   });
-  fastify.register(cors, {
+  const appCors = {
     origin: config.corsOrigins,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
     exposedHeaders: ['Content-Disposition', 'Content-Length'],
     credentials: true,
+  };
+  fastify.register(cors, {
+    delegator(request, done) {
+      const path = request.url.split('?', 1)[0];
+      if (path === '/api/v1/openapi.json' || path === '/api/v1/openapi.yaml') return done(null, { origin: '*', methods: ['GET', 'HEAD'] });
+      if (path === '/api/v1' || path.startsWith('/api/v1/')) return done(null, { origin: false });
+      return done(null, appCors);
+    },
   });
 
   // Public routes — no auth required
   fastify.register(healthRoutes);
   fastify.register(authRoutes);
+  const apiGateway = developerApi?.gateway ?? createGatewayWiring({
+    getAssignedModel: getApiAssignedModel,
+    resolveTextModels: resolveAdminTextModels,
+    fastPathFor: () => true,
+    providerLog: {
+      warn(_message, { requestId }) {
+        fastify.log.warn({ requestId }, 'Developer API provider dispatch did not complete');
+      },
+    },
+  });
+  fastify.register(developerApiRoutes, {
+    prefix: '/api/v1', gateway: apiGateway, lookupKey: developerApi?.lookupKey, isReady,
+  });
 
   // Internal scrape endpoint uses a dedicated bearer secret; /v1/metrics stays
   // inside the owner-authenticated route group below.

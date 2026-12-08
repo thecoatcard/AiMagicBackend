@@ -18,13 +18,13 @@ async function recordLastUse(keyId, log) {
   }
 }
 
-export async function apiKeyAuth(request, reply) {
+export async function apiKeyAuth(request, reply, { lookup = lookupKey } = {}) {
   const key = /^Bearer +(\S+)$/i.exec(request.headers.authorization)?.[1];
   if (!looksLikeApiKey(key)) return openaiError(reply, 401, ERRORS.invalidApiKey());
 
   let record;
   try {
-    record = await lookupKey(hashApiKey(key));
+    record = await lookup(hashApiKey(key));
   } catch {
     request.log.warn('Developer API key lookup failed');
     return openaiError(reply, 503, ERRORS.serviceUnavailable());

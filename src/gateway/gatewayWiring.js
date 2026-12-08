@@ -76,6 +76,7 @@ export function createGatewayWiring({
   // Accounts on the fast path pick keys from the in-process ring, never from the database.
   fastPathFor = config.fastPathFor ?? (() => false),
   ring = keyRing,
+  providerLog,
 } = {}) {
   const pick = (user, args) => (fastPathFor(user.email) ? ring.select(args) : selectCredential(args));
   // Acts on the provider error label. Never throws: health upkeep must not fail a request.
@@ -176,6 +177,7 @@ export function createGatewayWiring({
           maxOutputTokens: profile.maxOutputTokens,
           maxResponseBytes: profile.maxResponseBytes,
           request: requestExtras(input),
+          log: providerLog,
         }) }),
       });
       if (!candidates) return null;
@@ -198,6 +200,8 @@ export function createGatewayWiring({
           texts: input.input.texts,
           dimensions: profile.embed.dimensions,
           maxResponseBytes: profile.maxResponseBytes,
+          useCachedCredential: context.user.product === 'api',
+          log: providerLog,
         }),
       };
     },
@@ -229,6 +233,7 @@ export function createGatewayWiring({
           maxUpstreamBytes,
           maxLineBytes,
           request: requestExtras(input),
+          log: providerLog,
         }) }),
       });
       if (!candidates) return null;
