@@ -11,7 +11,7 @@ import {
   getGatewayReservationRemainingMs,
   reserveGatewayQuota,
 } from '../../src/redis/gatewayReservation.js';
-import { sharedAccountQuotaKey } from '../../src/gateway/sharedAccountQuota.js';
+import { SHARED_HOUR_MS, sharedAccountQuotaKey } from '../../src/gateway/sharedAccountQuota.js';
 
 // Needs two independent local Redis 7 fixtures. Instance one is the active
 // Redis before the failover and instance two is the empty one after it.
@@ -44,6 +44,7 @@ function memoryJournal() {
         account_email: e.accountEmail, installation_id: e.installationId, product: e.product,
         reservation_id: e.reservationId, units: e.units, reserved_at: reservedAt,
         shared_account_quota: e.sharedAccountQuota === true,
+        shared_account_bucket: e.sharedQuotaBucket,
         quota_expires_at: quotaExpiresAt, lease_expires_at: leaseExpiresAt,
         retain_until: new Date(Math.max(quotaExpiresAt, leaseExpiresAt)),
         attempt: e.attempt,
@@ -108,6 +109,25 @@ describe.skipIf(!primaryUrl || !failoverUrl)('gateway quota recovery across two 
     expect(await reserveGatewayQuota({ ...base, product: 'flow', installationId: 'another-app' }))
       .toMatchObject({ allowed: false, reason: 'requests' });
     expect(await first.get(sharedAccountQuotaKey(base.accountEmail))).toMatch(/^\d+,2,20$/);
+  });
+
+  it('journals the Redis hour when the application clock still reports the prior hour', async () => {
+    const base = input({ sharedAccountQuota: { mode: 'enforce', requests: 1, tokens: 100 } });
+    const realNow = Date.now;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() - SHARED_HOUR_MS);
+    try {
+      expect(await reserveGatewayQuota(base)).toMatchObject({ allowed: true });
+    } finally {
+      clock.mockRestore();
+    }
+    const [bucket] = (await first.get(sharedAccountQuotaKey(base.accountEmail))).split(',');
+    const records = await journal.listActive(new Date());
+    expect(records).toHaveLength(1);
+    expect(records[0].shared_account_bucket).toBe(Number(bucket));
+    redis = second;
+    expect(await reserveGatewayQuota({ ...base, reservationId: 'retry-next-installation', installationId: 'different' }))
+      .toMatchObject({ allowed: false, reason: 'requests' });
+    expect(await second.get(sharedAccountQuotaKey(base.accountEmail))).toBe(bucket + ',1,10');
   });
 
   it('rebuilds counters, leases and replay markers on the empty instance without over-admitting', async () => {

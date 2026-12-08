@@ -5,6 +5,10 @@ import { HOURLY_LIMIT_FIELDS } from '../developer/hourlyLimits.js';
 export const SHARED_HOURLY_DEFAULTS = Object.freeze({ requests: 600, tokens: 2_000_000 });
 export const SHARED_HOUR_MS = 3_600_000;
 
+export function sharedAccountHour(now = Date.now()) {
+  return Math.floor(now / SHARED_HOUR_MS);
+}
+
 export function sharedAccountQuotaKey(email) {
   return 'gateway:quota:account:v1:' + encodeURIComponent(email.toLowerCase());
 }

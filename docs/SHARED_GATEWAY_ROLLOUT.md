@@ -12,6 +12,8 @@ The first rollout covers Developer API chat and embeddings and standard app infe
 
 The shared balance resets at the top of each UTC hour and counts admitted requests and estimated tokens. The defaults are 600 requests and 2,000,000 tokens. The existing owner settings apply to both standard app and API inference in enforce mode. Explicit overrides carry over. Each cap can be disabled separately while usage continues to accrue.
 
+Redis determines the hour that gets charged. When a request reaches Redis after the hour recorded in its pending journal entry, admission retries in the Redis hour before it changes either counter. Recovery uses the recorded hour, including when the app clock and Redis clock disagree.
+
 Provider inventory remains in the encrypted credential store. New gateway keys can serve every product. Product capability checks still control which operations and models a session can use.
 
 ## First rollout checks

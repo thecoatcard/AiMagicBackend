@@ -1,4 +1,5 @@
 import { getDb } from './client.js';
+import { SHARED_HOUR_MS } from '../gateway/sharedAccountQuota.js';
 
 const COLLECTION = 'gateway_quota_journal';
 const MAJORITY_WRITE = { writeConcern: { w: 'majority' } };
@@ -29,11 +30,12 @@ async function collection() {
 export async function recordQuotaReservation({
   id, accountEmail, installationId, product, reservationId, units, quotaTtlSeconds, leaseTtlSeconds,
   attempt, leaseToken,
-  sharedAccountQuota,
+  sharedAccountQuota, sharedQuotaBucket,
 }) {
   const reservedAt = new Date();
   const quotaExpiresAt = new Date(reservedAt.getTime() + quotaTtlSeconds * 1000);
   const leaseExpiresAt = new Date(reservedAt.getTime() + leaseTtlSeconds * 1000);
+  const sharedExpiresAt = sharedQuotaBucket === undefined ? 0 : (sharedQuotaBucket + 1) * SHARED_HOUR_MS;
   const entries = await collection();
   await ensureIndexes(entries);
   const result = await entries.updateOne({ _id: id }, {
@@ -45,10 +47,11 @@ export async function recordQuotaReservation({
       reservation_id: reservationId,
       units,
       ...(sharedAccountQuota && { shared_account_quota: true }),
+      ...(sharedQuotaBucket !== undefined && { shared_account_bucket: sharedQuotaBucket }),
       reserved_at: reservedAt,
       quota_expires_at: quotaExpiresAt,
       lease_expires_at: leaseExpiresAt,
-      retain_until: new Date(Math.max(quotaExpiresAt, leaseExpiresAt)),
+      retain_until: new Date(Math.max(quotaExpiresAt, leaseExpiresAt, sharedExpiresAt)),
     },
   }, { upsert: true, ...MAJORITY_WRITE });
   if (result?.acknowledged !== true) throw new Error('Quota journal write was not acknowledged');
@@ -85,6 +88,7 @@ export async function listActiveQuotaReservations(now = new Date()) {
     reservation_id: doc.request_id,
     units: doc.quota_units,
     ...(doc.quota_shared_account && { shared_account_quota: true }),
+    ...(doc.quota_shared_account_bucket !== undefined && { shared_account_bucket: doc.quota_shared_account_bucket }),
     reserved_at: doc.quota_reserved_at,
     quota_expires_at: doc.quota_expires_at,
     lease_expires_at: doc.quota_lease_expires_at,

@@ -199,6 +199,7 @@ export async function executeFastRequest({
           quota: {
             units: reservation.units,
             ...(reservation.sharedAccountQuota && { shared_account_quota: true }),
+            ...(admitted.lease.sharedQuotaBucket !== undefined && { shared_account_bucket: admitted.lease.sharedQuotaBucket }),
             quota_ttl_seconds: reservation.quotaTtlSeconds,
             lease_ttl_seconds: reservation.leaseTtlSeconds,
             lease_token: admitted.lease.leaseToken,

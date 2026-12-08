@@ -16,7 +16,7 @@ vi.mock('../../../src/db/admissions.js', async original => ({
 
 const { ADMIT_LUA, fastAdmit } = await import('../../../src/gateway/fast/fastStore.js');
 const { enableGatewayQuotaRecovery, ensureGatewayQuotaReady, reserveGatewayQuota } = await import('../../../src/redis/gatewayReservation.js');
-const { sharedAccountQuotaKey } = await import('../../../src/gateway/sharedAccountQuota.js');
+const { SHARED_HOUR_MS, sharedAccountQuotaKey } = await import('../../../src/gateway/sharedAccountQuota.js');
 
 // Run against a dedicated local Redis 7 fixture via GATEWAY_TEST_REDIS_URL.
 const testRedisUrl = process.env.GATEWAY_TEST_REDIS_URL;
@@ -131,6 +131,30 @@ describe.skipIf(!testRedisUrl)('ADMIT_LUA recovery guard', () => {
     } finally {
       disable();
     }
+  });
+
+  it('retries fast admission in the Redis hour without counting it twice', async () => {
+    const accountEmail = 'fast-boundary@example.com';
+    const realNow = Date.now;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() - SHARED_HOUR_MS);
+    let admitted;
+    try {
+      admitted = await fastAdmit({
+        request: { accountEmail, product: 'api', installationId: 'api-account', operation: 'api_generate',
+          idempotencyKey: 'at-hour-reset', payload: { model: 'text_fast' } },
+        reservation: {
+          units: { requests: 1, tokens: 10, concurrent: 1 },
+          limits: { requests: 5, tokens: 100, concurrent: 4 },
+          quotaTtlSeconds: 3600, leaseTtlSeconds: 30,
+          sharedAccountQuota: { mode: 'enforce', requests: 5, tokens: 100 },
+        },
+        maxProviderMs: 10000,
+      });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(admitted.status).toBe('created');
+    expect(await redis.get(sharedAccountQuotaKey(accountEmail))).toBe(admitted.lease.sharedQuotaBucket + ',1,10');
   });
 
   it('does not admit the same fast request a second time after Redis loses its state', async () => {

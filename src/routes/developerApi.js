@@ -166,7 +166,9 @@ function authorizeRequest(request, reply, kind, admitted, profiles) {
 
 function resultError(result) {
   switch (result.status) {
-    case 'denied': return { status: 429, error: ERRORS.rateLimitExceeded() };
+    case 'denied': return result.reason === 'hour_changed'
+      ? { status: 503, error: ERRORS.serviceUnavailable() }
+      : { status: 429, error: ERRORS.rateLimitExceeded() };
     case 'failed': return { status: 502, error: ERRORS.upstreamError() };
     case 'replayed':
     case 'conflict': return { status: 409, error: ERROR_DETAILS.conflict };
@@ -180,6 +182,7 @@ function serializeResult(reply, result, kind, output) {
   }
   const { status, error } = resultError(result);
   if (status === 429) reply.header('Retry-After', '60');
+  if (result.reason === 'hour_changed') reply.header('Retry-After', '1');
   return openaiError(reply, status, error);
 }
 

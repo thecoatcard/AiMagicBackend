@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { canonicalPayloadHash, claimAdmissionReservationAndDispatch, createOrGetAdmission, discardUnclaimedAdmission } from '../../db/admissions.js';
 import { getRedis } from '../../redis/client.js';
 import { runScript } from '../../redis/scripts.js';
+import { sharedAccountHour } from '../sharedAccountQuota.js';
 import {
   FINALIZE_GATEWAY_RESERVATION_LUA,
   RESERVE_GATEWAY_QUOTA_LUA,
@@ -77,7 +78,8 @@ export async function fastAdmit({ request, reservation, maxProviderMs }) {
   const leaseToken = randomUUID();
   const createdMs = Date.now();
   const scope = { ...reservation, accountEmail: request.accountEmail, installationId: request.installationId,
-    product: request.product, reservationId: requestId };
+    product: request.product, reservationId: requestId,
+    ...(reservation.sharedAccountQuota && { sharedQuotaBucket: sharedAccountHour(createdMs) }) };
   const keys = keysFor(scope);
   const payloadHash = canonicalPayloadHash(request.payload);
   const meta = JSON.stringify({
@@ -85,26 +87,28 @@ export async function fastAdmit({ request, reservation, maxProviderMs }) {
     product: request.product, operation: request.operation, idempotency_key: request.idempotencyKey,
   });
   const { limits, units, quotaTtlSeconds, leaseTtlSeconds } = reservation;
-  const shared = sharedQuotaScriptArgs(scope);
   const recoveryFlag = isGatewayQuotaRecoveryEnabled() ? '1' : '0';
-  const admit = () => runScript(
-    getRedis(), ADMIT_LUA, 6 + shared.keys.length, keys.quota, keys.concurrent, keys.reservation, idempotencyKeyFor(request), requestKey(requestId),
-    keys.ready, ...shared.keys,
-    units.requests, units.tokens, units.concurrent, limits.requests, limits.tokens, limits.concurrent,
-    quotaTtlSeconds, leaseTtlSeconds, leaseToken, requestId, payloadHash, createdMs, REQUEST_TTL_SECONDS, meta,
-    recoveryFlag,
-    ...shared.args,
-  );
-  let journal = await journalFastSharedReservation(scope, leaseToken);
-  let reply = await admit();
-  if (reply[0] === 0 && reply[1] === 'recovering') {
-    // The script wrote nothing, so the same ids can be retried once the state is rebuilt.
-    if (journal) await journal.discard();
-    await ensureGatewayQuotaReady({ force: true });
-    journal = await journalFastSharedReservation(scope, leaseToken);
+  const admit = () => {
+    const shared = sharedQuotaScriptArgs(scope);
+    return runScript(
+      getRedis(), ADMIT_LUA, 6 + shared.keys.length, keys.quota, keys.concurrent, keys.reservation, idempotencyKeyFor(request), requestKey(requestId),
+      keys.ready, ...shared.keys,
+      units.requests, units.tokens, units.concurrent, limits.requests, limits.tokens, limits.concurrent,
+      quotaTtlSeconds, leaseTtlSeconds, leaseToken, requestId, payloadHash, createdMs, REQUEST_TTL_SECONDS, meta,
+      recoveryFlag, ...shared.args,
+    );
+  };
+  let reply;
+  for (let round = 0; round < (reservation.sharedAccountQuota ? 3 : 2); round++) {
+    const journal = await journalFastSharedReservation(scope, leaseToken);
     reply = await admit();
+    if (reply[0] === 1) break;
+    if (journal) await journal.discard();
+    // Neither refusal changes counters. Keep the same logical admission for retry.
+    if (reply[1] === 'hour_changed') scope.sharedQuotaBucket = reply[2];
+    else if (reply[1] === 'recovering') await ensureGatewayQuotaReady({ force: true });
+    else break;
   }
-  if (reply[0] !== 1 && journal) await journal.discard();
   if (claim && reply[0] !== 1) await discardUnclaimedAdmission(requestId);
   if (reply[0] === 2) {
     const [, existingId, existingHash, state, createdMs] = reply;

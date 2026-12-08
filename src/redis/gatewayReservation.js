@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { getRedis } from './client.js';
 import { runScript } from './scripts.js';
-import { SHARED_HOUR_MS, sharedAccountQuotaKey } from '../gateway/sharedAccountQuota.js';
+import { SHARED_HOUR_MS, sharedAccountHour, sharedAccountQuotaKey } from '../gateway/sharedAccountQuota.js';
 
 const REDIS_TIME_MS = `
   local time = redis.call('TIME')
@@ -35,6 +35,8 @@ export const RESERVE_GATEWAY_QUOTA_LUA = `
     sharedKey = KEYS[#KEYS]
     sharedRequests, sharedTokens = 0, 0
     hour = math.floor(now / ${SHARED_HOUR_MS})
+    -- The durable journal must describe the same hour Redis charges.
+    if tonumber(ARGV[#ARGV - 3]) ~= hour then return {0, 'hour_changed', hour} end
     hourEnd = (hour + 1) * ${SHARED_HOUR_MS}
     local prior = redis.call('GET', sharedKey)
     if prior then
@@ -203,19 +205,25 @@ export async function reserveGatewayQuota(input) {
   if (recovery) return reserveWithRecovery(input);
   const keys = keysFor(input);
   const leaseToken = randomUUID();
-  const [allowed, reason] = await evalReserve(RESERVE_GATEWAY_QUOTA_LUA, [keys.quota, keys.concurrent, keys.reservation], input, leaseToken);
+  const names = [keys.quota, keys.concurrent, keys.reservation];
+  let result = await evalReserve(RESERVE_GATEWAY_QUOTA_LUA, names, input, leaseToken);
+  if (result[1] === 'hour_changed') {
+    result = await evalReserve(RESERVE_GATEWAY_QUOTA_LUA, names, { ...input, sharedQuotaBucket: result[2] }, leaseToken);
+  }
+  const [allowed, reason] = result;
   if (allowed === 1 && reason === 'reserved') return { allowed: true, reason, leaseToken };
   return { allowed: false, reason };
 }
 
-export function sharedQuotaScriptArgs({ accountEmail, sharedAccountQuota }) {
+export function sharedQuotaScriptArgs({ accountEmail, sharedAccountQuota, sharedQuotaBucket = sharedAccountHour() }) {
   if (!sharedAccountQuota) return { keys: [], args: [] };
   const { mode, requests, tokens } = sharedAccountQuota;
   if ((mode !== 'shadow' && mode !== 'enforce') ||
-      !Number.isSafeInteger(requests) || requests < 0 || !Number.isSafeInteger(tokens) || tokens < 0) {
+      !Number.isSafeInteger(requests) || requests < 0 || !Number.isSafeInteger(tokens) || tokens < 0 ||
+      !Number.isSafeInteger(sharedQuotaBucket) || sharedQuotaBucket < 0) {
     throw new TypeError('Invalid shared account quota');
   }
-  return { keys: [sharedAccountQuotaKey(accountEmail)], args: [requests, tokens, mode] };
+  return { keys: [sharedAccountQuotaKey(accountEmail)], args: [sharedQuotaBucket, requests, tokens, mode] };
 }
 
 function evalReserve(script, keyNames, input, leaseToken) {
@@ -314,7 +322,9 @@ async function reserveWithRecovery(input) {
     leaseTtlSeconds: input.leaseTtlSeconds,
   };
   const attempt = randomUUID();
-  for (let round = 0; round < 2; round++) {
+  let bucket = input.sharedAccountQuota ? sharedAccountHour() : undefined;
+  let lastReason = 'recovering';
+  for (let round = 0; round < (input.sharedAccountQuota ? 3 : 2); round++) {
     const redis = getRedis();
     const changed = recovery.verifiedClient !== redis;
     if (changed || Date.now() - (state.readyCheckedAt ?? 0) >= READY_RECHECK_MS) {
@@ -322,10 +332,17 @@ async function reserveWithRecovery(input) {
       state.readyCheckedAt = Date.now();
     }
     const leaseToken = randomUUID();
-    await journal.record({ ...entry, attempt, leaseToken });
-    const [allowed, reason] = await evalReserve(
-      GUARDED_RESERVE_LUA, [keys.quota, keys.concurrent, keys.reservation, keys.ready], input, leaseToken,
+    await journal.record({ ...entry, attempt, leaseToken, ...(bucket !== undefined && { sharedQuotaBucket: bucket }) });
+    const [allowed, reason, serverBucket] = await evalReserve(
+      GUARDED_RESERVE_LUA, [keys.quota, keys.concurrent, keys.reservation, keys.ready],
+      { ...input, sharedQuotaBucket: bucket }, leaseToken,
     );
+    lastReason = reason;
+    if (reason === 'hour_changed') {
+      await journal.discard(entry.id, attempt);
+      bucket = serverBucket;
+      continue;
+    }
     if (reason === 'recovering') {
       state.readyCheckedAt = 0;
       await journal.discard(entry.id, attempt).catch(() => {});
@@ -338,7 +355,7 @@ async function reserveWithRecovery(input) {
     if (reason !== 'replayed') await journal.discard(entry.id, attempt).catch(() => {});
     return { allowed: false, reason };
   }
-  return { allowed: false, reason: 'recovering' };
+  return { allowed: false, reason: lastReason };
 }
 
 async function recoverQuotaState({ listActive }, redis) {
@@ -349,11 +366,14 @@ async function recoverQuotaState({ listActive }, redis) {
     }
   } catch { /* CONFIG can be disabled on managed Redis. */ }
   const now = Date.now();
+  const active = await listActive(new Date(now));
   const scopes = new Map();
   const sharedScopes = new Map();
-  const hour = Math.floor(now / SHARED_HOUR_MS);
+  const hasSharedQuota = active.some(entry => entry.shared_account_quota === true);
+  const [redisSeconds] = hasSharedQuota ? await redis.time() : [];
+  const hour = hasSharedQuota ? sharedAccountHour(Number(redisSeconds) * 1000) : 0;
   const end = (hour + 1) * SHARED_HOUR_MS;
-  for (const entry of await listActive(new Date(now))) {
+  for (const entry of active) {
     const keys = keysFor({
       accountEmail: entry.account_email,
       installationId: entry.installation_id,
@@ -363,7 +383,8 @@ async function recoverQuotaState({ listActive }, redis) {
     const scope = scopes.get(keys.quota) ?? { keys, entries: [] };
     scope.entries.push({ entry, marker: keys.reservation });
     scopes.set(keys.quota, scope);
-    if (entry.shared_account_quota === true && Math.floor(entry.reserved_at.getTime() / SHARED_HOUR_MS) === hour) {
+    if (entry.shared_account_quota === true &&
+        (entry.shared_account_bucket ?? sharedAccountHour(entry.reserved_at.getTime())) === hour) {
       const key = sharedAccountQuotaKey(entry.account_email);
       const count = sharedScopes.get(key) ?? { requests: 0, tokens: 0 };
       count.requests += entry.units.requests;
@@ -401,7 +422,6 @@ async function recoverQuotaState({ listActive }, redis) {
     );
   }
   for (const [key, count] of sharedScopes) {
-    if (Date.now() >= end) break;
     // A returning Redis may know about admissions that were not yet persisted.
     // Preserve the higher count for this hour. Recovery trades possible overcount
     // for keeping enforcement safe while a Redis instance is unavailable.
@@ -414,6 +434,8 @@ async function recoverQuotaState({ listActive }, redis) {
 const RESTORE_SHARED_ACCOUNT_QUOTA_LUA = `
   if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
   local hour, requests, tokens = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+  ${REDIS_TIME_MS}
+  if math.floor(now / ${SHARED_HOUR_MS}) ~= hour then return 0 end
   local value = redis.call('GET', KEYS[2])
   if value then
     local priorHour, priorRequests, priorTokens = string.match(value, '^(%d+),(%d+),(%d+)$')
