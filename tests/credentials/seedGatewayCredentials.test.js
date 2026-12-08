@@ -11,7 +11,7 @@ describe('seedGatewayCredentials', () => {
     expect(result).toEqual({ status: 'seeded', seeded: 2 });
     expect(create).toHaveBeenCalledTimes(2);
     expect(create).toHaveBeenCalledWith({
-      material: 'key-a', scope: { products: ['web', 'flow', 'dictation', 'interview'] },
+      material: 'key-a', scope: { products: [...GATEWAY_PRODUCTS] },
     });
   });
 

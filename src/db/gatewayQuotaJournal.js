@@ -1,4 +1,5 @@
 import { getDb } from './client.js';
+import { SHARED_HOUR_MS } from '../gateway/sharedAccountQuota.js';
 
 const COLLECTION = 'gateway_quota_journal';
 const MAJORITY_WRITE = { writeConcern: { w: 'majority' } };
@@ -22,34 +23,39 @@ async function collection() {
 /**
  * Durable intent for one Redis quota reservation. It is written before Redis is
  * touched, so a lost Redis instance can be rebuilt without ever under-counting.
- * Replays of the same reservation keep the first entry's timing. Each caller
- * stamps its own `attempt`, and only that attempt may discard the entry, so a
- * denied attempt cannot delete the entry of a concurrent admitted one.
+ * The first attempt owns the timing and lease token. Only that attempt can
+ * discard the entry when Redis confirms it did not admit the request.
  */
 export async function recordQuotaReservation({
   id, accountEmail, installationId, product, reservationId, units, quotaTtlSeconds, leaseTtlSeconds,
   attempt, leaseToken,
+  sharedAccountQuota, sharedQuotaBucket,
 }) {
   const reservedAt = new Date();
   const quotaExpiresAt = new Date(reservedAt.getTime() + quotaTtlSeconds * 1000);
   const leaseExpiresAt = new Date(reservedAt.getTime() + leaseTtlSeconds * 1000);
+  const sharedExpiresAt = sharedQuotaBucket === undefined ? 0 : (sharedQuotaBucket + 1) * SHARED_HOUR_MS;
   const entries = await collection();
   await ensureIndexes(entries);
   const result = await entries.updateOne({ _id: id }, {
-    $set: { attempt, ...(leaseToken && { lease_token: leaseToken }) },
     $setOnInsert: {
+      attempt,
+      ...(leaseToken && { lease_token: leaseToken }),
       account_email: accountEmail,
       installation_id: installationId,
       product,
       reservation_id: reservationId,
       units,
+      ...(sharedAccountQuota && { shared_account_quota: true }),
+      ...(sharedQuotaBucket !== undefined && { shared_account_bucket: sharedQuotaBucket }),
       reserved_at: reservedAt,
       quota_expires_at: quotaExpiresAt,
       lease_expires_at: leaseExpiresAt,
-      retain_until: new Date(Math.max(quotaExpiresAt, leaseExpiresAt)),
+      retain_until: new Date(Math.max(quotaExpiresAt, leaseExpiresAt, sharedExpiresAt)),
     },
   }, { upsert: true, ...MAJORITY_WRITE });
   if (result?.acknowledged !== true) throw new Error('Quota journal write was not acknowledged');
+  return result.upsertedCount === 1;
 }
 
 export async function discardQuotaReservation(id, attempt) {
@@ -75,12 +81,15 @@ export async function listActiveQuotaReservations(now = new Date()) {
     .limit(MAX_ACTIVE_ENTRIES + 1 - rows.length)
     .toArray();
   if (rows.length + fast.length > MAX_ACTIVE_ENTRIES) throw new Error('Quota journal is too large to recover safely');
-  return [...rows, ...fast.map(doc => ({
+  const journaled = new Set(rows.map(row => row.reservation_id));
+  return [...rows, ...fast.filter(doc => !journaled.has(doc.request_id)).map(doc => ({
     account_email: doc.account_email,
     installation_id: doc.installation_id,
     product: doc.product,
     reservation_id: doc.request_id,
     units: doc.quota_units,
+    ...(doc.quota_shared_account && { shared_account_quota: true }),
+    ...(doc.quota_shared_account_bucket !== undefined && { shared_account_bucket: doc.quota_shared_account_bucket }),
     reserved_at: doc.quota_reserved_at,
     quota_expires_at: doc.quota_expires_at,
     lease_expires_at: doc.quota_lease_expires_at,

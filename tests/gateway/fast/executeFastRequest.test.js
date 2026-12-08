@@ -33,6 +33,25 @@ beforeEach(() => {
 });
 
 describe('executeFastRequest', () => {
+  it.each([request, { ...request, product: 'api', operation: 'api_chat' }])('uses the leased key for $product', async sharedRequest => {
+    const providerLease = { credentialId: credentialB, leaseToken: 'shared-provider', product: sharedRequest.product };
+    deps.sharedPool = {
+      acquire: vi.fn().mockResolvedValue(providerLease),
+      read: vi.fn().mockResolvedValue('leased-key'),
+      release: vi.fn().mockResolvedValue(true),
+    };
+    const shared = { ...reservation, sharedAccountQuota: { mode: 'enforce', requests: 600, tokens: 2_000_000 } };
+    await expect(execute({ request: sharedRequest, reservation: shared })).resolves.toMatchObject({ status: 'succeeded' });
+    await flushFastFinishes();
+    expect(deps.ring.lease).not.toHaveBeenCalled();
+    expect(deps.ring.cachedMaterial).not.toHaveBeenCalled();
+    expect(deps.ring.material).not.toHaveBeenCalled();
+    expect(deps.sharedPool.acquire).toHaveBeenCalledWith({ product: sharedRequest.product, credentialId: credentialA, ttlMs: 5000 });
+    expect(deps.sharedPool.read).toHaveBeenCalledWith(providerLease);
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ credentialId: credentialB, credentialKey: 'leased-key' }));
+    expect(deps.sharedPool.release).toHaveBeenCalledExactlyOnceWith(providerLease);
+  });
+
   it('serves a request with one admit and no database access, then queues the result', async () => {
     await expect(execute()).resolves.toMatchObject({ status: 'succeeded', requestId, value: 'ok',
       usage: { source: 'observed', input_tokens: 3 } });

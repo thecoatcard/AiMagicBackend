@@ -49,9 +49,10 @@ vi.mock('../../src/db/credentials.js', async original => ({
 vi.mock('../../src/services/gemini.js', async original => ({
   ...await original(), batchEmbedContents: vi.fn(), generateContent: vi.fn(), streamGenerateContent: vi.fn(),
 }));
-vi.mock('../../src/developer/keyRateLimit.js', async original => ({
-  ...await original(), checkKeyRate: (...args) => mocks.rateCheck(...args),
-}));
+vi.mock('../../src/developer/keyRateLimit.js', async original => {
+  const actual = await original();
+  return { ...actual, checkKeyRate: (...args) => mocks.redis ? actual.checkKeyRate(...args) : mocks.rateCheck(...args) };
+});
 
 const prefix = '/api/v1';
 const model = 'aimagic-fast';

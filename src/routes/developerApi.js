@@ -17,6 +17,7 @@ import { executeFastRequest } from '../gateway/fast/executeFastRequest.js';
 import { redactDeveloperKey } from '../logging/requestSerializer.js';
 import { getRedis } from '../redis/client.js';
 import { keysFor } from '../redis/gatewayReservation.js';
+import { getSharedAccountQuota, sharedAccountQuotaKey } from '../gateway/sharedAccountQuota.js';
 import { chatSchema, embeddingsSchema, modelsSchema } from './developerApiSchemas.js';
 
 const PRODUCT = 'api';
@@ -24,6 +25,7 @@ const CHAT_BODY_LIMIT = 20 * 1024 * 1024;
 const QUOTA_HEADER_TIMEOUT_MS = 75;
 const quotaHeaderSnapshot = Symbol('quotaHeaderSnapshot');
 const hourlyLimits = Symbol('hourlyLimits');
+const sharedHourlyLimits = Symbol('sharedHourlyLimits');
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 const CONTEXT_DENIALS = new Set(['input_too_large', 'history_too_long', 'attachment_not_allowed']);
 const MODEL_CREATED = 1796688000; // 2026-12-08, the version 1 model catalog date.
@@ -52,7 +54,8 @@ async function readAccountQuota(request) {
   try {
     const redis = getRedis();
     if (redis.status !== 'ready') return;
-    const { quota } = keysFor({
+    const shared = request[sharedHourlyLimits]?.mode === 'enforce';
+    const { quota } = shared ? { quota: sharedAccountQuotaKey(user.email) } : keysFor({
       accountEmail: user.email, installationId: user.installationId, product: PRODUCT, reservationId: 'rate-headers',
     });
     const results = await Promise.race([
@@ -62,7 +65,8 @@ async function readAccountQuota(request) {
     if (!results) return;
     const [[readError, value], [ttlError, ttl]] = results;
     if (readError || ttlError) return;
-    const count = value === null ? 0 : Number(/^\d+,(\d+)$/.exec(value)?.[1]);
+    const quotaPattern = shared ? /^\d+,\d+,(\d+)$/ : /^\d+,(\d+)$/;
+    const count = value === null ? 0 : Number(quotaPattern.exec(value)?.[1]);
     if (!Number.isSafeInteger(count)) return;
     return { limit, remaining: Math.max(0, limit - count), resetSeconds: Math.ceil(Math.max(0, ttl) / 1000) };
   } catch {
@@ -138,7 +142,11 @@ function authorizeRequest(request, reply, kind, admitted, profiles) {
   const { maxOutputTokens } = translated;
   const profile = Object.freeze({
     ...policy.profile,
-    limits: Object.freeze({ ...policy.profile.limits, ...request[hourlyLimits] }),
+    limits: Object.freeze({
+      ...policy.profile.limits,
+      requests: request[hourlyLimits].requests,
+      tokens: request[hourlyLimits].tokens,
+    }),
     ...(maxOutputTokens !== undefined && { maxOutputTokens: Math.min(policy.profile.maxOutputTokens, maxOutputTokens) }),
   });
   const { email, installationId, apiKeyId } = request.user;
@@ -158,7 +166,9 @@ function authorizeRequest(request, reply, kind, admitted, profiles) {
 
 function resultError(result) {
   switch (result.status) {
-    case 'denied': return { status: 429, error: ERRORS.rateLimitExceeded() };
+    case 'denied': return result.reason === 'hour_changed'
+      ? { status: 503, error: ERRORS.serviceUnavailable() }
+      : { status: 429, error: ERRORS.rateLimitExceeded() };
     case 'failed': return { status: 502, error: ERRORS.upstreamError() };
     case 'replayed':
     case 'conflict': return { status: 409, error: ERROR_DETAILS.conflict };
@@ -172,6 +182,7 @@ function serializeResult(reply, result, kind, output) {
   }
   const { status, error } = resultError(result);
   if (status === 429) reply.header('Retry-After', '60');
+  if (result.reason === 'hour_changed') reply.header('Retry-After', '1');
   return openaiError(reply, status, error);
 }
 
@@ -225,6 +236,9 @@ function registerInference(fastify, kind, { profiles, prepare, prepareStream, pr
       }
       const result = await executeFastRequest({
         ...(sse ? streamExecution(prepared, sse) : prepared), signal: controller.signal, request: admission,
+        ...(request[sharedHourlyLimits] && { reservation: {
+          ...prepared.reservation, sharedAccountQuota: request[sharedHourlyLimits],
+        } }),
       });
       if (sse?.started) {
         if (result.status === 'succeeded') return await sse.finish('completed', { usage: result.usage });
@@ -269,7 +283,9 @@ export async function developerApiRoutes(fastify, { gateway = {}, lookupKey, isR
       return openaiError(reply, 503, ERRORS.serviceUnavailable());
     }
     if (!await isDeveloperApiEnabled()) return openaiError(reply, 404, ERROR_DETAILS.notFound);
-    request[hourlyLimits] = await readDeveloperHourlyLimits();
+    const shared = await getSharedAccountQuota();
+    request[sharedHourlyLimits] = shared;
+    request[hourlyLimits] = shared?.mode === 'enforce' ? shared : await readDeveloperHourlyLimits();
     const limit = request[hourlyLimits].tokens;
     if (limit > 0) {
       setTokenHeaders(reply, { limit, remaining: 0, resetSeconds: 0 });

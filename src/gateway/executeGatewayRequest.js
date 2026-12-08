@@ -6,7 +6,6 @@ import {
 } from '../db/admissions.js';
 import { appendGatewayUsageEvent, gatewayUsageScope, normalizeGatewayUsage } from '../db/gatewayUsageEvents.js';
 import {
-  acquireGatewayCredential,
   getGatewayCredentialLeaseRemainingMs,
   releaseGatewayCredential,
 } from '../db/credentials.js';
@@ -17,6 +16,7 @@ import {
   reserveGatewayQuota,
 } from '../redis/gatewayReservation.js';
 import { ensureGatewayExecutionIndexes } from './executionIndexes.js';
+import { sharedProviderPool } from './sharedProviderPool.js';
 
 const MAX_ATTEMPTS = 9;
 
@@ -141,16 +141,9 @@ export async function executeGatewayRequest({
     lease = { ...scope, leaseToken };
     // The first key lease does not depend on the admission state write, so it is taken
     // while that write runs. One database round trip less before the provider call.
-    const takeLease = async wantedCredential => {
-      const first = await acquireGatewayCredential({
-        credentialId: wantedCredential, product: admission.product, ttlMs: maxProviderMs,
-      });
-      // The picked key may have been taken by another request since it was chosen.
-      // Take any other free key instead of failing. Leases stay exclusive.
-      return first ?? acquireGatewayCredential({
-        product: admission.product, ttlMs: maxProviderMs, excludeIds: [wantedCredential],
-      });
-    };
+    const takeLease = credentialId => sharedProviderPool.acquire({
+      credentialId, product: admission.product, ttlMs: maxProviderMs,
+    });
     const firstWanted = gatewayUsageScope({ ...request, credentialId: normalizedCredential }).credential_id;
     const firstLease = takeLease(firstWanted);
     try {

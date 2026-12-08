@@ -4,6 +4,7 @@ import { executeGatewayRequest } from '../gateway/executeGatewayRequest.js';
 import { executeFastRequest } from '../gateway/fast/executeFastRequest.js';
 import { createSseStream } from '../gateway/sseStream.js';
 import { parseGenerateInput } from '../gateway/requestContract.js';
+import { getSharedAccountQuota } from '../gateway/sharedAccountQuota.js';
 
 // Embed bodies are small. Generate and stream may carry inline base64 attachments;
 // the per-profile attachment limits in capabilityPolicy.js stay below this.
@@ -91,6 +92,9 @@ function serializeResult(reply, result, kind, payload) {
     case 'conflict':
       return sendProblem(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This key was already used with a different payload', requestId);
     case 'denied':
+      if (result.reason === 'hour_changed') {
+        return sendProblem(reply.header('Retry-After', '1'), 503, 'GATEWAY_UNAVAILABLE', 'Gateway quota is resetting', requestId);
+      }
       if (result.reason === 'concurrent') reply.header('Retry-After', '1');
       return reply.code(429).send({
         code: 'QUOTA_EXCEEDED',
@@ -187,6 +191,7 @@ function registerOperation(fastify, kind, profiles, prepare) {
     let sse;
     try {
       if (controller.signal.aborted) return;
+      const sharedAccountQuota = await getSharedAccountQuota();
       const prepared = await prepare({ user, profile, input, signal: controller.signal, fastPathEnabled });
       if (controller.signal.aborted) return;
       if (!prepared) return sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
@@ -202,10 +207,11 @@ function registerOperation(fastify, kind, profiles, prepare) {
           } }),
         };
       }
-      // Accounts on the fast path never touch the database in this request. See fast/executeFastRequest.js.
+      // The fast path queues result persistence and uses the same provider pool when enforced.
       const execute = fastPathEnabled ? executeFastRequest : executeGatewayRequest;
       const result = await execute({
         ...execution,
+        ...(sharedAccountQuota && { reservation: { ...execution.reservation, sharedAccountQuota } }),
         releaseConcurrencyOnDisconnect: kind === 'stream',
         signal: controller.signal,
         request: admissionRequest,

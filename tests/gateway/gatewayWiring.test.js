@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { config } from '../../src/config.js';
 import { GATEWAY_CAPABILITY_PROFILES as profiles } from '../../src/gateway/capabilityPolicy.js';
 import {
   isKeyCooling, isModelDemoted, markRateLimited, orderModels, resetProviderHealth,
@@ -29,6 +30,27 @@ function context(product, operation, input, tools = []) {
 
 describe('gateway wiring', () => {
   beforeEach(() => resetProviderHealth());
+
+  it('prepares API and fast app requests from the shared inventory even when their caches are cold', async () => {
+    const previousMode = config.gatewaySharedPoolMode;
+    config.gatewaySharedPoolMode = 'enforce';
+    try {
+      const ring = { selectCached: vi.fn(() => null), select: vi.fn(async () => null) };
+      const selectCredential = vi.fn(async () => credentialId);
+      const wiring = createGatewayWiring({ ring, selectCredential, fastPathFor: () => true });
+
+      const api = context('api', 'api_embed', { texts: ['hello'] });
+      api.input.model = 'embed_default';
+      await expect(wiring.prepareEmbed(api)).resolves.toMatchObject({ credentialId });
+      await expect(wiring.prepare(context('flow', 'flow_cleanup', { text: 'hello' })))
+        .resolves.toMatchObject({ credentialId });
+      expect(selectCredential.mock.calls).toEqual([[{ product: 'api' }], [{ product: 'flow' }]]);
+      expect(ring.selectCached).not.toHaveBeenCalled();
+      expect(ring.select).not.toHaveBeenCalled();
+    } finally {
+      config.gatewaySharedPoolMode = previousMode;
+    }
+  });
 
   it('applies a task override only to its operation and keeps the text fallback chain', async () => {
     vi.mocked(getActiveCredentialMaterial).mockResolvedValue('fixture');
