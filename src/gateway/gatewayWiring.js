@@ -149,11 +149,11 @@ export function createGatewayWiring({
         await recordKeyHealth(user.product, failedId, providerErrorClass, models[modelIndex],
           { scope: providerRateScope, status: providerStatus, serverRetried });
         let nextId = null;
-        // Invalid or unavailable models are not repaired by rotating keys. Try another
-        // key for credential, quota and pre-send failures, and once for a 5xx.
-        // A bad request (400, 404) goes straight to the next model.
+        // Invalid or unavailable models are not repaired by rotating keys. For a 5xx,
+        // try the remaining available credentials in the shared pool before failing
+        // over to another model. A bad request (400, 404) goes straight to that model.
         let rotateKey = providerStatus === undefined || KEY_FAILURES.has(providerStatus);
-        if (SERVER_FAILURES.has(providerStatus) && !serverRetried) {
+        if (SERVER_FAILURES.has(providerStatus)) {
           serverRetried = true;
           rotateKey = true;
         }
