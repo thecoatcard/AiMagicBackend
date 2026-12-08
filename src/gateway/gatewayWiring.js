@@ -12,6 +12,7 @@ import {
 } from './providerHealth.js';
 import { rememberRejectedModel, selectTextModels } from './textModelSelection.js';
 import { decodedBase64Bytes } from './requestContract.js';
+import { credentialProductForPool } from './sharedPoolProducts.js';
 
 // Per model: up to 5 keys, because keys the provider rejects leave rotation.
 const MAX_KEYS_PER_MODEL = 5;
@@ -79,7 +80,9 @@ export function createGatewayWiring({
   providerLog,
 } = {}) {
   function pick(user, args, fastPathEnabled = fastPathFor(user.email)) {
-    if (config.gatewaySharedPoolMode === 'enforce') return selectCredential(args);
+    if (config.gatewaySharedPoolMode === 'enforce') {
+      return selectCredential({ ...args, product: credentialProductForPool(args.product, config.gatewaySharedPoolMode) });
+    }
     if (user.product === 'api') return ring.selectCached(args);
     return fastPathEnabled ? ring.select(args) : selectCredential(args);
   }

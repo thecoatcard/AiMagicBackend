@@ -3,6 +3,8 @@ import { ADMISSION_STATES, transitionAdmission } from '../db/admissions.js';
 import { releaseGatewayCredential } from '../db/credentials.js';
 import { finishProviderAttempt, PROVIDER_ATTEMPT_STATES } from '../db/providerAttempts.js';
 import { finalizeGatewayReservation } from '../redis/gatewayReservation.js';
+import { config } from '../config.js';
+import { credentialProductForPool } from './sharedPoolProducts.js';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const READ_OPTIONS = { readConcern: { level: 'majority' }, readPreference: 'primary' };
@@ -55,7 +57,10 @@ async function releaseCredential(request, attempt) {
   const leaseToken = attempt.credential_lease_token;
   if (typeof leaseToken !== 'string' || !UUID.test(leaseToken)) return;
   try {
-    await releaseGatewayCredential({ credentialId: attempt.credential_id, leaseToken, product: request.product });
+    await releaseGatewayCredential({
+      credentialId: attempt.credential_id, leaseToken,
+      product: credentialProductForPool(request.product, config.gatewaySharedPoolMode),
+    });
   } catch {
     // The durable outcome is settled. MongoDB will allow reuse after expiry.
   }

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { getCredentialKeyProvider } from '../credentials/keyProvider.js';
 import { createCredentialRecord, decryptCredentialMaterial, rewrapCredentialDataKey } from '../credentials/envelope.js';
 import { getDb } from './client.js';
+import { SHARED_PROVIDER_PRODUCT, SHARED_PROVIDER_PRODUCTS } from '../gateway/sharedPoolProducts.js';
 
 const COLLECTION = 'credentials';
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -28,12 +29,15 @@ function requireProduct(product) {
 }
 
 function productScope(product) {
+  const products = product === SHARED_PROVIDER_PRODUCT ? SHARED_PROVIDER_PRODUCTS : null;
   return {
     owner: 'platform',
     kind: 'provider_api_key',
     state: 'active',
     quarantined: { $ne: true },
-    'scope.products': { $type: 'array', $eq: requireProduct(product) },
+    'scope.products': products
+      ? { $type: 'array', $in: products }
+      : { $type: 'array', $eq: requireProduct(product) },
   };
 }
 
