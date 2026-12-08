@@ -5,6 +5,13 @@ Status after PR #1 (`perf/quick-wins-high-bugs`). Section letters and numbers re
 
 ## Done in PR #1
 
+## Developer API phase 1 (private beta) built
+
+- **D0 to D14 implemented** on the `feat/developer-api` branch; deployment and public launch remain pending.
+- Backend supports private beta keys, inference, usage, admin controls and public OpenAPI/guide downloads. The frontend developer console is tracked on `feat/developers`.
+- Keep `DEVELOPER_API_PUBLIC=false`. Before deployment, the owner must supply a stable pepper and select limits in `src/developer/limits.js`.
+- Public launch still requires phases 3 and 4, a Gemini API terms check, and owner-selected limit values.
+
 - **Bugs fixed:** A1 (persist worker batching, no stream trimming), A2 (fast path quota is failover-safe and recovered), A6 (legacy key pool rotation), A7 (batch retry amplification).
 - **Phase 2 quick wins:**
   - JSON logs in production.
@@ -19,7 +26,6 @@ Status after PR #1 (`perf/quick-wins-high-bugs`). Section letters and numbers re
 
 | # | Item | Size | Depends on | Notes |
 |---|---|---|---|---|
-| 1 | **Developer API, phase 1 (D0 to D14), private beta** | 2 to 3 weeks | PR #1 merged | Detailed plan: `docs/superpowers/plans/2026-12-08-developer-api-phase-1.md`. Ships behind `DEVELOPER_API_ENABLED=false` and a per-account beta allowlist. |
 | 2 | Owner sets premium API limit values (E1, D5) | decision | none | Placeholders live in one file (`src/developer/limits.js`) in item 1. |
 | 3 | Check Gemini API terms for resale through rotated keys (D12) | decision | none | Required before public launch, not before the beta. |
 | 4 | Phase 0: measure (benchmarks for gateway, fast path, live) | 1 day | none | Proves the targets in C. |
@@ -43,3 +49,4 @@ Status after PR #1 (`perf/quick-wins-high-bugs`). Section letters and numbers re
 
 - Set `JWT_SECRET` in the deploy environment and in the `.env` used by docker-compose. The image now runs with `NODE_ENV=production` and refuses to start without it.
 - Watch `gateway_persist_backlog` after deploy.
+
