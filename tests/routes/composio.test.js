@@ -57,6 +57,12 @@ describe('Composio routes', () => {
       expect(session.execute).toHaveBeenCalledWith('GMAIL_FETCH_EMAILS', { limit: 2 });
       const metadata = await app.inject({ url: '/v1/composio/tool-meta?tool=GMAIL_FETCH_EMAILS' });
       expect(metadata.json()).toMatchObject({ version: 'v1', readOnly: true });
+      sdk.tools.getRawComposioToolBySlug.mockResolvedValueOnce({ version: 'v1', tags: ['readOnlyHint', 'updateHint'] });
+      const unsafeMetadata = await app.inject({ url: '/v1/composio/tool-meta?tool=GMAIL_SEND_EMAIL' });
+      expect(unsafeMetadata.json()).toMatchObject({ readOnly: false });
+      sdk.tools.getRawComposioToolBySlug.mockResolvedValueOnce({ version: 'v1', tags: ['readOnlyHint'] });
+      const misleadingMetadata = await app.inject({ url: '/v1/composio/tool-meta?tool=GITHUB_DELETE_REPO' });
+      expect(misleadingMetadata.json()).toMatchObject({ readOnly: false });
       const trusted = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'GMAIL_FETCH_EMAILS', arguments: {}, trustedVersion: 'v1' } });
       expect(trusted.statusCode).toBe(200);
       sdk.tools.getRawComposioToolBySlug.mockResolvedValueOnce({ version: 'v2', tags: ['updateHint'] });
