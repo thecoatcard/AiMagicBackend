@@ -81,14 +81,14 @@ describe('per-key request limits', () => {
   });
 
   it.each(['uninitialized', 'connecting', 'rejected', 'command error'])(
-    'fails open with safe headers and warning for Redis %s', async reason => {
+    'reports the counter unavailable with safe headers and warning for Redis %s', async reason => {
       const log = { warn: vi.fn() };
       if (reason === 'uninitialized') getRedis.mockImplementationOnce(() => { throw new Error('internal connection detail'); });
       if (reason === 'connecting') getRedis.mockReturnValueOnce({ multi, status: 'connecting' });
       if (reason === 'rejected') exec.mockRejectedValueOnce(new Error('internal connection detail'));
       if (reason === 'command error') exec.mockResolvedValueOnce([[null, 1], [new Error('internal connection detail')]]);
       expect(await checkKeyRate('key-one', { ...options, log })).toEqual({
-        allowed: true, limit, remaining: limit, resetSeconds: 48,
+        allowed: false, unavailable: true, limit, remaining: 0, resetSeconds: 48,
       });
       expect(log.warn).toHaveBeenCalledOnce();
       expect(JSON.stringify(log.warn.mock.calls)).not.toContain('internal connection detail');

@@ -77,6 +77,11 @@ async function addAccountQuotaHeaders(request, reply, signal) {
 async function applyKeyRate(request, reply) {
   const rate = await checkKeyRate(request.developer.keyId, { log: request.log });
   setRateHeaders(reply, rate);
+  if (rate.unavailable) {
+    reply.header('Cache-Control', 'no-store');
+    openaiError(reply, 503, ERRORS.serviceUnavailable());
+    return false;
+  }
   if (!rate.allowed) openaiError(reply, 429, ERRORS.rateLimitExceeded());
   return rate.allowed;
 }

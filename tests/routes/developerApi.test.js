@@ -21,7 +21,7 @@ const mocks = vi.hoisted(() => ({
     selectCached: vi.fn(), cachedMaterial: vi.fn(), blockApi: vi.fn(), drop: vi.fn(),
   },
   redis: null, quotaRedis: null, routingRead: vi.fn(async () => ({})),
-  quarantineKey: vi.fn(),
+  quarantineKey: vi.fn(), rateCheck: vi.fn(),
 }));
 vi.mock('../../src/redis/client.js', async original => ({
   ...await original(), getRedis: () => mocks.quotaRedis ?? mocks.redis ?? { status: 'end' },
@@ -45,6 +45,9 @@ vi.mock('../../src/db/credentials.js', async original => ({
 }));
 vi.mock('../../src/services/gemini.js', async original => ({
   ...await original(), batchEmbedContents: vi.fn(), generateContent: vi.fn(), streamGenerateContent: vi.fn(),
+}));
+vi.mock('../../src/developer/keyRateLimit.js', async original => ({
+  ...await original(), checkKeyRate: (...args) => mocks.rateCheck(...args),
 }));
 
 const prefix = '/api/v1';
@@ -171,6 +174,7 @@ beforeEach(() => {
   Object.values(gateway).forEach(prepare => prepare.mockClear());
   mocks.admit.mockReset().mockImplementation(admit);
   mocks.finish.mockClear();
+  mocks.rateCheck.mockReset().mockResolvedValue({ allowed: true, limit: 60, remaining: 59, resetSeconds: 30 });
   keyRing.select.mockReset();
   keyRing.lease.mockReset().mockReturnValue('local-lease');
   keyRing.material.mockReset().mockResolvedValue(upstreamDetail);
@@ -224,6 +228,21 @@ describe('Developer API inference routes', () => {
     expect(response.body).not.toContain(upstreamDetail);
     expect(mocks.admit).not.toHaveBeenCalled();
     checkRateHeaders(response.headers);
+  });
+
+  it('returns a sanitized 503 when the per-key Redis counter is unavailable', async () => {
+    mocks.rateCheck.mockResolvedValueOnce({
+      allowed: false, unavailable: true, limit: 60, remaining: 0, resetSeconds: 17,
+    });
+    const response = await inject(app, '/chat/completions', all.key, chat);
+    expect(response.statusCode).toBe(503);
+    expect(response.headers['retry-after']).toBe('17');
+    expect(response.json()).toEqual({ error: {
+      message: 'The API is temporarily unavailable.', type: 'api_error', code: 'service_unavailable', param: null,
+    } });
+    expect(mocks.admit).not.toHaveBeenCalled();
+    expect(gateway.prepare).not.toHaveBeenCalled();
+    expect(response.body).not.toContain(all.key);
   });
 
   it('translates raw validation, body parsing, authentication and context errors safely', async () => {

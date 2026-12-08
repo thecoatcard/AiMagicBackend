@@ -23,7 +23,7 @@ export async function checkKeyRate(keyId, { now = Date.now, log = console } = {}
     return { allowed: count <= limit, limit, remaining: Math.max(0, limit - count), resetSeconds };
   } catch {
     log.warn({ keyId }, 'Developer API rate counter unavailable');
-    return { allowed: true, limit, remaining: limit, resetSeconds };
+    return { allowed: false, unavailable: true, limit, remaining: 0, resetSeconds };
   }
 }
 
