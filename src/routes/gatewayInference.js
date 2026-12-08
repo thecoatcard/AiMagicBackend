@@ -156,7 +156,8 @@ function admitRequest(request, reply, kind, profiles, prepare) {
         ? { model: input.model, input: { text: input.input.text } }
         : { model: input.model, input: { ...input.input }, tools: [...input.tools] },
   };
-  return { user, input, profile: policy.profile, admissionRequest };
+  const fastPathEnabled = user.product === 'api' || Boolean(config.fastPathFor?.(user.email));
+  return { user, input, profile: policy.profile, admissionRequest, fastPathEnabled };
 }
 
 function streamErrorEvent(result) {
@@ -176,7 +177,7 @@ function registerOperation(fastify, kind, profiles, prepare) {
   fastify.post(`/v1/ai/${kind}`, { bodyLimit: kind === 'embed' || kind === 'speak' ? EMBED_BODY_LIMIT : INLINE_BODY_LIMIT }, async (request, reply) => {
     const admitted = admitRequest(request, reply, kind, profiles, prepare);
     if (!admitted) return reply;
-    const { user, input, profile, admissionRequest } = admitted;
+    const { user, input, profile, admissionRequest, fastPathEnabled } = admitted;
 
     const controller = new AbortController();
     const onClose = () => { if (!reply.raw.writableEnded) controller.abort(); };
@@ -185,7 +186,7 @@ function registerOperation(fastify, kind, profiles, prepare) {
     let sse;
     try {
       if (controller.signal.aborted) return;
-      const prepared = await prepare({ user, profile, input, signal: controller.signal });
+      const prepared = await prepare({ user, profile, input, signal: controller.signal, fastPathEnabled });
       if (controller.signal.aborted) return;
       if (!prepared) return sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
       let execution = prepared;
@@ -201,7 +202,7 @@ function registerOperation(fastify, kind, profiles, prepare) {
         };
       }
       // Accounts on the fast path never touch the database in this request. See fast/executeFastRequest.js.
-      const execute = config.fastPathFor?.(user.email) ? executeFastRequest : executeGatewayRequest;
+      const execute = fastPathEnabled ? executeFastRequest : executeGatewayRequest;
       const result = await execute({
         ...execution,
         signal: controller.signal,

@@ -78,9 +78,9 @@ export function createGatewayWiring({
   ring = keyRing,
   providerLog,
 } = {}) {
-  function pick(user, args) {
+  function pick(user, args, fastPathEnabled = fastPathFor(user.email)) {
     if (user.product === 'api') return ring.selectCached(args);
-    return fastPathFor(user.email) ? ring.select(args) : selectCredential(args);
+    return fastPathEnabled ? ring.select(args) : selectCredential(args);
   }
   function persistKeyHealth(product, credentialId, write) {
     if (product !== 'api') return write();
@@ -107,9 +107,9 @@ export function createGatewayWiring({
     }
   }
 
-  async function common({ user, profile, input }) {
+  async function common({ user, profile, input, fastPathEnabled }) {
     if (input.tools?.some(name => !isMappedTool(name))) return null;
-    const credentialId = await pick(user, { product: user.product });
+    const credentialId = await pick(user, { product: user.product }, fastPathEnabled);
     if (!credentialId) return null;
     return {
       credentialId,
@@ -123,7 +123,7 @@ export function createGatewayWiring({
     };
   }
 
-  async function textCandidates({ user, profile, input, credentialId, build }) {
+  async function textCandidates({ user, profile, input, credentialId, build, fastPathEnabled }) {
     const [assigned, fallbacks] = await Promise.all([
       getAssignedModel(user.product, input.operation), resolveTextModels(profile.providerModels[input.model]),
     ]);
@@ -135,7 +135,7 @@ export function createGatewayWiring({
     // The key picked before the model was known may be cooling for this model. Pick another then.
     let firstId = credentialId;
     if (isKeyCooling(firstId, models[0])) {
-      const other = await pick(user, { product: user.product, excludeIds: [firstId, ...coolingKeyIds(models[0])] });
+      const other = await pick(user, { product: user.product, excludeIds: [firstId, ...coolingKeyIds(models[0])] }, fastPathEnabled);
       if (other) firstId = other;
     }
     let modelIndex = 0;
@@ -157,7 +157,7 @@ export function createGatewayWiring({
           rotateKey = true;
         }
         if (rotateKey && tried.size < MAX_KEYS_PER_MODEL) {
-          nextId = await pick(user, { product: user.product, excludeIds: [...new Set([...tried, ...coolingKeyIds(models[modelIndex])])] });
+          nextId = await pick(user, { product: user.product, excludeIds: [...new Set([...tried, ...coolingKeyIds(models[modelIndex])])] }, fastPathEnabled);
           if (tried.has(nextId)) nextId = null;
         }
         if (!nextId) {
@@ -166,8 +166,8 @@ export function createGatewayWiring({
           tried = new Set();
           serverRetried = false;
           const cooling = coolingKeyIds(models[modelIndex]);
-          nextId = await pick(user, { product: user.product, ...(cooling.length && { excludeIds: cooling }) });
-          nextId ??= cooling.length ? await pick(user, { product: user.product }) : null;
+          nextId = await pick(user, { product: user.product, ...(cooling.length && { excludeIds: cooling }) }, fastPathEnabled);
+          nextId ??= cooling.length ? await pick(user, { product: user.product }, fastPathEnabled) : null;
           if (!nextId) return null;
         }
         tried.add(nextId);
@@ -180,8 +180,9 @@ export function createGatewayWiring({
     async prepare(context) {
       const base = await common(context);
       if (!base) return null;
-      const { profile, input, user } = context;
+      const { profile, input, user, fastPathEnabled } = context;
       const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
+        fastPathEnabled,
         build: (providerModel, credentialId) => ({ credentialId, dispatch: createGeminiTextDispatch({
           providerModel,
           text: input.input.text,
@@ -235,9 +236,10 @@ export function createGatewayWiring({
     async prepareStream(context) {
       const base = await common(context);
       if (!base) return null;
-      const { profile, input, user } = context;
+      const { profile, input, user, fastPathEnabled } = context;
       const { maxEvents, maxEventBytes, maxStreamBytes, drainTimeoutMs, maxUpstreamBytes, maxLineBytes } = profile.stream;
       const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
+        fastPathEnabled,
         build: (providerModel, credentialId) => ({ credentialId, createDispatch: createGeminiStreamDispatch({
           providerModel,
           text: input.input.text,

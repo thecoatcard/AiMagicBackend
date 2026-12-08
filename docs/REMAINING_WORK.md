@@ -23,6 +23,8 @@ Status after PR #1 (`perf/quick-wins-high-bugs`). Section letters and numbers re
 - **Follow-ups from the final review:**
   - The persist worker follows a failover.
   - The quota check runs at startup.
+- **Additional fixes on the current branch:** Live setup retries another free key after a lease race (A5), and HTTP gateway execution carries one fast-path decision through key selection and dispatch (A11).
+- **Small cleanup:** `pino-pretty` is now a dev dependency, and restoring system config from MongoDB clears cached flags.
 
 ## Left, in recommended order
 
