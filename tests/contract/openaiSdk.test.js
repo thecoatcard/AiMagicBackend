@@ -9,7 +9,7 @@ import { buildServer } from '../../src/server.js';
 
 vi.mock('../../src/redis/systemConfig.js', async original => ({
   ...await original(),
-  getSystemConfigCached: vi.fn().mockResolvedValue('1'),
+  getSystemConfigCached: vi.fn(async key => key === 'developer_api_enabled' ? '1' : null),
 }));
 
 const state = vi.hoisted(() => ({

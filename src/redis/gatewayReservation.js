@@ -26,8 +26,9 @@ export const RESERVE_GATEWAY_QUOTA_LUA = `
     end
   end
 
-  if requestCount > requestLimit - requestUnits then return {0, 'requests'} end
-  if tokenCount > tokenLimit - tokenUnits then return {0, 'tokens'} end
+  -- A zero limit disables enforcement but keeps usage in the same window.
+  if requestLimit ~= 0 and requestCount > requestLimit - requestUnits then return {0, 'requests'} end
+  if tokenLimit ~= 0 and tokenCount > tokenLimit - tokenUnits then return {0, 'tokens'} end
 
   ${REDIS_TIME_MS}
   local activeScores = '(' .. string.format('%.0f', now)

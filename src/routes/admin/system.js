@@ -1,6 +1,7 @@
 import { ObjectId } from 'mongodb';
 import { config } from '../../config.js';
 import { applyFastPathSetting } from '../../gateway/fast/fastPathFlag.js';
+import { hourlyLimitSettings } from '../../developer/hourlyLimits.js';
 import {
   getAllSystemConfig,
   setSystemConfig,
@@ -40,6 +41,7 @@ export async function adminSystemRoutes(fastify) {
       developer_api_public:    config.developerApiEnabled && config.developerApiPublic && cfg.developer_api_public === '1',
       developer_api_env_enabled: config.developerApiEnabled,
       developer_api_env_public: config.developerApiPublic,
+      ...hourlyLimitSettings(cfg),
       default_per_min:         parseInt(cfg.default_per_min,         10) || 60,
       alert_failure_threshold: parseInt(cfg.alert_failure_threshold, 10) || 10,
       alert_queue_threshold:   parseInt(cfg.alert_queue_threshold,   10) || 100,
@@ -69,6 +71,10 @@ export async function adminSystemRoutes(fastify) {
           gateway_fast_path:       { type: 'boolean' },
           developer_api_enabled:   { type: 'boolean' },
           developer_api_public:    { type: 'boolean' },
+          developer_api_hourly_requests: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+          developer_api_hourly_requests_enabled: { type: 'boolean' },
+          developer_api_hourly_tokens: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+          developer_api_hourly_tokens_enabled: { type: 'boolean' },
           default_per_min:         { type: 'integer', minimum: 1 },
           alert_failure_threshold: { type: 'integer', minimum: 1 },
           alert_queue_threshold:   { type: 'integer', minimum: 1 },

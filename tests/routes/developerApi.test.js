@@ -21,12 +21,12 @@ const mocks = vi.hoisted(() => ({
     lease: vi.fn(), material: vi.fn(), release: vi.fn(), select: vi.fn(),
     selectCached: vi.fn(), cachedMaterial: vi.fn(), blockApi: vi.fn(), drop: vi.fn(),
   },
-  redis: null, quotaRedis: null, routingRead: vi.fn(async () => ({})),
+  redis: null, quotaRedis: null, systemConfig: {}, routingRead: vi.fn(async () => ({})),
   quarantineKey: vi.fn(), rateCheck: vi.fn(),
 }));
 vi.mock('../../src/redis/client.js', async original => ({
   ...await original(), getRedis: () => mocks.quotaRedis ?? mocks.redis ?? {
-    status: 'end', hget: async () => null,
+    status: 'end', hget: async (_hash, field) => mocks.systemConfig[field] ?? null,
   },
 }));
 vi.mock('../../src/gateway/fast/fastStore.js', async original => {
@@ -171,6 +171,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   clearSystemConfigCache();
+  mocks.systemConfig = {};
   ready = true;
   config.developerApiEnabled = true;
   lookupKey.mockClear();
@@ -196,6 +197,27 @@ afterAll(async () => {
 });
 
 describe('Developer API inference routes', () => {
+  it('uses owner limits in admission and omits headers for a disabled token cap', async () => {
+    mocks.systemConfig = {
+      developer_api_hourly_requests: '250',
+      developer_api_hourly_tokens: '20000',
+      developer_api_hourly_tokens_enabled: '0',
+    };
+    const response = await inject(app, '/chat/completions', all.key, chat);
+    expect(response.statusCode).toBe(200);
+    expect(mocks.admit.mock.calls[0][0].reservation.limits).toEqual({ requests: 250, tokens: 0, concurrent: 4 });
+    expect(response.headers['x-ratelimit-limit-tokens']).toBeUndefined();
+    expect(response.headers['x-ratelimit-limit-requests']).toBe('60');
+
+    mocks.systemConfig.developer_api_hourly_tokens_enabled = '1';
+    mocks.systemConfig.developer_api_hourly_requests_enabled = '0';
+    clearSystemConfigCache();
+    const next = await inject(app, '/chat/completions', all.key, chat);
+    expect(next.statusCode).toBe(200);
+    expect(mocks.admit.mock.calls[1][0].reservation.limits).toEqual({ requests: 0, tokens: 20000, concurrent: 4 });
+    expect(next.headers['x-ratelimit-limit-tokens']).toBe('20000');
+  });
+
   it('uses API key auth, public aliases, the narrowed immutable profile and account admission', async () => {
     const response = await inject(app, '/chat/completions', all.key, { ...chat, max_completion_tokens: 17 },
       { 'idempotency-key': 'caller-key_1' });

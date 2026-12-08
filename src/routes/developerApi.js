@@ -6,6 +6,7 @@ import { apiKeyAuth } from '../developer/apiKeyAuth.js';
 import { ERRORS, openaiError } from '../developer/errors.js';
 import { checkKeyRate, setRateHeaders } from '../developer/keyRateLimit.js';
 import { ACCOUNT_LIMITS, KEY_REQUESTS_PER_MINUTE } from '../developer/limits.js';
+import { readDeveloperHourlyLimits } from '../developer/hourlyLimits.js';
 import { DEVELOPER_MODELS, resolveDeveloperModel } from '../developer/models.js';
 import { createOpenAiSseStream } from '../developer/openaiSse.js';
 import {
@@ -22,6 +23,7 @@ const PRODUCT = 'api';
 const CHAT_BODY_LIMIT = 20 * 1024 * 1024;
 const QUOTA_HEADER_TIMEOUT_MS = 75;
 const quotaHeaderSnapshot = Symbol('quotaHeaderSnapshot');
+const hourlyLimits = Symbol('hourlyLimits');
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 const CONTEXT_DENIALS = new Set(['input_too_large', 'history_too_long', 'attachment_not_allowed']);
 const MODEL_CREATED = 1796688000; // 2026-12-08, the version 1 model catalog date.
@@ -44,8 +46,8 @@ function setTokenHeaders(reply, { limit, remaining, resetSeconds }) {
 
 async function readAccountQuota(request) {
   const user = request.user;
-  if (!user || request.raw.destroyed && !request.raw.complete) return;
-  const limit = ACCOUNT_LIMITS.tokens;
+  const limit = request[hourlyLimits]?.tokens;
+  if (!user || !limit || request.raw.destroyed && !request.raw.complete) return;
   let timer;
   try {
     const redis = getRedis();
@@ -134,8 +136,11 @@ function authorizeRequest(request, reply, kind, admitted, profiles) {
     return null;
   }
   const { maxOutputTokens } = translated;
-  const profile = maxOutputTokens === undefined ? policy.profile
-    : Object.freeze({ ...policy.profile, maxOutputTokens: Math.min(policy.profile.maxOutputTokens, maxOutputTokens) });
+  const profile = Object.freeze({
+    ...policy.profile,
+    limits: Object.freeze({ ...policy.profile.limits, ...request[hourlyLimits] }),
+    ...(maxOutputTokens !== undefined && { maxOutputTokens: Math.min(policy.profile.maxOutputTokens, maxOutputTokens) }),
+  });
   const { email, installationId, apiKeyId } = request.user;
   return {
     input,
@@ -252,7 +257,7 @@ export async function developerApiRoutes(fastify, { gateway = {}, lookupKey, isR
     return openaiError(reply, 503, ERRORS.serviceUnavailable());
   });
 
-  fastify.addHook('onRequest', async (_request, reply) => {
+  fastify.addHook('onRequest', async (request, reply) => {
     setRateHeaders(reply, {
       allowed: true, limit: KEY_REQUESTS_PER_MINUTE, remaining: 0,
       resetSeconds: Math.ceil((60_000 - Date.now() % 60_000) / 1000),
@@ -264,6 +269,15 @@ export async function developerApiRoutes(fastify, { gateway = {}, lookupKey, isR
       return openaiError(reply, 503, ERRORS.serviceUnavailable());
     }
     if (!await isDeveloperApiEnabled()) return openaiError(reply, 404, ERROR_DETAILS.notFound);
+    request[hourlyLimits] = await readDeveloperHourlyLimits();
+    const limit = request[hourlyLimits].tokens;
+    if (limit > 0) {
+      setTokenHeaders(reply, { limit, remaining: 0, resetSeconds: 0 });
+    } else {
+      reply.removeHeader('x-ratelimit-limit-tokens');
+      reply.removeHeader('x-ratelimit-remaining-tokens');
+      reply.removeHeader('x-ratelimit-reset-tokens');
+    }
   });
   fastify.addHook('preHandler', async (request, reply) => apiKeyAuth(request, reply, { lookup: lookupKey }));
   fastify.addHook('onSend', async (request, reply, payload) => {
