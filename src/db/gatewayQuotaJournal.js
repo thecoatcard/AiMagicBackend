@@ -29,6 +29,7 @@ async function collection() {
 export async function recordQuotaReservation({
   id, accountEmail, installationId, product, reservationId, units, quotaTtlSeconds, leaseTtlSeconds,
   attempt, leaseToken,
+  sharedAccountQuota,
 }) {
   const reservedAt = new Date();
   const quotaExpiresAt = new Date(reservedAt.getTime() + quotaTtlSeconds * 1000);
@@ -43,6 +44,7 @@ export async function recordQuotaReservation({
       product,
       reservation_id: reservationId,
       units,
+      ...(sharedAccountQuota && { shared_account_quota: true }),
       reserved_at: reservedAt,
       quota_expires_at: quotaExpiresAt,
       lease_expires_at: leaseExpiresAt,
@@ -75,12 +77,14 @@ export async function listActiveQuotaReservations(now = new Date()) {
     .limit(MAX_ACTIVE_ENTRIES + 1 - rows.length)
     .toArray();
   if (rows.length + fast.length > MAX_ACTIVE_ENTRIES) throw new Error('Quota journal is too large to recover safely');
-  return [...rows, ...fast.map(doc => ({
+  const journaled = new Set(rows.map(row => row.reservation_id));
+  return [...rows, ...fast.filter(doc => !journaled.has(doc.request_id)).map(doc => ({
     account_email: doc.account_email,
     installation_id: doc.installation_id,
     product: doc.product,
     reservation_id: doc.request_id,
     units: doc.quota_units,
+    ...(doc.quota_shared_account && { shared_account_quota: true }),
     reserved_at: doc.quota_reserved_at,
     quota_expires_at: doc.quota_expires_at,
     lease_expires_at: doc.quota_lease_expires_at,

@@ -19,7 +19,7 @@ import { getGatewayCredentialUsageMap } from '../db/gatewayUsageEvents.js';
 import { credentialFingerprint } from '../credentials/envelope.js';
 import { GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
 import { resolveAdminTextModel } from '../gateway/adminTextModel.js';
-import { DEFAULT_GATEWAY_PRODUCTS } from '../credentials/seedGatewayCredentials.js';
+import { GATEWAY_PRODUCTS } from '../credentials/seedGatewayCredentials.js';
 import { getActiveFallbackModels } from '../redis/modelConfig.js';
 
 const MASKED_KEY_PATTERN = '^.{4}…[a-f0-9]{6}….{4}$';
@@ -157,7 +157,7 @@ export async function keysRoutes(fastify) {
           return { index: index + 1, status: 'rejected', provider_status: probe.provider_status, reason: probe.reason };
         }
         if (existing) {
-          const promoted = await promoteStagedCredentialToGateway({ credentialId: existing.credential_id, products: DEFAULT_GATEWAY_PRODUCTS });
+          const promoted = await promoteStagedCredentialToGateway({ credentialId: existing.credential_id, products: GATEWAY_PRODUCTS });
           if (promoted) {
             await recordGatewayCredentialTest?.(existing.credential_id, {
               ok: true, status: 200, category: 'healthy', reason: null, model, latencyMs: probe.latencyMs,
@@ -167,7 +167,7 @@ export async function keysRoutes(fastify) {
             ? { index: index + 1, status: 'saved', display_hint: existing.metadata?.display_hint ?? null }
             : { index: index + 1, status: 'already_exists', display_hint: existing.metadata?.display_hint ?? null };
         }
-        const record = await createEncryptedCredential({ material: key, scope: { products: [...DEFAULT_GATEWAY_PRODUCTS] } });
+        const record = await createEncryptedCredential({ material: key, scope: { products: [...GATEWAY_PRODUCTS] } });
         await recordGatewayCredentialTest?.(record.credential_id, {
           ok: true, status: 200, category: 'healthy', reason: null, model, latencyMs: probe.latencyMs,
         })?.catch?.(() => {});

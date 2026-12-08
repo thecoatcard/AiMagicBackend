@@ -6,11 +6,11 @@ export const HOURLY_LIMIT_FIELDS = {
   tokens: 'developer_api_hourly_tokens',
 };
 
-export function hourlyLimitSettings(config) {
+export function hourlyLimitSettings(config, defaults = ACCOUNT_LIMITS) {
   const settings = {};
   for (const [unit, field] of Object.entries(HOURLY_LIMIT_FIELDS)) {
     const limit = Number(config[field]);
-    settings[field] = Number.isSafeInteger(limit) && limit > 0 ? limit : ACCOUNT_LIMITS[unit];
+    settings[field] = Number.isSafeInteger(limit) && limit > 0 ? limit : defaults[unit];
     settings[field + '_enabled'] = config[field + '_enabled'] !== '0';
   }
   return settings;

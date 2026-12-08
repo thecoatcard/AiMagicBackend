@@ -4,6 +4,7 @@ import { gatewayUsageScope, normalizeGatewayUsage } from '../../db/gatewayUsageE
 import { dispatchWithSignal } from '../executeGatewayRequest.js';
 import { fastAdmit, fastFinish } from './fastStore.js';
 import { keyRing } from './keyRing.js';
+import { sharedProviderPool } from '../sharedProviderPool.js';
 
 const MAX_ATTEMPTS = 9;
 const RETRY_BUFFER_MAX = 1_000;
@@ -70,6 +71,7 @@ export async function executeFastRequest({
   if (signal?.aborted) return { status: 'cancelled' };
 
   const api = request.product === 'api';
+  const pool = reservation.sharedAccountQuota?.mode === 'enforce' ? deps.sharedPool ?? sharedProviderPool : null;
   const begun = performance.now();
   const timing = { attempts: 0 };
   let admitted;
@@ -91,8 +93,11 @@ export async function executeFastRequest({
     for (let attemptNumber = 1; attemptNumber <= MAX_ATTEMPTS && !result; attemptNumber++) {
       timing.attempts = attemptNumber;
       let id = gatewayUsageScope({ ...request, credentialId: candidate.credentialId }).credential_id;
-      let token = deps.ring.lease(id, maxProviderMs);
-      if (!token) {
+      const leaseStarted = performance.now();
+      const durable = pool && await pool.acquire({ credentialId: id, product: request.product, ttlMs: maxProviderMs });
+      if (durable) id = durable.credentialId;
+      let token = pool ? durable?.leaseToken : deps.ring.lease(id, maxProviderMs);
+      if (!pool && !token) {
         // The picked key was taken since it was chosen. Take any other free key.
         const selection = { product: request.product, excludeIds: [id] };
         const other = api ? deps.ring.selectCached(selection) : await deps.ring.select(selection);
@@ -103,11 +108,13 @@ export async function executeFastRequest({
         result = { status: attemptNumber === 1 ? 'unavailable' : 'failed', requestId };
         break;
       }
-      heldLease = { id, token };
+      heldLease = { id, token, durable };
       const attempt = { attempt_id: randomUUID(), attempt_number: attemptNumber, credential_id: id,
         started_at: new Date().toISOString() };
-      const key = api ? deps.ring.cachedMaterial(id) : await deps.ring.material(id).catch(() => null);
-      const remaining = Math.min(maxProviderMs, leaseMs - (Date.now() - createdMs)) - 100;
+      const cached = api ? deps.ring.cachedMaterial(id) : await deps.ring.material(id).catch(() => null);
+      const key = cached ?? (durable ? await pool.read(durable).catch(() => null) : null);
+      const providerRemaining = maxProviderMs - (durable ? Math.ceil(performance.now() - leaseStarted) : 0);
+      const remaining = Math.min(providerRemaining, leaseMs - (Date.now() - createdMs)) - 100;
 
       let outcome = { status: STATE.CANCELLED };
       let latencyMs = null;
@@ -138,7 +145,8 @@ export async function executeFastRequest({
       }
       attempts.push({ ...attempt, status: outcome.status, latency_ms: latencyMs, retries: attemptNumber - 1,
         ...(next && { retry_planned: true }), usage: safeUsage(outcome.usage) });
-      deps.ring.release(id, token);
+      if (!durable) deps.ring.release(id, token);
+      else if (outcome.status !== STATE.UNRESOLVED) runInBackground(pool.release(durable));
       heldLease = null;
       if (next) { candidate = next; continue; }
 
@@ -154,7 +162,8 @@ export async function executeFastRequest({
     finalState ??= providerMayHaveRun ? STATE.UNRESOLVED : STATE.CANCELLED;
     return { status: providerMayHaveRun ? 'unresolved' : 'unavailable', requestId: admitted.requestId };
   } finally {
-    if (heldLease) deps.ring.release(heldLease.id, heldLease.token);
+    if (heldLease && !heldLease.durable) deps.ring.release(heldLease.id, heldLease.token);
+    if (heldLease?.durable && !providerMayHaveRun) runInBackground(pool.release(heldLease.durable));
     if (admitted?.status === 'created') {
       const state = finalState ?? STATE.CANCELLED;
       // The API client has explicitly closed the stream. Keep its ambiguous outcome and
@@ -189,6 +198,7 @@ export async function executeFastRequest({
           // Lets quota recovery rebuild this reservation if Redis is lost while the request is in flight.
           quota: {
             units: reservation.units,
+            ...(reservation.sharedAccountQuota && { shared_account_quota: true }),
             quota_ttl_seconds: reservation.quotaTtlSeconds,
             lease_ttl_seconds: reservation.leaseTtlSeconds,
             lease_token: admitted.lease.leaseToken,

@@ -4,6 +4,7 @@ import { executeGatewayRequest } from '../gateway/executeGatewayRequest.js';
 import { executeFastRequest } from '../gateway/fast/executeFastRequest.js';
 import { createSseStream } from '../gateway/sseStream.js';
 import { parseGenerateInput } from '../gateway/requestContract.js';
+import { getSharedAccountQuota } from '../gateway/sharedAccountQuota.js';
 
 // Embed bodies are small. Generate and stream may carry inline base64 attachments;
 // the per-profile attachment limits in capabilityPolicy.js stay below this.
@@ -186,6 +187,7 @@ function registerOperation(fastify, kind, profiles, prepare) {
     let sse;
     try {
       if (controller.signal.aborted) return;
+      const sharedAccountQuota = await getSharedAccountQuota();
       const prepared = await prepare({ user, profile, input, signal: controller.signal, fastPathEnabled });
       if (controller.signal.aborted) return;
       if (!prepared) return sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
@@ -205,6 +207,7 @@ function registerOperation(fastify, kind, profiles, prepare) {
       const execute = fastPathEnabled ? executeFastRequest : executeGatewayRequest;
       const result = await execute({
         ...execution,
+        ...(sharedAccountQuota && { reservation: { ...execution.reservation, sharedAccountQuota } }),
         signal: controller.signal,
         request: admissionRequest,
       });

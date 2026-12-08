@@ -33,6 +33,7 @@ function quotaFields(job, created, finished) {
   return {
     onInsert: {
       quota_units: quota.units,
+      ...(quota.shared_account_quota && { quota_shared_account: true }),
       quota_lease_token: quota.lease_token,
       quota_reserved_at: created,
       quota_expires_at: quotaExpiresAt,

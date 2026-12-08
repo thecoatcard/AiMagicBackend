@@ -2,6 +2,7 @@ import { ObjectId } from 'mongodb';
 import { config } from '../../config.js';
 import { applyFastPathSetting } from '../../gateway/fast/fastPathFlag.js';
 import { hourlyLimitSettings } from '../../developer/hourlyLimits.js';
+import { SHARED_HOURLY_DEFAULTS } from '../../gateway/sharedAccountQuota.js';
 import {
   getAllSystemConfig,
   setSystemConfig,
@@ -30,6 +31,7 @@ export async function adminSystemRoutes(fastify) {
   // ── GET /v1/admin/system — full runtime config ─────────────────────────────
   fastify.get('/v1/admin/system', async () => {
     const cfg = await getAllSystemConfig();
+    const sharedHourlyCaps = config.gatewaySharedPoolMode === 'enforce';
     // Parse booleans and numbers for convenience
     return {
       maintenance_mode:        cfg.maintenance_mode        === '1',
@@ -41,7 +43,8 @@ export async function adminSystemRoutes(fastify) {
       developer_api_public:    config.developerApiEnabled && config.developerApiPublic && cfg.developer_api_public === '1',
       developer_api_env_enabled: config.developerApiEnabled,
       developer_api_env_public: config.developerApiPublic,
-      ...hourlyLimitSettings(cfg),
+      gateway_hourly_limits_shared: sharedHourlyCaps,
+      ...hourlyLimitSettings(cfg, sharedHourlyCaps ? SHARED_HOURLY_DEFAULTS : undefined),
       default_per_min:         parseInt(cfg.default_per_min,         10) || 60,
       alert_failure_threshold: parseInt(cfg.alert_failure_threshold, 10) || 10,
       alert_queue_threshold:   parseInt(cfg.alert_queue_threshold,   10) || 100,
