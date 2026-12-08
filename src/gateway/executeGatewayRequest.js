@@ -17,6 +17,7 @@ import {
 } from '../redis/gatewayReservation.js';
 import { ensureGatewayExecutionIndexes } from './executionIndexes.js';
 import { sharedProviderPool } from './sharedProviderPool.js';
+import { concurrencyWaitMs, waitForConcurrency } from './concurrencyWait.js';
 
 const MAX_ATTEMPTS = 9;
 
@@ -131,10 +132,24 @@ export async function executeGatewayRequest({
       product: admission.product,
       reservationId: requestId,
     };
-    const reserved = await reserveGatewayQuota(scope);
+    const concurrencyWaitUntil = Date.now() + concurrencyWaitMs(maxProviderMs);
+    let reserved;
+    while (true) {
+      if (signal?.aborted) {
+        reserved = { allowed: false, reason: 'cancelled' };
+        break;
+      }
+      reserved = await reserveGatewayQuota(scope);
+      if (reserved.allowed || reserved.reason !== 'concurrent' || Date.now() >= concurrencyWaitUntil) break;
+      if (!await waitForConcurrency(signal)) {
+        reserved = { allowed: false, reason: signal.aborted ? 'cancelled' : 'concurrent' };
+        break;
+      }
+    }
     lap('reserve');
     if (!reserved.allowed) {
       assertTransition(await transitionAdmission({ requestId, from: STATE.ADMITTED, to: STATE.CANCELLED }));
+      if (reserved.reason === 'cancelled') return { status: 'cancelled' };
       return { status: 'denied', requestId, reason: reserved.reason };
     }
     const { leaseToken } = reserved;

@@ -2,6 +2,7 @@
 // quota and concurrency), one pipeline finishes it (state, lease release, persist job).
 // No database is touched here. The persist worker writes the job to MongoDB later.
 import { createHash, randomUUID } from 'node:crypto';
+import { concurrencyWaitMs, waitForConcurrency } from '../concurrencyWait.js';
 import { canonicalPayloadHash, claimAdmissionReservationAndDispatch, createOrGetAdmission, discardUnclaimedAdmission } from '../../db/admissions.js';
 import { getRedis } from '../../redis/client.js';
 import { runScript } from '../../redis/scripts.js';
@@ -60,10 +61,10 @@ function effectiveState(state, createdMs, maxProviderMs) {
 }
 
 /**
- * Admits one request with a single Redis round trip.
+ * Admits one request, waiting briefly for a concurrency slot when needed.
  * Returns created (with the quota lease), denied, replayed or conflict.
  */
-export async function fastAdmit({ request, reservation, maxProviderMs }) {
+export async function fastAdmit({ request, reservation, maxProviderMs, signal }) {
   await ensureGatewayQuotaReady();
   // Join the durable app identity before touching the counter. After a Redis
   // outage a retry still finds its existing admission and cannot run again.
@@ -99,17 +100,30 @@ export async function fastAdmit({ request, reservation, maxProviderMs }) {
     );
   };
   let reply;
-  for (let round = 0; round < (reservation.sharedAccountQuota ? 3 : 2); round++) {
+  let recoveryRetries = 0;
+  const concurrencyWaitUntil = Date.now() + concurrencyWaitMs(maxProviderMs);
+  while (true) {
+    if (signal?.aborted) {
+      reply = [0, 'cancelled'];
+      break;
+    }
     const journal = await journalFastSharedReservation(scope, leaseToken);
     reply = await admit();
     if (reply[0] === 1) break;
     if (journal) await journal.discard();
     // Neither refusal changes counters. Keep the same logical admission for retry.
     if (reply[1] === 'hour_changed') scope.sharedQuotaBucket = reply[2];
-    else if (reply[1] === 'recovering') await ensureGatewayQuotaReady({ force: true });
+    else if (reply[1] === 'recovering' && recoveryRetries++ < 2) await ensureGatewayQuotaReady({ force: true });
+    else if (reply[1] === 'concurrent' && Date.now() < concurrencyWaitUntil) {
+      if (!await waitForConcurrency(signal)) {
+        reply = [0, signal?.aborted ? 'cancelled' : 'concurrent'];
+        break;
+      }
+    }
     else break;
   }
   if (claim && reply[0] !== 1) await discardUnclaimedAdmission(requestId);
+  if (reply[1] === 'cancelled') return { status: 'cancelled' };
   if (reply[0] === 2) {
     const [, existingId, existingHash, state, createdMs] = reply;
     if (existingHash !== payloadHash) return { status: 'conflict', requestId: existingId };

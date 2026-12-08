@@ -82,8 +82,9 @@ export async function executeFastRequest({
   const attempts = [];
   let heldLease = null;
   try {
-    admitted = await deps.admit({ request, reservation, maxProviderMs });
+    admitted = await deps.admit({ request, reservation, maxProviderMs, signal });
     timing.admit = Math.round(performance.now() - begun);
+    if (admitted.status === 'cancelled') return { status: 'cancelled' };
     if (admitted.status === 'conflict') return { status: 'conflict', requestId: admitted.requestId };
     if (admitted.status === 'replayed') return { status: 'replayed', requestId: admitted.requestId, state: admitted.state };
     if (admitted.status === 'denied') return { status: 'denied', reason: admitted.reason };
