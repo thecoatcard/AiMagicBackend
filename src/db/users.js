@@ -34,10 +34,8 @@ const EMAIL_CASE_INSENSITIVE = { locale: 'en', strength: 2 };
 
 async function findUserForLogin(col, email) {
   const normalizedEmail = email.trim().toLowerCase();
-  // Prefer the canonical lowercase document regardless of the capitalization
-  // used at sign-in. Legacy accounts may still have mixed-case stored emails.
-  const canonical = await col.findOne({ email: normalizedEmail });
-  if (canonical) return canonical;
+  // Resolve every capitalization variant to the same oldest matching account.
+  // This also keeps legacy mixed-case records from splitting one identity.
   return col.findOne(
     { email: normalizedEmail },
     { collation: EMAIL_CASE_INSENSITIVE, sort: { _id: 1 } },
