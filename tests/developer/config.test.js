@@ -52,7 +52,7 @@ it('limits match the documented placeholders', async () => {
   } = await import('../../src/developer/limits.js');
 
   expect(KEY_REQUESTS_PER_MINUTE).toBe(60);
-  expect(ACCOUNT_LIMITS).toEqual({ requests: 600, tokens: 1_000_000, concurrent: 4 });
+  expect(ACCOUNT_LIMITS).toEqual({ requests: 600, tokens: 2_000_000, concurrent: 4 });
   expect(MAX_ACTIVE_KEYS).toBe(10);
   expect(USAGE_MAX_RANGE_DAYS).toBe(31);
 });

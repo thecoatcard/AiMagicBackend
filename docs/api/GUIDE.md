@@ -130,7 +130,7 @@ For a POST, send a unique `Idempotency-Key` to identify one logical request. Use
 
 ## Rate limits
 
-The per-key limit is 60 requests per minute. All keys on an account share hourly caps that default to 600 admitted inference requests and 1,000,000 tokens. The owner can adjust or disable either hourly cap in System Control. Each account can run up to 4 concurrent inference requests. Token counts can include reservations for in-flight work. Token rate limit headers are omitted when the hourly token cap is off.
+The per-key limit is 60 requests per minute. All keys on an account share hourly caps that default to 600 admitted inference requests and 2,000,000 tokens. The owner can adjust or disable either hourly cap in System Control. Each account can run up to 4 concurrent inference requests. Token counts can include reservations for in-flight work. Token rate limit headers are omitted when the hourly token cap is off.
 
 When shared gateway limits are enabled, API keys and standard AiMagic app requests draw from one balance per account. The default shared caps are 600 requests and 2,000,000 tokens. Shared balances reset at the top of each UTC hour.
 

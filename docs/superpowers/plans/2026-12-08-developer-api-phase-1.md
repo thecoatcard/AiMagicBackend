@@ -79,7 +79,7 @@
   |---|---|
   | `KEY_REQUESTS_PER_MINUTE` | 60 |
   | Account per hour: requests | 600 |
-  | Account per hour: tokens | 1,000,000 |
+  | Account per hour: tokens | 2,000,000 |
   | Account per hour: concurrent | 4 |
   | `MAX_ACTIVE_KEYS` | 10 |
   | `USAGE_MAX_RANGE_DAYS` | 31 |
