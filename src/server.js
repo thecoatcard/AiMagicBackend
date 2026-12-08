@@ -3,6 +3,7 @@ import { mkdirSync } from 'fs';
 import sensible from '@fastify/sensible';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
+import swagger from '@fastify/swagger';
 import { authenticate } from './auth/middleware.js';
 import { requireAdmin, requireOwner } from './auth/roles.js';
 import { authRoutes } from './routes/auth.js';
@@ -31,6 +32,7 @@ import { debugRoutes } from './routes/debug.js';
 import { usersRoutes } from './routes/users.js';
 import { developerKeyRoutes } from './routes/developerKeys.js';
 import { developerApiRoutes } from './routes/developerApi.js';
+import { developerOpenApiOptions, developerOpenApiRoutes } from './developer/openapi.js';
 import { ticketsRoutes } from './routes/tickets.js';
 import { toolsRoutes } from './routes/tools.js';
 import { appsRoutes } from './routes/apps.js';
@@ -116,9 +118,12 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
     },
   });
 
+  fastify.register(swagger, developerOpenApiOptions);
+
   // Public routes — no auth required
   fastify.register(healthRoutes);
   fastify.register(authRoutes);
+  fastify.register(developerOpenApiRoutes, { prefix: '/api/v1' });
   const apiGateway = developerApi?.gateway ?? createGatewayWiring({
     getAssignedModel: getApiAssignedModel,
     resolveTextModels: resolveAdminTextModels,
