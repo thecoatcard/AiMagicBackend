@@ -180,7 +180,7 @@ bootstrap().then(async () => {
   markReady();
   // Dead provider keys are removed from rotation at boot and every 30 minutes.
   stopKeyHealthSweep = startGatewayKeyHealthSweep({ onReport: counts => server.log.info({ counts }, '[Gateway] Key health sweep finished') });
-  server.log.info('[Bootstrap] Ready, /v1/* is now served');
+  server.log.info({ sharedPoolMode: config.gatewaySharedPoolMode }, '[Bootstrap] Ready, /v1/* is now served');
   // Startup cleanups wait for bootstrap, as they did before.
   cleanupExpiredSubscriptions(server.log);
   cleanupOldLogs();

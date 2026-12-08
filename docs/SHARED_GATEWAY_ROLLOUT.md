@@ -24,6 +24,20 @@ Provider inventory remains in the encrypted credential store. New gateway keys c
 4. Switch to enforce together across instances. Test authenticated chat and embeddings plus a standard app request on the same account. Verify both independent caps, burst protection, a separate account’s balance, and the next UTC hour reset. Monitor quota rejections, provider availability, and app latency.
 5. If enforcement causes a regression, switch back to shadow. The old counters continue to accrue during enforcement so rollback does not start those balances at zero.
 
+## Verify shadow accounting
+
+In Render, confirm the deployed commit and set `GATEWAY_SHARED_POOL_MODE=shadow`. Record the deployment time after every instance reports `sharedPoolMode: "shadow"` in its bootstrap log. Observe one complete UTC hour after that point so the starting balance is known. Take the final reading before the Redis key expires at the next hour boundary.
+
+On an authenticated Redis connection, read the owner overrides without changing them:
+
+```text
+HMGET system:config developer_api_hourly_requests developer_api_hourly_requests_enabled developer_api_hourly_tokens developer_api_hourly_tokens_enabled
+```
+
+Missing values use the defaults for the active mode. A stored `0` in an enabled field disables that cap. Leave any explicit overrides in place until the owner has reviewed them.
+
+For the pilot account, form the Redis key by appending `encodeURIComponent(email.toLowerCase())` to `gateway:quota:account:v1:`. Read the key with `GET` before and after each API chat, API embedding, and standard app request. The value contains three comma-separated numbers in order: UTC hour bucket, admitted requests, and reserved tokens. Each admitted request should add one request and its reserved token units. Check one second installation and a different account. An idempotent retry should leave the first account's balance unchanged. Use the same checks after enforcement and record the HTTP status and request ID for any unexpected refusal.
+
 Plan the Live and legacy rollout separately. It needs explicit rules for how voice session reservations and legacy requests count.
 
 ## Local HTTP smoke test
