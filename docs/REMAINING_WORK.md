@@ -49,4 +49,3 @@ Status after PR #1 (`perf/quick-wins-high-bugs`). Section letters and numbers re
 
 - Set `JWT_SECRET` in the deploy environment and in the `.env` used by docker-compose. The image now runs with `NODE_ENV=production` and refuses to start without it.
 - Watch `gateway_persist_backlog` after deploy.
-
