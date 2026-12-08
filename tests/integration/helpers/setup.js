@@ -163,6 +163,7 @@ vi.mock('../../../src/db/users.js', () => ({
     return { ...mockUserDoc, email };
   }),
   getPublicUser: vi.fn(async email => ({ ...mockUserDoc, email })),
+  getUserForLogin: vi.fn(async email => ({ ...mockUserDoc, email: email.toLowerCase() })),
   getOrCreateUser: vi.fn(async (email) => ({ email, role: 'user', plan: 'free' })),
   listUsers: vi.fn(async () => ({ users: [mockUserDoc], total: 1 })),
   listUsersFiltered: vi.fn(async () => ({ users: [mockUserDoc], total: 1 })),

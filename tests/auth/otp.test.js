@@ -41,7 +41,7 @@ describe('persistOtp()', () => {
   beforeEach(() => { vi.clearAllMocks(); });
 
   it('should SET the OTP key with EX TTL (seconds)', async () => {
-    await persistOtp('user@test.com', '123456');
+    await persistOtp('User@Test.com', '123456');
     expect(mockRedis.set).toHaveBeenCalledWith('otp:user@test.com', '123456', 'EX', 600);
   });
 

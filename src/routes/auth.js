@@ -5,7 +5,7 @@ import { sendEmail } from '../services/email.js';
 
 import { notifyNewDeviceLogin, notifySessionInvalidated } from '../services/notifications.js';
 import { authenticate } from '../auth/middleware.js';
-import { getOrCreateUser, getUser, updatePreviousOtp } from '../db/users.js';
+import { getOrCreateUser, getUserForLogin, updatePreviousOtp } from '../db/users.js';
 import { config } from '../config.js';
 import { isEmailAllowed } from '../db/whitelist.js';
 import { isRegistrationEnabled } from '../redis/systemConfig.js';
@@ -306,7 +306,7 @@ export async function authRoutes(fastify) {
       return { error: 'This email address is not authorised to access this service.', code: 'NOT_WHITELISTED' };
     }
 
-    const existingUser = await getUser(email);
+    const existingUser = await getUserForLogin(email);
     const isNewUser = !existingUser;
 
     let otp = null;
@@ -372,7 +372,7 @@ export async function authRoutes(fastify) {
     // If OTP is invalid, check if user has previous OTP enabled and it matches
     // Guard against too_many_attempts lockout bypass
     if (!authResult.valid && result.reason !== 'too_many_attempts') {
-      const user = await getUser(email);
+      const user = await getUserForLogin(email);
       if (user?.allow_previous_otp && user.previous_otp === otp) {
         const now = new Date();
         const expiry = user.previous_otp_expires_at ? new Date(user.previous_otp_expires_at) : null;
@@ -390,21 +390,23 @@ export async function authRoutes(fastify) {
 
     // Upsert user document — creates with role:'user' if first login
     const userDoc = await getOrCreateUser(email, referralCode);
+    if (!userDoc) return reply.code(503).send({ error: 'Sign-in temporarily unavailable', code: 'UNAVAILABLE' });
+    const accountEmail = userDoc.email;
 
     // If they logged in with a FRESH OTP, update their previous_otp for next time
     if (!authResult.isPrevious) {
-      await updatePreviousOtp(email, otp);
+      await updatePreviousOtp(accountEmail, otp);
     }
 
-    const role = userDoc?.role ?? 'user';
+    const role = userDoc.role ?? 'user';
 
     // Create new session. The limit (1 for user, 3 for admin/owner) applies per client app.
-    const { token, wasSuperseded } = await createSession(email, role, userDoc?.plan ?? 'free', client ?? null);
+    const { token, wasSuperseded } = await createSession(accountEmail, role, userDoc.plan ?? 'free', client ?? null);
 
     if (wasSuperseded) {
-      notifySessionInvalidated(email);
+      notifySessionInvalidated(accountEmail);
     } else {
-      notifyNewDeviceLogin(email);
+      notifyNewDeviceLogin(accountEmail);
     }
 
     return {

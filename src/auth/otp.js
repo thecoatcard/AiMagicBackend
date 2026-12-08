@@ -7,11 +7,11 @@ const OTP_ATTEMPTS_PREFIX = 'otp_attempts:';
 const MAX_ATTEMPTS = 5;
 
 function otpKey(email) {
-  return `${OTP_PREFIX}${email}`;
+  return `${OTP_PREFIX}${email.toLowerCase()}`;
 }
 
 function attemptsKey(email) {
-  return `${OTP_ATTEMPTS_PREFIX}${email}`;
+  return `${OTP_ATTEMPTS_PREFIX}${email.toLowerCase()}`;
 }
 
 /**

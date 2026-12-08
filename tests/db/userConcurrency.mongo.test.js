@@ -21,6 +21,20 @@ describe.skipIf(!uri)('account changes with disposable MongoDB', () => {
     await client?.close();
   });
 
+  it('reuses existing accounts and creates only one account across email casing variants', async () => {
+    const users = db.collection('users');
+    const originalEmail = 'Legacy.Owner@Example.org';
+    const legacy = await users.insertOne({ email: originalEmail, role: 'owner', plan: 'premium' });
+    const user = await getOrCreateUser(originalEmail.toLowerCase());
+    expect(user).toMatchObject({ email: originalEmail, role: 'owner', plan: 'premium' });
+    expect(await users.findOne({ _id: legacy.insertedId })).toHaveProperty('last_login');
+    expect(await users.countDocuments({ email: originalEmail.toLowerCase() })).toBe(0);
+
+    const results = await Promise.all(['First@Example.org', 'first@example.org', 'FIRST@example.org'].map(email => getOrCreateUser(email)));
+    expect(results.map(account => account.email)).toEqual(Array(3).fill('first@example.org'));
+    expect(await users.countDocuments({ email: 'first@example.org' }, { collation: { locale: 'en', strength: 2 } })).toBe(1);
+  });
+
   it('counts one new referral and preserves the gift balance of legacy accounts', async () => {
     const users = db.collection('users');
     await users.insertOne({ email: 'referrer@example.org', gift_count: 3, previous_otp: 'fixture', previous_otp_expires_at: new Date() });

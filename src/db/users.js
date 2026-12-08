@@ -30,6 +30,17 @@ const DEFAULT_LIMITS = {
 // Read APIs must never expose reusable OTP material. Internal authentication
 // paths continue to use getUser(), which deliberately returns these fields.
 const PUBLIC_USER_PROJECTION = { _id: 0, previous_otp: 0, previous_otp_expires_at: 0 };
+const EMAIL_CASE_INSENSITIVE = { locale: 'en', strength: 2 };
+
+async function findUserForLogin(col, email) {
+  const exact = await col.findOne({ email });
+  if (exact) return exact;
+  return col.findOne({ email }, { collation: EMAIL_CASE_INSENSITIVE, sort: { _id: 1 } });
+}
+
+export async function getUserForLogin(email) {
+  return findUserForLogin((await getDb()).collection('users'), email);
+}
 
 /**
  * Upsert a user document on login.
@@ -45,7 +56,9 @@ export async function getOrCreateUser(email, referralCode = null) {
   const col = db.collection('users');
 
   // 1. Check if user already exists
-  let user = await col.findOne({ email });
+  let user = await findUserForLogin(col, email);
+  // Preserve the stored identity used by existing entitlements and sessions.
+  email = user?.email ?? email.toLowerCase();
 
   if (!user) {
     // 2. New User Creation Logic
@@ -54,7 +67,7 @@ export async function getOrCreateUser(email, referralCode = null) {
 
     if (referralCode) {
       const referrer = await col.findOne({ referral_code: referralCode.toUpperCase() });
-      if (referrer && referrer.email !== email) {
+      if (typeof referrer?.email === 'string' && referrer.email.toLowerCase() !== email) {
         referredByEmail = referrer.email;
       }
     }
@@ -549,7 +562,7 @@ export async function bulkUpdateUsers(emails, update, unset = null) {
 
 /**
  * Ensure indexes exist on the users collection.
- * Includes a case-insensitive unique index on email.
+ * Includes exact uniqueness and a case-insensitive lookup index on email.
  */
 export async function ensureUserIndexes() {
   const db = await getDb();
@@ -564,7 +577,7 @@ export async function ensureUserIndexes() {
     { email: 1 },
     { 
       name: 'email_case_insensitive',
-      collation: { locale: 'en', strength: 2 } 
+      collation: EMAIL_CASE_INSENSITIVE
     }
   );
 

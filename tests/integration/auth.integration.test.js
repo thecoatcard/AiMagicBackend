@@ -46,6 +46,19 @@ describe('Auth Integration', () => {
 
   // ── POST /auth/verify ──────────────────────────────────────────────────────
   describe('POST /auth/verify', () => {
+    it('opens the session using the account email stored before case normalization', async () => {
+      const { getOrCreateUser, updatePreviousOtp } = await import('../../src/db/users.js');
+      const { createSession } = await import('../../src/auth/session.js');
+      getOrCreateUser.mockResolvedValueOnce({ email: 'Legacy.Owner@test.com', role: 'owner', plan: 'premium' });
+      const response = await app.inject({
+        method: 'POST', url: '/auth/verify',
+        payload: { email: 'legacy.owner@test.com', otp: '123456' },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(updatePreviousOtp).toHaveBeenLastCalledWith('Legacy.Owner@test.com', '123456');
+      expect(createSession).toHaveBeenLastCalledWith('Legacy.Owner@test.com', 'owner', 'premium', null);
+    });
+
     it('should accept { email, otp } and return { token, message }', async () => {
       const res = await app.inject({
         method: 'POST',
