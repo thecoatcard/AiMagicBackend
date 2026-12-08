@@ -5,6 +5,7 @@ import { getDailyUsage } from '../middleware/rateLimiter.js';
 import { PLANS } from '../config/plans.js';
 import { getPlanDailyLimit } from '../redis/systemConfig.js';
 import { GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
+import { getSharedAccountUsage } from '../gateway/sharedAccountQuota.js';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
@@ -13,9 +14,10 @@ const SERVICE_LABELS = {
   flow: 'AiMagic Flow',
   dictation: 'Dictation',
   interview: 'Interview',
+  api: 'Developer API',
   legacy: 'Legacy Web API',
 };
-const SERVICE_ORDER = ['web', 'flow', 'dictation', 'interview', 'legacy'];
+const SERVICE_ORDER = ['web', 'flow', 'dictation', 'interview', 'api', 'legacy'];
 
 function policyCeilingForProduct(product) {
   const ops = GATEWAY_CAPABILITY_PROFILES[product];
@@ -560,6 +562,7 @@ export async function analyticsRoutes(fastify) {
 
     const totalToday = services.reduce((sum, s) => sum + s.requests_today, 0);
     const totalWindow = services.reduce((sum, s) => sum + s.requests_window, 0);
+    const sharedHourly = await getSharedAccountUsage(email).catch(() => null);
 
     return {
       days,
@@ -567,6 +570,7 @@ export async function analyticsRoutes(fastify) {
       daily_limit: dailyLimit,
       total_requests_today: totalToday,
       total_requests_window: totalWindow,
+      shared_hourly: sharedHourly,
       services,
     };
   });
