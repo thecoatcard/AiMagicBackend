@@ -70,7 +70,7 @@ describe('gateway bulk key import', () => {
     expect(response.body).not.toContain(good);
     expect(response.body).not.toContain(restricted);
     expect(createEncryptedCredential).toHaveBeenCalledExactlyOnceWith({
-      material: good, scope: { products: ['web', 'flow', 'dictation', 'interview'] },
+      material: good, scope: { products: ['web', 'flow', 'dictation', 'interview', 'api'] },
     });
     expect(generateContent).toHaveBeenCalledWith(good, 'gemini-3.5-flash-lite', 'Reply OK', { maxOutputTokens: 32 }, 15000);
   });

@@ -1,5 +1,6 @@
 import { getDb } from './client.js';
 import { randomBytes } from 'crypto';
+import { invalidateDeveloperAccounts } from '../developer/invalidateAccounts.js';
 
 /**
  * Generate a unique 8-character hex referral code.
@@ -29,6 +30,21 @@ const DEFAULT_LIMITS = {
 // Read APIs must never expose reusable OTP material. Internal authentication
 // paths continue to use getUser(), which deliberately returns these fields.
 const PUBLIC_USER_PROJECTION = { _id: 0, previous_otp: 0, previous_otp_expires_at: 0 };
+const EMAIL_CASE_INSENSITIVE = { locale: 'en', strength: 2 };
+
+async function findUserForLogin(col, email) {
+  const normalizedEmail = email.trim().toLowerCase();
+  // Resolve every capitalization variant to the same oldest matching account.
+  // This also keeps legacy mixed-case records from splitting one identity.
+  return col.findOne(
+    { email: normalizedEmail },
+    { collation: EMAIL_CASE_INSENSITIVE, sort: { _id: 1 } },
+  );
+}
+
+export async function getUserForLogin(email) {
+  return findUserForLogin((await getDb()).collection('users'), email);
+}
 
 /**
  * Upsert a user document on login.
@@ -44,7 +60,9 @@ export async function getOrCreateUser(email, referralCode = null) {
   const col = db.collection('users');
 
   // 1. Check if user already exists
-  let user = await col.findOne({ email });
+  let user = await findUserForLogin(col, email);
+  // Preserve the stored identity used by existing entitlements and sessions.
+  email = user?.email ?? email.toLowerCase();
 
   if (!user) {
     // 2. New User Creation Logic
@@ -53,7 +71,7 @@ export async function getOrCreateUser(email, referralCode = null) {
 
     if (referralCode) {
       const referrer = await col.findOne({ referral_code: referralCode.toUpperCase() });
-      if (referrer && referrer.email !== email) {
+      if (typeof referrer?.email === 'string' && referrer.email.toLowerCase() !== email) {
         referredByEmail = referrer.email;
       }
     }
@@ -128,6 +146,7 @@ export async function listUsers({ limit = 50, skip = 0 } = {}) {
 export async function setUserRole(email, role) {
   const db = await getDb();
   const result = await db.collection('users').updateOne({ email }, { $set: { role } });
+  if (result.modifiedCount) await invalidateDeveloperAccounts([email]);
   return result.matchedCount > 0;
 }
 
@@ -137,6 +156,14 @@ export async function setUserRole(email, role) {
 export async function setUserStatus(email, status) {
   const db = await getDb();
   const result = await db.collection('users').updateOne({ email }, { $set: { status } });
+  if (result.modifiedCount) await invalidateDeveloperAccounts([email]);
+  return result.matchedCount > 0;
+}
+
+/** Set the beta allowlist flag. Returns false if the user was not found. */
+export async function setDeveloperApiAccess(email, enabled) {
+  const db = await getDb();
+  const result = await db.collection('users').updateOne({ email }, { $set: { developer_api_access: enabled } });
   return result.matchedCount > 0;
 }
 
@@ -209,6 +236,7 @@ export async function setUserPlan(email, plan, expiresAt = null) {
   }
 
   const result = await col.updateOne({ email }, update);
+  if (result.modifiedCount) await invalidateDeveloperAccounts([email]);
   
   if (result.matchedCount > 0 && plan === 'premium') {
     // If this user just became premium, check if their referrer deserves a reward
@@ -270,7 +298,10 @@ export async function checkAndRewardReferrer(referrerEmail) {
           $unset: { 'limits.max_requests_per_day': '' }
         }
       );
-      if (award.modifiedCount) console.info(`[Referrals] Rewarded Free user ${referrerEmail} with 1 month premium for reaching ${premiumReferralsCount} premium referrals.`);
+      if (award.modifiedCount) {
+        await invalidateDeveloperAccounts([referrerEmail]);
+        console.info(`[Referrals] Rewarded Free user ${referrerEmail} with 1 month premium for reaching ${premiumReferralsCount} premium referrals.`);
+      }
     }
   }
 }
@@ -301,8 +332,9 @@ export async function giftPremium(giverEmail, receiverEmail) {
   );
   if (!debit.modifiedCount) throw new Error('You have no gifts available.');
 
+  let result;
   try {
-    const result = await col.updateOne(
+    result = await col.updateOne(
       { email: receiverEmail },
       {
         $set: {
@@ -322,7 +354,6 @@ export async function giftPremium(giverEmail, receiverEmail) {
       { upsert: true }
     );
 
-    return result.matchedCount > 0 || result.upsertedCount > 0;
   } catch (err) {
     // Rollback giver's gift count if receiver update fails
     await col.updateOne(
@@ -331,6 +362,8 @@ export async function giftPremium(giverEmail, receiverEmail) {
     ).catch(() => {});
     throw err;
   }
+  if (result.modifiedCount || result.upsertedCount) await invalidateDeveloperAccounts([receiverEmail]);
+  return result.matchedCount > 0 || result.upsertedCount > 0;
 }
 
 
@@ -358,7 +391,11 @@ export async function revertExpiredPremiums() {
         $set: { plan: 'free' },
         $unset: { premium_expires_at: '', 'limits.max_requests_per_day': '' },
       }
-    );
+    ).catch(async error => {
+      // Earlier writes committed, and Mongo may have applied the interrupted write too.
+      await invalidateDeveloperAccounts([...emails, user.email]);
+      throw error;
+    });
     if (result.modifiedCount) emails.push(user.email);
   }
   return { reverted: emails.length, emails };
@@ -401,6 +438,7 @@ export function decrementUserUsage(email, count = 1) {
 export async function deleteUser(email) {
   const db = await getDb();
   const result = await db.collection('users').deleteOne({ email });
+  if (result.deletedCount) await invalidateDeveloperAccounts([email]);
   return result.deletedCount > 0;
 }
 
@@ -434,7 +472,7 @@ export async function getReferrals(email) {
 export async function ensureOwner(email) {
   if (!email) return;
   const db = await getDb();
-  await db.collection('users').updateOne(
+  const result = await db.collection('users').updateOne(
     { email },
     {
       $set: { role: 'owner', status: 'active' },
@@ -446,6 +484,7 @@ export async function ensureOwner(email) {
     },
     { upsert: true }
   );
+  if (result.modifiedCount || result.upsertedCount) await invalidateDeveloperAccounts([email]);
 }
 
 /**
@@ -515,13 +554,19 @@ export async function bulkUpdateUsers(emails, update, unset = null) {
   const result = await db.collection('users').updateMany(
     { email: { $in: emails } },
     op
-  );
+  ).catch(async error => {
+    // A failed multi-document write can still have changed some candidates.
+    await invalidateDeveloperAccounts(emails);
+    throw error;
+  });
+  // Mongo gives a total modified count, so evict every candidate after a change.
+  if (result.modifiedCount) await invalidateDeveloperAccounts(emails);
   return { matched: result.matchedCount, modified: result.modifiedCount };
 }
 
 /**
  * Ensure indexes exist on the users collection.
- * Includes a case-insensitive unique index on email.
+ * Includes exact uniqueness and a case-insensitive lookup index on email.
  */
 export async function ensureUserIndexes() {
   const db = await getDb();
@@ -536,7 +581,7 @@ export async function ensureUserIndexes() {
     { email: 1 },
     { 
       name: 'email_case_insensitive',
-      collation: { locale: 'en', strength: 2 } 
+      collation: EMAIL_CASE_INSENSITIVE
     }
   );
 

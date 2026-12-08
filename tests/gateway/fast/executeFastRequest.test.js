@@ -27,12 +27,31 @@ beforeEach(() => {
     finish: vi.fn().mockResolvedValue(undefined),
     ring: {
       lease: vi.fn(() => 'token'), release: vi.fn(), select: vi.fn().mockResolvedValue(credentialB),
-      material: vi.fn().mockResolvedValue('secret-key'),
+      material: vi.fn().mockResolvedValue('secret-key'), cachedMaterial: vi.fn().mockReturnValue('secret-key'),
     },
   };
 });
 
 describe('executeFastRequest', () => {
+  it.each([request, { ...request, product: 'api', operation: 'api_chat' }])('uses the leased key for $product', async sharedRequest => {
+    const providerLease = { credentialId: credentialB, leaseToken: 'shared-provider', product: sharedRequest.product };
+    deps.sharedPool = {
+      acquire: vi.fn().mockResolvedValue(providerLease),
+      read: vi.fn().mockResolvedValue('leased-key'),
+      release: vi.fn().mockResolvedValue(true),
+    };
+    const shared = { ...reservation, sharedAccountQuota: { mode: 'enforce', requests: 600, tokens: 2_000_000 } };
+    await expect(execute({ request: sharedRequest, reservation: shared })).resolves.toMatchObject({ status: 'succeeded' });
+    await flushFastFinishes();
+    expect(deps.ring.lease).not.toHaveBeenCalled();
+    expect(deps.ring.cachedMaterial).not.toHaveBeenCalled();
+    expect(deps.ring.material).not.toHaveBeenCalled();
+    expect(deps.sharedPool.acquire).toHaveBeenCalledWith({ product: sharedRequest.product, credentialId: credentialA, ttlMs: 5000 });
+    expect(deps.sharedPool.read).toHaveBeenCalledWith(providerLease);
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ credentialId: credentialB, credentialKey: 'leased-key' }));
+    expect(deps.sharedPool.release).toHaveBeenCalledExactlyOnceWith(providerLease);
+  });
+
   it('serves a request with one admit and no database access, then queues the result', async () => {
     await expect(execute()).resolves.toMatchObject({ status: 'succeeded', requestId, value: 'ok',
       usage: { source: 'observed', input_tokens: 3 } });
@@ -42,8 +61,17 @@ describe('executeFastRequest', () => {
     const args = deps.finish.mock.calls[0][0];
     expect(args).toMatchObject({ requestId, state: 'SUCCEEDED', releaseLease: true });
     expect(args.job).toMatchObject({ request_id: requestId, state: 'SUCCEEDED', operation: 'dictation_cleanup' });
+    expect(args.job).not.toHaveProperty('api_key_id');
     expect(args.job.attempts).toHaveLength(1);
     expect(args.job.attempts[0]).toMatchObject({ credential_id: credentialA, status: 'SUCCEEDED', attempt_number: 1 });
+  });
+
+  it('carries the developer API key ID on the persist job', async () => {
+    const apiKeyId = '0f58fea4-8b51-41ad-861b-5b4ffa62ec7d';
+    await expect(execute({ request: { ...request, product: 'api', operation: 'api_chat', apiKeyId } }))
+      .resolves.toMatchObject({ status: 'succeeded' });
+    await flushFastFinishes();
+    expect(deps.finish.mock.calls[0][0].job).toHaveProperty('api_key_id', apiKeyId);
   });
 
   it('the persist job carries the quota reservation', async () => {
@@ -96,6 +124,34 @@ describe('executeFastRequest', () => {
     await expect(execute()).resolves.toMatchObject({ status: 'unresolved', requestId });
     await flushFastFinishes();
     expect(deps.finish.mock.calls[0][0]).toMatchObject({ state: 'UNRESOLVED', releaseLease: false });
+  });
+
+  it('returns the quota slot when an app client explicitly disconnects from a stream', async () => {
+    const client = new AbortController();
+    dispatch.mockImplementationOnce(async ({ signal }) => {
+      client.abort();
+      expect(signal.aborted).toBe(true);
+      return { status: 'SUCCEEDED', value: 'late response' };
+    });
+    await expect(execute({ signal: client.signal, releaseConcurrencyOnDisconnect: true }))
+      .resolves.toMatchObject({ status: 'unresolved', requestId });
+    await flushFastFinishes();
+    expect(deps.finish.mock.calls[0][0]).toMatchObject({ state: 'UNRESOLVED', releaseLease: true,
+      job: { quota_released: true } });
+  });
+
+  it('keeps the unresolved API stream quota lease on provider timeout', async () => {
+    dispatch.mockImplementation(({ signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }));
+    const apiRequest = { ...request, product: 'api', operation: 'api_chat' };
+    const routeController = new AbortController();
+    await expect(execute({ request: apiRequest, maxProviderMs: 120, signal: routeController.signal }))
+      .resolves.toMatchObject({ status: 'unresolved', requestId });
+    expect(routeController.signal.aborted).toBe(false);
+    await flushFastFinishes();
+    expect(deps.finish.mock.calls[0][0]).toMatchObject({ state: 'UNRESOLVED', releaseLease: false });
+    expect(deps.finish.mock.calls[0][0].job).not.toHaveProperty('quota_released');
   });
 
   it('takes another free key when the picked one is leased, and cancels when none is free', async () => {

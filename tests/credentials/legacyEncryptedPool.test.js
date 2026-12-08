@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createMockRedis } from '../helpers/mocks.js';
 
@@ -39,7 +40,10 @@ import { getLegacyCredentialMaterial, LEGACY_POOL_FILTER } from '../../src/db/cr
 import { upsertApiKey, removeApiKey, getAllApiKeys, getApiKey, recordKeyTest, incrementApiKeyStats } from '../../src/db/apiKeys.js';
 import { isLegacyCredentialId, resolveLegacyProviderKey } from '../../src/credentials/legacyProviderKey.js';
 import { addKey, seedKeysFromEnv, getKey, cooldownKey, disableKey, evictUnavailableKey, removeKey, restoreExpiredKeys, clearAllCooldowns, syncApiKeysWithDb } from '../../src/redis/keyPool.js';
-import { generateContent, streamGenerateContent } from '../../src/services/gemini.js';
+import { GATEWAY_CAPABILITY_PROFILES } from '../../src/gateway/capabilityPolicy.js';
+import { createKeyRing } from '../../src/gateway/fast/keyRing.js';
+import { createGatewayWiring } from '../../src/gateway/gatewayWiring.js';
+import { batchEmbedContents, embedContent, generateContent, streamGenerateContent } from '../../src/services/gemini.js';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -125,18 +129,67 @@ describe('transport key resolution', () => {
   it('sends the decrypted key to the provider and never the ID', async () => {
     getLegacyCredentialMaterial.mockResolvedValue(RAW);
     mockPool.instance.request.mockResolvedValue({ statusCode: 200, body: { json: async () => ({}) } });
-    await generateContent(ID, 'model', 'hello');
-    expect(mockPool.instance.request.mock.calls[0][0].headers['x-goog-api-key']).toBe(RAW);
-
-    mockPool.instance.request.mockResolvedValue({ statusCode: 200, body: {} });
+    await generateContent(ID, 'model', 'hello', { keyIsMaterial: true });
     await streamGenerateContent(ID, 'model', 'hello');
-    expect(mockPool.instance.request.mock.calls[1][0].headers['x-goog-api-key']).toBe(RAW);
+    await embedContent(ID, 'model', 'hello');
+    await batchEmbedContents(ID, 'model', ['hello', 'world']);
+    expect(getLegacyCredentialMaterial).toHaveBeenCalledTimes(4);
+    expect(mockPool.instance.request.mock.calls.map(([call]) => call.headers['x-goog-api-key'])).toEqual([RAW, RAW, RAW, RAW]);
   });
 
   it('does not call the provider when decryption fails', async () => {
     getLegacyCredentialMaterial.mockRejectedValue(Object.assign(new Error('kms down'), { code: 'CREDENTIAL_KMS_UNAVAILABLE' }));
     await expect(generateContent(ID, 'model', 'hello')).rejects.toMatchObject({ code: 'CREDENTIAL_KMS_UNAVAILABLE' });
     expect(mockPool.instance.request).not.toHaveBeenCalled();
+  });
+});
+
+describe('Developer API transport with cached credential material', () => {
+  const credentialId = '406a6935-2393-4ff1-a5d0-721d351fda86';
+  const dimensions = GATEWAY_CAPABILITY_PROFILES.api.api_embed.embed.dimensions;
+  const vector = Array(dimensions).fill(0);
+  const textResult = { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'fixture response' }] } }] };
+  const textInput = { text: 'fixture prompt' };
+
+  it.each([
+    { prepare: 'prepare', operation: 'api_generate', model: 'text_fast', input: textInput, data: textResult, path: ':generateContent' },
+    { prepare: 'prepareStream', operation: 'api_chat', model: 'text_fast', input: textInput, data: textResult, path: ':streamGenerateContent?alt=sse' },
+    { prepare: 'prepareEmbed', operation: 'api_embed', model: 'embed_default', input: { texts: ['one'] },
+      data: { embedding: { values: vector } }, path: ':embedContent' },
+    { prepare: 'prepareEmbed', operation: 'api_embed', model: 'embed_default', input: { texts: ['one', 'two'] },
+      data: { embeddings: [{ values: vector }, { values: vector }] }, path: ':batchEmbedContents' },
+  ])('passes UUID-shaped material through $path without a legacy lookup', async ({ prepare, operation, model, input, data, path }) => {
+    const listIds = vi.fn(async product => product === 'api' ? [credentialId] : []);
+    const loadMaterial = vi.fn(async () => ID);
+    const ring = createKeyRing({ listIds, loadMaterial });
+    await ring.refreshApi();
+    getLegacyCredentialMaterial.mockResolvedValue(RAW);
+    const streaming = prepare === 'prepareStream';
+    const frame = streaming ? 'data: ' + JSON.stringify(data) + '\n\n' : JSON.stringify(data);
+    mockPool.instance.request.mockResolvedValueOnce({ statusCode: 200, body: Readable.from([Buffer.from(frame)]) });
+
+    const wiring = createGatewayWiring({ ring });
+    const prepared = await wiring[prepare]({
+      profile: GATEWAY_CAPABILITY_PROFILES.api[operation],
+      user: { product: 'api', email: 'fixture@example.invalid' },
+      input: { operation, model, input },
+    });
+    expect(prepared.credentialId).toBe(credentialId);
+    const dispatch = streaming ? prepared.createDispatch({ start: vi.fn(), delta: vi.fn() }) : prepared.dispatch;
+    const signal = new AbortController().signal;
+    const result = await dispatch({ credentialId, credentialKey: ring.cachedMaterial(credentialId), signal });
+    expect(result.status).toBe('SUCCEEDED');
+    expect(mockPool.instance.request).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      path: expect.stringContaining(path), headers: expect.objectContaining({ 'x-goog-api-key': ID }),
+    }));
+    expect(getLegacyCredentialMaterial).not.toHaveBeenCalled();
+    expect(listIds).toHaveBeenCalledExactlyOnceWith('api');
+    expect(loadMaterial).toHaveBeenCalledExactlyOnceWith(credentialId);
+
+    const withoutMaterial = await dispatch({ credentialId, signal });
+    expect(withoutMaterial.status).toBe('FAILED');
+    expect(mockPool.instance.request).toHaveBeenCalledOnce();
+    expect(mockDb.collection).not.toHaveBeenCalled();
   });
 });
 

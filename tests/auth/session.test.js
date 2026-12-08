@@ -42,6 +42,13 @@ describe('createSession()', () => {
     expect(decoded.sessionId).toBeDefined();
   });
 
+  it('isolates the owner mobile app in its own session slot', async () => {
+    const result = await createSession('owner@test.com', 'owner', 'premium', 'admin-mobile');
+    const decoded = jwt.verify(result.token, SECRET);
+    expect(decoded.client).toBe('admin-mobile');
+    expect(mockRedis.eval.mock.calls.at(-1)?.[2]).toBe('sessions:v2:owner@test.com:admin-mobile');
+  });
+
   it('should call Redis eval for atomic session creation', async () => {
     await createSession('user@test.com', 'user', 'free');
     expect(mockRedis.eval).toHaveBeenCalled();

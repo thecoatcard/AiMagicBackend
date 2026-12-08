@@ -338,6 +338,21 @@ describe('executeGatewayRequest()', () => {
     expect(stores.releaseCredential).not.toHaveBeenCalled();
   });
 
+  it('returns the quota slot on an explicit stream disconnect while keeping the provider fenced', async () => {
+    const client = new AbortController();
+    dispatch.mockImplementationOnce(async ({ signal }) => {
+      client.abort();
+      expect(signal.aborted).toBe(true);
+      return { status: 'SUCCEEDED', value, usage };
+    });
+    await expect(execute({ signal: client.signal, releaseConcurrencyOnDisconnect: true }))
+      .resolves.toMatchObject({ status: 'unresolved', requestId });
+    await flushGatewayReleases();
+    expect(stores.transition).toHaveBeenCalledWith({ requestId, from: 'DISPATCHING', to: 'UNRESOLVED' });
+    expect(stores.release).toHaveBeenCalledOnce();
+    expect(stores.releaseCredential).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['usage write', stores.append],
     ['attempt finalization', stores.finish],

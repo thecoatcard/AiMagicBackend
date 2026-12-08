@@ -45,7 +45,9 @@ function firstCandidateText(data) {
 }
 
 /** Creates a dispatch callback from server-approved model and output limits. */
-export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens, maxResponseBytes, request }) {
+export function createGeminiTextDispatch({
+  providerModel, text, maxOutputTokens, maxResponseBytes, request, useCachedCredential = false, log = console,
+}) {
   if (typeof providerModel !== 'string' || !MODEL_ID.test(providerModel)) {
     throw new TypeError('providerModel must be a Gemini model identifier');
   }
@@ -72,14 +74,14 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
       validContext = true;
       signal.throwIfAborted();
       // The fast path passes a cached key, so no database read happens here.
-      const key = context.credentialKey !== undefined
-        ? context.credentialKey
+      const key = useCachedCredential || context.credentialKey !== undefined
+        ? context.credentialKey ?? null
         : credentialLease
           ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
           : await getActiveCredentialMaterial(credentialId);
       signal.throwIfAborted();
       if (key === null) {
-        console.warn('[gateway] generate failed: credential_not_active', { requestId: context.requestId, model: providerModel });
+        log.warn('[gateway] generate failed: credential_not_active', { requestId: context.requestId, model: providerModel });
         return { status: 'FAILED', usage: null, retryable: true };
       }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
@@ -88,6 +90,7 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
       const result = await generateContent(key, providerModel, text, providerOptions, undefined, {
         signal,
         maxResponseBytes,
+        ...(useCachedCredential && { keyIsMaterial: true }),
       });
       signal.throwIfAborted();
       const { status, data, parseError } = result;
@@ -95,7 +98,7 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
       const usage = parseError ? null : observedUsage(data?.usageMetadata);
       if (status < 200 || status >= 300) {
         // Status and model only. The provider body is never logged.
-        console.warn(`[gateway] generate failed: provider_status:${status}`, { requestId: context.requestId, model: providerModel });
+        log.warn(`[gateway] generate failed: provider_status:${status}`, { requestId: context.requestId, model: providerModel });
         return {
           status: 'FAILED', usage, retryable: RETRYABLE_PROVIDER_STATUS.has(status), providerStatus: status,
           providerErrorClass: classifyProviderError(status, parseError ? null : data),
@@ -109,7 +112,7 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
     } catch (error) {
       // Never sent, or failed while connecting: no provider work happened, so a retry is safe.
       if ((validContext && !providerRequestSent) || isConnectPhaseError(error)) {
-        console.warn('[gateway] generate failed: before_provider_response', { requestId: context?.requestId, model: providerModel });
+        log.warn('[gateway] generate failed: before_provider_response', { requestId: context?.requestId, model: providerModel });
         return { status: 'FAILED', usage: null, retryable: true };
       }
       // Provider bodies, credential material, storage errors, and abort

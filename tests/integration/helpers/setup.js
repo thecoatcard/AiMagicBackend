@@ -163,6 +163,12 @@ vi.mock('../../../src/db/users.js', () => ({
     return { ...mockUserDoc, email };
   }),
   getPublicUser: vi.fn(async email => ({ ...mockUserDoc, email })),
+  getUserForLogin: vi.fn(async email => {
+    const canonical = email.toLowerCase();
+    if (canonical === mockAdminDoc.email) return mockAdminDoc;
+    if (canonical === mockOwnerDoc.email) return mockOwnerDoc;
+    return { ...mockUserDoc, email: canonical };
+  }),
   getOrCreateUser: vi.fn(async (email) => ({ ...mockUserDoc, email,
     ...(email === mockAdminDoc.email && mockAdminDoc),
     ...(email === mockOwnerDoc.email && mockOwnerDoc),

@@ -2,15 +2,20 @@
 // quota and concurrency), one pipeline finishes it (state, lease release, persist job).
 // No database is touched here. The persist worker writes the job to MongoDB later.
 import { createHash, randomUUID } from 'node:crypto';
-import { canonicalPayloadHash } from '../../db/admissions.js';
+import { concurrencyWaitMs, waitForConcurrency } from '../concurrencyWait.js';
+import { canonicalPayloadHash, claimAdmissionReservationAndDispatch, createOrGetAdmission, discardUnclaimedAdmission } from '../../db/admissions.js';
 import { getRedis } from '../../redis/client.js';
 import { runScript } from '../../redis/scripts.js';
+import { sharedAccountHour } from '../sharedAccountQuota.js';
 import {
   FINALIZE_GATEWAY_RESERVATION_LUA,
   RESERVE_GATEWAY_QUOTA_LUA,
   ensureGatewayQuotaReady,
   isGatewayQuotaRecoveryEnabled,
+  journalFastSharedReservation,
   keysFor,
+  releaseFastSharedReservation,
+  sharedQuotaScriptArgs,
 } from '../../redis/gatewayReservation.js';
 
 export const PERSIST_STREAM = 'gateway:persist:v1';
@@ -56,15 +61,26 @@ function effectiveState(state, createdMs, maxProviderMs) {
 }
 
 /**
- * Admits one request with a single Redis round trip.
+ * Admits one request, waiting briefly for a concurrency slot when needed.
  * Returns created (with the quota lease), denied, replayed or conflict.
  */
-export async function fastAdmit({ request, reservation, maxProviderMs }) {
-  const requestId = randomUUID();
+export async function fastAdmit({ request, reservation, maxProviderMs, signal }) {
+  await ensureGatewayQuotaReady();
+  // Join the durable app identity before touching the counter. After a Redis
+  // outage a retry still finds its existing admission and cannot run again.
+  const durable = reservation.sharedAccountQuota && isGatewayQuotaRecoveryEnabled();
+  const claim = durable ? await createOrGetAdmission(request) : null;
+  if (claim?.status === 'conflict') return { status: 'conflict', requestId: claim.admission.request_id };
+  if (claim?.status === 'replayed') return {
+    status: 'replayed', requestId: claim.admission.request_id,
+    state: effectiveState(claim.admission.state, claim.admission.created_at.getTime(), maxProviderMs),
+  };
+  const requestId = claim?.admission.request_id ?? randomUUID();
   const leaseToken = randomUUID();
   const createdMs = Date.now();
   const scope = { ...reservation, accountEmail: request.accountEmail, installationId: request.installationId,
-    product: request.product, reservationId: requestId };
+    product: request.product, reservationId: requestId,
+    ...(reservation.sharedAccountQuota && { sharedQuotaBucket: sharedAccountHour(createdMs) }) };
   const keys = keysFor(scope);
   const payloadHash = canonicalPayloadHash(request.payload);
   const meta = JSON.stringify({
@@ -73,26 +89,51 @@ export async function fastAdmit({ request, reservation, maxProviderMs }) {
   });
   const { limits, units, quotaTtlSeconds, leaseTtlSeconds } = reservation;
   const recoveryFlag = isGatewayQuotaRecoveryEnabled() ? '1' : '0';
-  const admit = () => runScript(
-    getRedis(), ADMIT_LUA, 6, keys.quota, keys.concurrent, keys.reservation, idempotencyKeyFor(request), requestKey(requestId),
-    keys.ready,
-    units.requests, units.tokens, units.concurrent, limits.requests, limits.tokens, limits.concurrent,
-    quotaTtlSeconds, leaseTtlSeconds, leaseToken, requestId, payloadHash, createdMs, REQUEST_TTL_SECONDS, meta,
-    recoveryFlag,
-  );
-  await ensureGatewayQuotaReady();
-  let reply = await admit();
-  if (reply[0] === 0 && reply[1] === 'recovering') {
-    // The script wrote nothing, so the same ids can be retried once the state is rebuilt.
-    await ensureGatewayQuotaReady({ force: true });
+  const admit = () => {
+    const shared = sharedQuotaScriptArgs(scope);
+    return runScript(
+      getRedis(), ADMIT_LUA, 6 + shared.keys.length, keys.quota, keys.concurrent, keys.reservation, idempotencyKeyFor(request), requestKey(requestId),
+      keys.ready, ...shared.keys,
+      units.requests, units.tokens, units.concurrent, limits.requests, limits.tokens, limits.concurrent,
+      quotaTtlSeconds, leaseTtlSeconds, leaseToken, requestId, payloadHash, createdMs, REQUEST_TTL_SECONDS, meta,
+      recoveryFlag, ...shared.args,
+    );
+  };
+  let reply;
+  let recoveryRetries = 0;
+  const concurrencyWaitUntil = Date.now() + concurrencyWaitMs(maxProviderMs);
+  while (true) {
+    if (signal?.aborted) {
+      reply = [0, 'cancelled'];
+      break;
+    }
+    const journal = await journalFastSharedReservation(scope, leaseToken);
     reply = await admit();
+    if (reply[0] === 1) break;
+    if (journal) await journal.discard();
+    // Neither refusal changes counters. Keep the same logical admission for retry.
+    if (reply[1] === 'hour_changed') scope.sharedQuotaBucket = reply[2];
+    else if (reply[1] === 'recovering' && recoveryRetries++ < 2) await ensureGatewayQuotaReady({ force: true });
+    else if (reply[1] === 'concurrent' && Date.now() < concurrencyWaitUntil) {
+      if (!await waitForConcurrency(signal)) {
+        reply = [0, signal?.aborted ? 'cancelled' : 'concurrent'];
+        break;
+      }
+    }
+    else break;
   }
+  if (claim && reply[0] !== 1) await discardUnclaimedAdmission(requestId);
+  if (reply[1] === 'cancelled') return { status: 'cancelled' };
   if (reply[0] === 2) {
     const [, existingId, existingHash, state, createdMs] = reply;
     if (existingHash !== payloadHash) return { status: 'conflict', requestId: existingId };
     return { status: 'replayed', requestId: existingId, state: effectiveState(state, createdMs, maxProviderMs) };
   }
   if (reply[0] !== 1) return { status: 'denied', reason: reply[1] };
+  if (claim) {
+    const dispatch = await claimAdmissionReservationAndDispatch({ requestId, leaseToken });
+    if (dispatch.status !== 'transitioned') throw new Error('Shared gateway dispatch claim was lost');
+  }
   return { status: 'created', requestId, lease: { ...scope, leaseToken }, createdMs, payloadHash };
 }
 
@@ -108,9 +149,14 @@ export function fastFinish({ lease, requestId, state, usage, job, releaseLease }
   // No MAXLEN: a cap would drop jobs MongoDB has not written yet. The worker XDELs acked entries,
   // so the stream length is the unpersisted backlog (watched by the persist backlog alert).
   pipeline.xadd(PERSIST_STREAM, '*', 'job', JSON.stringify(job));
-  return pipeline.exec().then(results => {
+  return pipeline.exec().then(async results => {
     const failed = results?.find(([error]) => error);
     if (failed) throw failed[0];
+    if (releaseLease) {
+      // The Redis finish already committed. A failed journal release can expire
+      // naturally, and must not replay the persist job.
+      await releaseFastSharedReservation(lease).catch(() => {});
+    }
   });
 }
 

@@ -109,6 +109,11 @@ export function createLiveDurability(overrides = {}) {
       if (claimResult.status === 'rejected') throw claimResult.reason;
       if (credResult.status === 'rejected') throw credResult.reason;
       if (!credentialLease) {
+        credentialLease = await deps.acquireGatewayCredential({
+          product: admission.product, ttlMs: leaseMs, excludeIds: [normalizedCredential],
+        });
+      }
+      if (!credentialLease) {
         mustTransition(await deps.transitionAdmission({ requestId, from: STATE.DISPATCHING, to: STATE.CANCELLED }));
         await deps.finalizeGatewayReservation(reservationLease);
         return { status: 'unavailable', requestId };
@@ -118,7 +123,7 @@ export function createLiveDurability(overrides = {}) {
         const attemptId = randomUUID();
         const [attemptResult, sessionResult] = await Promise.allSettled([
           deps.beginProviderAttempt({
-            attemptId, requestId, attemptNumber: ATTEMPT_NUMBER, credentialId: normalizedCredential,
+            attemptId, requestId, attemptNumber: ATTEMPT_NUMBER, credentialId: credentialLease.credentialId,
             credentialLeaseToken: credentialLease.leaseToken,
           }),
           deps.createLiveSessionRecord({
@@ -134,7 +139,7 @@ export function createLiveDurability(overrides = {}) {
         }
         attempt = attemptResult.value;
         handle = {
-          sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: normalizedCredential,
+          sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: credentialLease.credentialId,
           accountEmail: admission.account_email, installationId: admission.installation_id,
           product: admission.product, operation, model, tools, limits,
           ...(prepared.providerModel && { providerModel: prepared.providerModel }),
@@ -143,11 +148,11 @@ export function createLiveDurability(overrides = {}) {
         if (sessionResult.status === 'rejected') throw sessionResult.reason;
       } else {
         attempt = await deps.beginProviderAttempt({
-          requestId, attemptNumber: ATTEMPT_NUMBER, credentialId: normalizedCredential,
+          requestId, attemptNumber: ATTEMPT_NUMBER, credentialId: credentialLease.credentialId,
           credentialLeaseToken: credentialLease.leaseToken,
         });
         handle = {
-          sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: normalizedCredential,
+          sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: credentialLease.credentialId,
           accountEmail: admission.account_email, installationId: admission.installation_id,
           product: admission.product, operation, model, tools, limits,
           ...(prepared.providerModel && { providerModel: prepared.providerModel }),

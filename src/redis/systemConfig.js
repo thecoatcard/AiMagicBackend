@@ -40,6 +40,9 @@ const DEFAULTS = {
   // Per-product gateway token limit overrides (JSON object: { "web": 500000, "flow": 300000, ... }).
   // Absent/empty = use hardcoded defaults from capabilityPolicy.js.
   gateway_token_limits:    '',
+  // Developer API runtime gates may narrow the deployment env gates, never widen them.
+  developer_api_enabled:   '1',
+  developer_api_public:    '0',
 };
 
 /**
@@ -158,6 +161,7 @@ export async function loadSystemConfigFromDb(client) {
     if (flat.length > 0) {
       await redis.hset(CONFIG_KEY, ...flat);
     }
+    clearSystemConfigCache();
     return true;
   }
   return false;

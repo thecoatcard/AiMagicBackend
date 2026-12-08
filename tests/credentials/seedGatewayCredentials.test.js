@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { GATEWAY_PRODUCTS, seedGatewayCredentials } from '../../src/credentials/seedGatewayCredentials.js';
+import { createInstallation } from '../../src/db/installations.js';
 
 describe('seedGatewayCredentials', () => {
   it('stores each unique env key as a product-scoped credential when none is active', async () => {
@@ -9,7 +10,16 @@ describe('seedGatewayCredentials', () => {
     });
     expect(result).toEqual({ status: 'seeded', seeded: 2 });
     expect(create).toHaveBeenCalledTimes(2);
-    expect(create).toHaveBeenCalledWith({ material: 'key-a', scope: { products: [...GATEWAY_PRODUCTS] } });
+    expect(create).toHaveBeenCalledWith({
+      material: 'key-a', scope: { products: [...GATEWAY_PRODUCTS] },
+    });
+  });
+
+  it('registers api as a gateway product without accepting it for installations', async () => {
+    expect(GATEWAY_PRODUCTS).toContain('api');
+    await expect(createInstallation({
+      accountEmail: 'developer@example.test', product: 'api', platform: 'windows', version: '1',
+    })).rejects.toThrow('Unsupported product');
   });
 
   it('does nothing when an active credential already exists', async () => {

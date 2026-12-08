@@ -33,14 +33,16 @@ function quotaFields(job, created, finished) {
   return {
     onInsert: {
       quota_units: quota.units,
+      ...(quota.shared_account_quota && { quota_shared_account: true }),
+      ...(quota.shared_account_bucket !== undefined && { quota_shared_account_bucket: quota.shared_account_bucket }),
       quota_lease_token: quota.lease_token,
       quota_reserved_at: created,
       quota_expires_at: quotaExpiresAt,
       quota_lease_expires_at: leaseExpiresAt,
       quota_retain_until: new Date(Math.max(quotaExpiresAt.getTime(), leaseExpiresAt.getTime())),
     },
-    // An unknown outcome keeps its lease until it expires.
-    set: job.state !== 'UNRESOLVED' ? { quota_released_at: finished } : {},
+    // Record explicit releases so recovery keeps the quota charge without reviving the lease.
+    set: job.state !== 'UNRESOLVED' || job.quota_released === true ? { quota_released_at: finished } : {},
   };
 }
 
@@ -55,6 +57,7 @@ function requestOperation(job) {
         $setOnInsert: {
           request_id: job.request_id,
           account_email: job.account_email,
+          ...(job.api_key_id && { api_key_id: job.api_key_id }),
           installation_id: job.installation_id,
           product: job.product,
           operation: job.operation,
@@ -96,6 +99,7 @@ function usageEvent(job, attempt) {
     requestId: job.request_id,
     credentialId: attempt.credential_id,
     accountEmail: job.account_email,
+    apiKeyId: job.api_key_id,
     product: job.product,
     operation: job.operation,
     status: attempt.status,

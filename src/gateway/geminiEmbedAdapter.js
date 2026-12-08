@@ -36,7 +36,9 @@ function readVectors(data, count, dimensions) {
 }
 
 /** Creates one provider dispatch from server-approved embedding settings. */
-export function createGeminiEmbedDispatch({ providerModel, texts, dimensions, maxResponseBytes }) {
+export function createGeminiEmbedDispatch({
+  providerModel, texts, dimensions, maxResponseBytes, useCachedCredential = false, log = console,
+}) {
   if (typeof providerModel !== 'string' || !MODEL_ID.test(providerModel)) {
     throw new TypeError('providerModel must be a Gemini model identifier');
   }
@@ -65,17 +67,22 @@ export function createGeminiEmbedDispatch({ providerModel, texts, dimensions, ma
         throw new Error('Invalid dispatch context');
       }
       signal.throwIfAborted();
-      const key = credentialLease
-        ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
-        : await getActiveCredentialMaterial(credentialId);
+      const key = useCachedCredential
+        ? context.credentialKey ?? null
+        : credentialLease
+          ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
+          : await getActiveCredentialMaterial(credentialId);
       signal.throwIfAborted();
       if (key === null) {
-        console.warn('[gateway] embed failed: credential_not_active', { requestId: context.requestId, model: providerModel });
+        log.warn('[gateway] embed failed: credential_not_active', { requestId: context.requestId, model: providerModel });
         return { status: 'FAILED', usage: null };
       }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
-      const transport = { signal, maxResponseBytes, outputDimensionality: dimensions };
+      const transport = {
+        signal, maxResponseBytes, outputDimensionality: dimensions,
+        ...(useCachedCredential && { keyIsMaterial: true }),
+      };
       const result = inputs.length === 1
         ? await embedContent(key, providerModel, inputs[0], undefined, transport)
         : await batchEmbedContents(key, providerModel, inputs, undefined, transport);
@@ -85,7 +92,7 @@ export function createGeminiEmbedDispatch({ providerModel, texts, dimensions, ma
       const usage = parseError ? null : observedUsage(data?.usageMetadata);
       if (status < 200 || status >= 300) {
         // Status and model only. The provider body is never logged.
-        console.warn(`[gateway] embed failed: provider_status:${status}`, { requestId: context.requestId, model: providerModel });
+        log.warn(`[gateway] embed failed: provider_status:${status}`, { requestId: context.requestId, model: providerModel });
         return { status: 'FAILED', usage };
       }
       if (parseError) throw new Error('Incomplete Gemini embedding response');

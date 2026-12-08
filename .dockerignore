@@ -4,3 +4,6 @@
 !package-lock.json
 !src/
 !src/**
+!docs/
+!docs/api/
+!docs/api/GUIDE.md

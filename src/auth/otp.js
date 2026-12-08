@@ -7,11 +7,13 @@ const OTP_ATTEMPTS_PREFIX = 'otp_attempts:';
 const MAX_ATTEMPTS = 5;
 
 function otpKey(email, scope) {
-  return scope ? `${OTP_PREFIX}${scope}:${email}` : `${OTP_PREFIX}${email}`;
+  const normalized = email.toLowerCase();
+  return scope ? `${OTP_PREFIX}${scope}:${normalized}` : `${OTP_PREFIX}${normalized}`;
 }
 
 function attemptsKey(email, scope) {
-  return scope ? `${OTP_ATTEMPTS_PREFIX}${scope}:${email}` : `${OTP_ATTEMPTS_PREFIX}${email}`;
+  const normalized = email.toLowerCase();
+  return scope ? `${OTP_ATTEMPTS_PREFIX}${scope}:${normalized}` : `${OTP_ATTEMPTS_PREFIX}${normalized}`;
 }
 
 /**

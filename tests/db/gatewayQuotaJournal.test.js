@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const { collection } = vi.hoisted(() => ({
   collection: {
     createIndex: vi.fn().mockResolvedValue('retain_until_1'),
-    updateOne: vi.fn().mockResolvedValue({ acknowledged: true }),
+    updateOne: vi.fn().mockResolvedValue({ acknowledged: true, upsertedCount: 1 }),
     deleteOne: vi.fn().mockResolvedValue({}),
     find: vi.fn(),
   },
@@ -22,13 +22,17 @@ beforeEach(() => vi.clearAllMocks());
 
 describe('gateway quota journal', () => {
   it('writes the intent once with majority acknowledgement and an expiry index', async () => {
-    await recordQuotaReservation(entry);
-    await recordQuotaReservation(entry);
+    collection.updateOne.mockResolvedValueOnce({ acknowledged: true, upsertedCount: 1 })
+      .mockResolvedValueOnce({ acknowledged: true, upsertedCount: 0 });
+    await expect(recordQuotaReservation({ ...entry, leaseToken: 'original-token' })).resolves.toBe(true);
+    await expect(recordQuotaReservation({ ...entry, attempt: 'attempt-2', leaseToken: 'new-token' })).resolves.toBe(false);
     expect(collection.createIndex).toHaveBeenCalledTimes(1);
     const [filter, update, options] = collection.updateOne.mock.calls[0];
     expect(filter).toEqual({ _id: entry.id });
-    expect(update.$set).toEqual({ attempt: 'attempt-1' });
-    expect(update.$setOnInsert).toMatchObject({ units: entry.units, reservation_id: 'r' });
+    expect(Object.keys(update)).toEqual(['$setOnInsert']);
+    expect(update.$setOnInsert).toMatchObject({
+      attempt: 'attempt-1', lease_token: 'original-token', units: entry.units, reservation_id: 'r',
+    });
     expect(update.$setOnInsert.retain_until.getTime()).toBe(update.$setOnInsert.quota_expires_at.getTime());
     expect(options).toMatchObject({ upsert: true, writeConcern: { w: 'majority' } });
   });

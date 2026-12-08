@@ -21,6 +21,15 @@ describe('serializeRequestForLog', () => {
     expect(JSON.stringify(result)).not.toContain(secret);
   });
 
+  it('redacts percent-encoded developer keys and preserves nearby URL delimiters', () => {
+    const encodedKey = '%61im%5Flive_' + '%41'.repeat(43);
+    const result = serializeRequestForLog({
+      method: 'GET',
+      url: '/inspect/' + encodedKey + '%2Fdetails?q=keep',
+    });
+    expect(result.url).toBe('/inspect/REDACTED%2Fdetails?q=keep');
+  });
+
   it('redacts token parameter names without regard to case', () => {
     const result = serializeRequestForLog({
       method: 'GET',

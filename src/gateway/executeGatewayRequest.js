@@ -6,7 +6,6 @@ import {
 } from '../db/admissions.js';
 import { appendGatewayUsageEvent, gatewayUsageScope, normalizeGatewayUsage } from '../db/gatewayUsageEvents.js';
 import {
-  acquireGatewayCredential,
   getGatewayCredentialLeaseRemainingMs,
   releaseGatewayCredential,
 } from '../db/credentials.js';
@@ -17,6 +16,8 @@ import {
   reserveGatewayQuota,
 } from '../redis/gatewayReservation.js';
 import { ensureGatewayExecutionIndexes } from './executionIndexes.js';
+import { sharedProviderPool } from './sharedProviderPool.js';
+import { concurrencyWaitMs, waitForConcurrency } from './concurrencyWait.js';
 
 const MAX_ATTEMPTS = 9;
 
@@ -88,7 +89,7 @@ export async function flushGatewayReleases() {
  * Unknown outcomes stay fenced so the provider is never replayed blindly.
  */
 export async function executeGatewayRequest({
-  request, reservation, credentialId, maxProviderMs, signal, dispatch, retry,
+  request, reservation, credentialId, maxProviderMs, signal, dispatch, retry, releaseConcurrencyOnDisconnect = false,
 }) {
   const { credential_id: normalizedCredential } = gatewayUsageScope({ ...request, credentialId });
   if (!Number.isInteger(maxProviderMs) || maxProviderMs < 1 || maxProviderMs > 2_147_483_647) {
@@ -104,6 +105,7 @@ export async function executeGatewayRequest({
   let credentialLease;
   let providerMayHaveRun = false;
   let knownOutcomeCommitted = false;
+  let disconnectedOutcomeCommitted = false;
   // Per stage milliseconds, logged once per request so slow stages are visible.
   const timing = { attempts: 0 };
   const begun = performance.now();
@@ -130,26 +132,33 @@ export async function executeGatewayRequest({
       product: admission.product,
       reservationId: requestId,
     };
-    const reserved = await reserveGatewayQuota(scope);
+    const concurrencyWaitUntil = Date.now() + concurrencyWaitMs(maxProviderMs);
+    let reserved;
+    while (true) {
+      if (signal?.aborted) {
+        reserved = { allowed: false, reason: 'cancelled' };
+        break;
+      }
+      reserved = await reserveGatewayQuota(scope);
+      if (reserved.allowed || reserved.reason !== 'concurrent' || Date.now() >= concurrencyWaitUntil) break;
+      if (!await waitForConcurrency(signal)) {
+        reserved = { allowed: false, reason: signal.aborted ? 'cancelled' : 'concurrent' };
+        break;
+      }
+    }
     lap('reserve');
     if (!reserved.allowed) {
       assertTransition(await transitionAdmission({ requestId, from: STATE.ADMITTED, to: STATE.CANCELLED }));
+      if (reserved.reason === 'cancelled') return { status: 'cancelled' };
       return { status: 'denied', requestId, reason: reserved.reason };
     }
     const { leaseToken } = reserved;
     lease = { ...scope, leaseToken };
     // The first key lease does not depend on the admission state write, so it is taken
     // while that write runs. One database round trip less before the provider call.
-    const takeLease = async wantedCredential => {
-      const first = await acquireGatewayCredential({
-        credentialId: wantedCredential, product: admission.product, ttlMs: maxProviderMs,
-      });
-      // The picked key may have been taken by another request since it was chosen.
-      // Take any other free key instead of failing. Leases stay exclusive.
-      return first ?? acquireGatewayCredential({
-        product: admission.product, ttlMs: maxProviderMs, excludeIds: [wantedCredential],
-      });
-    };
+    const takeLease = credentialId => sharedProviderPool.acquire({
+      credentialId, product: admission.product, ttlMs: maxProviderMs,
+    });
     const firstWanted = gatewayUsageScope({ ...request, credentialId: normalizedCredential }).credential_id;
     const firstLease = takeLease(firstWanted);
     try {
@@ -227,6 +236,8 @@ export async function executeGatewayRequest({
       assertTransition(await transitionAdmission({ requestId, from: STATE.DISPATCHING, to: outcome.status }));
       lap('finish');
       knownOutcomeCommitted = outcome.status !== STATE.UNRESOLVED;
+      disconnectedOutcomeCommitted = outcome.status === STATE.UNRESOLVED &&
+        releaseConcurrencyOnDisconnect && signal?.aborted === true;
       if (outcome.status === STATE.SUCCEEDED) {
         const usage = normalizeGatewayUsage(outcome.usage);
         return { status: 'succeeded', requestId, value: outcome.value, ...(usage && { usage }) };
@@ -239,12 +250,12 @@ export async function executeGatewayRequest({
     return requestId ? { status, requestId } : { status };
   } finally {
     if (requestId) console.info('[gateway] timing', { requestId, totalMs: Math.round(performance.now() - begun), ...timing });
-    if (!providerMayHaveRun || knownOutcomeCommitted) {
-      // Exact-token leases expire independently if either store fails.
-      const releases = [];
-      if (lease) releases.push(finalizeGatewayReservation(lease));
-      if (credentialLease) releases.push(releaseGatewayCredential(credentialLease));
-      releaseInBackground(releases);
-    }
+    // Keep the provider lease fenced for an unknown outcome, even when an
+    // explicit stream disconnect lets us reuse the caller's concurrency slot.
+    const safeToRelease = !providerMayHaveRun || knownOutcomeCommitted;
+    const releases = [];
+    if (lease && (safeToRelease || disconnectedOutcomeCommitted)) releases.push(finalizeGatewayReservation(lease));
+    if (credentialLease && safeToRelease) releases.push(releaseGatewayCredential(credentialLease));
+    if (releases.length) releaseInBackground(releases);
   }
 }

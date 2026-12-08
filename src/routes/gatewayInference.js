@@ -4,6 +4,7 @@ import { executeGatewayRequest } from '../gateway/executeGatewayRequest.js';
 import { executeFastRequest } from '../gateway/fast/executeFastRequest.js';
 import { createSseStream } from '../gateway/sseStream.js';
 import { parseGenerateInput } from '../gateway/requestContract.js';
+import { getSharedAccountQuota } from '../gateway/sharedAccountQuota.js';
 
 // Embed bodies are small. Generate and stream may carry inline base64 attachments;
 // the per-profile attachment limits in capabilityPolicy.js stay below this.
@@ -91,6 +92,10 @@ function serializeResult(reply, result, kind, payload) {
     case 'conflict':
       return sendProblem(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This key was already used with a different payload', requestId);
     case 'denied':
+      if (result.reason === 'hour_changed') {
+        return sendProblem(reply.header('Retry-After', '1'), 503, 'GATEWAY_UNAVAILABLE', 'Gateway quota is resetting', requestId);
+      }
+      if (result.reason === 'concurrent') reply.header('Retry-After', '1');
       return reply.code(429).send({
         code: 'QUOTA_EXCEEDED',
         error: 'Gateway quota exceeded for this request',
@@ -156,7 +161,8 @@ function admitRequest(request, reply, kind, profiles, prepare) {
         ? { model: input.model, input: { text: input.input.text } }
         : { model: input.model, input: { ...input.input }, tools: [...input.tools] },
   };
-  return { user, input, profile: policy.profile, admissionRequest };
+  const fastPathEnabled = user.product === 'api' || Boolean(config.fastPathFor?.(user.email));
+  return { user, input, profile: policy.profile, admissionRequest, fastPathEnabled };
 }
 
 function streamErrorEvent(result) {
@@ -176,7 +182,7 @@ function registerOperation(fastify, kind, profiles, prepare) {
   fastify.post(`/v1/ai/${kind}`, { bodyLimit: kind === 'embed' || kind === 'speak' ? EMBED_BODY_LIMIT : INLINE_BODY_LIMIT }, async (request, reply) => {
     const admitted = admitRequest(request, reply, kind, profiles, prepare);
     if (!admitted) return reply;
-    const { user, input, profile, admissionRequest } = admitted;
+    const { user, input, profile, admissionRequest, fastPathEnabled } = admitted;
 
     const controller = new AbortController();
     const onClose = () => { if (!reply.raw.writableEnded) controller.abort(); };
@@ -185,7 +191,8 @@ function registerOperation(fastify, kind, profiles, prepare) {
     let sse;
     try {
       if (controller.signal.aborted) return;
-      const prepared = await prepare({ user, profile, input, signal: controller.signal });
+      const sharedAccountQuota = await getSharedAccountQuota();
+      const prepared = await prepare({ user, profile, input, signal: controller.signal, fastPathEnabled });
       if (controller.signal.aborted) return;
       if (!prepared) return sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
       let execution = prepared;
@@ -200,10 +207,12 @@ function registerOperation(fastify, kind, profiles, prepare) {
           } }),
         };
       }
-      // Accounts on the fast path never touch the database in this request. See fast/executeFastRequest.js.
-      const execute = config.fastPathFor?.(user.email) ? executeFastRequest : executeGatewayRequest;
+      // The fast path queues result persistence and uses the same provider pool when enforced.
+      const execute = fastPathEnabled ? executeFastRequest : executeGatewayRequest;
       const result = await execute({
         ...execution,
+        ...(sharedAccountQuota && { reservation: { ...execution.reservation, sharedAccountQuota } }),
+        releaseConcurrencyOnDisconnect: kind === 'stream',
         signal: controller.signal,
         request: admissionRequest,
       });

@@ -35,7 +35,7 @@ export async function isEmailAllowed(email) {
       { type: 'email',  value: email  },
       { type: 'domain', value: domain },
     ],
-  });
+  }, { collation: { locale: 'en', strength: 2 } });
 
   return !!match;
 }

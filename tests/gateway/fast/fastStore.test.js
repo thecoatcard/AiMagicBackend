@@ -89,9 +89,9 @@ describe('fastAdmit recovery guard', () => {
     expect(result.status).toBe('created');
   });
 
-  it('answers recovering when Redis is still not ready after one recovery', async () => {
+  it('answers recovering when Redis is still not ready after two recovery attempts', async () => {
     redisMock.eval.mockResolvedValue([0, 'recovering']);
     await expect(fastAdmit(admitInput)).resolves.toEqual({ status: 'denied', reason: 'recovering' });
-    expect(redisMock.eval).toHaveBeenCalledTimes(2);
+    expect(redisMock.eval).toHaveBeenCalledTimes(3);
   });
 });

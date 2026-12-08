@@ -100,6 +100,7 @@ export async function createOrGetAdmission(input) {
   const admission = {
     request_id: randomUUID(),
     ...scope,
+    ...(input.apiKeyId && { api_key_id: requireString(input.apiKeyId, 'apiKeyId', 100) }),
     payload_hash: payloadHash,
     state: ADMISSION_STATES.ADMITTED,
     created_at: new Date(),
@@ -124,6 +125,16 @@ export async function createOrGetAdmission(input) {
   }
   if (existing.payload_hash !== payloadHash) return { status: 'conflict', admission: existing };
   return { status: 'replayed', admission: existing };
+}
+
+/** Only discard an admission that never obtained permission to dispatch. */
+export async function discardUnclaimedAdmission(requestId) {
+  const collection = (await getDb()).collection(COLLECTION);
+  const result = await collection.deleteOne({
+    request_id: requireString(requestId, 'requestId', 100),
+    state: ADMISSION_STATES.ADMITTED,
+  }, { writeConcern: { w: 'majority' } });
+  if (!result?.acknowledged) throw new Error('Gateway admission removal was not acknowledged');
 }
 
 async function updateAdmission(filter, fields) {

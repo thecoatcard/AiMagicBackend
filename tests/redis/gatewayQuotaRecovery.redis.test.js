@@ -20,12 +20,7 @@ function memoryJournal() {
   return {
     rows,
     record: vi.fn(async e => {
-      const existing = rows.get(e.id);
-      if (existing) {
-        existing.attempt = e.attempt;
-        if (e.leaseToken) existing.lease_token = e.leaseToken;
-        return;
-      }
+      if (rows.has(e.id)) return false;
       const reservedAt = new Date();
       const quotaExpiresAt = new Date(reservedAt.getTime() + e.quotaTtlSeconds * 1000);
       const leaseExpiresAt = new Date(reservedAt.getTime() + e.leaseTtlSeconds * 1000);
@@ -37,6 +32,7 @@ function memoryJournal() {
         attempt: e.attempt,
         ...(e.leaseToken && { lease_token: e.leaseToken }),
       });
+      return true;
     }),
     discard: vi.fn(async (id, attempt) => { if (rows.get(id)?.attempt === attempt) rows.delete(id); }),
     release: vi.fn(async id => { const row = rows.get(id); if (row) row.released_at = new Date(); }),
@@ -117,9 +113,12 @@ describe.skipIf(!testRedisUrl)('gateway quota recovery after Redis loss', () => 
 
   it('keeps the replay marker so a retried reservation is not counted twice', async () => {
     const base = input({ limits: { requests: 1, tokens: 200, concurrent: 3 } });
-    expect((await reserveGatewayQuota(base)).allowed).toBe(true);
+    const original = await reserveGatewayQuota(base);
+    expect(original.allowed).toBe(true);
     await redis.flushdb();
     expect(await reserveGatewayQuota(base)).toEqual({ allowed: false, reason: 'replayed' });
+    expect(await reserveGatewayQuota({ ...base, reservationId: 'another' })).toEqual({ allowed: false, reason: 'requests' });
+    expect(await finalizeGatewayReservation({ ...base, leaseToken: original.leaseToken })).toBe(true);
   });
 
   it('lets the exact lease token be finalized after recovery', async () => {

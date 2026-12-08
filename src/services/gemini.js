@@ -29,6 +29,17 @@ export function deadlineSignal(timeoutMs, signal) {
 }
 
 /**
+ * Transport settings are created by the server. keyIsMaterial means the
+ * caller has already resolved the selected credential to the provider key.
+ *
+ * @typedef {object} GeminiTransport
+ * @property {AbortSignal} [signal]
+ * @property {number} [maxResponseBytes]
+ * @property {number} [outputDimensionality]
+ * @property {boolean} [keyIsMaterial]
+ */
+
+/**
  * Call the Gemini generateContent API.
  *
  * @param {string} key     - API key
@@ -36,7 +47,7 @@ export function deadlineSignal(timeoutMs, signal) {
  * @param {string} prompt  - user prompt text
  * @param {object} options - optional overrides (temperature, maxOutputTokens, etc.)
  * @param {number} [timeoutMs] - max time for the provider request
- * @param {{signal?: AbortSignal, maxResponseBytes?: number}} [transport]
+ * @param {GeminiTransport} [transport]
  * @returns {{ status: number, data: object, latencyMs: number }}
  * @throws {{ code: 'TIMEOUT' }} on request timeout
  */
@@ -46,12 +57,12 @@ export async function generateContent(key, model, prompt, options = {}, timeoutM
   );
 }
 
-async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxResponseBytes } = {}) {
+async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxResponseBytes, keyIsMaterial } = {}) {
   if (maxResponseBytes !== undefined && (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1)) {
     throw new TypeError('maxResponseBytes must be a positive safe integer');
   }
   const start = Date.now();
-  const providerKey = isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
+  const providerKey = keyIsMaterial !== true && isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
 
   let statusCode, resBody;
   try {
@@ -116,12 +127,13 @@ async function readBoundedJson(body, limit) {
  * Call the Gemini streamGenerateContent API.
  * Returns the raw undici body stream — caller is responsible for piping/consuming it.
  *
+ * @param {GeminiTransport} [transport]
  * @returns {{ status: number, bodyStream: Readable }}
  * @throws {{ code: 'TIMEOUT' }} on timeout
  */
-export async function streamGenerateContent(key, model, prompt, options = {}, timeoutMs, { signal } = {}) {
+export async function streamGenerateContent(key, model, prompt, options = {}, timeoutMs, { signal, keyIsMaterial } = {}) {
   const body = buildRequestBody(prompt, options);
-  const providerKey = isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
+  const providerKey = keyIsMaterial !== true && isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
 
   let statusCode, bodyStream;
   try {
@@ -156,7 +168,7 @@ export async function streamGenerateContent(key, model, prompt, options = {}, ti
  * @param {string} model  - e.g. "gemini-embedding-2-preview"
  * @param {string} text   - text to embed
  * @param {number} [timeoutMs] - max time for the provider request
- * @param {{signal?: AbortSignal, maxResponseBytes?: number, outputDimensionality?: number}} [transport]
+ * @param {GeminiTransport} [transport]
  * @returns {{ status: number, data: object, latencyMs: number }}
  * @throws {{ code: 'TIMEOUT' }} on request timeout
  */
@@ -175,7 +187,7 @@ export async function embedContent(key, model, text, timeoutMs, transport) {
  * @param {string}   model  - e.g. "gemini-embedding-2-preview"
  * @param {string[]} texts  - array of texts to embed
  * @param {number} [timeoutMs] - max time for the provider request
- * @param {{signal?: AbortSignal, maxResponseBytes?: number, outputDimensionality?: number}} [transport]
+ * @param {GeminiTransport} [transport]
  * @returns {{ status: number, data: object, latencyMs: number }}
  * @throws {{ code: 'TIMEOUT' }} on request timeout
  */

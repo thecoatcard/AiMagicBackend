@@ -1,6 +1,8 @@
 import { ObjectId } from 'mongodb';
 import { config } from '../../config.js';
 import { applyFastPathSetting } from '../../gateway/fast/fastPathFlag.js';
+import { hourlyLimitSettings } from '../../developer/hourlyLimits.js';
+import { SHARED_HOURLY_DEFAULTS } from '../../gateway/sharedAccountQuota.js';
 import {
   getAllSystemConfig,
   setSystemConfig,
@@ -30,6 +32,7 @@ export async function adminSystemRoutes(fastify) {
   // ── GET /v1/admin/system — full runtime config ─────────────────────────────
   fastify.get('/v1/admin/system', async () => {
     const cfg = await getAllSystemConfig();
+    const sharedHourlyCaps = config.gatewaySharedPoolMode === 'enforce';
     // Parse booleans and numbers for convenience
     return {
       maintenance_mode:        cfg.maintenance_mode        === '1',
@@ -37,6 +40,12 @@ export async function adminSystemRoutes(fastify) {
       registration_enabled:    cfg.registration_enabled    === '1',
       hivemind_enabled:        cfg.hivemind_enabled        !== '0',
       gateway_fast_path:       cfg.gateway_fast_path ? cfg.gateway_fast_path === '1' : config.fastPathFor('x@x') === true,
+      developer_api_enabled:   config.developerApiEnabled && cfg.developer_api_enabled !== '0',
+      developer_api_public:    config.developerApiEnabled && config.developerApiPublic && cfg.developer_api_public === '1',
+      developer_api_env_enabled: config.developerApiEnabled,
+      developer_api_env_public: config.developerApiPublic,
+      gateway_hourly_limits_shared: sharedHourlyCaps,
+      ...hourlyLimitSettings(cfg, sharedHourlyCaps ? SHARED_HOURLY_DEFAULTS : undefined),
       default_per_min:         parseInt(cfg.default_per_min,         10) || 60,
       alert_failure_threshold: parseInt(cfg.alert_failure_threshold, 10) || 10,
       alert_queue_threshold:   parseInt(cfg.alert_queue_threshold,   10) || 100,
@@ -65,6 +74,12 @@ export async function adminSystemRoutes(fastify) {
           registration_enabled:    { type: 'boolean' },
           hivemind_enabled:        { type: 'boolean' },
           gateway_fast_path:       { type: 'boolean' },
+          developer_api_enabled:   { type: 'boolean' },
+          developer_api_public:    { type: 'boolean' },
+          developer_api_hourly_requests: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+          developer_api_hourly_requests_enabled: { type: 'boolean' },
+          developer_api_hourly_tokens: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+          developer_api_hourly_tokens_enabled: { type: 'boolean' },
           default_per_min:         { type: 'integer', minimum: 1 },
           alert_failure_threshold: { type: 'integer', minimum: 1 },
           alert_queue_threshold:   { type: 'integer', minimum: 1 },
@@ -83,7 +98,13 @@ export async function adminSystemRoutes(fastify) {
         additionalProperties: false,
       },
     },
-  }, async (request) => {
+  }, async (request, reply) => {
+    if (request.body.developer_api_enabled === true && !config.developerApiEnabled) {
+      return reply.code(409).send({ error: 'Set DEVELOPER_API_ENABLED=true in the deployment environment first', code: 'ENV_GATE_DISABLED' });
+    }
+    if (request.body.developer_api_public === true && !config.developerApiPublic) {
+      return reply.code(409).send({ error: 'Set DEVELOPER_API_PUBLIC=true after completing the public launch gates', code: 'ENV_GATE_DISABLED' });
+    }
     const updates = {};
     for (const [k, v] of Object.entries(request.body)) {
       if (k === 'gateway_token_limits') {

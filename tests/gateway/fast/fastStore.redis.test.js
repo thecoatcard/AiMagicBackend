@@ -4,16 +4,27 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 
 let redis;
 vi.mock('../../../src/redis/client.js', () => ({ getRedis: () => redis }));
+const mockAdmissions = vi.hoisted(() => ({
+  create: vi.fn(), claim: vi.fn(), discard: vi.fn(),
+}));
+vi.mock('../../../src/db/admissions.js', async original => ({
+  ...await original(),
+  createOrGetAdmission: mockAdmissions.create,
+  claimAdmissionReservationAndDispatch: mockAdmissions.claim,
+  discardUnclaimedAdmission: mockAdmissions.discard,
+}));
 
-const { ADMIT_LUA } = await import('../../../src/gateway/fast/fastStore.js');
+const { ADMIT_LUA, fastAdmit } = await import('../../../src/gateway/fast/fastStore.js');
+const { enableGatewayQuotaRecovery, ensureGatewayQuotaReady, reserveGatewayQuota } = await import('../../../src/redis/gatewayReservation.js');
+const { SHARED_HOUR_MS, sharedAccountQuotaKey } = await import('../../../src/gateway/sharedAccountQuota.js');
 
 // Run against a dedicated local Redis 7 fixture via GATEWAY_TEST_REDIS_URL.
 const testRedisUrl = process.env.GATEWAY_TEST_REDIS_URL;
 
-function admit({ flag = '1', idem, requestId = randomUUID(), quota = 'q' } = {}) {
+function admit({ flag = '1', idem, requestId = randomUUID(), quota = 'q', requestLimit = 10, tokenLimit = 1000 } = {}) {
   return redis.eval(
     ADMIT_LUA, 6, quota, 'c', `r:${requestId}`, idem, `req:${requestId}`, 'gateway:ready:v2',
-    1, 10, 1, 10, 1000, 2, 60, 30, 'lease-token', requestId, 'hash', Date.now(), 60, '{}', flag,
+    1, 10, 1, requestLimit, tokenLimit, 2, 60, 30, randomUUID(), requestId, 'hash', Date.now(), 60, '{}', flag,
   );
 }
 
@@ -48,5 +59,141 @@ describe.skipIf(!testRedisUrl)('ADMIT_LUA recovery guard', () => {
     const replay = await admit({ idem: 'idem-1', flag: '1' });
     expect(replay[0]).toBe(2);
     expect(replay[1]).toBe(first);
+  });
+
+  it('bypasses disabled caps independently while still counting use and enforcing concurrency', async () => {
+    const options = { flag: '0', requestLimit: 10, tokenLimit: 1000 };
+    await redis.set('q', '10,1000', 'EX', 60);
+    expect(await admit({ ...options, idem: 'requests', tokenLimit: 0 })).toEqual([0, 'requests']);
+    expect(await admit({ ...options, idem: 'tokens', requestLimit: 0 })).toEqual([0, 'tokens']);
+    const disabled = { ...options, requestLimit: 0, tokenLimit: 0 };
+    expect(await admit({ ...disabled, idem: 'first' })).toEqual([1, 'reserved']);
+    expect(await admit({ ...disabled, idem: 'second' })).toEqual([1, 'reserved']);
+    expect(await admit({ ...disabled, idem: 'concurrency' })).toEqual([0, 'concurrent']);
+    expect(await redis.get('q')).toBe('12,1020');
+  });
+
+  it('shares one shadow and enforced balance across durable app and fast API admissions', async () => {
+    const accountEmail = 'shared@example.com';
+    const reservation = {
+      units: { requests: 1, tokens: 10, concurrent: 1 },
+      limits: { requests: 1, tokens: 15, concurrent: 4 },
+      quotaTtlSeconds: 3600,
+      leaseTtlSeconds: 30,
+      sharedAccountQuota: { mode: 'shadow', requests: 2, tokens: 20 },
+    };
+    const app = {
+      ...reservation, accountEmail, product: 'flow', installationId: 'flow-install', reservationId: randomUUID(),
+    };
+    const api = {
+      accountEmail, product: 'api', installationId: 'api-account', operation: 'api_generate',
+      idempotencyKey: 'first', payload: { model: 'text_fast' },
+    };
+    expect(await reserveGatewayQuota(app)).toMatchObject({ allowed: true });
+    expect(await reserveGatewayQuota(app)).toMatchObject({ allowed: false, reason: 'replayed' });
+    expect(await fastAdmit({ request: api, reservation, maxProviderMs: 10_000 })).toMatchObject({ status: 'created' });
+    const enforced = { ...reservation, sharedAccountQuota: { ...reservation.sharedAccountQuota, mode: 'enforce' } };
+    expect(await fastAdmit({ request: api, reservation: enforced, maxProviderMs: 10_000 })).toMatchObject({ status: 'replayed' });
+    expect(await fastAdmit({ request: { ...api, idempotencyKey: 'second' }, reservation: enforced, maxProviderMs: 10_000 }))
+      .toMatchObject({ status: 'denied', reason: 'requests' });
+    expect(await reserveGatewayQuota({
+      ...app, ...enforced, sharedAccountQuota: { ...enforced.sharedAccountQuota, requests: 0 },
+      installationId: 'another-app', reservationId: randomUUID(),
+    })).toMatchObject({ allowed: false, reason: 'tokens' });
+    expect(await reserveGatewayQuota({ ...app, ...enforced, accountEmail: 'other@example.com' })).toMatchObject({ allowed: true });
+    expect(await redis.get(sharedAccountQuotaKey(accountEmail))).toMatch(/^\d+,2,20$/);
+    expect(await redis.pttl(sharedAccountQuotaKey(accountEmail))).toBeGreaterThan(0);
+  });
+
+  it('restores the shared counter from journal entries without merging product leases', async () => {
+    const accountEmail = 'shared@example.com';
+    const now = new Date();
+    const base = {
+      account_email: accountEmail,
+      units: { requests: 1, tokens: 10, concurrent: 1 },
+      reserved_at: now, quota_expires_at: new Date(+now + 3600000),
+      lease_expires_at: new Date(+now + 30000),
+      retain_until: new Date(+now + 3600000), shared_account_quota: true,
+    };
+    const journal = {
+      listActive: async () => [
+        { ...base, product: 'flow', installation_id: 'flow', reservation_id: randomUUID() },
+        { ...base, product: 'api', installation_id: 'api', reservation_id: randomUUID() },
+        { ...base, product: 'interview', installation_id: 'live', reservation_id: randomUUID(), shared_account_quota: false },
+      ],
+    };
+    const disable = enableGatewayQuotaRecovery(journal);
+    try {
+      await ensureGatewayQuotaReady();
+      expect(await redis.get(sharedAccountQuotaKey(accountEmail))).toMatch(/^\d+,2,20$/);
+      expect(await redis.zcard('gateway:leases:v2:shared%40example.com:flow:flow')).toBe(1);
+      expect(await redis.zcard('gateway:leases:v2:shared%40example.com:api:api')).toBe(1);
+    } finally {
+      disable();
+    }
+  });
+
+  it('retries fast admission in the Redis hour without counting it twice', async () => {
+    const accountEmail = 'fast-boundary@example.com';
+    const realNow = Date.now;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() - SHARED_HOUR_MS);
+    let admitted;
+    try {
+      admitted = await fastAdmit({
+        request: { accountEmail, product: 'api', installationId: 'api-account', operation: 'api_generate',
+          idempotencyKey: 'at-hour-reset', payload: { model: 'text_fast' } },
+        reservation: {
+          units: { requests: 1, tokens: 10, concurrent: 1 },
+          limits: { requests: 5, tokens: 100, concurrent: 4 },
+          quotaTtlSeconds: 3600, leaseTtlSeconds: 30,
+          sharedAccountQuota: { mode: 'enforce', requests: 5, tokens: 100 },
+        },
+        maxProviderMs: 10000,
+      });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(admitted.status).toBe('created');
+    expect(await redis.get(sharedAccountQuotaKey(accountEmail))).toBe(admitted.lease.sharedQuotaBucket + ',1,10');
+  });
+
+  it('does not admit the same fast request a second time after Redis loses its state', async () => {
+    const accountEmail = 'fast@example.com';
+    const request = {
+      accountEmail, product: 'api', installationId: 'api-account', operation: 'api_generate',
+      idempotencyKey: 'replayed-after-failover', payload: { model: 'text_fast' },
+    };
+    const reservation = {
+      units: { requests: 1, tokens: 10, concurrent: 1 },
+      limits: { requests: 5, tokens: 100, concurrent: 4 },
+      quotaTtlSeconds: 3600, leaseTtlSeconds: 30,
+      sharedAccountQuota: { mode: 'enforce', requests: 5, tokens: 100 },
+    };
+    const admission = { request_id: randomUUID(), state: 'DISPATCHING', created_at: new Date() };
+    mockAdmissions.create.mockResolvedValueOnce({ status: 'created', admission })
+      .mockResolvedValueOnce({ status: 'replayed', admission });
+    mockAdmissions.claim.mockResolvedValue({ status: 'transitioned' });
+    const entries = [];
+    const record = vi.fn(async entry => entries.push({
+      account_email: entry.accountEmail, installation_id: entry.installationId, product: entry.product,
+      reservation_id: entry.reservationId, units: entry.units, lease_token: entry.leaseToken,
+      shared_account_quota: entry.sharedAccountQuota, reserved_at: admission.created_at,
+      quota_expires_at: new Date(+admission.created_at + 3600000), lease_expires_at: new Date(+admission.created_at + 30000),
+      retain_until: new Date(+admission.created_at + 3600000),
+    }));
+    const disable = enableGatewayQuotaRecovery({ record, listActive: async () => entries });
+    try {
+      expect(await fastAdmit({ request, reservation, maxProviderMs: 10000 }))
+        .toMatchObject({ status: 'created', requestId: admission.request_id });
+      await redis.flushdb();
+      await ensureGatewayQuotaReady({ force: true });
+      expect(await fastAdmit({ request, reservation, maxProviderMs: 10000 }))
+        .toMatchObject({ status: 'replayed', requestId: admission.request_id });
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(mockAdmissions.claim).toHaveBeenCalledTimes(1);
+      expect(await redis.get(sharedAccountQuotaKey(accountEmail))).toMatch(/^\d+,1,10$/);
+    } finally {
+      disable();
+    }
   });
 });

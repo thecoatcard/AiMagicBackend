@@ -1,3 +1,4 @@
+import { ACCOUNT_LIMITS } from '../developer/limits.js';
 import { decodedBase64Bytes } from './requestContract.js';
 
 function isPlainObject(value) {
@@ -100,6 +101,11 @@ const INTERVIEW_LIMITS = { requests: 600, tokens: 2_000_000, concurrent: 4 };
 CLASSES.interviewStream = { ...CLASSES.stream, limits: INTERVIEW_LIMITS };
 CLASSES.interviewLong = { ...CLASSES.long, limits: INTERVIEW_LIMITS };
 
+CLASSES.apiStream = { ...CLASSES.stream, limits: ACCOUNT_LIMITS };
+// Both aimagic-fast operations expose the same output token cap.
+CLASSES.apiLong = { ...CLASSES.long, maxOutputTokens: CLASSES.apiStream.maxOutputTokens, limits: ACCOUNT_LIMITS };
+CLASSES.apiEmbed = { ...CLASSES.embed, limits: ACCOUNT_LIMITS };
+
 function operation(className, tools = []) {
   const { model, ...rest } = structuredClone(CLASSES[className]);
   return {
@@ -124,8 +130,8 @@ function deepFreeze(value) {
 /**
  * Approved, versioned product x operation table (data, not code defaults).
  * The evaluator below stays fail-closed: anything not listed is denied. Legacy
- * /v1 routes do not use this helper. Product labels match installation
- * products; "dictation" covers desktop and Android.
+ * /v1 routes do not use this helper. Here, "dictation" covers desktop and
+ * Android installations, and "api" is authenticated with developer keys.
  */
 export const GATEWAY_CAPABILITY_PROFILES = deepFreeze({
   web: {
@@ -151,6 +157,11 @@ export const GATEWAY_CAPABILITY_PROFILES = deepFreeze({
     dictation_ask: operation('long', [TOOL_SEARCH]),
     dictation_command: operation('short'),
     dictation_speak: operation('speak'),
+  },
+  api: {
+    api_chat: operation('apiStream'),
+    api_generate: operation('apiLong'),
+    api_embed: operation('apiEmbed'),
   },
 });
 

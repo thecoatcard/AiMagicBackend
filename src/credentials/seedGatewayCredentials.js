@@ -1,7 +1,7 @@
 import { countActiveGatewayCredentials, createEncryptedCredential } from '../db/credentials.js';
 
-// Products the gateway serves. Matches the products accepted by db/installations.js.
-export const GATEWAY_PRODUCTS = Object.freeze(['web', 'flow', 'dictation', 'interview']);
+// Provider credentials can serve both app installations and Developer API keys.
+export const GATEWAY_PRODUCTS = Object.freeze(['web', 'flow', 'dictation', 'interview', 'api']);
 
 /**
  * First-run bootstrap for the AI gateway. The gateway only uses envelope-encrypted

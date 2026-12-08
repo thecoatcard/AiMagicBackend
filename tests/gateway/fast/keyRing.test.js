@@ -65,6 +65,38 @@ describe('key ring', () => {
     expect(loadMaterial).toHaveBeenCalledTimes(2);
   });
 
+  it('combines API-scoped cache freshness, local health and shared leases', async () => {
+    const { ring, listIds, loadMaterial, tick } = make();
+    expect(ring.selectCached({})).toBeNull();
+    expect(ring.cachedMaterial('a')).toBeNull();
+    expect(listIds).not.toHaveBeenCalled();
+    expect(loadMaterial).not.toHaveBeenCalled();
+
+    await ring.refreshApi();
+    expect(listIds).toHaveBeenCalledExactlyOnceWith('api');
+    expect(ring.selectCached({})).toBe('a');
+    expect(ring.cachedMaterial('a')).toBe('secret');
+    const token = ring.lease('a', 1000);
+    expect(ring.selectCached({})).toBe('b');
+    ring.release('a', token);
+
+    const pendingWrite = Promise.withResolvers();
+    ring.drop('a');
+    ring.blockApi('a', pendingWrite.promise);
+    await ring.refreshApi();
+    expect(ring.cachedMaterial('a')).toBeNull();
+    expect(ring.selectCached({ excludeIds: ['b', 'c'] })).toBeNull();
+
+    pendingWrite.reject(new Error('test datastore failure'));
+    await Promise.resolve();
+    tick(31_000);
+    expect(ring.selectCached({})).toBeNull();
+    listIds.mockResolvedValueOnce(['b', 'c']);
+    await ring.refreshApi();
+    expect(ring.cachedMaterial('a')).toBeNull();
+    expect(ring.selectCached({})).toBe('b');
+  });
+
   it('does not cache a key that cannot be read', async () => {
     const loadMaterial = vi.fn().mockResolvedValue(null);
     const { ring } = make({ loadMaterial });
