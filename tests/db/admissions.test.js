@@ -356,6 +356,14 @@ describe('ensureAdmissionIndexes()', () => {
     ]);
     expect(indexes).toContainEqual([{ request_id: 1 }, { unique: true }]);
     expect(indexes).toContainEqual([{ state: 1, updated_at: 1, request_id: 1 }]);
-    expect(indexes).toHaveLength(5);
+    expect(indexes).toHaveLength(6);
+  });
+
+  it('admission indexes include the partial quota_retain_until index', async () => {
+    await ensureAdmissionIndexes();
+    expect(db.collection('gateway_requests').createIndex.mock.calls).toContainEqual([
+      { quota_retain_until: 1 },
+      { partialFilterExpression: { quota_retain_until: { $exists: true } } },
+    ]);
   });
 });

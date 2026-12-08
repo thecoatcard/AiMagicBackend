@@ -5,6 +5,7 @@ import { createBatch } from '../db/batches.js';
 
 export async function batchRoutes(fastify) {
   fastify.post('/v1/generate/batch', {
+    bodyLimit: 5 * 1024 * 1024,
     preHandler: checkBatchRateLimit,
     schema: {
       body: {
@@ -37,7 +38,8 @@ export async function batchRoutes(fastify) {
       return {
         name: `batch-${batchId}-${i}`,
         data: { prompt, model, options, requestId, batchId, prompt_index: i, userEmail: request.user?.email },
-        opts: { jobId: requestId, attempts: 2 },
+        // No attempts here: the queue's defaultJobOptions (QUEUE_ATTEMPTS) apply to every job.
+        opts: { jobId: requestId },
       };
     });
 

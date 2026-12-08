@@ -179,6 +179,13 @@ export async function executeFastRequest({
           finished_at: new Date().toISOString(),
           attempts,
           usage,
+          // Lets quota recovery rebuild this reservation if Redis is lost while the request is in flight.
+          quota: {
+            units: reservation.units,
+            quota_ttl_seconds: reservation.quotaTtlSeconds,
+            lease_ttl_seconds: reservation.leaseTtlSeconds,
+            lease_token: admitted.lease.leaseToken,
+          },
         },
       });
     }

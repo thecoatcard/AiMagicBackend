@@ -74,6 +74,13 @@ export const queueSizeGauge = new Gauge({
   registers: [registry],
 });
 
+export const gatewayPersistBacklogGauge = new Gauge({
+  name: 'gateway_persist_backlog',
+  help: 'Fast path persist stream entries not yet written to MongoDB (length) and delivered but unacknowledged (pending)',
+  labelNames: ['kind'],
+  registers: [registry],
+});
+
 export const workerActiveGauge = new Gauge({
   name: 'gemini_worker_active_jobs',
   help: 'Number of jobs currently being processed by workers',

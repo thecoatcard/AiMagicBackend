@@ -11,7 +11,7 @@ import { startWorker, stopWorker } from './queue/worker.js';
 import { getQueue, closeQueue } from './queue/index.js';
 import { getRedis, redisEvents } from './redis/client.js';
 import { syncAllBackups, warmupRedis } from './redis/sync.js';
-import { activeKeysGauge, cooldownKeysGauge, queueSizeGauge, workerActiveGauge } from './metrics/index.js';
+import { activeKeysGauge, cooldownKeysGauge, gatewayPersistBacklogGauge, queueSizeGauge, workerActiveGauge } from './metrics/index.js';
 import { notifyAdminQueueBacklog, notifyAdminDailySummary, notifyAdminHighFailureRate } from './services/notifications.js';
 import { startFastPathRefresh } from './gateway/fast/fastPathFlag.js';
 import { loadSystemConfigFromDb, seedPlanLimitsToRedis, getFailureRateCount, getSystemConfig } from './redis/systemConfig.js';
@@ -26,15 +26,15 @@ import { ensureInstallationIndexes } from './db/installations.js';
 import { ensureRefreshTokenIndexes } from './db/refreshTokens.js';
 import { ensureGatewayExecutionIndexes } from './gateway/executionIndexes.js';
 import { ensureLiveSessionIndexes } from './db/gatewayLiveSessions.js';
-import { enableGatewayQuotaRecovery } from './redis/gatewayReservation.js';
+import { enableGatewayQuotaRecovery, ensureGatewayQuotaReady, isGatewayQuotaRecoveryEnabled } from './redis/gatewayReservation.js';
 import { gatewayQuotaJournal } from './db/gatewayQuotaJournal.js';
 import { startGatewayReconciliation } from './gateway/gatewayReconciliationWorker.js';
 import { flushFastFinishes } from './gateway/fast/executeFastRequest.js';
-import { startFastPersistWorker } from './gateway/fast/persistWorker.js';
+import { startFastPersistWorker, getPersistBacklog, isPersistBacklogHigh } from './gateway/fast/persistWorker.js';
 import { startGatewayKeyHealthSweep } from './gateway/keyHealthSweep.js';
 import { flushGatewayReleases } from './gateway/executeGatewayRequest.js';
 import { isReady, markReady } from './middleware/readiness.js';
-import { initializePersistence } from './bootstrap.js';
+import { initializePersistence, warmGatewayQuota } from './bootstrap.js';
 
 const server = buildServer({ isReady });
 
@@ -152,9 +152,15 @@ let stopGatewayReconciliation = async () => {};
 let stopFastPersistWorker = async () => {};
 let stopFastPathRefresh = () => {};
 
-bootstrap().then(() => {
+bootstrap().then(async () => {
   // Journal every quota reservation so a failed-over Redis is rebuilt before it admits traffic.
   enableGatewayQuotaRecovery(gatewayQuotaJournal);
+  // Do the first quota check now rather than on the first fast request. Never blocks startup.
+  await warmGatewayQuota({
+    isEnabled: isGatewayQuotaRecoveryEnabled,
+    ensureReady: ensureGatewayQuotaReady,
+    log: server.log,
+  });
   stopGatewayReconciliation = startGatewayReconciliation({
     onReport: counts => server.log.info({ counts }, '[Gateway] Reconciliation scan finished'),
   });
@@ -286,6 +292,14 @@ setInterval(async () => {
     const failureCount = await getFailureRateCount(5);
     if (failureCount >= failThreshold) {
       notifyAdminHighFailureRate({ failureCount, timeWindowMinutes: 5, threshold: failThreshold });
+    }
+
+    // D. Fast path persist backlog (getPersistBacklog never throws; length is null when Redis fails)
+    const backlog = await getPersistBacklog();
+    if (backlog.length !== null) gatewayPersistBacklogGauge.set({ kind: 'length' }, backlog.length);
+    if (backlog.pending !== null) gatewayPersistBacklogGauge.set({ kind: 'pending' }, backlog.pending);
+    if (isPersistBacklogHigh(backlog)) {
+      server.log.error({ backlog }, '[gateway] persist backlog is high');
     }
 
   } catch (err) {

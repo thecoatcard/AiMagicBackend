@@ -51,6 +51,47 @@ export async function getSystemConfig(key) {
   return value ?? DEFAULTS[key] ?? null;
 }
 
+// Per-instance cache for flags read on every request (maintenance, generation).
+const cache = new Map();     // key -> { value, at }
+const inflight = new Map();  // key -> Promise shared by concurrent misses
+
+/**
+ * Cached read of one system config value. Concurrent misses share one Redis read.
+ * A failed read returns the last known value if there is one, otherwise rethrows.
+ * A rejected read is never kept, so the next caller retries Redis.
+ */
+export async function getSystemConfigCached(key, { maxAgeMs = 5000, now = Date.now } = {}) {
+  const hit = cache.get(key);
+  if (hit && now() - hit.at < maxAgeMs) return hit.value;
+
+  let pending = inflight.get(key);
+  if (!pending) {
+    const p = getSystemConfig(key).then(
+      (value) => {
+        // Skip the write if the entry was invalidated while the read was in flight.
+        if (inflight.get(key) === p) cache.set(key, { value, at: now() });
+        return value;
+      },
+    ).finally(() => {
+      if (inflight.get(key) === p) inflight.delete(key);
+    });
+    inflight.set(key, p);
+    pending = p;
+  }
+  try {
+    return await pending;
+  } catch (err) {
+    if (hit) return hit.value;
+    throw err;
+  }
+}
+
+/** Drop all cached flags (tests). */
+export function clearSystemConfigCache() {
+  cache.clear();
+  inflight.clear();
+}
+
 /**
  * Get all system config values, merging stored values over defaults.
  */
@@ -75,6 +116,7 @@ export async function setSystemConfig(updates) {
   }
   if (flat.length > 0) {
     await getRedis().hset(CONFIG_KEY, ...flat);
+    for (const k of Object.keys(delta)) { cache.delete(k); inflight.delete(k); }
 
     // Persist ONLY the delta to MongoDB. savePersistentConfig already uses
     // $set semantics, so passing just the changed fields means concurrent
@@ -123,12 +165,12 @@ export async function loadSystemConfigFromDb(client) {
 
 /** Is the system currently in maintenance mode? */
 export async function isMaintenanceMode() {
-  return (await getSystemConfig('maintenance_mode')) === '1';
+  return (await getSystemConfigCached('maintenance_mode')) === '1';
 }
 
 /** Is content generation currently enabled? */
 export async function isGenerationEnabled() {
-  return (await getSystemConfig('generation_enabled')) === '1';
+  return (await getSystemConfigCached('generation_enabled')) === '1';
 }
 
 /** Is user registration (OTP request) currently enabled? */

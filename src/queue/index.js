@@ -1,9 +1,11 @@
 import { Queue } from 'bullmq';
 import IORedis from 'ioredis';
-import { config } from '../config.js';
 import { redisEvents, getActiveRedisUrl } from '../redis/client.js';
 
 export const QUEUE_NAME = 'gemini-batch';
+
+// The orchestrator already retries internally, so the queue retries at most once.
+export const QUEUE_ATTEMPTS = 2;
 
 // BullMQ requires an ioredis instance, NOT a plain { url } object
 function makeRedisConnection() {
@@ -27,7 +29,7 @@ export function getQueue() {
     _queue = new Queue(QUEUE_NAME, {
       connection: _queueConnection,
       defaultJobOptions: {
-        attempts: config.maxRetries,
+        attempts: QUEUE_ATTEMPTS,
         backoff: { type: 'jitter' },
         removeOnComplete: { 
           age: 1800, // keep for 30 minutes

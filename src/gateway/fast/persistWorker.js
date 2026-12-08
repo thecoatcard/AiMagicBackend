@@ -1,13 +1,14 @@
 // Background worker: reads persist jobs from the Redis stream and writes them to MongoDB.
 // Every write is idempotent (keyed by request_id and attempt id), so a job can be replayed safely.
 import { hostname } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import { getDb } from '../../db/client.js';
-import { appendGatewayUsageEvent } from '../../db/gatewayUsageEvents.js';
-import { getRedis } from '../../redis/client.js';
+import { buildGatewayUsageEvent } from '../../db/gatewayUsageEvents.js';
+import { getRedis, redisEvents } from '../../redis/client.js';
 import { PERSIST_DEAD_STREAM, PERSIST_STREAM } from './fastStore.js';
 
 const GROUP = 'gateway-persist';
-const BATCH = 20;
+const BATCH = 100;
 const BLOCK_MS = 2_000;
 const RECLAIM_IDLE_MS = 60_000;
 const RECLAIM_EVERY_MS = 30_000;
@@ -23,32 +24,58 @@ export function toInputUsage(usage) {
   return input;
 }
 
-/** Writes one job to MongoDB. Safe to run again for the same job. */
-export async function persistJob(job, { db } = {}) {
-  const database = db ?? await getDb();
+// One place that turns a job into its gateway_requests upsert, so fields added later stay in one spot.
+function quotaFields(job, created, finished) {
+  const { quota } = job;
+  if (!quota) return { onInsert: {}, set: {} };
+  const quotaExpiresAt = new Date(created.getTime() + quota.quota_ttl_seconds * 1000);
+  const leaseExpiresAt = new Date(created.getTime() + quota.lease_ttl_seconds * 1000);
+  return {
+    onInsert: {
+      quota_units: quota.units,
+      quota_lease_token: quota.lease_token,
+      quota_reserved_at: created,
+      quota_expires_at: quotaExpiresAt,
+      quota_lease_expires_at: leaseExpiresAt,
+      quota_retain_until: new Date(Math.max(quotaExpiresAt.getTime(), leaseExpiresAt.getTime())),
+    },
+    // An unknown outcome keeps its lease until it expires.
+    set: job.state !== 'UNRESOLVED' ? { quota_released_at: finished } : {},
+  };
+}
+
+function requestOperation(job) {
   const created = new Date(job.created_at);
   const finished = new Date(job.finished_at);
-  await database.collection('gateway_requests').updateOne(
-    { request_id: job.request_id },
-    {
-      $setOnInsert: {
-        request_id: job.request_id,
-        account_email: job.account_email,
-        installation_id: job.installation_id,
-        product: job.product,
-        operation: job.operation,
-        idempotency_key: job.idempotency_key,
-        payload_hash: job.payload_hash,
-        created_at: created,
+  const quota = quotaFields(job, created, finished);
+  return {
+    updateOne: {
+      filter: { request_id: job.request_id },
+      update: {
+        $setOnInsert: {
+          request_id: job.request_id,
+          account_email: job.account_email,
+          installation_id: job.installation_id,
+          product: job.product,
+          operation: job.operation,
+          idempotency_key: job.idempotency_key,
+          payload_hash: job.payload_hash,
+          created_at: created,
+          ...quota.onInsert,
+        },
+        $set: { state: job.state, updated_at: finished, ...quota.set },
       },
-      $set: { state: job.state, updated_at: finished },
+      upsert: true,
     },
-    { upsert: true },
-  );
-  await Promise.all(job.attempts.map(async attempt => {
-    await database.collection('gateway_provider_attempts').updateOne(
-      { request_id: job.request_id, attempt_number: attempt.attempt_number },
-      {
+  };
+}
+
+function attemptOperation(job, attempt) {
+  const finished = new Date(job.finished_at);
+  return {
+    updateOne: {
+      filter: { request_id: job.request_id, attempt_number: attempt.attempt_number },
+      update: {
         $setOnInsert: {
           attempt_id: attempt.attempt_id,
           request_id: job.request_id,
@@ -58,24 +85,82 @@ export async function persistJob(job, { db } = {}) {
         },
         $set: { state: attempt.status, updated_at: finished, finished_at: finished },
       },
-      { upsert: true },
-    );
-    const event = await appendGatewayUsageEvent({
-      attemptId: attempt.attempt_id,
-      requestId: job.request_id,
-      credentialId: attempt.credential_id,
-      accountEmail: job.account_email,
-      product: job.product,
-      operation: job.operation,
-      status: attempt.status,
-      occurredAt: finished,
-      latencyMs: attempt.latency_ms,
-      retries: attempt.retries,
-      ...(attempt.retry_planned && { retryPlanned: true }),
-      usage: toInputUsage(attempt.usage),
-    });
-    if (event.status === 'conflict') console.warn('[gateway] persist usage event conflict', { requestId: job.request_id });
-  }));
+      upsert: true,
+    },
+  };
+}
+
+function usageEvent(job, attempt) {
+  return buildGatewayUsageEvent({
+    attemptId: attempt.attempt_id,
+    requestId: job.request_id,
+    credentialId: attempt.credential_id,
+    accountEmail: job.account_email,
+    product: job.product,
+    operation: job.operation,
+    status: attempt.status,
+    occurredAt: new Date(job.finished_at),
+    latencyMs: attempt.latency_ms,
+    retries: attempt.retries,
+    ...(attempt.retry_planned && { retryPlanned: true }),
+    usage: toInputUsage(attempt.usage),
+  });
+}
+
+// Inserts events unordered. An event that already exists is fine when identical (a replayed job).
+async function insertUsageEvents(collection, events, requestIds, log) {
+  if (!events.length) return;
+  try {
+    await collection.insertMany(events, { ordered: false, writeConcern: { w: 'majority' } });
+    return;
+  } catch (error) {
+    const writeErrors = [error?.writeErrors ?? []].flat();
+    if (error?.code !== 11000 || !writeErrors.length || writeErrors.some(item => item.code !== 11000)) throw error;
+    const ids = writeErrors.map(item => events[item.index]._id);
+    // A duplicate can be visible on the primary before it is majority committed.
+    const existing = new Map((await collection.find(
+      { _id: { $in: ids } },
+      { readConcern: { level: 'majority' }, readPreference: 'primary' },
+    ).toArray()).map(doc => [doc._id, doc]));
+    for (const id of ids) {
+      const found = existing.get(id);
+      if (!found) throw new Error('Duplicate gateway usage event is not majority committed');
+      const event = events.find(candidate => candidate._id === id);
+      if (!isDeepStrictEqual(event, found)) log.warn?.('[gateway] persist usage event conflict', { requestId: requestIds.get(id) });
+    }
+  }
+}
+
+/** Writes jobs to MongoDB, one bulk call per collection. Safe to run again for the same jobs. */
+export async function persistJobs(jobs, { db, log = console } = {}) {
+  if (!jobs.length) return;
+  const database = db ?? await getDb();
+  const attemptOps = [];
+  const events = [];
+  const requestIds = new Map();
+  for (const job of jobs) {
+    for (const attempt of job.attempts) {
+      attemptOps.push(attemptOperation(job, attempt));
+      const event = usageEvent(job, attempt);
+      events.push(event);
+      requestIds.set(event._id, job.request_id);
+    }
+  }
+  await Promise.all([
+    database.collection('gateway_requests').bulkWrite(jobs.map(requestOperation), { ordered: false }),
+    attemptOps.length && database.collection('gateway_provider_attempts').bulkWrite(attemptOps, { ordered: false }),
+    insertUsageEvents(database.collection('gateway_usage_events'), events, requestIds, log),
+  ]);
+}
+
+/** Writes one job to MongoDB. Safe to run again for the same job. */
+export const persistJob = (job, options) => persistJobs([job], options);
+
+// Stream length above this means Mongo writes are falling behind; Redis memory grows with it.
+export const PERSIST_BACKLOG_ALERT = 10_000;
+
+export function isPersistBacklogHigh(backlog) {
+  return backlog.length !== null && backlog.length > PERSIST_BACKLOG_ALERT;
 }
 
 /** Stream length and unacknowledged entries, for health checks. Never throws. */
@@ -92,60 +177,96 @@ export async function getPersistBacklog() {
   }
 }
 
+function parseJob(fields) {
+  try { return JSON.parse(fields[fields.indexOf('job') + 1]); } catch { return null; }
+}
+
+// One entry at a time: leave a failure pending so it is retried after the idle time, then moved to the dead stream.
+async function handle(redis, id, fields, { persistOne, log }) {
+  const job = parseJob(fields);
+  try {
+    if (!job) throw new Error('Unreadable persist job');
+    await persistOne(job);
+  } catch (error) {
+    const [entry] = await redis.xpending(PERSIST_STREAM, GROUP, id, id, 1).catch(() => []);
+    const deliveries = Number(entry?.[3] ?? 1);
+    if (!job || deliveries >= MAX_DELIVERIES) {
+      await redis.multi()
+        .xadd(PERSIST_DEAD_STREAM, 'MAXLEN', '~', 10_000, '*', 'id', id, 'error', String(error?.message).slice(0, 300),
+          'job', fields[fields.indexOf('job') + 1] ?? '')
+        .xack(PERSIST_STREAM, GROUP, id).xdel(PERSIST_STREAM, id).exec();
+      log.error?.('[gateway] persist job moved to the dead stream', { id });
+    } else {
+      log.warn?.('[gateway] persist job failed, will retry', { id, deliveries });
+    }
+    return;
+  }
+  await redis.multi().xack(PERSIST_STREAM, GROUP, id).xdel(PERSIST_STREAM, id).exec();
+}
+
+/**
+ * Persists stream entries together and acks them in one transaction. If the batch write fails, each entry
+ * goes through the one-at-a-time path so a single bad job cannot block the rest.
+ */
+export async function processEntries(redis, entries, { persistMany = persistJobs, persistOne = persistJob, log = console } = {}) {
+  const single = { persistOne, log };
+  const valid = [];
+  for (const [id, fields] of entries) {
+    const job = parseJob(fields);
+    if (job) valid.push({ id, fields, job });
+    else await handle(redis, id, fields, single);
+  }
+  if (!valid.length) return;
+  try {
+    await persistMany(valid.map(item => item.job), { log });
+  } catch (error) {
+    log.warn?.('[gateway] persist batch failed, retrying one job at a time', { size: valid.length, message: error?.message });
+    for (const { id, fields } of valid) await handle(redis, id, fields, single);
+    return;
+  }
+  const ids = valid.map(item => item.id);
+  await redis.multi().xack(PERSIST_STREAM, GROUP, ...ids).xdel(PERSIST_STREAM, ...ids).exec();
+}
+
 /**
  * Starts the worker loop on its own Redis connection (a blocking read must not share the request connection).
  * Returns a function that stops it and waits for the current batch.
  */
-export function startFastPersistWorker({ log = console, persist = persistJob } = {}) {
+export function startFastPersistWorker({ log = console, persistMany = persistJobs, persistOne = persistJob } = {}) {
   const consumer = `${hostname()}-${process.pid}`;
   let stopped = false;
   let connection = null;
   let lastReclaim = 0;
 
-  const open = () => (connection = getRedis().duplicate());
+  // duplicate() inherits the shared client's options; turn auto-pipelining off so a 2s
+  // blocking XREADGROUP never shares a pipeline with other commands.
+  const open = () => (connection = getRedis().duplicate({ enableAutoPipelining: false }));
 
   async function ensureGroup(redis) {
     try { await redis.xgroup('CREATE', PERSIST_STREAM, GROUP, '0', 'MKSTREAM'); }
     catch (error) { if (!String(error?.message).includes('BUSYGROUP')) throw error; }
   }
 
-  async function handle(redis, id, fields) {
-    let job;
-    try { job = JSON.parse(fields[fields.indexOf('job') + 1]); } catch { job = null; }
-    try {
-      if (!job) throw new Error('Unreadable persist job');
-      await persist(job);
-    } catch (error) {
-      // Leave it pending. It is retried after the idle time, then moved to the dead stream.
-      const [entry] = await redis.xpending(PERSIST_STREAM, GROUP, id, id, 1).catch(() => []);
-      const deliveries = Number(entry?.[3] ?? 1);
-      if (!job || deliveries >= MAX_DELIVERIES) {
-        await redis.multi()
-          .xadd(PERSIST_DEAD_STREAM, 'MAXLEN', '~', 10_000, '*', 'id', id, 'error', String(error?.message).slice(0, 300),
-            'job', fields[fields.indexOf('job') + 1] ?? '')
-          .xack(PERSIST_STREAM, GROUP, id).xdel(PERSIST_STREAM, id).exec();
-        log.error?.('[gateway] persist job moved to the dead stream', { id });
-      } else {
-        log.warn?.('[gateway] persist job failed, will retry', { id, deliveries });
-      }
-      return;
-    }
-    await redis.multi().xack(PERSIST_STREAM, GROUP, id).xdel(PERSIST_STREAM, id).exec();
-  }
-
   async function readBatch(redis, from) {
     const reply = await redis.xreadgroup('GROUP', GROUP, consumer, 'COUNT', BATCH,
       ...(from === '>' ? ['BLOCK', BLOCK_MS] : []), 'STREAMS', PERSIST_STREAM, from);
     const entries = reply?.[0]?.[1] ?? [];
-    for (const [id, fields] of entries) await handle(redis, id, fields);
+    await processEntries(redis, entries, { persistMany, persistOne, log });
     return entries.length;
   }
 
   async function reclaim(redis) {
     lastReclaim = Date.now();
     const reply = await redis.xautoclaim(PERSIST_STREAM, GROUP, consumer, RECLAIM_IDLE_MS, '0-0', 'COUNT', BATCH);
-    for (const [id, fields] of reply?.[1] ?? []) if (fields) await handle(redis, id, fields);
+    // Entries deleted from the stream come back with null fields; skip them.
+    await processEntries(redis, (reply?.[1] ?? []).filter(([, fields]) => fields), { persistMany, persistOne, log });
   }
+
+  // A failover can switch the shared client while the old instance stays healthy, so this
+  // connection would never error and the worker would keep reading the old stream. Closing it
+  // makes the loop reopen on the current getRedis().
+  const onFailover = () => connection?.disconnect();
+  redisEvents.on('failover', onFailover);
 
   const loop = (async () => {
     while (!stopped) {
@@ -170,6 +291,7 @@ export function startFastPersistWorker({ log = console, persist = persistJob } =
 
   return async function stop() {
     stopped = true;
+    redisEvents.off('failover', onFailover);
     connection?.disconnect();
     await loop.catch(() => {});
   };

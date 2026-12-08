@@ -4,7 +4,7 @@ import Fastify from 'fastify';
 vi.mock('../../src/db/client.js', () => ({ getDb: vi.fn() }));
 vi.mock('../../src/db/users.js', () => ({ getUser: vi.fn() }));
 vi.mock('../../src/middleware/rateLimiter.js', () => ({ getDailyUsage: vi.fn() }));
-vi.mock('../../src/redis/systemConfig.js', () => ({ getPlanDailyLimit: vi.fn() }));
+vi.mock('../../src/redis/systemConfig.js', () => ({ getPlanDailyLimit: vi.fn(), getGatewayTokenLimits: vi.fn(async () => null) }));
 
 import { getDb } from '../../src/db/client.js';
 import { getUser } from '../../src/db/users.js';

@@ -35,8 +35,10 @@ vi.mock('../../src/redis/client.js', () => ({
   getActiveRedisUrl: vi.fn().mockReturnValue('redis://localhost:6379'),
 }));
 
-import { startWorker, stopWorker } from '../../src/queue/worker.js';
-import { Worker } from 'bullmq';
+import { startWorker, stopWorker, NON_RETRYABLE_CODES } from '../../src/queue/worker.js';
+import { Worker, UnrecoverableError } from 'bullmq';
+import { runGenerate } from '../../src/services/orchestrator.js';
+import { CREDENTIALS_UNAVAILABLE_CODE } from '../../src/credentials/credentialFailure.js';
 
 describe('worker', () => {
   beforeEach(async () => {
@@ -68,5 +70,38 @@ describe('worker', () => {
     startWorker(2); // second call
     // Worker constructor not called again if _worker already exists
     // (the implementation guards with if (_worker) return _worker)
+  });
+
+  describe('processor failure classification', () => {
+    async function runJob(result) {
+      startWorker(2);
+      const processor = Worker.mock.calls.at(-1)[1];
+      runGenerate.mockResolvedValueOnce(result);
+      return processor({ timestamp: Date.now(), data: { prompt: 'p', model: 'm', options: {}, requestId: 'r', userEmail: 'u@x.com' } })
+        .then(() => null, (e) => e);
+    }
+
+    it('does not retry a job that failed because no key was free', async () => {
+      const err = await runJob({ error: 'x', code: 'POOL_EXHAUSTED', httpStatus: 503 });
+      expect(err).toBeInstanceOf(UnrecoverableError);
+    });
+
+    it.each(['RETRIES_EXHAUSTED', 'DEADLINE_EXCEEDED', 'NO_MODELS', 'NO_IMAGE_MODELS', 'NO_KEYS', 'EMPTY_RESPONSE', CREDENTIALS_UNAVAILABLE_CODE])(
+      'does not retry code %s', async (code) => {
+        expect(NON_RETRYABLE_CODES.has(code)).toBe(true);
+        const err = await runJob({ error: 'x', code, httpStatus: 503 });
+        expect(err).toBeInstanceOf(UnrecoverableError);
+      });
+
+    it('does not retry a 429', async () => {
+      const err = await runJob({ error: 'x', httpStatus: 429 });
+      expect(err).toBeInstanceOf(UnrecoverableError);
+    });
+
+    it('retries a job once after an upstream error', async () => {
+      const err = await runJob({ error: 'x', code: 'UPSTREAM_ERROR', httpStatus: 502 });
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(UnrecoverableError);
+    });
   });
 });

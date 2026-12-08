@@ -1,0 +1,78 @@
+import { describe, expect, it, vi } from 'vitest';
+import Fastify from 'fastify';
+
+const state = vi.hoisted(() => ({ saved: new Map(), users: new Map([['a@example.com', { _id: { toString: () => 'user-a' } }], ['b@example.com', { _id: { toString: () => 'user-b' } }]]) }));
+vi.mock('../../src/db/client.js', () => ({ getDb: async () => ({
+  collection: (name) => name === 'users' ? {
+    findOne: async ({ email }) => state.users.get(email),
+  } : {
+    findOne: async ({ _id }) => state.saved.get(_id),
+    updateOne: async ({ _id }, { $set }) => state.saved.set(_id, $set),
+  },
+}) }));
+
+const { composioRoutes } = await import('../../src/routes/composio.js');
+
+async function appFor(sdk) {
+  const app = Fastify();
+  app.addHook('preHandler', async (request) => { request.user = { email: request.headers['x-test-user'] ?? 'a@example.com', impersonated: !!request.headers['x-test-impersonated'] }; });
+  await app.register(composioRoutes, { client: sdk });
+  return app;
+}
+
+describe('Composio routes', () => {
+  it('is protected by the server bearer authentication hook', async () => {
+    const { buildServer } = await import('../../src/server.js');
+    const app = buildServer({ gateway: {} });
+    try {
+      const response = await app.inject({ url: '/v1/composio/toolkits' });
+      expect(response.statusCode).toBe(401);
+    } finally { await app.close(); }
+  });
+
+  it('uses verified account ID, reuses session, and keeps accounts isolated', async () => {
+    state.saved.clear();
+    const session = { id: 'session-a', toolkits: vi.fn(async () => ({ items: [{ slug: 'gmail', name: 'Gmail', connection: { isActive: true, connectedAccount: { id: 'account-a' } } }], cursor: null, totalPages: 1 })), search: vi.fn(async () => ({ results: ['GMAIL_FETCH_EMAILS'] })), authorize: vi.fn(async () => ({ id: 'link-1', redirectUrl: 'https://connect.composio.dev/link/1', status: 'INITIATED' })), execute: vi.fn(async () => ({ resultType: 'completed', data: 'ok' })) };
+    const sdk = { create: vi.fn(async (id) => ({ ...session, id: `session-${id}` })), use: vi.fn(async () => session), connectedAccounts: { delete: vi.fn(async () => ({})) }, tools: { getRawComposioToolBySlug: vi.fn(async () => ({ version: 'v1', tags: ['readOnlyHint'] })) } };
+    const app = await appFor(sdk);
+    try {
+      const first = await app.inject({ url: '/v1/composio/toolkits' });
+      expect(first.statusCode).toBe(200);
+      expect(first.json().items[0].connected).toBe(true);
+      expect(sdk.create).toHaveBeenCalledWith('aimagic_user-a');
+      const second = await app.inject({ url: '/v1/composio/toolkits' });
+      expect(second.statusCode).toBe(200);
+      expect(sdk.use).toHaveBeenCalledWith('session-aimagic_user-a');
+      await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'b@example.com' } });
+      expect(sdk.create).toHaveBeenCalledWith('aimagic_user-b');
+      const search = await app.inject({ url: '/v1/composio/search?q=fetch%20mail' });
+      expect(search.statusCode).toBe(200);
+      expect(session.search).toHaveBeenCalledWith({ query: 'fetch mail' });
+      const connect = await app.inject({ method: 'POST', url: '/v1/composio/connect', payload: { toolkit: 'gmail' } });
+      expect(connect.json().redirectUrl).toMatch(/^https:\/\//);
+      const impersonated = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-impersonated': '1' } });
+      expect(impersonated.statusCode).toBe(403);
+      const action = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'GMAIL_FETCH_EMAILS', arguments: { limit: 2 } } });
+      expect(action.statusCode).toBe(200);
+      expect(session.execute).toHaveBeenCalledWith('GMAIL_FETCH_EMAILS', { limit: 2 });
+      const metadata = await app.inject({ url: '/v1/composio/tool-meta?tool=GMAIL_FETCH_EMAILS' });
+      expect(metadata.json()).toMatchObject({ version: 'v1', readOnly: true });
+      const trusted = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'GMAIL_FETCH_EMAILS', arguments: {}, trustedVersion: 'v1' } });
+      expect(trusted.statusCode).toBe(200);
+      sdk.tools.getRawComposioToolBySlug.mockResolvedValueOnce({ version: 'v2', tags: ['updateHint'] });
+      const changed = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'GMAIL_FETCH_EMAILS', arguments: {}, trustedVersion: 'v1' } });
+      expect(changed.statusCode).toBe(409);
+      const meta = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: {} } });
+      expect(meta.statusCode).toBe(400);
+      const disconnected = await app.inject({ method: 'POST', url: '/v1/composio/disconnect', payload: { toolkit: 'gmail' } });
+      expect(disconnected.statusCode).toBe(200);
+      expect(sdk.connectedAccounts.delete).toHaveBeenCalledWith('account-a');
+      const unrelated = await app.inject({ method: 'POST', url: '/v1/composio/disconnect', payload: { toolkit: 'slack' } });
+      expect(unrelated.statusCode).toBe(404);
+      session.execute.mockRejectedValueOnce(Object.assign(new Error('limit exceeded'), { status: 429 }));
+      const capped = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'GMAIL_FETCH_EMAILS', arguments: {} } });
+      expect(capped.statusCode).toBe(429);
+      expect(capped.json().code).toBe('COMPOSIO_LIMIT');
+    } finally { await app.close(); }
+  });
+});

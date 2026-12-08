@@ -85,6 +85,9 @@ function createClient(url) {
     maxRetriesPerRequest: 3,
     enableReadyCheck: true,
     lazyConnect: false,
+    // Batches commands issued in the same tick into one round trip. This client only
+    // runs ordinary commands; BullMQ and the sync tool create their own connections.
+    enableAutoPipelining: true,
     retryStrategy(times) {
       // If we've tried 5 times and still failing, maybe trigger failover
       if (times > 5) {

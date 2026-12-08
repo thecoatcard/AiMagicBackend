@@ -47,6 +47,8 @@ import { referralRoutes } from './routes/referrals.js';
 import { config } from './config.js';
 import { getGatewayTokenLimits } from './redis/systemConfig.js';
 import { serializeRequestForLog } from './logging/requestSerializer.js';
+import { buildLoggerOptions } from './logging/loggerOptions.js';
+import { composioRoutes } from './routes/composio.js';
 
 
 // `isReady` is optional. When given, /v1/* answers 503 until it returns true.
@@ -55,15 +57,9 @@ export function buildServer({ gateway, isReady } = {}) {
   mkdirSync('uploads/tickets', { recursive: true });
 
   const fastify = Fastify({
-    logger: {
-      serializers: { req: serializeRequestForLog },
-      transport: {
-        target: 'pino-pretty',
-        options: { colorize: true },
-      },
-    },
-    // Allow up to 20 MB bodies to support base64-encoded image uploads
-    bodyLimit: 20 * 1024 * 1024,
+    logger: buildLoggerOptions(),
+    // 1 MiB default; routes that accept base64 attachments set their own larger bodyLimit
+    bodyLimit: 1024 * 1024,
   });
 
   if (isReady) fastify.addHook('onRequest', createReadinessGate(isReady));
@@ -129,6 +125,7 @@ export function buildServer({ gateway, isReady } = {}) {
     instance.register(toolsRoutes);
     // apps — release catalog (all versions) for the downloadable desktop and mobile apps
     instance.register(appsRoutes);
+    instance.register(composioRoutes);
     // models — listing available models is public for chat settings; admin routes protected inline
     instance.register(modelsRoutes);
     instance.register(modelRecommendationRoutes);

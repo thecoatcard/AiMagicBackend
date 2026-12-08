@@ -17,6 +17,7 @@ import {
   isMaintenanceMode, isGenerationEnabled, isRegistrationEnabled,
   getDefaultPerMin, getMaxSessionsUser, getMaxSessionsAdmin,
   getPlanDailyLimit, recordFailureRateTick, getFailureRateCount,
+  getSystemConfigCached, clearSystemConfigCache,
 } from '../../src/redis/systemConfig.js';
 
 describe('getSystemConfig()', () => {
@@ -56,7 +57,7 @@ describe('setSystemConfig()', () => {
 });
 
 describe('isMaintenanceMode()', () => {
-  beforeEach(() => { vi.clearAllMocks(); });
+  beforeEach(() => { vi.clearAllMocks(); clearSystemConfigCache(); });
 
   it('should return true when value is 1', async () => {
     mockRedis.hget.mockResolvedValue('1');
@@ -70,7 +71,7 @@ describe('isMaintenanceMode()', () => {
 });
 
 describe('isGenerationEnabled()', () => {
-  beforeEach(() => { vi.clearAllMocks(); });
+  beforeEach(() => { vi.clearAllMocks(); clearSystemConfigCache(); });
 
   it('should return true when enabled', async () => {
     mockRedis.hget.mockResolvedValue('1');
@@ -141,5 +142,65 @@ describe('getFailureRateCount()', () => {
   it('should return 0 for empty buckets', async () => {
     mockRedis.mget.mockResolvedValue([null, null]);
     expect(await getFailureRateCount(2)).toBe(0);
+  });
+});
+
+describe('getSystemConfigCached()', () => {
+  beforeEach(() => { vi.clearAllMocks(); clearSystemConfigCache(); });
+
+  it('reads Redis once within 5 seconds', async () => {
+    mockRedis.hget.mockResolvedValue('1');
+    let t = 1000;
+    const now = () => t;
+    expect(await getSystemConfigCached('maintenance_mode', { now })).toBe('1');
+    t += 4999;
+    expect(await getSystemConfigCached('maintenance_mode', { now })).toBe('1');
+    expect(mockRedis.hget).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads again after 5 seconds', async () => {
+    mockRedis.hget.mockResolvedValueOnce('0').mockResolvedValueOnce('1');
+    let t = 1000;
+    const now = () => t;
+    expect(await getSystemConfigCached('maintenance_mode', { now })).toBe('0');
+    t += 5000;
+    expect(await getSystemConfigCached('maintenance_mode', { now })).toBe('1');
+    expect(mockRedis.hget).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares one read between concurrent callers', async () => {
+    mockRedis.hget.mockResolvedValue('1');
+    const [a, b, c] = await Promise.all([
+      getSystemConfigCached('generation_enabled'),
+      getSystemConfigCached('generation_enabled'),
+      getSystemConfigCached('generation_enabled'),
+    ]);
+    expect([a, b, c]).toEqual(['1', '1', '1']);
+    expect(mockRedis.hget).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the last value when Redis fails', async () => {
+    mockRedis.hget.mockResolvedValueOnce('1').mockRejectedValueOnce(new Error('down'));
+    let t = 1000;
+    const now = () => t;
+    expect(await getSystemConfigCached('maintenance_mode', { now })).toBe('1');
+    t += 6000;
+    expect(await getSystemConfigCached('maintenance_mode', { now })).toBe('1');
+  });
+
+  it('rethrows when Redis fails with no known value, and retries next call', async () => {
+    mockRedis.hget.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce('1');
+    await expect(getSystemConfigCached('maintenance_mode')).rejects.toThrow('down');
+    expect(await getSystemConfigCached('maintenance_mode')).toBe('1');
+    expect(mockRedis.hget).toHaveBeenCalledTimes(2);
+  });
+
+  it('setSystemConfig makes the new maintenance value visible at once', async () => {
+    mockRedis.hget.mockResolvedValue('0');
+    expect(await isMaintenanceMode()).toBe(false);
+    mockRedis.hset.mockResolvedValue(1);
+    await setSystemConfig({ maintenance_mode: '1' });
+    mockRedis.hget.mockResolvedValue('1');
+    expect(await isMaintenanceMode()).toBe(true);
   });
 });

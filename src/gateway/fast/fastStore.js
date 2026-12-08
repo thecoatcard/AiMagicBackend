@@ -4,12 +4,18 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalPayloadHash } from '../../db/admissions.js';
 import { getRedis } from '../../redis/client.js';
-import { FINALIZE_GATEWAY_RESERVATION_LUA, RESERVE_GATEWAY_QUOTA_LUA, keysFor } from '../../redis/gatewayReservation.js';
+import { runScript } from '../../redis/scripts.js';
+import {
+  FINALIZE_GATEWAY_RESERVATION_LUA,
+  RESERVE_GATEWAY_QUOTA_LUA,
+  ensureGatewayQuotaReady,
+  isGatewayQuotaRecoveryEnabled,
+  keysFor,
+} from '../../redis/gatewayReservation.js';
 
 export const PERSIST_STREAM = 'gateway:persist:v1';
 export const PERSIST_DEAD_STREAM = 'gateway:persist:dead:v1';
 export const REQUEST_TTL_SECONDS = 24 * 60 * 60;
-const STREAM_MAXLEN = 200_000;
 // A request still DISPATCHING after the longest provider time plus this margin is reported as UNRESOLVED.
 const STALE_MARGIN_MS = 60_000;
 
@@ -32,6 +38,9 @@ export const ADMIT_LUA = `
     local record = redis.call('HMGET', 'gateway:fast:req:' .. existing, 'payload_hash', 'state', 'created_ms')
     return {2, existing, record[1] or '', record[2] or '', record[3] or ''}
   end
+  -- A Redis that lost its state (failover) must be rebuilt from the journal before it counts quota.
+  -- After the replay check so a retried request still sees its stored record.
+  if ARGV[15] == '1' and redis.call('EXISTS', KEYS[6]) == 0 then return {0, 'recovering'} end
   ${RESERVE_GATEWAY_QUOTA_LUA.replace(RESERVED_RETURN, RECORD_NEW_REQUEST)}
 `;
 
@@ -63,11 +72,21 @@ export async function fastAdmit({ request, reservation, maxProviderMs }) {
     product: request.product, operation: request.operation, idempotency_key: request.idempotencyKey,
   });
   const { limits, units, quotaTtlSeconds, leaseTtlSeconds } = reservation;
-  const reply = await getRedis().eval(
-    ADMIT_LUA, 5, keys.quota, keys.concurrent, keys.reservation, idempotencyKeyFor(request), requestKey(requestId),
+  const recoveryFlag = isGatewayQuotaRecoveryEnabled() ? '1' : '0';
+  const admit = () => runScript(
+    getRedis(), ADMIT_LUA, 6, keys.quota, keys.concurrent, keys.reservation, idempotencyKeyFor(request), requestKey(requestId),
+    keys.ready,
     units.requests, units.tokens, units.concurrent, limits.requests, limits.tokens, limits.concurrent,
     quotaTtlSeconds, leaseTtlSeconds, leaseToken, requestId, payloadHash, createdMs, REQUEST_TTL_SECONDS, meta,
+    recoveryFlag,
   );
+  await ensureGatewayQuotaReady();
+  let reply = await admit();
+  if (reply[0] === 0 && reply[1] === 'recovering') {
+    // The script wrote nothing, so the same ids can be retried once the state is rebuilt.
+    await ensureGatewayQuotaReady({ force: true });
+    reply = await admit();
+  }
   if (reply[0] === 2) {
     const [, existingId, existingHash, state, createdMs] = reply;
     if (existingHash !== payloadHash) return { status: 'conflict', requestId: existingId };
@@ -86,7 +105,9 @@ export function fastFinish({ lease, requestId, state, usage, job, releaseLease }
   const pipeline = getRedis().multi();
   if (releaseLease) pipeline.eval(FINALIZE_GATEWAY_RESERVATION_LUA, 2, keys.concurrent, keys.reservation, lease.leaseToken);
   pipeline.hset(requestKey(requestId), 'state', state, 'usage', JSON.stringify(usage ?? null), 'finished_ms', Date.now());
-  pipeline.xadd(PERSIST_STREAM, 'MAXLEN', '~', STREAM_MAXLEN, '*', 'job', JSON.stringify(job));
+  // No MAXLEN: a cap would drop jobs MongoDB has not written yet. The worker XDELs acked entries,
+  // so the stream length is the unpersisted backlog (watched by the persist backlog alert).
+  pipeline.xadd(PERSIST_STREAM, '*', 'job', JSON.stringify(job));
   return pipeline.exec().then(results => {
     const failed = results?.find(([error]) => error);
     if (failed) throw failed[0];
