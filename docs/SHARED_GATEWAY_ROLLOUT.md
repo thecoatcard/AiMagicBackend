@@ -23,3 +23,13 @@ Provider inventory remains in the encrypted credential store. New gateway keys c
 5. If enforcement causes a regression, switch back to shadow. The old counters continue to accrue during enforcement so rollback does not start those balances at zero.
 
 Plan the Live and legacy rollout separately. It needs explicit rules for how voice session reservations and legacy requests count.
+
+## Local HTTP smoke test
+
+On dedicated local fixtures, set `GATEWAY_TEST_REDIS_URL` to a Redis 7 loopback URL ending in `/9` and `GATEWAY_SHARED_TEST_MONGO_URL` to a MongoDB loopback URL with its port. Run:
+
+```sh
+npx vitest run tests/integration/sharedGatewayHttp.integration.test.js
+```
+
+The test clears fixture Redis database 9 and drops its randomly named MongoDB database. It exercises the app and API HTTP handlers with real quota counters, durable admissions, encrypted test credentials, and a simulated provider response. Use the production pilot to verify actual provider responses after the shadow window.
