@@ -305,7 +305,7 @@ vi.mock('../../../src/auth/otp.js', () => ({
 }));
 
 vi.mock('../../../src/auth/session.js', () => ({
-  SESSION_CLIENTS: ['web', 'flow', 'dictation', 'interview', 'extension', 'cli'],
+  SESSION_CLIENTS: ['web', 'flow', 'dictation', 'interview', 'admin-mobile', 'extension', 'cli'],
   createSession: vi.fn(async (email, role) => ({
     token: jwt.sign(
       { email, sessionId: 'new-session-id', role, plan: 'free' },

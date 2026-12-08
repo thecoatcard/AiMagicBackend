@@ -44,7 +44,7 @@ describe('gateway wiring', () => {
       await expect(wiring.prepareEmbed(api)).resolves.toMatchObject({ credentialId });
       await expect(wiring.prepare(context('flow', 'flow_cleanup', { text: 'hello' })))
         .resolves.toMatchObject({ credentialId });
-      expect(selectCredential.mock.calls).toEqual([[{ product: 'api' }], [{ product: 'flow' }]]);
+      expect(selectCredential.mock.calls).toEqual([[{ product: 'shared' }], [{ product: 'shared' }]]);
       expect(ring.selectCached).not.toHaveBeenCalled();
       expect(ring.select).not.toHaveBeenCalled();
     } finally {

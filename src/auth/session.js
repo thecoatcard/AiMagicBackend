@@ -8,7 +8,7 @@ const SESSION_PREFIX = 'sessions:v2:'; // Using v2 prefix to avoid collisions wi
 
 // Each client app gets its own session slot, so signing in to one app never
 // logs the user out of another. No client means the original shared slot.
-export const SESSION_CLIENTS = ['web', 'flow', 'dictation', 'interview', 'extension', 'cli'];
+export const SESSION_CLIENTS = ['web', 'flow', 'dictation', 'interview', 'admin-mobile', 'extension', 'cli'];
 
 function normalizeClient(client) {
   return SESSION_CLIENTS.includes(client) ? client : null;

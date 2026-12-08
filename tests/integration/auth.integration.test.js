@@ -23,6 +23,17 @@ describe('Auth Integration', () => {
       const body = res.json();
       expect(body).toHaveProperty('message');
       expect(body.message).toMatch(/OTP/i);
+      expect(body.session_client).toBeUndefined();
+    });
+
+    it('advertises the isolated staff-mobile session when requested', async () => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/auth/login',
+        payload: { email: 'owner@test.com', client: 'admin-mobile' },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().session_client).toBe('admin-mobile');
     });
 
     it('should reject missing email with 400', async () => {
@@ -57,6 +68,16 @@ describe('Auth Integration', () => {
       expect(response.statusCode).toBe(200);
       expect(updatePreviousOtp).toHaveBeenLastCalledWith('Legacy.Owner@test.com', '123456');
       expect(createSession).toHaveBeenLastCalledWith('Legacy.Owner@test.com', 'owner', 'premium', null);
+    });
+
+    it('creates the isolated owner-mobile session when the client capability was negotiated', async () => {
+      const { createSession } = await import('../../src/auth/session.js');
+      const response = await app.inject({
+        method: 'POST', url: '/auth/verify',
+        payload: { email: 'owner@test.com', otp: '123456', client: 'admin-mobile' },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(createSession).toHaveBeenLastCalledWith('owner@test.com', 'user', 'free', 'admin-mobile');
     });
 
     it('should accept { email, otp } and return { token, message }', async () => {

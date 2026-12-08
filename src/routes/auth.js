@@ -279,6 +279,7 @@ export async function authRoutes(fastify) {
         required: ['email'],
         properties: {
           email: { type: 'string', format: 'email' },
+          client: { type: 'string', enum: SESSION_CLIENTS },
         },
       },
     },
@@ -286,7 +287,7 @@ export async function authRoutes(fastify) {
       // 5 requests per IP per minute, 3 OTPs per email per 10 minutes
       authThrottlePreHandler(request, reply, 'login', 5, 60, 3, 600),
   }, async (request, reply) => {
-    const { email } = request.body;
+    const { email, client } = request.body;
 
     // Check if registration/login is enabled
     const registrationOn = await isRegistrationEnabled();
@@ -342,7 +343,8 @@ export async function authRoutes(fastify) {
       message: isPrevious 
         ? 'Your previous OTP has been sent to your email. It remains valid for the 3-day window.'
         : 'OTP sent to your email. It expires in 10 minutes.',
-      isNewUser 
+      isNewUser,
+      ...(client && { session_client: client }),
     };
   });
 
