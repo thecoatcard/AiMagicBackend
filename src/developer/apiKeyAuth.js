@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { touchDeveloperKeyLastUsed } from '../db/developerApiKeys.js';
 import { getRedis } from '../redis/client.js';
 import { canUseDeveloperApi } from './access.js';
+import { isDeveloperApiPublic } from './runtimeFlags.js';
 import { hashApiKey, looksLikeApiKey } from './apiKeys.js';
 import { ERRORS, openaiError } from './errors.js';
 import { lookupKey } from './keyCache.js';
@@ -32,7 +33,7 @@ export async function apiKeyAuth(request, reply, { lookup = lookupKey } = {}) {
 
   if (!record) return openaiError(reply, 401, ERRORS.invalidApiKey());
   if (record.revoked) return openaiError(reply, 403, ERRORS.keyRevoked());
-  if (!canUseDeveloperApi(record.account).allowed) {
+  if (!canUseDeveloperApi(record.account, { publicAccess: await isDeveloperApiPublic() }).allowed) {
     return openaiError(reply, 403, ERRORS.premiumRequired());
   }
 

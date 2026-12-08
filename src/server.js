@@ -50,6 +50,7 @@ import { adminAnnouncementsRoutes } from './routes/admin/announcements.js';
 import { announcementsRoutes } from './routes/announcements.js';
 import { referralRoutes } from './routes/referrals.js';
 import { config } from './config.js';
+import { isDeveloperApiEnabled } from './developer/runtimeFlags.js';
 import { buildLoggerOptions } from './logging/loggerOptions.js';
 import { safeNotFoundHandler, safeRouterErrors } from './logging/routingErrors.js';
 
@@ -90,7 +91,7 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
     const readinessGate = createReadinessGate(isReady);
     fastify.addHook('onRequest', async (request, reply) => {
       // Let the feature's own onRequest hook return 404 before startup readiness.
-      if (!config.developerApiEnabled && request.routeOptions.config?.developerApiFeature) return;
+      if (request.routeOptions.config?.developerApiFeature && !await isDeveloperApiEnabled()) return;
       return readinessGate(request, reply);
     });
   }

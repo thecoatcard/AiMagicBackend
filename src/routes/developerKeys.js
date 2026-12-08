@@ -5,6 +5,7 @@ import {
 import { summarizeDeveloperUsage } from '../db/gatewayUsageReads.js';
 import { getUser } from '../db/users.js';
 import { canUseDeveloperApi } from '../developer/access.js';
+import { isDeveloperApiEnabled, isDeveloperApiPublic } from '../developer/runtimeFlags.js';
 import { invalidateKey } from '../developer/keyCache.js';
 import { USAGE_MAX_RANGE_DAYS } from '../developer/limits.js';
 import { configureDeveloperRouteScope } from './developerRouteScope.js';
@@ -70,7 +71,7 @@ function publicKeyMetadata({ key_id, name, prefix, scopes, created_at }) {
 }
 
 async function getAccess(email) {
-  return canUseDeveloperApi(await getUser(email));
+  return canUseDeveloperApi(await getUser(email), { publicAccess: await isDeveloperApiPublic() });
 }
 
 async function requireDeveloperAccess(request, reply) {
@@ -103,7 +104,11 @@ function utcDay(value) {
 }
 
 export async function developerKeyRoutes(fastify) {
-  configureDeveloperRouteScope(fastify, 'console');
+  configureDeveloperRouteScope(fastify, 'console', { skipPaths: ['/v1/developer/status'] });
+
+  // Authenticated users can see whether the console is temporarily disabled by its owner.
+  fastify.get('/v1/developer/status', async (_request, reply) =>
+    reply.header('Cache-Control', 'no-store').send({ enabled: await isDeveloperApiEnabled() }));
 
   fastify.get('/v1/developer/keys', {
     schema: {

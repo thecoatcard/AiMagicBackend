@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import Ajv from 'ajv';
-import { config } from '../config.js';
+import { isDeveloperApiEnabled } from '../developer/runtimeFlags.js';
 import { apiKeyAuth } from '../developer/apiKeyAuth.js';
 import { ERRORS, openaiError } from '../developer/errors.js';
 import { checkKeyRate, setRateHeaders } from '../developer/keyRateLimit.js';
@@ -257,7 +257,7 @@ export async function developerApiRoutes(fastify, { gateway = {}, lookupKey, isR
       resetSeconds: Math.ceil((60_000 - Date.now() % 60_000) / 1000),
     });
     setTokenHeaders(reply, { limit: ACCOUNT_LIMITS.tokens, remaining: 0, resetSeconds: 0 });
-    if (!config.developerApiEnabled) return openaiError(reply, 404, ERROR_DETAILS.notFound);
+    if (!await isDeveloperApiEnabled()) return openaiError(reply, 404, ERROR_DETAILS.notFound);
     if (isReady && !isReady()) {
       reply.header('Retry-After', '5').header('Cache-Control', 'no-store');
       return openaiError(reply, 503, ERRORS.serviceUnavailable());

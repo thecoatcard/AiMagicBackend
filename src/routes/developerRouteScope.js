@@ -1,7 +1,7 @@
 import { STATUS_CODES } from 'node:http';
-import { config } from '../config.js';
+import { isDeveloperApiEnabled } from '../developer/runtimeFlags.js';
 
-export function configureDeveloperRouteScope(fastify, surface) {
+export function configureDeveloperRouteScope(fastify, surface, { skipPaths = [] } = {}) {
   fastify.setErrorHandler((error, request, reply) => {
     const { code, statusCode } = error;
     const invalidRequest = code === 'FST_ERR_VALIDATION' || /^FST_ERR_CTP_/.test(code);
@@ -25,10 +25,11 @@ export function configureDeveloperRouteScope(fastify, surface) {
     serializers: { ...options.serializers, err: () => undefined },
   }));
   fastify.addHook('onRoute', route => {
-    route.config = { ...route.config, developerApiFeature: true };
+    if (!skipPaths.includes(route.url)) route.config = { ...route.config, developerApiFeature: true };
   });
-  fastify.addHook('onRequest', async (_request, reply) => {
-    if (!config.developerApiEnabled) {
+  fastify.addHook('onRequest', async (request, reply) => {
+    if (skipPaths.includes(request.routeOptions.url)) return;
+    if (!await isDeveloperApiEnabled()) {
       return reply.code(404).send({ error: 'Not Found', code: 'NOT_FOUND' });
     }
   });

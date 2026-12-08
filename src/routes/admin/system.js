@@ -36,6 +36,10 @@ export async function adminSystemRoutes(fastify) {
       registration_enabled:    cfg.registration_enabled    === '1',
       hivemind_enabled:        cfg.hivemind_enabled        !== '0',
       gateway_fast_path:       cfg.gateway_fast_path ? cfg.gateway_fast_path === '1' : config.fastPathFor('x@x') === true,
+      developer_api_enabled:   config.developerApiEnabled && cfg.developer_api_enabled !== '0',
+      developer_api_public:    config.developerApiEnabled && config.developerApiPublic && cfg.developer_api_public === '1',
+      developer_api_env_enabled: config.developerApiEnabled,
+      developer_api_env_public: config.developerApiPublic,
       default_per_min:         parseInt(cfg.default_per_min,         10) || 60,
       alert_failure_threshold: parseInt(cfg.alert_failure_threshold, 10) || 10,
       alert_queue_threshold:   parseInt(cfg.alert_queue_threshold,   10) || 100,
@@ -63,6 +67,8 @@ export async function adminSystemRoutes(fastify) {
           registration_enabled:    { type: 'boolean' },
           hivemind_enabled:        { type: 'boolean' },
           gateway_fast_path:       { type: 'boolean' },
+          developer_api_enabled:   { type: 'boolean' },
+          developer_api_public:    { type: 'boolean' },
           default_per_min:         { type: 'integer', minimum: 1 },
           alert_failure_threshold: { type: 'integer', minimum: 1 },
           alert_queue_threshold:   { type: 'integer', minimum: 1 },
@@ -75,7 +81,13 @@ export async function adminSystemRoutes(fastify) {
         additionalProperties: false,
       },
     },
-  }, async (request) => {
+  }, async (request, reply) => {
+    if (request.body.developer_api_enabled === true && !config.developerApiEnabled) {
+      return reply.code(409).send({ error: 'Set DEVELOPER_API_ENABLED=true in the deployment environment first', code: 'ENV_GATE_DISABLED' });
+    }
+    if (request.body.developer_api_public === true && !config.developerApiPublic) {
+      return reply.code(409).send({ error: 'Set DEVELOPER_API_PUBLIC=true after completing the public launch gates', code: 'ENV_GATE_DISABLED' });
+    }
     const updates = {};
     for (const [k, v] of Object.entries(request.body)) {
       if (v === null) {

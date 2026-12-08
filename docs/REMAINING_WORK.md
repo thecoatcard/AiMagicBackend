@@ -9,7 +9,9 @@ Status after PR #1 (`perf/quick-wins-high-bugs`). Section letters and numbers re
 
 - **D0 to D14 implemented** on the `feat/developer-api` branch; deployment and public launch remain pending.
 - Backend supports private beta keys, inference, usage, admin controls and public OpenAPI/guide downloads. The frontend developer console is tracked on `feat/developers`.
-- Keep `DEVELOPER_API_PUBLIC=false`. Before deployment, the owner must supply a stable pepper and select limits in `src/developer/limits.js`.
+- Render now has `DEVELOPER_API_ENABLED=true`, a generated stable `DEVELOPER_KEY_PEPPER`, and `DEVELOPER_API_PUBLIC=false` staged for the next deploy; no deploy was triggered.
+- The owner can pause the API beta at runtime in System Control. Public access stays environment-locked until Phase 3, Phase 4, and the Gemini terms check are complete.
+- Review and select production limits in `src/developer/limits.js` before inviting beta accounts.
 - Public launch still requires phases 3 and 4, a Gemini API terms check, and owner-selected limit values.
 
 - **Bugs fixed:** A1 (persist worker batching, no stream trimming), A2 (fast path quota is failover-safe and recovered), A6 (legacy key pool rotation), A7 (batch retry amplification).
