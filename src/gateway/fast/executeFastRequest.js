@@ -60,6 +60,7 @@ function safeUsage(usage) {
  */
 export async function executeFastRequest({
   request, reservation, credentialId, maxProviderMs, signal, dispatch, retry,
+  releaseConcurrencyOnDisconnect = request.product === 'api' && request.operation === 'api_chat',
 }, deps = { admit: fastAdmit, finish: fastFinish, ring: keyRing }) {
   const { credential_id: firstCredential } = gatewayUsageScope({ ...request, credentialId });
   if (!Number.isInteger(maxProviderMs) || maxProviderMs < 1 || maxProviderMs > 2_147_483_647) {
@@ -166,9 +167,9 @@ export async function executeFastRequest({
     if (heldLease?.durable && !providerMayHaveRun) runInBackground(pool.release(heldLease.durable));
     if (admitted?.status === 'created') {
       const state = finalState ?? STATE.CANCELLED;
-      // The API client has explicitly closed the stream. Keep its ambiguous outcome and
-      // quota charge, but its concurrency slot can be reused after the provider is aborted.
-      const disconnectedStream = request.product === 'api' && request.operation === 'api_chat' && signal?.aborted;
+      // The client explicitly closed a stream. Its ambiguous outcome and
+      // quota charge stay recorded while its concurrency slot is reused.
+      const disconnectedStream = releaseConcurrencyOnDisconnect && signal?.aborted;
       const releaseAmbiguousLease = state === STATE.UNRESOLVED && disconnectedStream;
       const last = attempts.at(-1);
       const usage = [...attempts].reverse().find(item => item.status === STATE.SUCCEEDED)?.usage ?? last?.usage ?? null;

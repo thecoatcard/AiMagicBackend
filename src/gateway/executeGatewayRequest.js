@@ -88,7 +88,7 @@ export async function flushGatewayReleases() {
  * Unknown outcomes stay fenced so the provider is never replayed blindly.
  */
 export async function executeGatewayRequest({
-  request, reservation, credentialId, maxProviderMs, signal, dispatch, retry,
+  request, reservation, credentialId, maxProviderMs, signal, dispatch, retry, releaseConcurrencyOnDisconnect = false,
 }) {
   const { credential_id: normalizedCredential } = gatewayUsageScope({ ...request, credentialId });
   if (!Number.isInteger(maxProviderMs) || maxProviderMs < 1 || maxProviderMs > 2_147_483_647) {
@@ -104,6 +104,7 @@ export async function executeGatewayRequest({
   let credentialLease;
   let providerMayHaveRun = false;
   let knownOutcomeCommitted = false;
+  let disconnectedOutcomeCommitted = false;
   // Per stage milliseconds, logged once per request so slow stages are visible.
   const timing = { attempts: 0 };
   const begun = performance.now();
@@ -220,6 +221,8 @@ export async function executeGatewayRequest({
       assertTransition(await transitionAdmission({ requestId, from: STATE.DISPATCHING, to: outcome.status }));
       lap('finish');
       knownOutcomeCommitted = outcome.status !== STATE.UNRESOLVED;
+      disconnectedOutcomeCommitted = outcome.status === STATE.UNRESOLVED &&
+        releaseConcurrencyOnDisconnect && signal?.aborted === true;
       if (outcome.status === STATE.SUCCEEDED) {
         const usage = normalizeGatewayUsage(outcome.usage);
         return { status: 'succeeded', requestId, value: outcome.value, ...(usage && { usage }) };
@@ -232,12 +235,12 @@ export async function executeGatewayRequest({
     return requestId ? { status, requestId } : { status };
   } finally {
     if (requestId) console.info('[gateway] timing', { requestId, totalMs: Math.round(performance.now() - begun), ...timing });
-    if (!providerMayHaveRun || knownOutcomeCommitted) {
-      // Exact-token leases expire independently if either store fails.
-      const releases = [];
-      if (lease) releases.push(finalizeGatewayReservation(lease));
-      if (credentialLease) releases.push(releaseGatewayCredential(credentialLease));
-      releaseInBackground(releases);
-    }
+    // Keep the provider lease fenced for an unknown outcome, even when an
+    // explicit stream disconnect lets us reuse the caller's concurrency slot.
+    const safeToRelease = !providerMayHaveRun || knownOutcomeCommitted;
+    const releases = [];
+    if (lease && (safeToRelease || disconnectedOutcomeCommitted)) releases.push(finalizeGatewayReservation(lease));
+    if (credentialLease && safeToRelease) releases.push(releaseGatewayCredential(credentialLease));
+    if (releases.length) releaseInBackground(releases);
   }
 }

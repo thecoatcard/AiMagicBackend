@@ -95,6 +95,7 @@ function serializeResult(reply, result, kind, payload) {
       if (result.reason === 'hour_changed') {
         return sendProblem(reply.header('Retry-After', '1'), 503, 'GATEWAY_UNAVAILABLE', 'Gateway quota is resetting', requestId);
       }
+      if (result.reason === 'concurrent') reply.header('Retry-After', '1');
       return reply.code(429).send({
         code: 'QUOTA_EXCEEDED',
         error: 'Gateway quota exceeded for this request',
@@ -211,6 +212,7 @@ function registerOperation(fastify, kind, profiles, prepare) {
       const result = await execute({
         ...execution,
         ...(sharedAccountQuota && { reservation: { ...execution.reservation, sharedAccountQuota } }),
+        releaseConcurrencyOnDisconnect: kind === 'stream',
         signal: controller.signal,
         request: admissionRequest,
       });
