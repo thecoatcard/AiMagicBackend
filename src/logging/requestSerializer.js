@@ -1,3 +1,10 @@
+// Match developer credentials in misdirected URL or Host input, including percent-encoded URLs.
+const DEVELOPER_KEY_IN_LOG = /(?:a|%61)(?:i|%69)(?:m|%6d)(?:_|%5f)(?:l|%6c)(?:i|%69)(?:v|%76)(?:e|%65)(?:_|%5f)(?:[a-z0-9]|%(?:3[0-9]|[46][1-9a-f]|[57][0-9a])){40,}/gi;
+
+function redactDeveloperKey(value) {
+  return typeof value === 'string' ? value.replace(DEVELOPER_KEY_IN_LOG, 'REDACTED') : value;
+}
+
 export function serializeRequestForLog(request) {
   const rawUrl = typeof request.url === 'string' ? request.url : '';
   let url = rawUrl;
@@ -14,8 +21,8 @@ export function serializeRequestForLog(request) {
 
   return {
     method: request.method,
-    url,
-    host: request.headers?.host ?? request.host,
+    url: redactDeveloperKey(url),
+    host: redactDeveloperKey(request.headers?.host ?? request.host),
     remoteAddress: request.socket?.remoteAddress ?? request.remoteAddress,
     remotePort: request.socket?.remotePort ?? request.remotePort,
   };

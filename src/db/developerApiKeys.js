@@ -203,6 +203,11 @@ export async function rotateDeveloperKey({ accountEmail, keyId }) {
   return previous && { key, record: { ...previous, ...replacement }, previousHash: previous.hash };
 }
 
+export async function touchDeveloperKeyLastUsed(keyId, usedAt) {
+  const collection = (await getDb()).collection(COLLECTION);
+  await collection.updateOne({ key_id: keyId }, { $max: { last_used_at: usedAt } });
+}
+
 export async function ensureDeveloperApiKeyIndexes() {
   const collection = (await getDb()).collection(COLLECTION);
   await Promise.all([
