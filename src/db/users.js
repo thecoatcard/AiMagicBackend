@@ -33,9 +33,15 @@ const PUBLIC_USER_PROJECTION = { _id: 0, previous_otp: 0, previous_otp_expires_a
 const EMAIL_CASE_INSENSITIVE = { locale: 'en', strength: 2 };
 
 async function findUserForLogin(col, email) {
-  const exact = await col.findOne({ email });
-  if (exact) return exact;
-  return col.findOne({ email }, { collation: EMAIL_CASE_INSENSITIVE, sort: { _id: 1 } });
+  const normalizedEmail = email.trim().toLowerCase();
+  // Prefer the canonical lowercase document regardless of the capitalization
+  // used at sign-in. Legacy accounts may still have mixed-case stored emails.
+  const canonical = await col.findOne({ email: normalizedEmail });
+  if (canonical) return canonical;
+  return col.findOne(
+    { email: normalizedEmail },
+    { collation: EMAIL_CASE_INSENSITIVE, sort: { _id: 1 } },
+  );
 }
 
 export async function getUserForLogin(email) {
