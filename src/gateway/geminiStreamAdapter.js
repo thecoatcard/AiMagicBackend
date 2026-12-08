@@ -45,7 +45,7 @@ function positive(value, name, max) {
  * Only first-candidate visible text and bounded usage counters leave the adapter.
  */
 export function createGeminiStreamDispatch({
-  providerModel, text, maxOutputTokens, maxUpstreamBytes, maxLineBytes, request, log = console,
+  providerModel, text, maxOutputTokens, maxUpstreamBytes, maxLineBytes, request, useCachedCredential = false, log = console,
 }) {
   if (typeof providerModel !== 'string' || !MODEL_ID.test(providerModel)) {
     throw new TypeError('providerModel must be a Gemini model identifier');
@@ -73,8 +73,8 @@ export function createGeminiStreamDispatch({
       validContext = true;
       signal.throwIfAborted();
       // The fast path passes a cached key, so no database read happens here.
-      const key = context.credentialKey !== undefined
-        ? context.credentialKey
+      const key = useCachedCredential || context.credentialKey !== undefined
+        ? context.credentialKey ?? null
         : credentialLease
           ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
           : await getActiveCredentialMaterial(credentialId);
@@ -86,7 +86,10 @@ export function createGeminiStreamDispatch({
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
       providerRequestSent = true;
-      const result = await streamGenerateContent(key, providerModel, text, providerOptions, undefined, { signal });
+      const result = await streamGenerateContent(key, providerModel, text, providerOptions, undefined, {
+        signal,
+        ...(useCachedCredential && { keyIsMaterial: true }),
+      });
       body = result.bodyStream;
       // Do not rely on the transport alone: an abort always ends the body.
       body.on('error', () => {});

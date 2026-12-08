@@ -188,6 +188,7 @@ export function createGatewayWiring({
           maxOutputTokens: profile.maxOutputTokens,
           maxResponseBytes: profile.maxResponseBytes,
           request: requestExtras(input),
+          useCachedCredential: user.product === 'api',
           log: providerLog,
         }) }),
       });
@@ -244,6 +245,7 @@ export function createGatewayWiring({
           maxUpstreamBytes,
           maxLineBytes,
           request: requestExtras(input),
+          useCachedCredential: user.product === 'api',
           log: providerLog,
         }) }),
       });

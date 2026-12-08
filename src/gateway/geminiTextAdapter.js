@@ -45,7 +45,9 @@ function firstCandidateText(data) {
 }
 
 /** Creates a dispatch callback from server-approved model and output limits. */
-export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens, maxResponseBytes, request, log = console }) {
+export function createGeminiTextDispatch({
+  providerModel, text, maxOutputTokens, maxResponseBytes, request, useCachedCredential = false, log = console,
+}) {
   if (typeof providerModel !== 'string' || !MODEL_ID.test(providerModel)) {
     throw new TypeError('providerModel must be a Gemini model identifier');
   }
@@ -72,8 +74,8 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
       validContext = true;
       signal.throwIfAborted();
       // The fast path passes a cached key, so no database read happens here.
-      const key = context.credentialKey !== undefined
-        ? context.credentialKey
+      const key = useCachedCredential || context.credentialKey !== undefined
+        ? context.credentialKey ?? null
         : credentialLease
           ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
           : await getActiveCredentialMaterial(credentialId);
@@ -88,6 +90,7 @@ export function createGeminiTextDispatch({ providerModel, text, maxOutputTokens,
       const result = await generateContent(key, providerModel, text, providerOptions, undefined, {
         signal,
         maxResponseBytes,
+        ...(useCachedCredential && { keyIsMaterial: true }),
       });
       signal.throwIfAborted();
       const { status, data, parseError } = result;
