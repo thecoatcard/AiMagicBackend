@@ -136,7 +136,7 @@ export async function authRoutes(fastify) {
         additionalProperties: false,
         required: ['product', 'platform', 'version'],
         properties: {
-          product: { type: 'string', enum: ['flow', 'interview', 'dictation'] },
+          product: { type: 'string', enum: ['flow', 'interview', 'dictation', 'coatcard'] },
           platform: { type: 'string', enum: ['windows', 'macos', 'linux', 'android'] },
           version: { type: 'string', minLength: 1, maxLength: 100 },
           public_key: { type: 'string', minLength: 16, maxLength: 4096 },

@@ -1,6 +1,6 @@
 import { getDb } from '../../db/client.js';
 
-const PRODUCTS = new Set(['web', 'flow', 'interview', 'dictation']);
+const PRODUCTS = new Set(['web', 'flow', 'interview', 'dictation', 'coatcard']);
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const MAX_WINDOW_MS = 31 * 24 * 60 * 60 * 1000;
 const READ_OPTIONS = { maxTimeMS: 3000 };

@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto';
 import { getDb } from './client.js';
 
 const COLLECTION = 'installations';
-const PRODUCTS = new Set(['web', 'flow', 'dictation', 'interview']);
+const PRODUCTS = new Set(['web', 'flow', 'dictation', 'interview', 'coatcard']);
 const PLATFORMS = new Set(['web', 'windows', 'macos', 'linux', 'android']);
 
 function requireValue(value, name, maxLength = 200) {
