@@ -33,3 +33,8 @@ The Mongo ledger is a separate experiment, not a replacement wired into the app 
 Run both isolated fixtures:
 
     node --test experiments/workspace-artifact-retention/mongo-artifact-ledger.fixture.mjs experiments/workspace-artifact-retention/temporary-artifact-service.fixture.mjs
+## Private-object coordinator experiment
+
+`private-artifact-storage.mjs` connects the ledger to an injected store. It does not register an HTTP route, storage provider, integration flag, upload endpoint or worker. The separate fixture can be invoked with `node --test experiments/workspace-artifact-retention/private-artifact-storage.fixture.mjs`.
+
+Provider requirements: immutable put with verified checksum and byte count; bounded private read, checking immutable identity/integrity and never returning a signed URL; confirmed absence after deleting the exact key and irreversibly fencing the old write; fail closed on ambiguous receipts. A resolved client cancellation, elapsed lease, or single not-found response cannot prove fencing. Inject the same storage authority into the ledger's fencing verifier. A worker must only release quota after confirmed absence under its live lease, retry transient failures with bounded backoff, and never log bytes, tokens, or internal object keys. Any future HTTP layer must be owner-authenticated with CSRF protection for writes, send only attachment responses with no caching or MIME sniffing, validate bounded UTF-8 content and JSON before retention, and arrange trusted server-side time. No provider or real Mongo assertion follows from the synthetic fixtures.
