@@ -80,6 +80,25 @@ describe('Generate Integration', () => {
       expect(body).toHaveProperty('code', 'BAD_REQUEST');
     });
 
+    it('should accept systemInstruction of 8193 and 32768 chars, and reject 32769 chars with 400', async () => {
+      for (const len of [8193, 32768]) {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/v1/generate',
+          headers,
+          payload: { prompt: 'Test', model: 'test-model', systemInstruction: 'a'.repeat(len) },
+        });
+        expect(res.statusCode).toBe(200);
+      }
+      const tooLong = await app.inject({
+        method: 'POST',
+        url: '/v1/generate',
+        headers,
+        payload: { prompt: 'Test', model: 'test-model', systemInstruction: 'a'.repeat(32769) },
+      });
+      expect(tooLong.statusCode).toBe(400);
+    });
+
     it('should reject temperature out of range with 400', async () => {
       const res = await app.inject({
         method: 'POST',
@@ -166,6 +185,25 @@ describe('Generate Integration', () => {
       // Accept 200 (success), 500 (stream plumbing), or 502 (upstream mock)
       // The important contract is that it doesn't 400 with valid input
       expect([200, 500, 502]).toContain(res.statusCode);
+    });
+
+    it('should accept systemInstruction of 8193 and 32768 chars on stream, and reject 32769 chars with 400', async () => {
+      for (const len of [8193, 32768]) {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/v1/generate/stream',
+          headers,
+          payload: { prompt: 'Test stream', systemInstruction: 'a'.repeat(len) },
+        });
+        expect([200, 500, 502]).toContain(res.statusCode);
+      }
+      const tooLong = await app.inject({
+        method: 'POST',
+        url: '/v1/generate/stream',
+        headers,
+        payload: { prompt: 'Test stream', systemInstruction: 'a'.repeat(32769) },
+      });
+      expect(tooLong.statusCode).toBe(400);
     });
 
     it('should reject empty body with 400', async () => {
