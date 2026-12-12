@@ -65,7 +65,9 @@ test('only normal web Bearer may download via server-owned scope; packet is priv
 
 test('support, install and legacy sessions fail before lookup', async t => {
   for (const user of [{ ...web, impersonated: true }, { ...web, sessionClient: 'admin-mobile' },
-    { ...web, sessionClient: null }, { ...web, sessionVersion: 'v2' }]) {
+    { ...web, sessionClient: null }, { ...web, sessionVersion: 'v2' },
+    { ...web, sessionVersion: 'v2', product: 'flow', installationId: 'device' },
+    { ...web, sessionVersion: 'v2', product: 'web', installationId: 'device', supportSession: true }]) {
     const { app, called } = await fixture({ async authenticate(request) { request.user = user; } });
     t.after(() => app.close());
     assert.equal((await app.inject({url:path,headers:auth})).statusCode, 403);

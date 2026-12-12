@@ -111,6 +111,7 @@ if (process.env.ARTIFACT_FIXTURE_PORT) {
   const mongo = new MongoClient('mongodb://127.0.0.1:' + ledgerPort +
     '/?directConnection=true&replicaSet=artifact_fixture', { serverSelectionTimeoutMS: 5000 });
   const app = Fastify();
+  let closeAuthInfra = async () => {};
   try {
     const hello = await mongo.db('admin').command({ hello: 1 });
     assert.equal(hello.setName, 'artifact_fixture');
@@ -132,27 +133,113 @@ if (process.env.ARTIFACT_FIXTURE_PORT) {
       reserved.internalUpload.writeToken, { objectKey, versionId, sha256: hash(newBytes), byteLength: newBytes.length });
     const storage = createPrivateArtifactStorage({ ledger, objectStore: adapter, now: () => clock });
     app.decorateRequest('user', null);
+    let aliceBearer = 'fixture-alice';
+    let bobBearer = 'fixture-bob';
+    let legacyBearer;
+    let installBearer;
+    let supportBearer;
+    let failedExchangeStatus;
+    let revokeWeb;
+    let webAuth = async request => {
+      const alice = request.headers.authorization === 'Bearer fixture-alice';
+      request.user = { email: alice ? 'alice@example.invalid' : 'bob@example.invalid',
+        sessionClient:'web', sessionId:'fixture-session' };
+    };
     await registerPrivateArtifactDownload(app, { enabled:true, now: () => clock, storage,
-      async authenticate(request) {
-        const alice = request.headers.authorization === 'Bearer fixture-alice';
-        request.user = { email: alice ? 'alice@example.invalid' : 'bob@example.invalid',
-          sessionClient:'web',sessionId:'fixture-session' };
-      },
+      authenticate: (request, reply) => webAuth(request, reply),
       resolveAccountId: exactAccount,
       async resolvePrivateWorkspaceId() { return 'fixture-scope'; },
     });
+    if (process.env.ARTIFACT_FIXTURE_REDIS_PORT) {
+      const redisPort = Number(process.env.ARTIFACT_FIXTURE_REDIS_PORT);
+      if (!Number.isInteger(redisPort) || redisPort < 1024 || redisPort > 65535) throw new Error('Use disposable Redis only');
+      for (const key of Object.keys(process.env)) if (key.startsWith('REDIS_URL')) delete process.env[key];
+      process.env.MONGODB_URI = 'mongodb://127.0.0.1:' + ledgerPort + '/?directConnection=true&replicaSet=artifact_fixture';
+      process.env.MONGODB_NAME = db;
+      process.env.REDIS_URL = 'redis://127.0.0.1:' + redisPort;
+      process.env.JWT_SECRET = randomBytes(32).toString('hex');
+      process.env.WEB_BFF_SHARED_SECRET = randomBytes(32).toString('hex');
+      process.env.AUTH_CACHE_TTL_MS = '0';
+      process.env.FRONTEND_URL = 'http://127.0.0.1:3000';
+      process.env.OWNER_EMAIL = 'owner@example.invalid';
+      const { getRedis } = await import('../../src/redis/client.js');
+      const { closeDb } = await import('../../src/db/client.js');
+      closeAuthInfra = async () => { getRedis().disconnect(); await closeDb(); };
+      const { authenticate } = await import('../../src/auth/middleware.js');
+      const { createSession, validateSession } = await import('../../src/auth/session.js');
+      const { authRoutes } = await import('../../src/routes/auth.js');
+      const { createInstallationSession } = await import('../../src/auth/v2Session.js');
+      const { revokeInstallation } = await import('../../src/db/installations.js');
+      const { createSupportGrant, exchangeSupportGrant } = await import('../../src/auth/supportImpersonation.js');
+      await users.insertMany([
+        { email:'bob@example.invalid',status:'active',role:'user',plan:'free' },
+        { email:'owner@example.invalid',status:'active',role:'owner',plan:'free' },
+      ]);
+      // Exercise both the actual BFF-protected exchange and actual bearer middleware.
+      await app.register(authRoutes);
+      const mintWeb = async email => {
+        const legacy = await createSession(email, 'user', 'free', 'web');
+        const request = { method:'POST', url:'/auth/v2/web/session', payload:{ version:'fixture' },
+          headers:{ authorization:'Bearer '+legacy.token } };
+        if (email === 'alice@example.invalid') {
+          legacyBearer = legacy.token;
+          failedExchangeStatus = (await app.inject(request)).statusCode;
+        }
+        const r = await app.inject({ ...request, headers:{ ...request.headers,
+          'x-web-bff-secret':process.env.WEB_BFF_SHARED_SECRET } });
+        assert.equal(r.statusCode, 200);
+        const token = r.json().access_token;
+        assert.equal(typeof token, 'string');
+        return token;
+      };
+      aliceBearer = await mintWeb('alice@example.invalid');
+      bobBearer = await mintWeb('bob@example.invalid');
+      const ownerSession = await createSession('owner@example.invalid', 'owner', 'free');
+      const ownerId = (await validateSession(ownerSession.token)).sessionId;
+      const origin = process.env.FRONTEND_URL;
+      const tabNonce = 'fixture-tab';
+      const grant = await createSupportGrant({ actorEmail:'owner@example.invalid', actorSessionId:ownerId,
+        targetEmail:'alice@example.invalid', tabNonce, origin });
+      supportBearer = (await exchangeSupportGrant({ grant:grant.grant, tabNonce, origin })).token;
+      installBearer = (await createInstallationSession({ accountEmail:'alice@example.invalid',role:'user',
+        product:'flow',platform:'windows',version:'fixture' })).accessToken;
+      const webInstallation = await mongo.db(db).collection('installations').findOne({
+        account_email:'alice@example.invalid', product:'web',
+      });
+      revokeWeb = async () => {
+        assert.ok(webInstallation?.installation_id);
+        await revokeInstallation(webInstallation.installation_id, 'fixture-test');
+      };
+      webAuth = authenticate;
+    }
+
     const url = '/v1/workspace-artifacts/' + ready.id + '/download';
-    const headers = { authorization:'Bearer fixture-alice' };
+    const headers = { authorization:'Bearer '+aliceBearer };
     const r = await app.inject({ url, headers });
     assert.equal(r.statusCode, 200);
     assert.deepEqual(r.rawPayload, newBytes);
     assert.equal(r.headers['content-disposition'],'attachment; filename="fixture.md"');
-    assert.equal((await app.inject({url,headers:{authorization:'Bearer fixture-bob'}})).statusCode,404);
+    assert.equal((await app.inject({url,headers:{authorization:'Bearer '+bobBearer}})).statusCode,404);
+    if (process.env.ARTIFACT_FIXTURE_REDIS_PORT) {
+      assert.equal(failedExchangeStatus, 503);
+      assert.equal((await app.inject({url,headers:{authorization:'Bearer '+legacyBearer}})).statusCode, 200);
+      assert.equal((await app.inject({url,headers:{authorization:'Bearer '+installBearer}})).statusCode, 403);
+      assert.equal((await app.inject({url,headers:{authorization:'Bearer '+supportBearer}})).statusCode, 403);
+      assert.equal((await app.inject({url,headers:{authorization:'Bearer invalid'}})).statusCode, 401);
+      assert.equal((await app.inject({url:url+'?token='+aliceBearer})).statusCode, 401);
+    }
     clock = ready.expiresAt;
     assert.equal((await app.inject({url,headers})).statusCode,404);
+    if (revokeWeb) {
+      clock = 0;
+      await revokeWeb();
+      assert.equal((await app.inject({url,headers})).statusCode,401);
+      console.log('PASS: actual BFF exchange and web-v2 auth, existing legacy web, support/installation rejection and revoked-session denial');
+    }
     console.log('PASS: exact workspace download route served private Moto version through real Mongo ledger, then denied other owner and expiry');
   } finally {
     await app.close();
+    await closeAuthInfra();
     await mongo.close();
   }
 }

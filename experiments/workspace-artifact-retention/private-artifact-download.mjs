@@ -49,8 +49,12 @@ export async function registerPrivateArtifactDownload(app, {
     return authenticate(request, reply);
   } }, async (request, reply) => {
     const { user, params: { artifactId } } = request;
-    if (user?.sessionClient !== 'web' || user.sessionVersion || user.impersonated ||
-        user.isSupportSession || !validId(user.sessionId) || typeof user.email !== 'string' || !user.email) {
+    const normalV2Web = user?.sessionVersion === 'v2' && user.product === 'web' &&
+      validId(user.installationId);
+    const normalLegacyWeb = !user?.sessionVersion && user?.sessionClient === 'web' &&
+      validId(user.sessionId);
+    if ((!normalV2Web && !normalLegacyWeb) || user.impersonated || user.supportSession ||
+        user.isSupportSession || typeof user.email !== 'string' || !user.email) {
       return reply.code(403).send({ error: 'Normal web session required' });
     }
     if (!validId(artifactId)) return miss(reply);
