@@ -87,7 +87,7 @@ export async function generateRoutes(fastify) {
           model:             { type: 'string' },
           temperature:       { type: 'number', minimum: 0, maximum: 2 },
           maxOutputTokens:   { type: 'integer', minimum: 1 },
-          systemInstruction: { type: 'string', minLength: 1, maxLength: 8192 },
+          systemInstruction: { type: 'string', minLength: 1, maxLength: 32768 },
           history:           historySchema,
           thinkingBudget:    { type: 'integer', minimum: 0, maximum: 24576 },
           responseModalities: { type: 'array', items: { type: 'string' } },
