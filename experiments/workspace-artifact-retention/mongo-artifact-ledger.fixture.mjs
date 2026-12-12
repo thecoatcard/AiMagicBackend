@@ -88,6 +88,8 @@ test('strict 5 MB cutover never writes, while aggregate bytes are atomically cap
   assert.equal(collection.documents.get('alice').rows.reduce((sum, row) => sum + row.byteLength, 0), OWNER_BUDGET_BYTES);
 });
 
+const receipt = r => ({ objectKey: r.internalUpload.objectKey, sha256: 'a'.repeat(64), versionId: 'v1', byteLength: r.artifact.byteLength });
+
 test('server-facing scope and safe metadata hold; file bytes and write leases are not public metadata', async () => {
   const { a, b, collection, now } = fixtures();
   const r = await a.reserve(alice, 'home', { ...request(), bytes: Buffer.from('not persisted'), objectKey: '/never/use/this' });
@@ -96,11 +98,18 @@ test('server-facing scope and safe metadata hold; file bytes and write leases ar
   assert.notEqual(r.internalUpload.objectKey, '/never/use/this');
   assert.doesNotMatch(JSON.stringify(collection.documents.get('alice')), /not persisted/);
   assert.equal(Object.hasOwn(collection.documents.get('alice').rows[0], 'bytes'), false);
-  await assert.rejects(a.commitUpload(alice, 'other', id, r.internalUpload.writeToken), {status: 404});
+  await assert.rejects(a.commitUpload(alice, 'other', id, r.internalUpload.writeToken, receipt(r)), {status: 404});
   await assert.rejects(a.commitUpload(alice, 'home', id, 'wrong-token'), {status: 404});
-  assert.deepEqual(await a.commitUpload(alice, 'home', id, r.internalUpload.writeToken), r.artifact);
+  for (const invalid of [undefined, {...receipt(r), objectKey: 'other'}, {...receipt(r), versionId: 'null'},
+    {...receipt(r), sha256: 'wrong'}, {...receipt(r), byteLength: 1 + r.artifact.byteLength}]) {
+    await assert.rejects(a.commitUpload(alice, 'home', id, r.internalUpload.writeToken, invalid), {status: 404});
+  }
+  assert.deepEqual(await a.commitUpload(alice, 'home', id, r.internalUpload.writeToken, receipt(r)), r.artifact);
   assert.deepEqual(await a.list(alice, 'home'), [r.artifact]);
-  assert.deepEqual((await b.findDownload(alice, 'home', id)).artifact, r.artifact);
+  assert.deepEqual(await b.findDownload(alice, 'home', id), {
+    artifact: r.artifact, internalObjectKey: r.internalUpload.objectKey, versionId: 'v1', sha256: 'a'.repeat(64),
+  });
+  await assert.rejects(a.commitUpload(alice, 'home', id, r.internalUpload.writeToken, { ...receipt(r), versionId: 'stale' }), {status: 404});
   for (const [actor, workspace] of [[alice, 'other'], [bob, 'home'], [bob, 'bobs-home'], [{...alice, isSupportSession:true}, 'home']]) {
     await assert.rejects(a.findDownload(actor, workspace, id), {status: 404});
     await assert.rejects(a.requestDelete(actor, workspace, id), {status: 404});
@@ -113,7 +122,7 @@ test('server-facing scope and safe metadata hold; file bytes and write leases ar
 test('downloadability stops at exact expiry before any cleanup, with reservation held', async () => {
   const { a, b, collection, advance } = fixtures();
   const r = await a.reserve(alice, 'home', request());
-  await a.commitUpload(alice, 'home', r.artifact.id, r.internalUpload.writeToken);
+  await a.commitUpload(alice, 'home', r.artifact.id, r.internalUpload.writeToken, receipt(r));
   advance(TTL_MS - 1);
   assert.ok(await a.findDownload(alice, 'home', r.artifact.id));
   advance(1);
@@ -124,11 +133,11 @@ test('downloadability stops at exact expiry before any cleanup, with reservation
   assert.equal(collection.documents.get('alice').rows[0].state, 'deleting');
 });
 
-test('abandoned write remains hidden, cannot commit, and cannot release quota until fencing is proved', async () => {
+test('abandoned write remains hidden, cannot commit, and retains quota even with fencing but no immutable identity', async () => {
   const { a, b, advance, now, prove, proofCalls, collection } = fixtures();
   const r = await a.reserve(alice, 'home', request());
   advance(r.internalUpload.leaseUntil - now());
-  await assert.rejects(b.commitUpload(alice, 'home', r.artifact.id, r.internalUpload.writeToken), {status: 404});
+  await assert.rejects(b.commitUpload(alice, 'home', r.artifact.id, r.internalUpload.writeToken, receipt(r)), {status: 404});
   assert.equal(await b.markExpired('alice', r.artifact.id), true);
   assert.equal(await a.confirmAbandonedUploadFenced('alice', r.artifact.id), false);
   assert.equal(await a.claimCleanup('alice', r.artifact.id), undefined);
@@ -136,21 +145,21 @@ test('abandoned write remains hidden, cannot commit, and cannot release quota un
   prove();
   assert.equal(await a.confirmAbandonedUploadFenced('alice', r.artifact.id), true);
   assert.deepEqual(proofCalls.at(-1), {objectKey:r.internalUpload.objectKey, writeToken:r.internalUpload.writeToken});
-  const claim = await b.claimCleanup('alice', r.artifact.id);
-  assert.ok(claim);
-  assert.equal(await a.completeCleanup('alice', r.artifact.id, claim.cleanupToken), true);
-  assert.equal(collection.documents.get('alice').rows.length, 0);
+  assert.equal(await b.claimCleanup('alice', r.artifact.id), undefined);
+  assert.equal(await a.completeCleanup('alice', r.artifact.id, 'not-a-lease'), false);
+  assert.equal(collection.documents.get('alice').rows.length, 1);
 });
 
 test('only one live cleanup lease can authorize release; stale tokens fail after takeover', async () => {
   const { a, b, collection, advance, now } = fixtures();
   const r = await a.reserve(alice, 'home', request());
-  await b.commitUpload(alice, 'home', r.artifact.id, r.internalUpload.writeToken);
+  await b.commitUpload(alice, 'home', r.artifact.id, r.internalUpload.writeToken, receipt(r));
   await a.requestDelete(alice, 'home', r.artifact.id);
   await assert.rejects(b.findDownload(alice, 'home', r.artifact.id), {status: 404});
   const claims = await Promise.all([a.claimCleanup('alice', r.artifact.id), b.claimCleanup('alice', r.artifact.id)]);
   assert.equal(claims.filter(Boolean).length, 1);
   const first = claims.find(Boolean);
+  assert.equal(first.versionId, 'v1');
   advance(first.expiresAt - now());
   assert.equal(await a.completeCleanup('alice', r.artifact.id, first.cleanupToken), false);
   const next = await b.claimCleanup('alice', r.artifact.id);

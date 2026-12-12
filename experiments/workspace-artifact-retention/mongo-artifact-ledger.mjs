@@ -6,6 +6,9 @@ import {
 const ID = /^[A-Za-z0-9_-]{1,128}(?![\s\S])/;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.(?:txt|md|json)(?![\s\S])/i;
 const RESERVED = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])\./i;
+const validVersion = value => typeof value === 'string' && value !== 'null' && /^[A-Za-z0-9._~+/=-]{1,1024}(?![\s\S])/.test(value);
+const validDigest = value => typeof value === 'string' && /^[0-9a-f]{64}(?![\s\S])/.test(value);
+const hasIdentity = row => validVersion(row.versionId) && validDigest(row.sha256);
 const WRITE_MS = 2 * 60 * 1000;
 const CLEANUP_MS = 30 * 1000;
 const READ = { readPreference: 'primary', readConcern: { level: 'majority' } };
@@ -69,7 +72,7 @@ export function createMongoArtifactLedger({
     return { rows: rows.map(item => item.id === id ? next : item), value: next };
   };
   const ready = (row, workspaceId, at) => (
-    row.workspaceId === workspaceId && row.state === 'ready' && row.expiresAt > at
+    row.workspaceId === workspaceId && row.state === 'ready' && hasIdentity(row) && row.expiresAt > at
   );
 
   return {
@@ -104,12 +107,14 @@ export function createMongoArtifactLedger({
     },
 
     // Server calls only after verifying a private, write-once object and its integrity.
-    async commitUpload(actor, workspaceId, id, writeToken) {
+    async commitUpload(actor, workspaceId, id, writeToken, receipt) {
+      const { objectKey, versionId, sha256, byteLength } = receipt ?? {};
       const ownerId = await authorize(actor, workspaceId);
       const row = await change(ownerId, (rows, at) => alter(rows, id, item =>
         item.workspaceId === workspaceId && item.state === 'pending' && item.writeToken === writeToken &&
-        item.writeLeaseUntil > at && item.expiresAt > at
-          ? { ...item, state: 'ready', uploadFenced: true }
+        item.writeLeaseUntil > at && item.expiresAt > at && item.objectKey === objectKey &&
+        validVersion(versionId) && validDigest(sha256) && item.byteLength === byteLength
+          ? { ...item, state: 'ready', uploadFenced: true, versionId, sha256 }
           : undefined));
       if (!row) throw hidden();
       return metadata(row);
@@ -128,7 +133,7 @@ export function createMongoArtifactLedger({
       const ledger = await collection.findOne({ _id: ownerId }, READ);
       const row = ledger?.rows.find(item => item.id === id && ready(item, workspaceId, now()));
       if (!row) throw hidden();
-      return { artifact: metadata(row), internalObjectKey: row.objectKey };
+      return { artifact: metadata(row), internalObjectKey: row.objectKey, versionId: row.versionId, sha256: row.sha256 };
     },
 
     async requestDelete(actor, workspaceId, id) {
@@ -162,17 +167,17 @@ export function createMongoArtifactLedger({
     async claimCleanup(ownerId, id) {
       const cleanupToken = identity();
       const row = await change(ownerId, (rows, at) => alter(rows, id, item =>
-        item.state === 'deleting' && item.uploadFenced && !(item.cleanupLeaseUntil > at)
+        item.state === 'deleting' && item.uploadFenced && hasIdentity(item) && !(item.cleanupLeaseUntil > at)
           ? { ...item, cleanupToken, cleanupLeaseUntil: at + CLEANUP_MS }
           : undefined));
-      return row ? { objectKey: row.objectKey, cleanupToken, expiresAt: row.cleanupLeaseUntil } : undefined;
+      return row ? { objectKey: row.objectKey, versionId: row.versionId, cleanupToken, expiresAt: row.cleanupLeaseUntil } : undefined;
     },
 
     // Only after object-store deletion is acknowledged or the key is confirmed absent.
     async completeCleanup(ownerId, id, cleanupToken) {
       return Boolean(await change(ownerId, (rows, at) => {
         const row = rows.find(item => item.id === id && item.state === 'deleting' &&
-          item.cleanupToken === cleanupToken && item.cleanupLeaseUntil > at);
+          hasIdentity(item) && item.cleanupToken === cleanupToken && item.cleanupLeaseUntil > at);
         return row ? { rows: rows.filter(item => item.id !== id), value: true } : undefined;
       }));
     },

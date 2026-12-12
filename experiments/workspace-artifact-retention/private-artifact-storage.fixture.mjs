@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPrivateArtifactStorage } from './private-artifact-storage.mjs';
 
+const sha256Fixture = '2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df';
 const artifact = { id: 'file', byteLength: 2, expiresAt: 100 };
 function fixture(overrides = {}) {
   const calls = [];
@@ -13,11 +14,14 @@ function fixture(overrides = {}) {
         internalUpload: { objectKey: 'private', writeToken: 'token', leaseUntil: 50 },
       };
     },
-    async commitUpload() { calls.push('commit'); return artifact; },
-    async findDownload() { calls.push('find'); return { artifact, internalObjectKey: 'private' }; },
+    async commitUpload(_actor, _workspace, _id, _token, receipt) {
+      assert.deepEqual(receipt, { objectKey: 'private', versionId: 'v1', sha256: sha256Fixture, byteLength: 2 });
+      calls.push('commit'); return artifact;
+    },
+    async findDownload() { calls.push('find'); return { artifact, internalObjectKey: 'private', versionId: 'v1', sha256: sha256Fixture }; },
     async markExpired() { calls.push('mark'); },
     async confirmAbandonedUploadFenced() { calls.push('fence'); },
-    async claimCleanup() { calls.push('claim'); return { objectKey: 'private', cleanupToken: 'token', expiresAt: 100 }; },
+    async claimCleanup() { calls.push('claim'); return { objectKey: 'private', versionId: 'v1', cleanupToken: 'token', expiresAt: 100 }; },
     async completeCleanup() { calls.push('complete'); return true; },
     ...overrides.ledger,
   };
@@ -27,10 +31,10 @@ function fixture(overrides = {}) {
       assert.equal(writeToken, 'token');
       assert.equal(sha256, '2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df');
       calls.push('put');
-      return { sha256, byteLength: bytes.byteLength };
+      return { versionId: 'v1', sha256, byteLength: bytes.byteLength };
     },
-    async readBounded({ maxBytes }) { assert.equal(maxBytes, 2); calls.push('read'); return Buffer.from('ok'); },
-    async deleteAndConfirmAbsent() { calls.push('delete'); return { confirmedAbsent: true }; },
+    async readBounded({ maxBytes, versionId, sha256 }) { assert.equal(versionId, 'v1'); assert.equal(sha256, sha256Fixture); assert.equal(maxBytes, 2); calls.push('read'); return Buffer.from('ok'); },
+    async deleteAndConfirmAbsent({ versionId }) { assert.equal(versionId, 'v1'); calls.push('delete'); return { confirmedAbsent: true }; },
     ...overrides.objectStore,
   };
   return { storage: createPrivateArtifactStorage({ ledger, objectStore, now: overrides.now ?? (() => 0) }), calls };
