@@ -10,9 +10,9 @@ const foreign = '102030405060708090a0b0c2';
 
 function fixture() {
   const rows = [
-    { owner_id: a.toHexString(), workspace_id: first, slot: 2, status: 'active' },
-    { owner_id: a.toHexString(), workspace_id: archived, slot: 3, status: 'archived' },
-    { owner_id: b.toHexString(), workspace_id: foreign, slot: 0, status: 'active' },
+    { owner_id: a.toHexString(), workspace_id: first, slot: 2, status: 'active', display_name: 'My Project' },
+    { owner_id: a.toHexString(), workspace_id: archived, slot: 3, status: 'archived', display_name: 'Hidden' },
+    { owner_id: b.toHexString(), workspace_id: foreign, slot: 0, status: 'active', display_name: 'Other Project' },
   ];
   const visible = (row, filter) => row.owner_id === filter.owner_id && row.status === filter.status &&
     row.slot >= filter.slot.$gte && row.slot < filter.slot.$lt &&
@@ -62,13 +62,13 @@ describe('private project workspace selection', () => {
 
   it('lists only private active IDs, with a hard read bound and no owner, status or slot in output', async () => {
     const {scopes, collection, cursor} = fixture();
-    expect(await scopes.list({accountId:a})).toEqual([{workspaceId:first}]);
-    expect(await scopes.list({accountId:b})).toEqual([{workspaceId:foreign}]);
+    expect(await scopes.list({accountId:a})).toEqual([{workspaceId:first,displayName:'My Project'}]);
+    expect(await scopes.list({accountId:b})).toEqual([{workspaceId:foreign,displayName:'Other Project'}]);
     expect(cursor.limit).toHaveBeenCalledWith(PROJECT_SCOPE_LIMIT);
     expect(cursor.sort).toHaveBeenCalledWith({slot:1, workspace_id:1});
     expect(collection.find).toHaveBeenCalledWith(
       {owner_id:a.toHexString(),status:'active',slot:{$gte:0,$lt:PROJECT_SCOPE_LIMIT}},
-      {projection:{_id:0,owner_id:1,workspace_id:1,status:1,slot:1}},
+      {projection:{_id:0,owner_id:1,workspace_id:1,status:1,slot:1,display_name:1}},
     );
   });
 
