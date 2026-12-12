@@ -5,6 +5,7 @@ import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
 import swagger from '@fastify/swagger';
 import { authenticate } from './auth/middleware.js';
+import { workspaceMemoryRoutes } from './routes/workspaceMemory.js';
 import { requireAdmin, requireOwner } from './auth/roles.js';
 import { authRoutes } from './routes/auth.js';
 import { healthRoutes } from './routes/health.js';
@@ -177,6 +178,7 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
     instance.register(analyticsRoutes);
     // users — /v1/users/me open; admin sub-routes protected inline
     instance.register(usersRoutes);
+    if (config.workspaceMemoryEnabled) instance.register(workspaceMemoryRoutes);
     instance.register(developerKeyRoutes);
     // tickets — ownership checked inline; admin-only mutate routes protected inline
     instance.register(ticketsRoutes);

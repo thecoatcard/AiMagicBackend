@@ -36,6 +36,7 @@ import { startGatewayKeyHealthSweep } from './gateway/keyHealthSweep.js';
 import { flushGatewayReleases } from './gateway/executeGatewayRequest.js';
 import { isReady, markReady } from './middleware/readiness.js';
 import { initializePersistence, warmGatewayQuota } from './bootstrap.js';
+import { initializeWorkspaceMemoryIndexes } from './routes/workspaceMemory.js';
 
 const server = buildServer({ isReady });
 
@@ -66,6 +67,7 @@ async function bootstrap() {
         ensureRefreshTokenIndexes,
         ensureGatewayExecutionIndexes,
         ensureLiveSessionIndexes,
+        ...(config.workspaceMemoryEnabled ? [initializeWorkspaceMemoryIndexes] : []),
       ],
       ensureOwner,
       ownerEmail: config.ownerEmail,

@@ -76,6 +76,7 @@ if (developerApiEnabled && (!developerKeyPepper || developerKeyPepper.length < 3
 }
 
 export const config = {
+  workspaceMemoryEnabled: process.env.WORKSPACE_MEMORY_ENABLED === 'true',
   port: parseInt(process.env.PORT || '3000', 10),
   redisUrls: [
     process.env.REDIS_URL || '',
