@@ -1,0 +1,22 @@
+# Temporary workspace artifact retention — isolated prototype
+
+This folder contains a provider-neutral service and eight synthetic Node tests. It is not wired to the AiMagic apps. Both adapters are in-memory; the prototype uses no real user, database, credential, storage provider, network call, or paid account.
+
+## Web contract (proposed)
+
+- An authenticated backend resolves the actor from its existing session, then checks ownership of the requested workspace. Ignore actor, object key, URL, filename path, expiry and quota overrides in model/tool data. Do not admit support sessions to this surface by default. Return the same 404 for foreign, deleted, expired and missing files.
+- Separate explicit user actions: session-only file creation and Download are already distinct from **Save in this workspace**. Retention requires that explicit save. Do not auto-save in the agent loop. Plan mode cannot call either writer. Version 1 permits plain TXT/Markdown and validated JSON only. Validate format/name/actual byte count again server-side.
+- Suggested app paths: POST /api/workspaces/:workspaceId/artifacts (bounded raw/multipart body with CSRF and idempotency), GET the same path for metadata, GET /:artifactId/download, DELETE /:artifactId for explicit removal. Implement a narrow BFF route (HttpOnly session + mutation CSRF), not a generic arbitrary path/proxy. Carry no blob data or provider URL into chat history or model context.
+- Only strictly below 5,000,000 bytes can be retained. Hard-cap active + pending + deletion-tombstone bytes at 20,000,000 and file count at 10 per user across workspaces. Suggested caps need product signoff before real traffic. At or above 5 MB: no object write or reservation; offer a direct bounded streaming download or reject if above a separate delivery size/time cap. The in-memory fixture models only the retention decision, not direct-stream I/O.
+- Return run metadata: opaque artifact ID, workspace ID, display filename, byte length and expiry (server created, exactly 24h after reservation). Store byte objects under server-generated keys in private object storage. Metadata DB contains no file payload. GET should stream through an owner/expiry-checked backend; no public object URLs. Response headers: Content-Disposition attachment, application/octet-stream, private/no-store, nosniff.
+- Refuse metadata/download at the exact expiry boundary even if neither Mongo TTL nor object lifecycle cleanup has run. Downloads authorized before expiry should re-check just before opening/handing off an actual stream; no new stream after expiry.
+- In production reserve quota and pending metadata atomically across server instances. Hold reservation until both ready or verified object deletion; on ambiguous put, hide the record and retry cleanup via durable outbox/reconciler. Introduce pending lease expiry and fencing (late writers must not resurrect deleted blobs), idempotent object delete, retention lifecycle as backstop and a born-dead rollback test. Do not physically remove DB metadata while a corresponding object may remain.
+- Use a private bucket/prefix with no shared credentials in the frontend, bounded upload timeout, no unrelated storage configuration, standardized audit outcomes without file contents. Add an explicit server feature flag default-off; require two-account integration and quota contention tests against the chosen storage adapter in staging.
+
+## Validation before rollout
+
+1. Run these synthetic tests and equivalent contract tests against the selected isolated durable Mongo/object adapters: exact TTL, cross-owner/workspace, support denied, threshold, read-after-delete, atomic multi-instance quota, pending/delete lease race, transient cleanup failure and missing bytes.
+2. Verify browser Save is opt-in from a reviewed file card; a disabled/missing retention API must leave session Download functional. Verify 5 MB boundary UI, immediate post-expiry messaging and safe keyboard download.
+3. Verify frontend and backend previews behind separate rollbackable flags. Verify byte deletion from staging after expiry; roll back by disabling create while preserving owner-only metadata/download/delete behavior until existing objects expire. Do not turn on production storage, traffic or charges until verified and approved.
+
+Run: node --test temporary-artifact-service.fixture.mjs
