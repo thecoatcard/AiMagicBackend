@@ -111,6 +111,7 @@ export const config = {
   maxRetryWallMs: parseInt(process.env.MAX_RETRY_WALL_MS || '60000', 10),
   streamIdleTimeoutMs: parseInt(process.env.STREAM_IDLE_TIMEOUT_MS || '30000', 10),
   mongodbUri: process.env.MONGODB_URI || 'mongodb://localhost:27017',
+  chatRunStatusEnabled: process.env.CHAT_RUN_STATUS_ENABLED === 'true',
   mongodbName: process.env.MONGODB_NAME || 'keymanagement',
   // No-cost self-managed KMS keyring. Secrets must be configured only in the
   // deployment environment, never committed or exposed to clients.
