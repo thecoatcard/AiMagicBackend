@@ -15,7 +15,8 @@ if (!Number.isInteger(port) || port < 1024 || port > 65535 ||
 const bucket = 'fixture-' + randomBytes(8).toString('hex');
 const curl = process.platform === 'win32' ? 'curl.exe' : 'curl';
 const hash = (input, encoding = 'hex') => createHash('sha256').update(input).digest(encoding);
-const objectKey = 'generated/fixture-owner/fixture-file/fixture-token';
+const ownerId = '6c0000000000000000000001';
+const objectKey = 'generated/' + ownerId + '/fixture-file/fixture-token';
 function wire(method, path, { headers = {}, bytes, auth = true } = {}) {
   const body = bytes ?? Buffer.alloc(0);
   const args = ['-q', '--noproxy', '*', '--silent', '--show-error', '--max-time', '10', '--include',
@@ -96,3 +97,62 @@ assert.deepEqual(await adapter.readBounded({ objectKey, versionId, maxBytes: new
 assert.deepEqual(wire('GET', path).body, newBytes);
 assert.equal(await adapter.proveUploadStopped(), false);
 console.log('PASS: Moto 5.1.19 conditional-create, anonymous denial, bounded exact-version checksum read, exact-version delete and newer version survival');
+
+if (process.env.ARTIFACT_FIXTURE_PORT) {
+  const { createMongoArtifactLedger } = await import('./mongo-artifact-ledger.mjs');
+  const { createPrivateArtifactStorage } = await import('./private-artifact-storage.mjs');
+  const { createExactAccountIdResolver, registerPrivateArtifactDownload } = await import('./private-artifact-download.mjs');
+  const { MongoClient, ObjectId } = await import(process.env.ARTIFACT_FIXTURE_DRIVER || 'mongodb');
+  const { default: Fastify } = await import(process.env.ARTIFACT_FIXTURE_FASTIFY || 'fastify');
+  const ledgerPort = Number(process.env.ARTIFACT_FIXTURE_PORT);
+  const db = process.env.ARTIFACT_FIXTURE_DB;
+  if (!Number.isInteger(ledgerPort) || ledgerPort < 1024 || ledgerPort > 65535 ||
+      !/^artifact_fixture_[a-f0-9]{32}$/.test(db ?? '')) throw new Error('Use disposable Mongo only');
+  const mongo = new MongoClient('mongodb://127.0.0.1:' + ledgerPort +
+    '/?directConnection=true&replicaSet=artifact_fixture', { serverSelectionTimeoutMS: 5000 });
+  const app = Fastify();
+  try {
+    const hello = await mongo.db('admin').command({ hello: 1 });
+    assert.equal(hello.setName, 'artifact_fixture');
+    const collection = mongo.db(db).collection('ledger');
+    assert.equal(await collection.countDocuments({}), 0);
+    const users = mongo.db(db).collection('users');
+    const { insertedId } = await users.insertOne({ _id:new ObjectId(ownerId),email:'alice@example.invalid',status:'active' });
+    const exactAccount = createExactAccountIdResolver(users);
+    assert.equal(await exactAccount('alice@example.invalid'), insertedId.toHexString());
+    assert.equal(await exactAccount('Alice@example.invalid'), null);
+    const ids = ['fixture-file', 'fixture-token'];
+    let clock = 0;
+    const ledger = createMongoArtifactLedger({ collection, now: () => clock, makeId: () => ids.shift(),
+      isWorkspaceOwner: (owner, workspace) => owner === ownerId && workspace === 'fixture-scope' });
+    const actor = { ownerId };
+    const reserved = await ledger.reserve(actor,'fixture-scope',{filename:'fixture.md',byteLength:newBytes.length});
+    assert.equal(reserved.internalUpload.objectKey, objectKey);
+    const ready = await ledger.commitUpload(actor, 'fixture-scope', reserved.artifact.id,
+      reserved.internalUpload.writeToken, { objectKey, versionId, sha256: hash(newBytes), byteLength: newBytes.length });
+    const storage = createPrivateArtifactStorage({ ledger, objectStore: adapter, now: () => clock });
+    app.decorateRequest('user', null);
+    await registerPrivateArtifactDownload(app, { enabled:true, now: () => clock, storage,
+      async authenticate(request) {
+        const alice = request.headers.authorization === 'Bearer fixture-alice';
+        request.user = { email: alice ? 'alice@example.invalid' : 'bob@example.invalid',
+          sessionClient:'web',sessionId:'fixture-session' };
+      },
+      resolveAccountId: exactAccount,
+      async resolvePrivateWorkspaceId() { return 'fixture-scope'; },
+    });
+    const url = '/v1/workspace-artifacts/' + ready.id + '/download';
+    const headers = { authorization:'Bearer fixture-alice' };
+    const r = await app.inject({ url, headers });
+    assert.equal(r.statusCode, 200);
+    assert.deepEqual(r.rawPayload, newBytes);
+    assert.equal(r.headers['content-disposition'],'attachment; filename="fixture.md"');
+    assert.equal((await app.inject({url,headers:{authorization:'Bearer fixture-bob'}})).statusCode,404);
+    clock = ready.expiresAt;
+    assert.equal((await app.inject({url,headers})).statusCode,404);
+    console.log('PASS: exact workspace download route served private Moto version through real Mongo ledger, then denied other owner and expiry');
+  } finally {
+    await app.close();
+    await mongo.close();
+  }
+}
