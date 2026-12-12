@@ -1,10 +1,10 @@
 import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
-import { getUser } from '../db/users.js';
+import { getUser, getUserForLogin } from '../db/users.js';
 import { getRedis } from '../redis/client.js';
 import { createInstallation, getActiveInstallation, listActiveInstallations, revokeInstallation } from '../db/installations.js';
 import { getMaxSessionsAdmin, getMaxSessionsUser } from '../redis/systemConfig.js';
-import { issueRefreshToken, rotateRefreshToken, revokeRefreshFamily, revokeRefreshTokensForInstallation } from '../db/refreshTokens.js';
+import { findActiveRefreshToken, issueRefreshToken, rotateRefreshToken, revokeRefreshFamily, revokeRefreshTokensForInstallation } from '../db/refreshTokens.js';
 
 export const ACCESS_TTL_SECONDS = 15 * 60;
 export const REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -32,6 +32,45 @@ export function clearInstallationAuthCache() {
   validAuthCache.clear();
 }
 
+function authKey(id, email, product) {
+  return `${id}|${email.toLowerCase()}|${product}`;
+}
+
+async function endInstallation(installation, reason) {
+  const { installation_id: id, account_email: email, product } = installation;
+  await revokeInstallation(id, reason);
+  const key = authKey(id, email, product);
+  validAuthCache.delete(key);
+  await Promise.all([
+    revokeRefreshTokensForInstallation(id, reason),
+    getRedis().del('gateway:auth:v1:' + key),
+  ]);
+}
+
+// A client-supplied ID is only a consistency check. Resolve the target
+// through the refresh token, including for clients that omit the ID.
+async function boundInstallation(token, { web, installationId }) {
+  const record = await findActiveRefreshToken(token);
+  if (!record) return { status: 'invalid' };
+  if (installationId && installationId !== record.installation_id) return { status: 'mismatch' };
+  const installation = await getActiveInstallation(record.installation_id);
+  if (!installation || installation.account_email !== record.account_email) return { status: 'invalid' };
+  if ((installation.product === 'web') !== web) return { status: 'mismatch' };
+  return { status: 'bound', installation };
+}
+
+export async function logoutInstallationSession(token, binding) {
+  const { installation } = await boundInstallation(token, binding);
+  if (installation) await endInstallation(installation, 'logout');
+}
+
+export async function logoutAccessSession(user) {
+  const installation = await getActiveInstallation(user.installationId);
+  if (installation?.account_email === user.email.toLowerCase() && installation.product === user.product) {
+    await endInstallation(installation, 'logout');
+  }
+}
+
 function isActiveUser(user) {
   return Boolean(user && user.status === 'active');
 }
@@ -45,14 +84,12 @@ function isActiveUser(user) {
 async function enforceInstallationLimit({ accountEmail, role, product, keep }) {
   const limit = (role === 'admin' || role === 'owner') ? await getMaxSessionsAdmin() : await getMaxSessionsUser();
   const active = await listActiveInstallations(accountEmail, product);
-  const stale = active.filter(item => item.installation_id !== keep.installation_id).slice(Math.max(0, limit - 1));
-  for (const old of stale) {
-    await revokeInstallation(old.installation_id, 'superseded');
-    await revokeRefreshTokensForInstallation(old.installation_id, 'superseded');
-  }
-  if (stale.length > 0) {
-    clearInstallationAuthCache();
-    getRedis().del(...stale.map(old => `gateway:auth:v1:${old.installation_id}|${old.account_email}|${old.product}`)).catch(() => {});
+  // Concurrent sign-ins must agree on the winners (newest, then Mongo _id).
+  // Keeping each caller's own installation can revoke both of them.
+  const stale = active.slice(limit);
+  for (const old of stale) await endInstallation(old, 'superseded');
+  if (!active.slice(0, limit).some(row => row.installation_id === keep.installation_id)) {
+    throw new Error('SESSION_SUPERSEDED');
   }
   return stale.length;
 }
@@ -90,15 +127,20 @@ export async function createInstallationSession({ accountEmail, role, plan = 'fr
   }
 }
 
-export async function rotateInstallationSession(refreshToken) {
+export async function rotateInstallationSession(refreshToken, binding) {
+  // Reject a mismatched device or product before consuming the refresh token.
+  if (binding) {
+    const result = await boundInstallation(refreshToken, binding);
+    if (result.status !== 'bound') return result;
+  }
   const rotated = await rotateRefreshToken(refreshToken, { ttlSeconds: REFRESH_TTL_SECONDS });
   if (rotated.status !== 'rotated') return rotated;
 
   const [installation, user] = await Promise.all([
     getActiveInstallation(rotated.previous.installation_id),
-    getUser(rotated.previous.account_email),
+    getUserForLogin(rotated.previous.account_email),
   ]);
-  if (!installation || !isActiveUser(user)) {
+  if (!installation || !isActiveUser(user) || installation.account_email !== user.email.toLowerCase()) {
     await revokeRefreshFamily(rotated.previous.family_id, 'installation_or_account_inactive');
     return { status: 'revoked' };
   }
@@ -125,10 +167,11 @@ export async function validateInstallationAccessToken(token) {
   } catch (error) {
     return { valid: false, reason: error.name === 'TokenExpiredError' ? 'token_expired' : 'invalid_token' };
   }
-  if (payload.typ !== 'gateway_access_v2' || !payload.installation_id || !payload.email || !payload.product) {
+  if (payload.typ !== 'gateway_access_v2' || !payload.installation_id ||
+      typeof payload.email !== 'string' || !payload.email || !payload.product) {
     return { valid: false, reason: 'invalid_token' };
   }
-  const cacheKey = `${payload.installation_id}|${payload.email}|${payload.product}`;
+  const cacheKey = authKey(payload.installation_id, payload.email, payload.product);
   const cached = validAuthCache.get(cacheKey);
   if (cached && cached.expires > Date.now()) return cached.result;
   validAuthCache.delete(cacheKey);
@@ -151,7 +194,7 @@ export async function validateInstallationAccessToken(token) {
       getActiveInstallation(payload.installation_id),
       getUser(payload.email),
     ]);
-    if (!installation || installation.account_email !== payload.email || installation.product !== payload.product) {
+    if (!installation || installation.account_email !== payload.email.toLowerCase() || installation.product !== payload.product) {
       return { valid: false, reason: 'installation_revoked' };
     }
     if (!isActiveUser(user)) return { valid: false, reason: 'account_unavailable' };

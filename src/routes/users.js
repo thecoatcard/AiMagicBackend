@@ -30,7 +30,7 @@ export async function usersRoutes(fastify) {
   // ── GET /v1/users/me — own profile (any authenticated user) ────────────────
   // NOTE: must be registered before the /:email param route
   fastify.get('/v1/users/me', async (request) => {
-    const user = await getPublicUser(request.user.email);
+    const user = request.publicUser ?? await getPublicUser(request.user.email);
     // Fall back gracefully if DB is unavailable
     return user ?? {
       email:  request.user.email,

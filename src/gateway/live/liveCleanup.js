@@ -2,7 +2,8 @@
 // back in a second HTTP request. It runs the same text generation as POST /v1/ai/generate (same profile,
 // quota, key rotation and usage records), just from the session instead of a request.
 import { randomUUID } from 'node:crypto';
-import { GATEWAY_CAPABILITY_PROFILES } from '../capabilityPolicy.js';
+import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../capabilityPolicy.js';
+import { getSharedAccountQuota } from '../sharedAccountQuota.js';
 import { executeFastRequest } from '../fast/executeFastRequest.js';
 import { executeGatewayRequest } from '../executeGatewayRequest.js';
 import { parseGenerateInput } from '../requestContract.js';
@@ -24,18 +25,24 @@ export function createLiveCleanup({ prepare, profiles = GATEWAY_CAPABILITY_PROFI
     /** Returns { text, usage } or null when it could not be produced (the client then cleans it itself). */
     async run({ handle, system, transcript, signal }) {
       const operation = CLEANUP_OPERATION[handle.operation];
-      const profile = profiles[handle.product]?.[operation];
-      if (!profile) return null;
+      if (!operation || signal?.aborted) return null;
       const text = `${TRANSCRIPT_OPEN}\n${transcript.split(TRANSCRIPT_CLOSE).join('')}\n${TRANSCRIPT_CLOSE}`;
       const parsed = parseGenerateInput({ text, systemInstruction: system, temperature: 0 });
       if (!parsed) return null;
       const user = { email: handle.accountEmail, installationId: handle.installationId, product: handle.product };
       const input = { operation, model: MODEL, input: parsed, tools: [] };
-      const prepared = await prepare({ user, profile, input, signal });
-      if (!prepared) return null;
-      const execute = config.fastPathFor?.(user.email) ? executeFastRequest : executeGatewayRequest;
+      const policy = authorizeGatewayCapability({ ...input, product: user.product }, profiles);
+      if (!policy.allowed || policy.profile.kind !== 'generate') return null;
+      const fastPathEnabled = Boolean(config.fastPathFor?.(user.email));
+      const [sharedAccountQuota, prepared] = await Promise.all([
+        getSharedAccountQuota(),
+        prepare({ user, profile: policy.profile, input, signal, fastPathEnabled }),
+      ]);
+      if (!prepared || signal?.aborted) return null;
+      const execute = fastPathEnabled ? executeFastRequest : executeGatewayRequest;
       const result = await execute({
         ...prepared,
+        ...(sharedAccountQuota && { reservation: { ...prepared.reservation, sharedAccountQuota } }),
         signal,
         request: {
           accountEmail: user.email, installationId: user.installationId, product: user.product, operation,

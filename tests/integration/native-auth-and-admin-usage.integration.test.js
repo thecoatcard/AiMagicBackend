@@ -5,7 +5,8 @@ import { getDb } from '../../src/db/client.js';
 const mocks = vi.hoisted(() => ({
   createInstallationSession: vi.fn(),
   rotateInstallationSession: vi.fn(),
-  revokeRefreshToken: vi.fn(),
+  findActiveRefreshToken: vi.fn(),
+  revokeRefreshTokensForInstallation: vi.fn(),
   revokeInstallation: vi.fn(),
 }));
 
@@ -16,10 +17,12 @@ vi.mock('../../src/auth/v2Session.js', async importOriginal => ({
 }));
 vi.mock('../../src/db/refreshTokens.js', async importOriginal => ({
   ...await importOriginal(),
-  revokeRefreshToken: mocks.revokeRefreshToken,
+  findActiveRefreshToken: mocks.findActiveRefreshToken,
+  revokeRefreshTokensForInstallation: mocks.revokeRefreshTokensForInstallation,
 }));
 vi.mock('../../src/db/installations.js', async importOriginal => ({
   ...await importOriginal(),
+  getActiveInstallation: async id => ({ installation_id: id, account_email: 'user@test.com', product: 'flow' }),
   revokeInstallation: mocks.revokeInstallation,
 }));
 
@@ -38,7 +41,8 @@ afterAll(async () => {
 beforeEach(() => {
   mocks.createInstallationSession.mockReset();
   mocks.rotateInstallationSession.mockReset();
-  mocks.revokeRefreshToken.mockReset().mockResolvedValue(undefined);
+  mocks.findActiveRefreshToken.mockReset().mockResolvedValue({ installation_id: 'inst-flow-1', account_email: 'user@test.com' });
+  mocks.revokeRefreshTokensForInstallation.mockReset().mockResolvedValue(1);
   mocks.revokeInstallation.mockReset().mockResolvedValue(undefined);
 });
 
@@ -104,6 +108,17 @@ describe('Native installation auth & admin gateway usage analytics', () => {
     expect(out.statusCode).toBe(200);
     expect(out.json()).toEqual({ logged_out: true });
     expect(mocks.revokeInstallation).toHaveBeenCalledWith('inst-flow-1', 'logout');
+    expect(mocks.revokeRefreshTokensForInstallation).toHaveBeenCalledWith('inst-flow-1', 'logout');
+  });
+
+  it('ignores an unrelated client-supplied device ID without revoking either device', async () => {
+    const response = await app.inject({
+      method: 'POST', url: '/auth/v2/installations/logout',
+      payload: { refresh_token: 'x'.repeat(48), installation_id: 'inst-another-device' },
+    });
+    expect(response.json()).toEqual({ logged_out: true });
+    expect(mocks.revokeInstallation).not.toHaveBeenCalled();
+    expect(mocks.revokeRefreshTokensForInstallation).not.toHaveBeenCalled();
   });
 
   it('serves GET /v1/admin/ai/usage to admins and blocks regular users', async () => {

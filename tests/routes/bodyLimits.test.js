@@ -27,7 +27,7 @@ vi.mock('../../src/redis/modelHealth.js', () => ({}));
 vi.mock('../../src/services/gemini.js', () => ({ streamGenerateContent: vi.fn() }));
 vi.mock('../../src/db/logger.js', () => ({ logRequest: vi.fn(), logError: vi.fn() }));
 vi.mock('../../src/services/notifications.js', () => ({ notifyAdminNoKeys: vi.fn() }));
-vi.mock('../../src/redis/systemConfig.js', () => ({}));
+vi.mock('../../src/redis/systemConfig.js', () => ({ isGenerationEnabled: async () => true }));
 vi.mock('../../src/services/hivemind.js', () => ({}));
 vi.mock('../../src/redis/client.js', () => ({ getRedis: vi.fn() }));
 vi.mock('../../src/routes/streamCancellation.js', () => ({}));

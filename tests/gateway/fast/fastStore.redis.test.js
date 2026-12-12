@@ -34,7 +34,7 @@ describe.skipIf(!testRedisUrl)('ADMIT_LUA recovery guard', () => {
     if (url.protocol !== 'redis:' || url.hostname !== '127.0.0.1' || !url.port) {
       throw new Error('Set GATEWAY_TEST_REDIS_URL to a dedicated Redis fixture on 127.0.0.1 with an explicit port');
     }
-    redis = new Redis(testRedisUrl, { db: 9, connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null });
+    redis = new Redis(new URL('/12', testRedisUrl).href, { connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null });
     await redis.ping();
   });
 

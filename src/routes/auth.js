@@ -14,9 +14,7 @@ import { getRedis } from '../redis/client.js';
 import { exchangeSupportGrant, revokeSupportSession } from '../auth/supportImpersonation.js';
 import { recordAuditLog } from '../db/auditLog.js';
 import jwt from 'jsonwebtoken';
-import { clearInstallationAuthCache, createInstallationSession, rotateInstallationSession } from '../auth/v2Session.js';
-import { revokeRefreshToken } from '../db/refreshTokens.js';
-import { revokeInstallation } from '../db/installations.js';
+import { createInstallationSession, logoutAccessSession, logoutInstallationSession, rotateInstallationSession } from '../auth/v2Session.js';
 
 
 /**
@@ -65,6 +63,16 @@ async function requireWebBff(request, reply) {
   }
 }
 
+function signInFailure(error, reply) {
+  if (error.message === 'SESSION_SUPERSEDED') {
+    return reply.code(409).send({ error: 'Another device signed in', code: 'SESSION_SUPERSEDED' });
+  }
+  if (error.message === 'ACCOUNT_UNAVAILABLE') {
+    return reply.code(403).send({ error: 'Account unavailable for installation sign-in', code: 'ACCOUNT_UNAVAILABLE' });
+  }
+  return reply.code(503).send({ error: 'Sign-in temporarily unavailable', code: 'UNAVAILABLE' });
+}
+
 export async function authRoutes(fastify) {
   fastify.post('/auth/v2/web/session', {
     preHandler: [authenticate, requireWebBff],
@@ -74,21 +82,26 @@ export async function authRoutes(fastify) {
         properties: { version: { type: 'string', minLength: 1, maxLength: 100 } },
       },
     },
-  }, async (request) => {
-    const session = await createInstallationSession({
-      accountEmail: request.user.email,
-      role: request.user.role,
-      plan: request.user.plan,
-      product: 'web',
-      platform: 'web',
-      version: request.body?.version ?? 'unknown',
-    });
+  }, async (request, reply) => {
+    let session;
+    try {
+      session = await createInstallationSession({
+        accountEmail: request.user.email,
+        role: request.user.role,
+        plan: request.user.plan,
+        product: 'web',
+        platform: 'web',
+        version: request.body?.version ?? 'unknown',
+      });
+    } catch (error) {
+      return signInFailure(error, reply);
+    }
     return {
       access_token: session.accessToken,
       access_expires_in: session.accessExpiresIn,
       refresh_token: session.refreshToken,
       refresh_expires_at: session.refreshExpiresAt,
-      user: { email: session.installation.account_email, role: request.user.role, plan: request.user.plan },
+      user: { email: request.user.email, role: request.user.role, plan: request.user.plan },
     };
   });
 
@@ -101,7 +114,7 @@ export async function authRoutes(fastify) {
       },
     },
   }, async (request, reply) => {
-    const session = await rotateInstallationSession(request.body.refresh_token);
+    const session = await rotateInstallationSession(request.body.refresh_token, { web: true });
     if (session.status !== 'rotated') {
       return reply.status(401).send({ error: session.status === 'replay' ? 'Refresh token replayed' : 'Invalid refresh token', code: 'UNAUTHORIZED' });
     }
@@ -123,7 +136,7 @@ export async function authRoutes(fastify) {
       },
     },
   }, async (request) => {
-    await revokeRefreshToken(request.body.refresh_token, 'logout');
+    await logoutInstallationSession(request.body.refresh_token, { web: true });
     return { logged_out: true };
   });
 
@@ -170,10 +183,10 @@ export async function authRoutes(fastify) {
         access_expires_in: session.accessExpiresIn,
         refresh_token: session.refreshToken,
         refresh_expires_at: session.refreshExpiresAt,
-        user: { email: session.installation.account_email, role: request.user.role, plan: request.user.plan },
+        user: { email: request.user.email, role: request.user.role, plan: request.user.plan },
       };
-    } catch {
-      return reply.status(403).send({ error: 'Account unavailable for installation sign-in', code: 'ACCOUNT_UNAVAILABLE' });
+    } catch (error) {
+      return signInFailure(error, reply);
     }
   });
 
@@ -190,16 +203,17 @@ export async function authRoutes(fastify) {
       },
     },
   }, async (request, reply) => {
-    const session = await rotateInstallationSession(request.body.refresh_token);
+    const session = await rotateInstallationSession(request.body.refresh_token, {
+      web: false, installationId: request.body.installation_id,
+    });
+    if (session.status === 'mismatch') {
+      return reply.status(403).send({ error: 'Installation mismatch', code: 'FORBIDDEN' });
+    }
     if (session.status !== 'rotated') {
       return reply.status(401).send({
         error: session.status === 'replay' ? 'Refresh token replayed' : 'Invalid refresh token',
         code: 'UNAUTHORIZED',
       });
-    }
-    if (session.installation.product === 'web' || session.installation.installation_id !== request.body.installation_id) {
-      await revokeRefreshToken(session.refreshToken, 'installation_mismatch').catch(() => {});
-      return reply.status(403).send({ error: 'Installation mismatch', code: 'FORBIDDEN' });
     }
     return {
       installation_id: session.installation.installation_id,
@@ -225,11 +239,9 @@ export async function authRoutes(fastify) {
       },
     },
   }, async (request) => {
-    await revokeRefreshToken(request.body.refresh_token, 'logout').catch(() => {});
-    if (request.body.installation_id) {
-      await revokeInstallation(request.body.installation_id, 'logout').catch(() => {});
-      clearInstallationAuthCache();
-    }
+    await logoutInstallationSession(request.body.refresh_token, {
+      web: false, installationId: request.body.installation_id,
+    });
     return { logged_out: true };
   });
 
@@ -404,6 +416,7 @@ export async function authRoutes(fastify) {
     // Upsert user document — creates with role:'user' if first login
     const userDoc = await getOrCreateUser(email, referralCode);
     if (!userDoc) return reply.code(503).send({ error: 'Sign-in temporarily unavailable', code: 'UNAVAILABLE' });
+    if (userDoc.status === 'blocked') return reply.code(403).send({ error: 'Account blocked', code: 'ACCOUNT_BLOCKED' });
     const accountEmail = userDoc.email;
 
     // If they logged in with a FRESH OTP, update their previous_otp for next time
@@ -435,7 +448,8 @@ export async function authRoutes(fastify) {
     preHandler: authenticate,
   }, async (request) => {
     // Only invalidate THIS session ID (this device), not all of them
-    await invalidateSession(request.user.email, request.user.sessionId, request.user.sessionClient);
+    if (request.user.sessionVersion === 'v2') await logoutAccessSession(request.user);
+    else await invalidateSession(request.user.email, request.user.sessionId, request.user.sessionClient);
     return { message: 'Logged out successfully.' };
   });
 

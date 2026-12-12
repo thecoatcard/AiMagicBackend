@@ -74,6 +74,28 @@ describe('authenticate()', () => {
     expect(reply.status).toHaveBeenCalledWith(401);
   });
 
+  it('checks both stores concurrently and waits for the session before granting access', async () => {
+    const token = jwt.sign({ email: 'user@test.com', sessionId: 'sess1' }, SECRET);
+    request.headers.authorization = 'Bearer ' + token;
+    let resolveSession;
+    mockRedis.zscore.mockReturnValueOnce(new Promise(resolve => { resolveSession = resolve; }));
+    const pending = authenticate(request, reply);
+    expect(getUser).toHaveBeenCalledWith('user@test.com');
+    resolveSession(null);
+    await pending;
+    expect(reply.status).toHaveBeenCalledWith(401);
+    expect(request.user?.sessionId).toBeUndefined();
+  });
+
+  it('reports a temporary session store failure without invalidating the login', async () => {
+    const token = jwt.sign({ email: 'user@test.com', sessionId: 'sess1' }, SECRET);
+    request.headers.authorization = 'Bearer ' + token;
+    mockRedis.zscore.mockRejectedValueOnce(new Error('session storage busy'));
+    await authenticate(request, reply);
+    expect(reply.status).toHaveBeenCalledWith(503);
+    expect(reply._body.code).toBe('UNAVAILABLE');
+  });
+
   it('should return 403 when user is blocked', async () => {
     getUser.mockResolvedValue({ email: 'user@test.com', role: 'user', status: 'blocked' });
     const token = jwt.sign({ email: 'user@test.com', sessionId: 'sess1', role: 'user' }, SECRET, { expiresIn: '1h' });

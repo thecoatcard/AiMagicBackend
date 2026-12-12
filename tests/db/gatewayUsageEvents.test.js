@@ -148,6 +148,7 @@ describe('gateway usage event ledger', () => {
       account_email: 1, product: 1, occurred_at: -1, _id: -1,
     });
     expect(store.createIndex).toHaveBeenCalledWith({ product: 1, occurred_at: -1, _id: -1 });
+    expect(store.createIndex).toHaveBeenCalledWith({ account_email: 1, occurred_at: -1 });
   });
 
   it('creates the partial API key and date index', async () => {

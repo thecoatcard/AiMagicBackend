@@ -57,6 +57,7 @@ export function attachLiveRelay({
     let record;
     try { record = await ticketStore.consume(ticket); } catch { return reject(socket, 503); }
     if (!record?.handle) return reject(socket, 401);
+    deps.onConsumed?.(record.handle.sessionId);
 
     // The ticket is spent. From here every path must start or finalize the session.
     if (!(record.ticketExpiresAt > deps.now())) {
@@ -82,7 +83,26 @@ export function attachLiveRelay({
       reject(socket, 503);
       return cancelConsumed(record, 'drained');
     }
-    wss.handleUpgrade(req, socket, head, ws => start(ws, record));
+    if (socket.destroyed || !socket.readable || !socket.writable) {
+      socket.destroy(); // A half-open HTTP upgrade can otherwise hold server.close() indefinitely.
+      return cancelConsumed(record, 'upgrade_disconnected');
+    }
+    if (Math.min(record.ticketExpiresAt, record.authExpiresAt) <= deps.now()) {
+      reject(socket, 401);
+      return cancelConsumed(record, 'ticket_expired');
+    }
+    // With no async verifyClient hook, ws either hands off synchronously or rejects
+    // the upgrade. In the latter case no session exists to release the spent ticket.
+    let accepted = false;
+    try {
+      wss.handleUpgrade(req, socket, head, ws => {
+        start(ws, record);
+        accepted = true;
+      });
+    } catch {
+      socket.destroy();
+    }
+    if (!accepted) return cancelConsumed(record, 'upgrade_failed');
   }
 
   function start(ws, record) {
@@ -133,8 +153,8 @@ export function attachLiveRelay({
         owner.installationId !== installationId || owner.product !== product) {
       return { status: 'not_found' };
     }
-    await session.cancel();
-    return { status: 'closed' };
+    const terminal = await session.cancel();
+    return { status: 'closed', state: terminal.status };
   }
 
   return { drain, close, terminateSession, isDraining: () => draining, activeCount: () => sessions.size };

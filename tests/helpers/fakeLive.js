@@ -116,7 +116,7 @@ export function createFakeLiveDeps({ denyReserve = false, failCheckpoint = false
     }),
     finishProviderAttempt: vi.fn(async () => ({ status: 'finished' })),
     appendGatewayUsageEvent: vi.fn(async event => { state.events.push(event); return { status: 'created' }; }),
-    createLiveSessionRecord: vi.fn(async input => { state.sessions.set(input.sessionId, { ...input }); }),
+    createLiveSessionRecord: vi.fn(async input => { state.sessions.set(input.sessionId, { ...input, state: 'OPEN' }); }),
     appendLiveCheckpoint: vi.fn(async input => {
       if (failCheckpoint) throw new Error('mongo down');
       state.checkpoints.push(input);
