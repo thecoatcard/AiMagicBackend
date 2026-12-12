@@ -7,6 +7,7 @@ const MAX_PENDING_CALLS = 64;
 const MAX_CHECKPOINT_FAILURES = 3;
 const MAX_AUTH_FAILURES = 2;
 const CLOSE_GRACE_MS = 2000;
+const CONNECT_TIMEOUT_MS = 10_000;
 const POLL_MS = 5;
 // Transcript cleanup inside the session. The cleanup starts when the final transcript is complete, using
 // the same signals the client uses (turn complete, or a quiet period), and never blocks the relay.
@@ -15,6 +16,18 @@ const CLEANUP_MAX_MS = 8000;
 const MAX_CLEANED_CHARS = 32_768;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// A pending socket callback or an adapter ignoring abort must not hold the relay indefinitely.
+async function within(promise, ms, fallback) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise(resolve => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function publicUsage(usage) {
   return {
@@ -64,6 +77,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let checkpointing = false;
   let authChecking = false;
   let connectPromise = null;
+  const connectController = new AbortController();
   let windowStart = now();
   let windowFrames = 0;
   let windowBytes = 0;
@@ -73,12 +87,14 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let cleanupSpec = null;
   let cleanupState = 'idle'; // idle, running, done
   let cleanupQuiet = null;
-  let audioEnded = false;
-  let finalAfterEnd = false;
+  let cleanupController;
+  let interimPending = false;
   let finals = '';
   const queue = [];
   let queuedBytes = 0;
   let pumping = false;
+  let flushing = false;
+  let notifyFlushed;
   const timers = [];
   let finishResult;
   let resolveDone;
@@ -88,17 +104,25 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
 
   function writable() { return socket.readyState === OPEN; }
 
-  function rawSend(data, binary) {
+  function rawSend(data, binary, timeoutMs = limits.slowConsumerMs) {
     return new Promise(resolve => {
       if (!writable()) return resolve(false);
-      try { socket.send(data, { binary }, error => resolve(!error)); } catch { resolve(false); }
+      const settle = ok => {
+        clearTimeout(timer);
+        socket.off('close', onClose);
+        resolve(ok);
+      };
+      const onClose = () => settle(false);
+      const timer = setTimeout(onClose, timeoutMs);
+      socket.once('close', onClose);
+      try { socket.send(data, { binary }, error => settle(!error)); } catch { settle(false); }
     });
   }
 
   async function waitBelowHighWater() {
     const deadline = Date.now() + limits.slowConsumerMs;
     while (socket.bufferedAmount > limits.highWaterBytes) {
-      if (closed || !writable() || Date.now() >= deadline) return false;
+      if ((closed && !flushing) || !writable() || Date.now() >= deadline) return false;
       await sleep(POLL_MS);
     }
     return true;
@@ -107,18 +131,20 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   async function pump() {
     if (pumping) return;
     pumping = true;
+    let sent = false;
     try {
-      while (queue.length > 0 && !closed) {
+      while (queue.length > 0 && (!closed || flushing)) {
         const item = queue.shift();
         queuedBytes -= item.size;
-        if (!await waitBelowHighWater()) {
+        if (!await waitBelowHighWater() || (closed && !flushing) || !await rawSend(item.data, item.binary)) {
           if (!closed) finish({ code: LIVE_CLOSE.SLOW_CONSUMER, errorCode: 'SLOW_CONSUMER', status: 'CANCELLED', reason: 'slow_consumer', graceful: false });
           return;
         }
-        await rawSend(item.data, item.binary);
       }
+      sent = queue.length === 0;
     } finally {
       pumping = false;
+      notifyFlushed?.(sent);
     }
   }
 
@@ -137,8 +163,15 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   const sendJson = frame => enqueue(JSON.stringify(frame));
 
   async function flushQueue(timeoutMs) {
-    const deadline = Date.now() + timeoutMs;
-    while ((queue.length > 0 || pumping) && Date.now() < deadline && writable()) await sleep(POLL_MS);
+    if (!pumping) return queue.length === 0;
+    // Stop accepting new frames while still allowing the existing pump to deliver the final burst.
+    flushing = true;
+    try {
+      return await within(new Promise(resolve => { notifyFlushed = resolve; }), timeoutMs, false);
+    } finally {
+      flushing = false;
+      notifyFlushed = undefined;
+    }
   }
 
   // ---- finish: the single exit path ---------------------------------------
@@ -156,36 +189,56 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   async function doFinish({ code, errorCode, status, reason, graceful, socketGone = false }) {
     for (const timer of timers) clearInterval(timer);
     clearTimeout(cleanupQuiet);
+    cleanupController?.abort();
     const wasConnecting = phase === 'connecting';
     const wasOpen = phase === 'open';
     phase = 'closing';
+    // Stop the provider immediately while the socket drains its final transcript.
+    const stopped = wasOpen || wasConnecting ? stopUpstream(wasConnecting) : true;
+    const reportRelease = handle.operation === 'flow_live' || handle.operation === 'dictation_live';
+    let pendingClose = false;
 
     if (!socketGone && writable()) {
-      if (graceful) await flushQueue(Math.min(limits.slowConsumerMs, 2000));
-      if (errorCode) {
-        await Promise.race([
-          rawSend(JSON.stringify({ type: 'closing', code: errorCode, message: LIVE_ERRORS[errorCode] ?? LIVE_ERRORS.GATEWAY_UNAVAILABLE, close_code: code }), false),
-          sleep(500),
-        ]);
+      if (graceful && !await flushQueue(Math.min(limits.slowConsumerMs, 2000)) && status === 'SUCCEEDED') {
+        status = 'CANCELLED';
+        reason = 'slow_consumer';
+        code = LIVE_CLOSE.SLOW_CONSUMER;
+        errorCode = 'SLOW_CONSUMER';
       }
-      closeSocket(code, errorCode ?? 'normal');
+      if (errorCode) {
+        await rawSend(JSON.stringify({ type: 'closing', code: errorCode, message: LIVE_ERRORS[errorCode] ?? LIVE_ERRORS.GATEWAY_UNAVAILABLE, close_code: code }), false, 500);
+      }
+      pendingClose = reportRelease && graceful && code === LIVE_CLOSE.NORMAL;
+      if (!pendingClose) closeSocket(code, errorCode ?? 'normal');
     }
     queue.length = 0;
 
     // Stop the provider side and only report a known outcome if that is confirmed.
-    let confirmed = true;
-    if (wasOpen || wasConnecting) {
-      confirmed = await stopUpstream(wasConnecting);
+    // A close alone is ambiguous on loss. The optional release acknowledgement is
+    // emitted only after durable accounting and both exact-token releases succeed.
+    const timeout = pendingClose && setTimeout(() => {
+      if (writable()) closeSocket(LIVE_CLOSE.UNAVAILABLE, 'GATEWAY_UNAVAILABLE');
+    }, limits.upstreamCloseTimeoutMs + CLOSE_GRACE_MS);
+    let released = false;
+    try {
+      const confirmed = await stopped;
+      const finalStatus = confirmed ? status : 'UNRESOLVED';
+      const usage = buildUsage({ inBytes, outBytes, provider: providerUsage });
+      const terminal = await durability.finalize(handle, {
+        status: finalStatus,
+        reason: confirmed ? reason : `${reason}_unconfirmed`,
+        usage,
+        latencyMs: Math.max(0, now() - startedAt),
+      });
+      released = confirmed && terminal?.released === true;
+      if (pendingClose && released && writable()) {
+        await rawSend(JSON.stringify({ type: 'released', state: finalStatus }), false, 500);
+      }
+      return { status: finalStatus, reason, closeCode: code };
+    } finally {
+      clearTimeout(timeout);
+      if (pendingClose && writable()) closeSocket(released ? code : LIVE_CLOSE.UNAVAILABLE, released ? 'normal' : 'GATEWAY_UNAVAILABLE');
     }
-    const finalStatus = confirmed ? status : 'UNRESOLVED';
-    const usage = buildUsage({ inBytes, outBytes, provider: providerUsage });
-    await durability.finalize(handle, {
-      status: finalStatus,
-      reason: confirmed ? reason : `${reason}_unconfirmed`,
-      usage,
-      latencyMs: Math.max(0, now() - startedAt),
-    });
-    return { status: finalStatus, reason, closeCode: code };
   }
 
   function closeSocket(code, reason) {
@@ -196,10 +249,10 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   }
 
   async function stopUpstream(wasConnecting) {
-    const timeout = sleep(limits.upstreamCloseTimeoutMs).then(() => false);
     const stop = (async () => {
       try {
         if (wasConnecting) {
+          connectController.abort();
           upstream.abort();
           await connectPromise?.catch(() => {});
         } else {
@@ -210,7 +263,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         return false;
       }
     })();
-    const ok = await Promise.race([stop, timeout]);
+    const ok = await within(stop, limits.upstreamCloseTimeoutMs, false);
     if (!ok) { try { upstream.abort(); } catch { /* best effort */ } }
     return ok;
   }
@@ -260,7 +313,12 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       return finish({ code: LIVE_CLOSE.SESSION_LIMIT, errorCode: 'SESSION_LIMIT', status: 'CANCELLED', reason: 'input_budget', graceful: true });
     }
     inBytes += buffer.length;
-    await upstream.sendFrame({ type: 'audio', data: buffer });
+    await sendUpstream({ type: 'audio', data: buffer });
+  }
+
+  async function sendUpstream(frame) {
+    const sent = await within(upstream.sendFrame(frame).then(() => true), limits.slowConsumerMs, false);
+    if (!sent && !closed) finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'upstream_send_timeout', graceful: false });
   }
 
   async function onControl(text) {
@@ -293,15 +351,14 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         if (name === undefined || name !== frame.name) return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'unknown_tool_call');
         if (!toolNames.has(name)) return violation(LIVE_CLOSE.INVALID_FRAME, 'TOOL_NOT_ALLOWED', 'tool_not_allowed');
         pendingCalls.delete(frame.call_id);
-        return upstream.sendFrame(frame);
+        return sendUpstream(frame);
       }
       case 'audio_end':
-        audioEnded = true;
         if (frame.cleanup && deps.cleanup?.supports(handle)) { cleanupSpec = frame.cleanup; armCleanupQuiet(); }
-        return upstream.sendFrame({ type: 'audio_end' });
+        return sendUpstream({ type: 'audio_end' });
       case 'video':
       case 'text':
-        return upstream.sendFrame(frame);
+        return sendUpstream(frame);
       default:
         return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'invalid_frame');
     }
@@ -313,13 +370,18 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     phase = 'connecting';
     clearTimeout(helloTimer);
     upstream.onFrame(onUpstreamFrame);
-    const controller = new AbortController();
-    connectPromise = upstream.connect({ signal: controller.signal });
+    // Include credential loading and provider setup, even before heartbeat and idle timers start.
+    const connectTimer = setTimeout(() => {
+      finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'upstream_connect_timeout', graceful: false });
+    }, Math.min(CONNECT_TIMEOUT_MS, limits.maxSessionMs));
     try {
+      connectPromise = upstream.connect({ signal: connectController.signal });
       await connectPromise;
     } catch {
       if (!closed) finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'upstream_connect_failed', graceful: false });
       return;
+    } finally {
+      clearTimeout(connectTimer);
     }
     if (closed) return;
     phase = 'open';
@@ -334,6 +396,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         max_audio_frame_bytes: limits.maxAudioFrameBytes,
         max_message_bytes: limits.maxMessageBytes,
         max_frames_per_second: limits.maxFramesPerSecond,
+        max_bytes_per_second: limits.maxBytesPerSecond,
         heartbeat_ms: limits.heartbeatMs,
         idle_timeout_ms: limits.idleTimeoutMs,
       },
@@ -349,11 +412,11 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     }
     const counters = providerUsageFrom(frame);
     if (counters) { providerUsage = { ...providerUsage, ...counters }; return; }
-    trackCleanup(frame);
     const out = toClientFrame(frame, { maxMessageBytes: limits.maxMessageBytes, toolNames });
     if (!out) return log('live_upstream_frame_dropped', { session_id: handle.sessionId, type: typeof frame?.type === 'string' ? frame.type : 'unknown' });
     if (out.denied) return sendJson({ type: 'warning', code: out.denied });
     if (out.binary) { outBytes += out.binary.length; return enqueue(out.binary, true); }
+    trackCleanup(out.json);
     if (out.json.type === 'tool_call') {
       if (pendingCalls.size >= MAX_PENDING_CALLS) return sendJson({ type: 'warning', code: 'TOOL_NOT_ALLOWED' });
       pendingCalls.set(out.json.call_id, out.json.name);
@@ -366,22 +429,29 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
 
   function armCleanupQuiet() {
     clearTimeout(cleanupQuiet);
-    if (!finals.trim()) return;
+    if (!finals.trim() || interimPending || cleanupState !== 'idle') return;
     cleanupQuiet = setTimeout(startCleanup, CLEANUP_QUIET_MS);
     cleanupQuiet.unref?.();
   }
 
   function trackCleanup(frame) {
-    if (cleanupState !== 'idle') return;
+    if (!deps.cleanup || cleanupState === 'done') return;
     if (frame?.type === 'transcript' && frame.role === 'input' && typeof frame.text === 'string') {
       if (frame.final === true) {
         finals = finals && frame.text.startsWith(finals) ? frame.text : finals + frame.text;
-        if (audioEnded) finalAfterEnd = true;
-      } else if (audioEnded) {
-        finalAfterEnd = false;
+        interimPending = false;
+      } else if (frame.text) {
+        interimPending = true;
       }
-      if (cleanupSpec) armCleanupQuiet();
-    } else if (frame?.type === 'turn_complete' && cleanupSpec && finalAfterEnd) {
+      if (cleanupState === 'running') {
+        if (interimPending || finals.trim() !== cleanupSpec.source) cleanupController.abort();
+        return;
+      }
+      if (cleanupSpec && frame.finished) startCleanup();
+      else if (cleanupSpec) armCleanupQuiet();
+    } else if (frame?.type === 'turn_complete' && cleanupSpec) {
+      // The last final may have arrived just before audio_end. Announce cleanup before
+      // forwarding turn_complete, so the client can wait rather than starting a second call.
       startCleanup();
     }
   }
@@ -389,16 +459,22 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   function startCleanup() {
     clearTimeout(cleanupQuiet);
     const transcript = finals.trim();
-    if (closed || cleanupState !== 'idle' || !cleanupSpec || !transcript) return;
+    if (closed || cleanupState !== 'idle' || !cleanupSpec || !transcript || interimPending) return;
     cleanupState = 'running';
+    cleanupSpec.source = transcript;
+    cleanupController = new AbortController();
+    const { signal } = cleanupController;
     sendJson({ type: 'cleanup_started' });
-    const run = Promise.resolve().then(() => deps.cleanup.run({ handle, system: cleanupSpec.system, transcript }));
-    Promise.race([run, sleep(CLEANUP_MAX_MS).then(() => null)])
+    const run = Promise.resolve().then(() => !signal.aborted && deps.cleanup.run({ handle, system: cleanupSpec.system, transcript, signal }));
+    const cancelled = new Promise(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }));
+    const timeout = setTimeout(() => cleanupController.abort(), CLEANUP_MAX_MS);
+    Promise.race([run, cancelled])
       .catch(() => null)
       .then(result => {
+        clearTimeout(timeout);
         cleanupState = 'done';
         if (closed) return;
-        const text = result?.text;
+        const text = signal.aborted ? null : result?.text;
         const usable = typeof text === 'string' && text.trim().length > 0 && text.length <= MAX_CLEANED_CHARS;
         const usage = result?.usage;
         const counters = usable && usage ? {

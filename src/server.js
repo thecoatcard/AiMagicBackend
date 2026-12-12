@@ -109,7 +109,7 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
     origin: config.corsOrigins,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
-    exposedHeaders: ['Content-Disposition', 'Content-Length'],
+    exposedHeaders: ['Content-Disposition', 'Content-Length', 'Retry-After', 'X-Request-Id', 'X-Model-Used'],
     credentials: true,
   };
   fastify.register(cors, {

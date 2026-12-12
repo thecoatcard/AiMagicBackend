@@ -13,6 +13,7 @@ const reservation = {
   quotaTtlSeconds: 3600, leaseTtlSeconds: 3600,
 };
 const profiles = {
+  flow: { flow_live: { kind: 'live', models: ['live_stt'], tools: [] } },
   web: {
     live_transcribe: { kind: 'live', models: ['live'], tools: ['report_question'] },
     chat_text: { models: ['chat'], tools: [] },
@@ -51,9 +52,10 @@ async function boot({ limits = {}, enabled = true, storeOptions = {}, authTtlMs 
     },
     authExpiryMs: () => Date.now() + ctx.authTtlMs,
     checkAuthorization: async () => ctx.authorized !== false,
-    validateAccessToken: async token => ctx.tokens?.[token] ?? { valid: false },
+    validateAccessToken: async token => ctx.validate?.(token) ?? ctx.tokens?.[token] ?? { valid: false },
     log: () => {},
     onRelay: relay => { ctx.relay = relay; },
+    cleanup: { supports: handle => handle.operation === 'flow_live', run: async ({ transcript }) => ({ text: transcript }) },
     ...(enabled && {
       prepareLive: async () => ({ reservation, credentialId, limits: { ...PLACEHOLDER_LIVE_LIMITS, ...limits } }),
       createUpstream: () => {
@@ -119,17 +121,131 @@ async function openSession(t, options) {
   expect(created.status).toBe(201);
   const client = connect(t, created.json.ticket);
   await client.opened;
-  client.hello(created.json.session_id);
+  client.hello(created.json.session_id, created.json.installation_id);
   await waitFor(() => client.has('ready'));
   return { created: created.json, client, upstream: t.upstreams.at(-1) };
 }
 
 describe('live gateway integration', () => {
+  const flow = {
+    user: { ...userA, product: 'flow' }, payload: { operation: 'flow_live', model: 'live_stt', tools: [] },
+  };
+
+  it('reconnects with a new Flow ticket, drains terminal frames and acknowledges only after both releases', async () => {
+    const t = await boot();
+    const first = await openSession(t, { ...flow, key: 'flow-reconnect' });
+    first.client.ws.send(pcm(3200));
+    await waitFor(() => first.upstream.sent.length > 0);
+    first.client.ws.terminate();
+    await waitFor(() => t.state.releases.credential === 1);
+    expect(t.state.events[0].status).toBe('CANCELLED');
+    const replay = await createSession(t, { ...flow, key: 'flow-reconnect' });
+    expect(replay.status).toBe(200);
+    expect(replay.json).toEqual({ session_id: first.created.session_id, state: 'CANCELLED' });
+    const second = await openSession(t, flow);
+    expect(second.created.session_id).not.toBe(first.created.session_id);
+    expect(second.created.limits.max_bytes_per_second).toBe(PLACEHOLDER_LIVE_LIMITS.maxBytesPerSecond);
+    first.upstream.emit({ type: 'transcript', role: 'input', text: 'stale', final: true });
+    second.client.ws.send(pcm(3200));
+    second.client.send({ type: 'audio_end', cleanup: { system: 'Fix.' } });
+    await waitFor(() => second.upstream.sent.length === 2);
+    second.upstream.emit({ type: 'transcript', role: 'input', text: 'hello', final: true });
+    second.upstream.emit({ type: 'turn_complete' });
+    await waitFor(() => second.client.has('cleaned'));
+    let release;
+    t.deps.releaseGatewayCredential.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    second.client.send({ type: 'close' });
+    await waitFor(() => !!release);
+    expect(second.client.has('released')).toBe(false);
+    expect(second.client.closeCode).toBeNull();
+    expect(t.state.releases.reservation).toBe(2);
+    release(true);
+    expect(await second.client.closed).toBe(1000);
+    expect(second.client.frames.map(f => f.type)).toEqual([
+      'ready', 'transcript', 'cleanup_started', 'turn_complete', 'cleaned', 'released',
+    ]);
+    expect(second.client.frames.at(-1)).toEqual({ type: 'released', state: 'SUCCEEDED' });
+    expect(second.client.frames[1].text).toBe('hello');
+    expect(t.state.events.map(e => e.status)).toEqual(['CANCELLED', 'SUCCEEDED']);
+    expect(t.relay.activeCount()).toBe(0);
+  });
+
+  it('never confirms Flow release if a lease no longer matches', async () => {
+    const t = await boot();
+    const { client } = await openSession(t, flow);
+    t.deps.releaseGatewayCredential.mockResolvedValueOnce(false);
+    client.send({ type: 'close' });
+    expect(await client.closed).toBe(4503);
+    expect(client.has('released')).toBe(false);
+    expect(t.state.events).toHaveLength(1);
+  });
+
+  it('closes active and unclaimed Flow sessions on Fastify shutdown without waiting for client timeouts', async () => {
+    const t = await boot();
+    const { client } = await openSession(t, flow);
+    const unused = await createSession(t, flow);
+    expect(unused.status).toBe(201);
+    const closed = t.app.close();
+    let shutdownDeadline;
+    try {
+      const fallback = new Promise(resolve => { shutdownDeadline = setTimeout(() => resolve('stalled'), 1200); });
+      expect(await Promise.race([client.closed, fallback])).toBe(1001);
+      await closed;
+      expect(t.state.events.map(e => e.status)).toEqual(['CANCELLED', 'CANCELLED']);
+      expect(t.state.releases).toEqual({ reservation: 2, credential: 2 });
+    } finally {
+      clearTimeout(shutdownDeadline);
+      client.ws.terminate();
+      await closed;
+    }
+  });
+
+  it('reclaims the ticket if an upgrade client vanishes before optional proof validation finishes', async () => {
+    const t = await boot();
+    const { json } = await createSession(t, flow);
+    let respond;
+    t.validate = () => new Promise(resolve => { respond = resolve; });
+    const client = connect(t, json.ticket, { headers: { Authorization: 'Bearer test-token' } });
+    await waitFor(() => !!respond);
+    client.ws.terminate();
+    await client.closed;
+    await new Promise(resolve => setTimeout(resolve, 25));
+    respond({ valid: true, ...flow.user });
+    await waitFor(() => t.state.events.length === 1);
+    expect(t.state.events[0].status).toBe('CANCELLED');
+    expect(t.state.releases).toEqual({ reservation: 1, credential: 1 });
+    expect(t.relay.activeCount()).toBe(0);
+  });
+
+  it('releases a new admission when the caller drops the POST while the record is being created', async () => {
+    const t = await boot();
+    let finish;
+    t.deps.createLiveSessionRecord.mockImplementationOnce(input => new Promise(resolve => {
+      finish = () => { t.state.sessions.set(input.sessionId, { ...input, state: 'OPEN' }); resolve(); };
+    }));
+    const controller = new AbortController();
+    const request = fetch(t.base + '/v1/ai/live/sessions', {
+      method: 'POST', signal: controller.signal,
+      headers: { 'content-type': 'application/json', 'x-test-user': JSON.stringify(flow.user), 'idempotency-key': 'abort-post' },
+      body: JSON.stringify(flow.payload),
+    }).catch(() => null);
+    await waitFor(() => !!finish);
+    controller.abort();
+    expect(await request).toBeNull();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    finish();
+    await waitFor(() => t.state.events.length === 1);
+    expect(t.state.events[0].status).toBe('CANCELLED');
+    expect(t.state.releases).toEqual({ reservation: 1, credential: 1 });
+    expect(t.upstreams).toHaveLength(0);
+  });
+
   it('runs a normal session end to end with a fake upstream', async () => {
     const t = await boot();
     const { created, client, upstream } = await openSession(t);
     expect(created).toMatchObject({ connect_path: '/v1/ai/live/connect', subprotocol: 'aimagic-live.v1' });
-    expect(Object.keys(created).sort()).toEqual(['connect_path', 'limits', 'session_id', 'subprotocol', 'ticket', 'ticket_expires_at']);
+    expect(created.installation_id).toBe(userA.installationId);
+    expect(Object.keys(created).sort()).toEqual(['connect_path', 'installation_id', 'limits', 'session_id', 'subprotocol', 'ticket', 'ticket_expires_at']);
     expect(t.state.order.slice(0, 3)).toEqual(['admission', 'reserve', 'attempt']);
 
     client.ws.send(pcm(3200));
@@ -325,6 +441,21 @@ describe('live gateway integration', () => {
   it('denies a session when the concurrency lease is refused', async () => {
     const t = await boot({ storeOptions: { denyReserve: true } });
     expect((await createSession(t)).status).toBe(429);
+    expect(t.upstreams).toHaveLength(0);
+  });
+
+  it('releases an unused ticket immediately on owner cancellation before upgrade', async () => {
+    const t = await boot();
+    const { json } = await createSession(t);
+    const cancel = user => fetch(t.base + '/v1/ai/live/sessions/' + json.session_id, {
+      method: 'DELETE', headers: { 'x-test-user': JSON.stringify(user) },
+    });
+    expect((await cancel(userB)).status).toBe(404);
+    expect(await (await cancel(userA)).json()).toEqual({ session_id: json.session_id, state: 'CANCELLED' });
+    expect(await connect(t, json.ticket).rejected).toBe(401);
+    expect((await cancel(userA)).status).toBe(200);
+    expect(t.state.events).toHaveLength(1);
+    expect(t.state.releases).toEqual({ reservation: 1, credential: 1 });
     expect(t.upstreams).toHaveLength(0);
   });
 

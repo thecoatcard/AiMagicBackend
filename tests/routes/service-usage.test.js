@@ -42,6 +42,25 @@ beforeEach(async () => {
 
 afterEach(async () => { await app?.close(); });
 
+it('calculates weighted usage and missing latency values from one user-scoped aggregation', async () => {
+  requestsAggregate.mockReturnValueOnce({ toArray: async () => [
+    { _id: { model: 'a', status: 'success' }, count: 3, retries: 2, samples: 2, latency: 30, maximum: 20 },
+    { _id: { model: 'a', status: 'error' }, count: 1, retries: 1, samples: 1, latency: 60, maximum: 60 },
+    { _id: { model: 'b', status: 'success' }, count: 1, retries: 0, samples: 0, latency: 0, maximum: null },
+  ] });
+  const result = await app.inject({ url: '/v1/usage' });
+  expect(requestsAggregate).toHaveBeenCalledOnce();
+  expect(requestsAggregate.mock.calls[0][0][0]).toEqual({ $match: { user_email: 'user@example.com' } });
+  expect(result.json()).toEqual({
+    overall: { total_requests: 5, total_retries: 3, avg_latency_ms: 30, max_latency_ms: 60 },
+    by_model: [
+      { model: 'a', requests: 4, success: 3, avg_latency_ms: 30 },
+      { model: 'b', requests: 1, success: 1, avg_latency_ms: 0 },
+    ],
+    by_status: { success: 4, error: 1 },
+  });
+});
+
 describe('GET /v1/usage/services', () => {
   it('returns per-service usage breakdown sorted by today usage alongside daily limit', async () => {
     gatewayAggregate.mockReturnValueOnce({

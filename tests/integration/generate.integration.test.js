@@ -16,6 +16,17 @@ describe('Generate Integration', () => {
   const token = makeToken();
   const headers = { authorization: `Bearer ${token}` };
 
+  it.each(['/v1/generate', '/v1/generate/stream'])('checks %s input before charging a request', async url => {
+    const { checkUserRateLimit } = await import('../../src/middleware/rateLimiter.js');
+    checkUserRateLimit.mockClear();
+    for (const payload of [{}, { prompt: 'hi', model: 'not-configured' }, { images: [{ mimeType: 'image/png' }] }]) {
+      const response = await app.inject({ method: 'POST', url, headers, payload });
+      expect(response.statusCode).toBe(400);
+      expect(['BAD_REQUEST', 'INVALID_MODEL']).toContain(response.json().code);
+    }
+    expect(checkUserRateLimit).not.toHaveBeenCalled();
+  });
+
   describe('POST /v1/generate', () => {
     it('should accept { prompt, model } and return { text, model, latency_ms, retries, status }', async () => {
       const res = await app.inject({

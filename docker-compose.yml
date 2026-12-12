@@ -2,10 +2,11 @@ services:
   api:
     build: .
     ports:
-      - "3000:3000"
+      - "${AIMAGIC_HOST_PORT:-3001}:3000"
     env_file:
       - .env
     environment:
+      PORT: 3000
       REDIS_URL: redis://redis:6379
       MONGODB_URI: mongodb://mongo:27017
       PROMETHEUS_SCRAPE_TOKEN: ${PROMETHEUS_SCRAPE_TOKEN:?Set PROMETHEUS_SCRAPE_TOKEN in the deployment environment}
@@ -82,7 +83,7 @@ services:
   grafana:
     image: grafana/grafana:latest
     ports:
-      - "127.0.0.1:3001:3000"
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3002}:3000"
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in the deployment environment}
       GF_USERS_ALLOW_SIGN_UP: "false"

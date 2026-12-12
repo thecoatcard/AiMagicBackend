@@ -64,7 +64,7 @@ describe.skipIf(!testRedisUrl)('gateway quota recovery after Redis loss', () => 
       throw new Error('Set GATEWAY_TEST_REDIS_URL to a dedicated Redis fixture on 127.0.0.1 with an explicit port');
     }
     // A separate logical database keeps flushdb from touching tests running in parallel.
-    redis = new Redis(testRedisUrl, { db: 9, connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null });
+    redis = new Redis(new URL('/13', testRedisUrl).href, { connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null });
     await redis.ping();
   });
 
@@ -137,7 +137,7 @@ describe.skipIf(!testRedisUrl)('gateway quota recovery after Redis loss', () => 
     expect(stale).toBeTruthy();
 
     // The process moves to another instance and later back to this one.
-    const other = new Redis(testRedisUrl, { db: 10, connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null });
+    const other = new Redis(new URL('/10', testRedisUrl).href, { connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null });
     const home = redis;
     try {
       await other.flushdb();

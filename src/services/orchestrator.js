@@ -63,14 +63,9 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
   const deadline = Date.now() + config.maxRetryWallMs;
 
   // ── Hivemind: retrieve relevant prior context for this user ────────────
-  let hivemindRuntimeOn = true;
-  try {
-    hivemindRuntimeOn = await isHivemindRuntimeEnabled();
-  } catch {
-    // Redis unavailable — fall back to existing behaviour
-    hivemindRuntimeOn = true;
-  }
-  if (hivemindRuntimeOn && isHivemindEnabled() && userEmail && prompt) {
+  const hivemindRuntimeOn = Boolean(userEmail && prompt && isHivemindEnabled()) &&
+    await isHivemindRuntimeEnabled().catch(() => true);
+  if (hivemindRuntimeOn) {
     try {
       const embedResult = await _embedForHivemind(prompt);
       if (embedResult) {
@@ -199,8 +194,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     }
 
     if (result.status === 200) {
-      await returnKey(key);
-      await recordSuccess(currentModel, result.latencyMs);
+      await Promise.all([returnKey(key), recordSuccess(currentModel, result.latencyMs)]);
       recordKeySuccess(lastKeyMasked).catch(() => {});
       model429Count = 0; // Success -> reset counter
       logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'success', retries, prompt_length: prompt?.length ?? 0, usage_metadata: result.data?.usageMetadata, user_email: userEmail });
@@ -411,8 +405,7 @@ export async function runEmbed({ text, model, requestId, userEmail } = {}) {
     }
 
     if (result.status === 200) {
-      await returnKey(key);
-      await recordSuccess(currentModel, result.latencyMs);
+      await Promise.all([returnKey(key), recordSuccess(currentModel, result.latencyMs)]);
       logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'success', retries, user_email: userEmail });
       requestsTotal.inc({ model: currentModel, status: 'success' });
       return {

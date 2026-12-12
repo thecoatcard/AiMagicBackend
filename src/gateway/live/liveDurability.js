@@ -219,11 +219,11 @@ export function createLiveDurability(overrides = {}) {
     await deps.finishLiveSessionRecord({ sessionId: handle.sessionId, status, reason });
     if (status === STATE.UNRESOLVED) return { status, released: false };
     // Exact-token leases: a repeated or late release cannot free someone else's lease.
-    await Promise.all([
+    const releases = await Promise.all([
       deps.finalizeGatewayReservation(handle.reservationLease),
       deps.releaseGatewayCredential(handle.credentialLease),
     ]);
-    return { status, released: true };
+    return { status, released: releases.every(ok => ok === true) };
   }
 
   return { admit, checkpoint, finalize };

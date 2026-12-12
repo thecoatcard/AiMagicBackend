@@ -60,7 +60,9 @@ describe.skipIf(!redisUrl || !mongoUrl)('shared quota across HTTP app and Develo
       credentialKmsActiveKeyId: 'fixture', credentialKmsActiveKeyBase64: randomBytes(32).toString('base64'),
       credentialKmsPreviousKeysJson: '{}', gatewaySharedPoolMode: 'shadow', fastPathFor: () => false,
     });
-    redis = new Redis(redisUrl, { db: 9, connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null });
+    // ioredis uses the database in the URL before the options object. Keep
+    // fixture overrides and flushdb isolated from the developer API in DB 9.
+    redis = new Redis(new URL('/11', redisUrl).href, { connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null });
     await redis.ping();
     await redis.flushdb();
     clearSystemConfigCache();

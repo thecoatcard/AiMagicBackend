@@ -242,9 +242,12 @@ export function startFastPersistWorker({ log = console, persistMany = persistJob
   let connection = null;
   let lastReclaim = 0;
 
-  // duplicate() inherits the shared client's options; turn auto-pipelining off so a 2s
-  // blocking XREADGROUP never shares a pipeline with other commands.
-  const open = () => (connection = getRedis().duplicate({ enableAutoPipelining: false }));
+  // This loop owns retries and failover. The shared client's reconnect policy
+  // treats the expected BUSYGROUP on restart as a disconnect, leaving the next
+  // read queued indefinitely if shutdown interrupts that reconnect.
+  const open = () => (connection = getRedis().duplicate({
+    enableAutoPipelining: false, reconnectOnError: null, retryStrategy: null,
+  }));
 
   async function ensureGroup(redis) {
     try { await redis.xgroup('CREATE', PERSIST_STREAM, GROUP, '0', 'MKSTREAM'); }
@@ -281,7 +284,7 @@ export function startFastPersistWorker({ log = console, persistMany = persistJob
         if (!stopped) await readBatch(redis, '0');
         while (!stopped) {
           if (Date.now() - lastReclaim > RECLAIM_EVERY_MS) await reclaim(redis);
-          await readBatch(redis, '>');
+          if (!stopped) await readBatch(redis, '>');
         }
       } catch (error) {
         if (stopped) break;

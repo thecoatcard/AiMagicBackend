@@ -58,8 +58,10 @@ export function mapProviderMessage(message) {
         frames.push({ type: 'text', text: part.text });
       }
     }
-    if (typeof content.inputTranscription?.text === 'string') {
-      frames.push({ type: 'transcript', role: 'input', text: content.inputTranscription.text, final: true });
+    const input = content.inputTranscription;
+    if (typeof input?.text === 'string' || input?.finished === true) {
+      frames.push({ type: 'transcript', role: 'input', text: typeof input.text === 'string' ? input.text : '',
+        final: true, ...(input.finished === true && { finished: true }) });
     }
     if (typeof content.interimInputTranscription?.text === 'string') {
       frames.push({ type: 'transcript', role: 'input', text: content.interimInputTranscription.text, final: false });
@@ -140,6 +142,7 @@ export function createGeminiLiveUpstream({
       return;
     }
     if (isPlain(message.goAway)) goAway = true;
+    if (isPlain(message.error)) return fail();
     for (const frame of mapProviderMessage(message)) {
       if (frame.type === 'usage') {
         // Counters never go down, so a late smaller value cannot shrink the total.
@@ -189,6 +192,7 @@ export function createGeminiLiveUpstream({
           if (state === 'connecting') {
             let message = null;
             try { message = JSON.parse(raw.toString('utf8')); } catch { /* handled below */ }
+            if (isPlain(message?.error)) return settle(reject, new Error('Provider connect failed'));
             if (isPlain(message) && message.setupComplete !== undefined) {
               state = 'open';
               settle(resolve);

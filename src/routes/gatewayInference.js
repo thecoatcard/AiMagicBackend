@@ -191,8 +191,10 @@ function registerOperation(fastify, kind, profiles, prepare) {
     let sse;
     try {
       if (controller.signal.aborted) return;
-      const sharedAccountQuota = await getSharedAccountQuota();
-      const prepared = await prepare({ user, profile, input, signal: controller.signal, fastPathEnabled });
+      const [sharedAccountQuota, prepared] = await Promise.all([
+        getSharedAccountQuota(),
+        prepare({ user, profile, input, signal: controller.signal, fastPathEnabled }),
+      ]);
       if (controller.signal.aborted) return;
       if (!prepared) return sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
       let execution = prepared;

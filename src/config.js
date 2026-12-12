@@ -76,7 +76,7 @@ if (developerApiEnabled && (!developerKeyPepper || developerKeyPepper.length < 3
 }
 
 export const config = {
-  port: parseInt(process.env.PORT || '3000', 10),
+  port: parseInt(process.env.PORT || (process.env.NODE_ENV === 'production' ? '3000' : '3001'), 10),
   redisUrls: [
     process.env.REDIS_URL || '',
     ...(process.env.REDIS_URLS || '').split(',').map(u => u.trim()),

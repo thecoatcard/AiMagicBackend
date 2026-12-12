@@ -3,12 +3,13 @@ import { config } from '../config.js';
 import { getKey, returnKey, cooldownKey, disableKey, recordKeySuccess, recordKeyFailure, isPoolExhausted, classifyKeyFailure } from '../redis/keyPool.js';
 import { isCredentialError, settleCredentialError, CREDENTIALS_UNAVAILABLE_CODE, CREDENTIALS_UNAVAILABLE_MESSAGE } from '../credentials/credentialFailure.js';
 import { recordSuccess, recordFailure, getBestModel } from '../redis/modelHealth.js';
-import { getActiveFallbackModels, ALL_SUPPORTED_MODELS } from '../redis/modelConfig.js';
+import { getActiveFallbackModels } from '../redis/modelConfig.js';
 import { streamGenerateContent } from '../services/gemini.js';
 import { logRequest, logError } from '../db/logger.js';
 import { checkUserRateLimit, refundQuota } from '../middleware/rateLimiter.js';
+import { checkGenerationEnabled } from '../middleware/systemChecks.js';
 import { notifyAdminNoKeys } from '../services/notifications.js';
-import { imagesSchema, historySchema, filesSchema } from './generate.js';
+import { imagesSchema, historySchema, filesSchema, validateGenerationInput } from './generate.js';
 import { parseFileToContent } from '../services/fileParsers.js';
 import { maskKey } from '../services/orchestrator.js';
 import { recordFailureRateTick, isHivemindRuntimeEnabled } from '../redis/systemConfig.js';
@@ -27,10 +28,29 @@ import {
   hivemindEmbeddingsTotal,
 } from '../metrics/index.js';
 
+// A provider TCP chunk can end inside a UTF-8 character or a JSON field.
+// Only the Gemma filter needs complete lines. Other streams stay byte-for-byte.
+async function* completeSseLines(body, onData) {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let pending = '';
+  for await (const chunk of body) {
+    onData();
+    pending += decoder.decode(typeof chunk === 'string' ? Buffer.from(chunk) : chunk, { stream: true });
+    const end = pending.lastIndexOf('\n');
+    if (end >= 0) {
+      yield pending.slice(0, end + 1);
+      pending = pending.slice(end + 1);
+    }
+    if (pending.length > 1024 * 1024) throw new Error('Provider stream line too long');
+  }
+  pending += decoder.decode();
+  if (pending) yield pending;
+}
+
 export async function streamRoutes(fastify) {
   fastify.post('/v1/generate/stream', {
     bodyLimit: 20 * 1024 * 1024, // base64 images and files
-    preHandler: checkUserRateLimit,
+    preHandler: [checkGenerationEnabled, validateGenerationInput, checkUserRateLimit],
     schema: {
       body: {
         type: 'object',
@@ -56,31 +76,13 @@ export async function streamRoutes(fastify) {
     const { prompt, images, files, model, temperature, maxOutputTokens,
       systemInstruction, history, thinkingBudget, responseModalities, speechConfig, parts, tools, toolConfig } = request.body;
  
-    if (!prompt && (!images || images.length === 0) && (!files || files.length === 0) && (!parts || parts.length === 0)) {
-      reply.status(400);
-      return { error: 'Either prompt, images, files, or parts must be provided', code: 'BAD_REQUEST' };
-    }
- 
-    if (images) {
-      for (const img of images) {
-        const t = img.type ?? 'base64';
-        if (t === 'base64' && !img.data) {
-          reply.status(400);
-          return { error: 'Images of type "base64" must include a "data" field', code: 'BAD_REQUEST' };
-        }
-        if (t === 'url' && !img.url?.startsWith('https://')) {
-          reply.status(400);
-          return { error: 'Image URLs must use HTTPS', code: 'BAD_REQUEST' };
-        }
-      }
-    }
- 
     // Parse files (PDF → inline binary part, Excel/CSV → extracted text)
     let parsedFiles;
     if (files?.length) {
       try {
         parsedFiles = files.map(f => parseFileToContent(f));
       } catch (err) {
+        await refundQuota(request.user.email, 1).catch(() => {});
         reply.status(400);
         return { error: err.message, code: 'BAD_REQUEST' };
       }
@@ -128,24 +130,21 @@ export async function streamRoutes(fastify) {
     }
 
     // ── Hivemind: retrieve relevant prior context for this user ────────────
-    let hivemindRuntimeOn = true;
-    try {
-      hivemindRuntimeOn = await isHivemindRuntimeEnabled();
-    } catch {
-      // Redis unavailable — fall back to existing behaviour
-      hivemindRuntimeOn = true;
-    }
-    if (!signal.aborted && hivemindRuntimeOn && isHivemindEnabled() && userEmail && prompt) {
+    const hivemindRuntimeOn = Boolean(userEmail && prompt && isHivemindEnabled()) &&
+      await isHivemindRuntimeEnabled().catch(() => true);
+    if (!signal.aborted && hivemindRuntimeOn) {
       try {
         // Time-box the embedding call so a slow / retrying embed pipeline
         // never blocks SSE response start for more than 1.5s. If it doesn't
         // finish in time, skip hivemind retrieval and proceed to stream.
         const embedPromise = runEmbed({ text: prompt, model: appConfig.hivemindEmbeddingModel });
         let timedOut = false;
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => { timedOut = true; reject(new Error('embed_timeout')); }, 1500)
-        );
-        const embedResult = await Promise.race([embedPromise, timeoutPromise]).catch(() => null);
+        let timer;
+        const timeoutPromise = new Promise(resolve => {
+          timer = setTimeout(() => { timedOut = true; resolve(null); }, 1500);
+        });
+        const embedResult = await Promise.race([embedPromise, timeoutPromise])
+          .catch(() => null).finally(() => clearTimeout(timer));
         if (timedOut) {
           try { hivemindEmbeddingsTotal.inc({ operation: 'retrieve', status: 'timeout' }); } catch { /* metrics outage */ }
         } else if (embedResult && !embedResult.error) {
@@ -174,12 +173,6 @@ export async function streamRoutes(fastify) {
     const fallbackModels = await getActiveFallbackModels();
     if (signal.aborted) return finishCancelled(model);
 
-    // Validate user-supplied model — accept hard-coded defaults AND admin-configured fallback models
-    if (model && !ALL_SUPPORTED_MODELS.includes(model) && !fallbackModels.includes(model)) {
-      if (userEmail) refundQuota(userEmail, 1).catch(() => {});
-      reply.status(400);
-      return { error: `Model '${model}' is not supported`, code: 'INVALID_MODEL', request_id: requestId };
-    }
     let currentModel = model ?? await getBestModel(fallbackModels);
     if (signal.aborted) return finishCancelled(currentModel);
 
@@ -358,9 +351,7 @@ export async function streamRoutes(fastify) {
       }
 
       // ── Success — stream back to client ────────────────────────────────────
-      await returnKey(key);
-      if (signal.aborted) return finishCancelled(currentModel);
-      await recordSuccess(currentModel, Date.now() - wallStart);
+      await Promise.all([returnKey(key), recordSuccess(currentModel, Date.now() - wallStart)]);
       if (signal.aborted) return finishCancelled(currentModel);
       recordKeySuccess(lastKeyMasked).catch(() => {});
       model429Count = 0; // Success -> reset counter
@@ -374,18 +365,9 @@ export async function streamRoutes(fastify) {
       // into larger TCP packets, causing multi-second delivery delays.
       res.socket?.setNoDelay?.(true);
 
-      // CORS — @fastify/cors onSend hook is skipped after hijack(), set manually.
-      // Only echo the Origin if it's in the allow-list; otherwise omit the
-      // header entirely (never fall back to a hard-coded origin, since that
-      // would let an unrelated site receive credentialed responses).
-      const requestOrigin = request.headers.origin;
-      const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:3001')
-        .split(',').map(o => o.trim()).filter(Boolean);
-      const corsOrigin = requestOrigin && allowedOrigins.includes(requestOrigin)
-        ? requestOrigin
-        : null;
-
+      // Keep the same normalized origin, Vary and exposed headers as JSON and gateway SSE.
       const headers = {
+        ...reply.getHeaders(),
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache, no-transform',
         'Connection': 'keep-alive',
@@ -393,10 +375,6 @@ export async function streamRoutes(fastify) {
         'X-Request-Id': requestId,
         'X-Model-Used': currentModel,
       };
-      if (corsOrigin) {
-        headers['Access-Control-Allow-Origin'] = corsOrigin;
-        headers['Access-Control-Allow-Credentials'] = 'true';
-      }
       res.writeHead(200, headers);
 
       // Flush headers to client immediately — headers are lazy in Node.js HTTP.
@@ -418,7 +396,8 @@ export async function streamRoutes(fastify) {
       resetIdleTimer();
 
       try {
-        for await (const chunk of result.bodyStream) {
+        const body = isGemma4 ? completeSseLines(result.bodyStream, resetIdleTimer) : result.bodyStream;
+        for await (const chunk of body) {
           signal.throwIfAborted();
           resetIdleTimer();
 
@@ -435,9 +414,9 @@ export async function streamRoutes(fastify) {
             let newLines = [];
             
             for (const line of lines) {
-              if (line.startsWith('data: ') && line.trim() !== 'data: [DONE]') {
+              if (line.startsWith('data:') && line.slice(5).trim() && line.slice(5).trim() !== '[DONE]') {
                 try {
-                  const dataObj = JSON.parse(line.slice(6));
+                  const dataObj = JSON.parse(line.slice(5));
                   let parts = dataObj?.candidates?.[0]?.content?.parts;
                   
                   if (parts && parts.length > 0) {
@@ -477,7 +456,7 @@ export async function streamRoutes(fastify) {
                         const e2 = txt.indexOf('</think>');
                         if (e2 !== -1 && (endIdx === -1 || e2 < endIdx)) { endIdx = e2; tagLen = 8; }
                         const e3 = txt.indexOf('</thought>');
-                        if (e3 !== -1 && (endIdx === -1 || e3 < endIdx)) { endIdx = e3; tagLen = 10; }
+                        if (e3 !== -1 && (endIdx === -1 || e3 < endIdx)) { endIdx = e3; tagLen = '</thought>'.length; }
 
                         if (endIdx !== -1) {
                           inThoughtBlock = false;
@@ -509,8 +488,8 @@ export async function streamRoutes(fastify) {
                       continue;
                     }
                   }
-                } catch (e) {
-                  // Fall through to push original line on parse error
+                } catch {
+                  throw new Error('Invalid provider stream data');
                 }
               }
               newLines.push(line);
@@ -522,7 +501,7 @@ export async function streamRoutes(fastify) {
           }
 
           // Capture text for hivemind (lightweight — only first 300 chars)
-          if (streamedText.length < 300) {
+          if (hivemindRuntimeOn && streamedText.length < 300) {
             const str = outputChunk.toString();
             // Extract text from SSE data lines: data: {"candidates":[{"content":{"parts":[{"text":"..."}]}}]}
             const matches = str.matchAll(/"text"\s*:\s*"((?:[^"\\]|\\.)*)"/g);

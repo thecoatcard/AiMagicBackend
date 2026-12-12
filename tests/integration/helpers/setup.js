@@ -155,14 +155,16 @@ const mockOwnerDoc = {
   created_at: new Date().toISOString(),
 };
 
+async function fixtureAccount(email) {
+  if (email === 'admin@test.com') return mockAdminDoc;
+  if (email === 'owner@test.com') return mockOwnerDoc;
+  if (email === 'blocked@test.com') return { ...mockUserDoc, email, status: 'blocked' };
+  return { ...mockUserDoc, email };
+}
+
 vi.mock('../../../src/db/users.js', () => ({
-  getUser: vi.fn(async (email) => {
-    if (email === 'admin@test.com') return mockAdminDoc;
-    if (email === 'owner@test.com') return mockOwnerDoc;
-    if (email === 'blocked@test.com') return { ...mockUserDoc, email: 'blocked@test.com', status: 'blocked' };
-    return { ...mockUserDoc, email };
-  }),
-  getPublicUser: vi.fn(async email => ({ ...mockUserDoc, email })),
+  getUser: vi.fn(fixtureAccount),
+  getPublicUser: vi.fn(fixtureAccount),
   getUserForLogin: vi.fn(async email => {
     const canonical = email.toLowerCase();
     if (canonical === mockAdminDoc.email) return mockAdminDoc;
@@ -312,9 +314,8 @@ vi.mock('../../../src/auth/otp.js', () => ({
   }),
 }));
 
-vi.mock('../../../src/auth/session.js', () => ({
-  ADMIN_MOBILE_CLIENT: 'admin-mobile',
-  SESSION_CLIENTS: ['web', 'flow', 'dictation', 'interview', 'extension', 'cli', 'admin-mobile'],
+vi.mock('../../../src/auth/session.js', async importOriginal => ({
+  ...await importOriginal(),
   createSession: vi.fn(async (email, role, plan, client) => ({
     token: jwt.sign(
       { email, sessionId: 'new-session-id', role, plan, client },

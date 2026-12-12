@@ -270,6 +270,51 @@ describe('live session', () => {
     expect(await t.session.done).toMatchObject({ status: 'SUCCEEDED', reason: 'upstream_closed' });
   });
 
+  it('drains every transcript and terminal event even on an immediate provider close', async () => {
+    const t = await setup();
+    const send = t.socket.send.bind(t.socket);
+    t.socket.send = (data, options, cb) => send(data, options, () => setImmediate(cb));
+    for (const text of ['hello', ' world']) t.upstream.emit({ type: 'transcript', role: 'input', text, final: true });
+    t.upstream.emit({ type: 'turn_complete' });
+    t.upstream.emit({ type: 'end', clean: true });
+    t.upstream.emit({ type: 'transcript', role: 'input', text: 'stale', final: true });
+    expect(await t.session.done).toMatchObject({ status: 'SUCCEEDED' });
+    expect(t.socket.frames().map(f => f.text ?? f.type)).toEqual(['ready', 'hello', ' world', 'turn_complete']);
+    expect(t.state.events).toHaveLength(1);
+  });
+
+  it('aborts a stalled setup before the first heartbeat and releases its admission once', async () => {
+    const t = await setup({ hello: false, limits: { maxSessionMs: 60 }, upstreamOptions: { connectDelayMs: 10000 } });
+    t.hello();
+    expect(await t.session.done).toMatchObject({ status: 'FAILED', reason: 'upstream_connect_timeout' });
+    expect(t.upstream.connect.mock.calls[0][0].signal.aborted).toBe(true);
+    expect(t.socket.closeCode).toBe(LIVE_CLOSE.UPSTREAM_FAILED);
+    expect(t.state.releases).toEqual({ reservation: 1, credential: 1 });
+  });
+
+  it('bounds a provider send stall without replaying queued audio or audio_end', async () => {
+    const t = await setup({ limits: { slowConsumerMs: 35 }, upstreamOptions: { onSend: () => new Promise(() => {}) } });
+    t.socket.receiveBinary(pcm(1600));
+    t.socket.receiveBinary(pcm(1600));
+    t.socket.receiveJson({ type: 'audio_end' });
+    expect(await t.session.done).toMatchObject({ status: 'FAILED', reason: 'upstream_send_timeout' });
+    expect(t.upstream.sent.map(f => f.type)).toEqual(['audio']);
+    expect(t.state.events).toHaveLength(1);
+    expect(t.state.releases).toEqual({ reservation: 1, credential: 1 });
+  });
+
+  it('detects a stalled downstream write even if bufferedAmount is zero', async () => {
+    const t = await setup({ limits: { slowConsumerMs: 35 } });
+    const send = t.socket.send.bind(t.socket);
+    t.socket.send = (data, options, cb) => {
+      if (JSON.parse(data).type === 'closing') send(data, options, cb);
+    };
+    t.upstream.emit({ type: 'transcript', role: 'input', text: 'late', final: true });
+    expect(await t.session.done).toMatchObject({ status: 'CANCELLED', reason: 'slow_consumer' });
+    expect(t.socket.closeCode).toBe(LIVE_CLOSE.SLOW_CONSUMER);
+    expect(t.state.events).toHaveLength(1);
+  });
+
   it('records UNRESOLVED and keeps leases when the upstream cannot be confirmed stopped', async () => {
     const t = await setup({ limits: { upstreamCloseTimeoutMs: 40 }, upstreamOptions: { hangClose: true } });
     t.socket.receiveJson({ type: 'close' });
@@ -336,6 +381,64 @@ describe('live session', () => {
   describe('transcript cleanup', () => {
     const cleanupDeps = run => ({ cleanup: { supports: () => true, run } });
     const say = (t, text) => t.upstream.emit({ type: 'transcript', role: 'input', text, final: true });
+
+    it('announces cleanup ahead of turn_complete when the last final preceded audio_end', async () => {
+      const run = vi.fn(async () => ({ text: 'Done.' }));
+      const t = await setup({ depsOverride: cleanupDeps(run) });
+      say(t, 'done');
+      t.socket.receiveJson({ type: 'audio_end', cleanup: { system: 'Fix.' } });
+      await waitFor(() => t.upstream.sent.length > 0);
+      t.upstream.emit({ type: 'turn_complete' });
+      await waitFor(() => t.socket.frames().some(f => f.type === 'cleaned'));
+      expect(t.socket.frames().map(f => f.type)).toEqual(['ready', 'transcript', 'cleanup_started', 'turn_complete', 'cleaned']);
+      await t.session.cancel();
+    });
+
+    it('avoids cleaning an unfinished interim and waits for the late final', async () => {
+      const run = vi.fn(async ({ transcript }) => ({ text: transcript }));
+      const t = await setup({ depsOverride: cleanupDeps(run) });
+      say(t, 'one');
+      t.upstream.emit({ type: 'transcript', role: 'input', text: ' tw', final: false });
+      t.socket.receiveJson({ type: 'audio_end', cleanup: { system: 'Fix.' } });
+      await waitFor(() => t.upstream.sent.length > 0);
+      t.upstream.emit({ type: 'turn_complete' });
+      await new Promise(resolve => setTimeout(resolve, 450));
+      expect(run).not.toHaveBeenCalled();
+      t.upstream.emit({ type: 'transcript', role: 'input', text: ' two', final: true, finished: true });
+      await waitFor(() => t.socket.frames().some(f => f.type === 'cleaned'));
+      expect(t.socket.frames().slice(-3)).toMatchObject([
+        { type: 'cleanup_started' }, { type: 'transcript', finished: true }, { type: 'cleaned', source: 'one two', text: 'one two' },
+      ]);
+      await t.session.cancel();
+    });
+
+    it.each(['disconnect', 'late final', 'deadline'])('aborts outstanding cleanup on %s and ignores stale results', async trigger => {
+      let release;
+      const run = vi.fn(() => new Promise(resolve => { release = resolve; }));
+      const t = await setup({ depsOverride: cleanupDeps(run) });
+      t.socket.receiveJson({ type: 'audio_end', cleanup: { system: 'Fix.' } });
+      await waitFor(() => t.upstream.sent.length > 0);
+      vi.useFakeTimers();
+      try {
+        say(t, 'one');
+        t.upstream.emit({ type: 'turn_complete' });
+        await vi.advanceTimersByTimeAsync(0);
+        const { signal } = run.mock.calls[0][0];
+        expect(signal.aborted).toBe(false);
+        if (trigger === 'disconnect') {
+          t.socket.readyState = 3;
+          t.socket.emit('close', 1006);
+        } else if (trigger === 'late final') say(t, ' two');
+        else await vi.advanceTimersByTimeAsync(8001);
+        expect(signal.aborted).toBe(true);
+        release({ text: 'stale' });
+        await vi.advanceTimersByTimeAsync(1);
+        const cleaned = t.socket.frames().filter(f => f.type === 'cleaned');
+        expect(cleaned).toEqual(trigger === 'disconnect' ? [] : [{ type: 'cleaned', source: 'one', text: null }]);
+        await t.session.cancel();
+        expect(t.state.events).toHaveLength(1);
+      } finally { vi.useRealTimers(); }
+    });
 
     it('cleans the final transcript at turn complete and sends it as one cleaned frame', async () => {
       const run = vi.fn(async ({ transcript }) => ({ text: `Clean: ${transcript}`, usage: { source: 'observed', input_tokens: 12, output_tokens: 5 } }));

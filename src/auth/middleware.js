@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { ADMIN_MOBILE_CLIENT, validateSession } from './session.js';
 import { mobileStaffRole } from './roles.js';
-import { getUser } from '../db/users.js';
+import { getPublicUser, getUser } from '../db/users.js';
 import { config } from '../config.js';
 import jwt from 'jsonwebtoken';
 import { isAccountSessionActive, isSupportSessionActive } from './supportImpersonation.js';
@@ -18,7 +19,8 @@ const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
  * and Redis support-session marker. Both are read-only.
  */
 export async function authenticate(request, reply) {
-  const isAiRoute = request.url?.startsWith('/v1/ai/');
+  const path = request.routeOptions?.url ?? request.url;
+  const isAiRoute = path?.startsWith('/v1/ai/');
   if ((isAiRoute || config.legacyQueryTokenDisabled) && Object.hasOwn(request.query ?? {}, 'token')) {
     return reply.status(401).send({
       error: isAiRoute ? 'Query tokens are not accepted on AI routes' : 'Query tokens are disabled',
@@ -55,13 +57,17 @@ export async function authenticate(request, reply) {
   if (isAiRoute && rawPayload.impersonated) {
     return reply.status(403).send({ error: 'Support sessions cannot use AI', code: 'FORBIDDEN' });
   }
-  if (isAiRoute && rawPayload.client === ADMIN_MOBILE_CLIENT) {
+  if (rawPayload.client === ADMIN_MOBILE_CLIENT &&
+      (isAiRoute || path === '/auth/v2/installations/session' || path === '/auth/v2/web/session')) {
     return reply.status(403).send({ error: 'Staff mobile sessions cannot use the AI gateway', code: 'FORBIDDEN' });
   }
 
   if (rawPayload.typ === 'gateway_access_v2') {
     const result = await validateInstallationAccessToken(token);
     if (!result.valid) {
+      if (result.reason === 'auth_store_unavailable') {
+        return reply.status(503).send({ error: 'Authentication service is unavailable', code: 'UNAVAILABLE' });
+      }
       return reply.status(401).send({ error: result.reason, code: 'UNAUTHORIZED' });
     }
     request.user = {
@@ -109,61 +115,24 @@ export async function authenticate(request, reply) {
     return;
   }
 
-  if (isAiRoute) {
-    // Web sessions are valid for AI routes — synthesise a v2-style user with
-    // product 'web' and a stable installation id derived from the email so that
-    // live sessions, capabilities, and usage reporting all work correctly.
-    const result = await validateSession(token);
-    if (!result.valid) {
-      return reply.status(401).send({ error: result.reason, code: 'UNAUTHORIZED' });
-    }
-    let userDoc;
-    try {
-      userDoc = await getUser(result.email);
-    } catch (err) {
-      request.log?.error?.({ err }, '[auth] account lookup failed');
-      return reply.status(503).send({ error: 'Authentication service is unavailable', code: 'UNAVAILABLE' });
-    }
-    if (!userDoc) {
-      return reply.status(401).send({ error: 'account_unavailable', code: 'UNAUTHORIZED' });
-    }
-    if (userDoc?.status === 'blocked') {
-      return reply.status(403).send({ error: 'Account blocked', code: 'ACCOUNT_BLOCKED' });
-    }
-    let role = result.role ?? userDoc?.role ?? 'user';
-    if (config.ownerEmail && result.email === config.ownerEmail) {
-      role = 'owner';
-    }
-    // Derive a stable installation id from email — consistent across sessions.
-    const { createHash } = await import('crypto');
-    const installationId = createHash('sha256').update(`web:${result.email.toLowerCase()}`).digest('hex').slice(0, 36);
-    request.user = {
-      email: result.email,
-      role,
-      plan: userDoc?.plan,
-      installationId,
-      product: 'web',
-      sessionVersion: 'v2',
-    };
-    return;
+  // jwt.verify above authenticated this email. Check the Redis session and
+  // current account concurrently, and require both before attaching either.
+  if (typeof rawPayload.email !== 'string' || !rawPayload.email) {
+    return reply.status(401).send({ error: 'invalid_token', code: 'UNAUTHORIZED' });
   }
-
-  // ── Normal path: full session validation ─────────────────────────────────
-  const result = await validateSession(token);
-
+  const profile = path === '/v1/users/me';
+  let result, userDoc;
+  try {
+    [result, userDoc] = await Promise.all([
+      validateSession(token),
+      profile ? getPublicUser(rawPayload.email) : getUser(rawPayload.email),
+    ]);
+  } catch (err) {
+    request.log?.error?.({ err }, '[auth] session or account lookup failed');
+    return reply.status(503).send({ error: 'Authentication service is unavailable', code: 'UNAVAILABLE' });
+  }
   if (!result.valid) {
     return reply.status(401).send({ error: result.reason, code: 'UNAUTHORIZED' });
-  }
-
-  // A Redis session is not sufficient after its account record disappears.
-  // Storage failures are service failures, while a confirmed missing account
-  // is an authentication failure. Both paths fail closed.
-  let userDoc;
-  try {
-    userDoc = await getUser(result.email);
-  } catch (err) {
-    request.log?.error?.({ err }, '[auth] account lookup failed');
-    return reply.status(503).send({ error: 'Authentication service is unavailable', code: 'UNAVAILABLE' });
   }
   if (!userDoc) {
     return reply.status(401).send({ error: 'account_unavailable', code: 'UNAUTHORIZED' });
@@ -172,10 +141,10 @@ export async function authenticate(request, reply) {
     return reply.status(403).send({ error: 'Account blocked', code: 'ACCOUNT_BLOCKED' });
   }
 
-  // Determine role: JWT → DB fallback → default 'user'
+  // Role changes apply to the next request, including an older staff JWT.
   let role = result.client === ADMIN_MOBILE_CLIENT
     ? mobileStaffRole(result.email, userDoc, config.ownerEmail)
-    : result.role ?? userDoc?.role ?? 'user';
+    : userDoc.role ?? result.role ?? 'user';
   if (!role) {
     return reply.status(401).send({ error: 'Staff access was revoked', code: 'STAFF_ACCESS_REVOKED' });
   }
@@ -187,10 +156,24 @@ export async function authenticate(request, reply) {
     role = 'owner';
   }
 
+  if (isAiRoute) {
+    // Preserve the stable installation used by legacy web clients.
+    const installationId = createHash('sha256').update(`web:${result.email.toLowerCase()}`).digest('hex').slice(0, 36);
+    request.user = {
+      email: result.email, role, plan: userDoc.plan,
+      installationId, product: 'web', sessionVersion: 'v2',
+    };
+    return;
+  }
+
+  // Only the projected account omits reusable OTP fields.
+  if (profile) request.publicUser = userDoc;
   request.user = {
     email:     result.email,
     sessionId: result.sessionId,
     sessionClient: result.client ?? null,
+    plan: userDoc.plan ?? 'free',
     role,
   };
+  request.accountQuota = { plan: userDoc.plan, limits: { max_requests_per_day: userDoc.limits?.max_requests_per_day } };
 }

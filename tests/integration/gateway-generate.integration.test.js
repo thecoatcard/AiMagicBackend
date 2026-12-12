@@ -150,7 +150,8 @@ describe('POST /v1/ai/generate', () => {
 
     expect((await post({ token: installationToken({ email }) })).statusCode).toBe(401);
     const unavailable = await post();
-    expect(unavailable.statusCode).toBe(401);
+    expect(unavailable.statusCode).toBe(503);
+    expect(unavailable.json().code).toBe('UNAVAILABLE');
     expect(unavailable.body).not.toContain('fixture database unavailable');
     expectNoAdmission();
   });

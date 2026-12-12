@@ -67,9 +67,10 @@ vi.mock('../../src/redis/systemConfig.js', () => ({
 vi.mock('../../src/config.js', () => ({ config: { jwtSecret: 'v2-test-secret' } }));
 vi.mock('../../src/db/users.js', () => ({
   getUser: vi.fn(async email => state.users.get(email) ?? null),
+  getUserForLogin: vi.fn(async email => [...state.users.values()].find(user => user.email.toLowerCase() === email) ?? null),
 }));
 
-import { createInstallationSession, rotateInstallationSession, validateInstallationAccessToken } from '../../src/auth/v2Session.js';
+import { createInstallationSession, logoutInstallationSession, rotateInstallationSession, validateInstallationAccessToken } from '../../src/auth/v2Session.js';
 import { revokeInstallation } from '../../src/db/installations.js';
 
 beforeEach(() => {
@@ -114,6 +115,30 @@ describe('v2 installation session lifecycle', () => {
 
     expect(state.installations).toHaveLength(1);
     expect(state.installations[0]).toMatchObject({ state: 'revoked', revocation_reason: 'refresh_token_issue_failed' });
+  });
+
+  it('keeps the stored mixed-case account usable through issuance and refresh', async () => {
+    const email = 'Legacy@Example.test';
+    state.users.set(email, { email, status: 'active', role: 'user' });
+    const session = await createInstallationSession({ ...input, accountEmail: email });
+    expect(await validateInstallationAccessToken(session.accessToken)).toMatchObject({ valid: true, email });
+    const second = await rotateInstallationSession(session.refreshToken, { web: true });
+    expect(await validateInstallationAccessToken(second.accessToken)).toMatchObject({ valid: true, email });
+  });
+
+  it('does not consume or revoke a token for another device or another session type', async () => {
+    const web = await createInstallationSession(input);
+    const native = await createInstallationSession({ ...input, product: 'flow', platform: 'windows' });
+    const binding = { web: false, installationId: native.installation.installation_id };
+    await logoutInstallationSession('x'.repeat(48), binding);
+    await logoutInstallationSession(web.refreshToken, binding);
+    await logoutInstallationSession(native.refreshToken, { web: true });
+    expect(await rotateInstallationSession(web.refreshToken, binding)).toEqual({ status: 'mismatch' });
+    expect(state.refreshTokens.every(token => !token.used_at && !token.revoked_at)).toBe(true);
+    expect(state.installations.every(row => row.state === 'active')).toBe(true);
+    await logoutInstallationSession(native.refreshToken, { web: false });
+    expect((await validateInstallationAccessToken(native.accessToken)).valid).toBe(false);
+    expect((await rotateInstallationSession(web.refreshToken, { web: true })).status).toBe('rotated');
   });
 
   it('rotates a token once and revokes the whole family on replay', async () => {
@@ -167,6 +192,14 @@ describe('per product session limit', () => {
       expect(await validateInstallationAccessToken(session.accessToken)).toMatchObject({ valid: true });
     }
     expect(dictation.superseded).toBe(0);
+  });
+
+  it('keeps one usable session when two installations sign in concurrently', async () => {
+    const attempts = await Promise.allSettled([login('flow'), login('flow')]);
+    expect(state.installations.filter(item => item.state === 'active')).toHaveLength(1);
+    const checks = await Promise.all(attempts.filter(a => a.status === 'fulfilled')
+      .map(a => validateInstallationAccessToken(a.value.accessToken)));
+    expect(checks.filter(check => check.valid)).toHaveLength(1);
   });
 });
 

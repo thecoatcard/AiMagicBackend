@@ -84,7 +84,8 @@ export function toClientFrame(frame, { maxMessageBytes, toolNames }) {
       return Buffer.isBuffer(frame.data) && frame.data.length > 0 ? { binary: frame.data } : null;
     case 'transcript':
       if (!['input', 'output'].includes(frame.role) || typeof frame.text !== 'string' || frame.text.length > MAX_TEXT_CHARS) return null;
-      return { json: { type: 'transcript', role: frame.role, text: frame.text, final: frame.final === true } };
+      return { json: { type: 'transcript', role: frame.role, text: frame.text, final: frame.final === true,
+        ...(frame.role === 'input' && frame.final === true && frame.finished === true && { finished: true }) } };
     case 'text':
       return typeof frame.text === 'string' && frame.text.length <= MAX_TEXT_CHARS
         ? { json: { type: 'text', text: frame.text } } : null;

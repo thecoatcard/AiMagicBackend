@@ -1,12 +1,13 @@
 import { randomUUID } from 'crypto';
 import { getQueue } from '../queue/index.js';
 import { checkBatchRateLimit, refundQuota } from '../middleware/rateLimiter.js';
+import { checkGenerationEnabled } from '../middleware/systemChecks.js';
 import { createBatch } from '../db/batches.js';
 
 export async function batchRoutes(fastify) {
   fastify.post('/v1/generate/batch', {
     bodyLimit: 5 * 1024 * 1024,
-    preHandler: checkBatchRateLimit,
+    preHandler: [checkGenerationEnabled, checkBatchRateLimit],
     schema: {
       body: {
         type: 'object',
