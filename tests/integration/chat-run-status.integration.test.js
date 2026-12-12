@@ -73,6 +73,7 @@ describe.skipIf(!enabled)('chat run HTTP routes with disposable Mongo 7', () => 
     expect((await inject(app, 'GET', url, 'invalid')).statusCode).toBe(401);
     expect((await inject(app, 'GET', url, token({ impersonated: true, role: 'owner' }))).statusCode).toBe(403);
     expect((await inject(app, 'GET', url, token({ client: 'flow' }))).statusCode).toBe(403);
+    expect((await inject(app, 'GET', url, token({ client: undefined }))).statusCode).toBe(403);
     expect((await inject(app, 'GET', url + '?token=test', token())).statusCode).toBe(400);
     expect((await inject(app, 'POST', url + '/cancel', token(), { userId: priv.userId })).statusCode).toBe(400);
     expect((await inject(app, 'GET', endpoint('invalid'), token())).statusCode).toBe(400);

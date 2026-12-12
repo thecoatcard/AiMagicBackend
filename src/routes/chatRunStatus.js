@@ -36,8 +36,12 @@ export async function chatRunStatusRoutes(fastify) {
 
   async function scoped(request, reply, operation) {
     const user = request.user;
-    if (!user?.sessionId || user.impersonated || user.supportSession || user.sessionVersion === 'v2'
-      || (user.sessionClient !== null && user.sessionClient !== 'web') || typeof user.email !== 'string') {
+    // The production Next BFF cookie is a verified installation token from
+    // the first-party web exchange. Native products do not qualify.
+    const isWeb = user?.sessionVersion === 'v2'
+      ? user.product === 'web' && typeof user.installationId === 'string' && user.installationId.length > 0
+      : Boolean(user?.sessionId) && user.sessionClient === 'web';
+    if (!isWeb || user.impersonated || user.supportSession || typeof user.email !== 'string') {
       return reply.code(403).send({ error: 'Account session required', code: 'FORBIDDEN' });
     }
     if (!RUN_ID.test(request.params.runId) || request.body !== undefined) {
