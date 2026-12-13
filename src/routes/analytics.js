@@ -19,7 +19,7 @@ const SERVICE_LABELS = {
 };
 const SERVICE_ORDER = ['web', 'flow', 'dictation', 'interview', 'api', 'legacy'];
 
-async function policyCeilingForProduct(product, overrides) {
+function policyCeilingForProduct(product, overrides) {
   const ops = GATEWAY_CAPABILITY_PROFILES[product];
   if (!ops) return null;
   const entries = Object.values(ops);
@@ -130,53 +130,50 @@ export async function analyticsRoutes(fastify) {
     const matchStage = (isOwner || isAdmin) ? {} : { user_email: request.user.email };
     const matchFilter = Object.keys(matchStage).length > 0 ? [{ $match: matchStage }] : [];
 
-    const [overall, byModel, byStatus] = await Promise.all([
-      // Overall totals
-      db.collection('requests').aggregate([
-        ...matchFilter,
-        {
-          $group: {
-            _id: null,
-            total_requests: { $sum: 1 },
-            total_retries:  { $sum: '$retries' },
-            avg_latency_ms: { $avg: '$latency_ms' },
-            max_latency_ms: { $max: '$latency_ms' },
-          },
-        },
-      ]).toArray(),
-
-      // Breakdown by model
-      db.collection('requests').aggregate([
-        ...matchFilter,
-        {
-          $group: {
-            _id: '$model',
-            requests:       { $sum: 1 },
-            success:        { $sum: { $cond: [{ $eq: ['$status', 'success'] }, 1, 0] } },
-            avg_latency_ms: { $avg: '$latency_ms' },
-          },
-        },
-        { $sort: { requests: -1 } },
-      ]).toArray(),
-
-      // Breakdown by status
-      db.collection('requests').aggregate([
-        ...matchFilter,
-        { $group: { _id: '$status', count: { $sum: 1 } } },
-      ]).toArray(),
-    ]);
+    // Read each request once. Return only the small model/status groups.
+    // Count numeric samples separately to preserve Mongo $avg on missing latencies.
+    const groups = await db.collection('requests').aggregate([
+      ...matchFilter,
+      { $group: {
+        _id: { model: '$model', status: '$status' },
+        count: { $sum: 1 },
+        retries: { $sum: '$retries' },
+        latency: { $sum: '$latency_ms' },
+        samples: { $sum: { $cond: [{ $isNumber: '$latency_ms' }, 1, 0] } },
+        maximum: { $max: '$latency_ms' },
+      } },
+    ]).toArray();
+    const byModel = new Map();
+    const byStatus = new Map();
+    const totals = { requests: 0, retries: 0, latency: 0, samples: 0, maximum: 0 };
+    for (const row of groups) {
+      const { model = null, status = null } = row._id;
+      const item = byModel.get(model) ?? { model, requests: 0, success: 0, latency: 0, samples: 0 };
+      item.requests += row.count;
+      if (status === 'success') item.success += row.count;
+      item.latency += row.latency;
+      item.samples += row.samples;
+      byModel.set(model, item);
+      byStatus.set(status, (byStatus.get(status) ?? 0) + row.count);
+      totals.requests += row.count;
+      totals.retries += row.retries;
+      totals.latency += row.latency;
+      totals.samples += row.samples;
+      totals.maximum = Math.max(totals.maximum, row.maximum ?? 0);
+    }
+    const average = ({ latency, samples }) => samples ? Math.round(latency / samples) : 0;
 
     return {
-      overall: overall[0]
-        ? {
-            total_requests: overall[0].total_requests,
-            total_retries:  overall[0].total_retries,
-            avg_latency_ms: Math.round(overall[0].avg_latency_ms || 0),
-            max_latency_ms: Math.round(overall[0].max_latency_ms || 0),
-          }
-        : null,
-      by_model:  byModel.map(m => ({ model: m._id, requests: m.requests, success: m.success, avg_latency_ms: Math.round(m.avg_latency_ms || 0) })),
-      by_status: Object.fromEntries(byStatus.map(s => [s._id, s.count])),
+      overall: groups.length ? {
+        total_requests: totals.requests,
+        total_retries: totals.retries,
+        avg_latency_ms: average(totals),
+        max_latency_ms: Math.round(totals.maximum),
+      } : null,
+      by_model: [...byModel.values()].sort((a, b) => b.requests - a.requests).map(item => ({
+        model: item.model, requests: item.requests, success: item.success, avg_latency_ms: average(item),
+      })),
+      by_status: Object.fromEntries(byStatus),
     };
   });
 
@@ -381,11 +378,12 @@ export async function analyticsRoutes(fastify) {
     }
 
     // Fetch user plan + custom limit override from DB
-    const user = await getUser(email);
+    const user = request.accountQuota ?? await getUser(email);
     const plan  = user?.plan ?? 'free';
-    const limit = user?.limits?.max_requests_per_day ?? await getPlanDailyLimit(plan);
-
-    const { used, reset_in_seconds } = await getDailyUsage(email);
+    const [limit, { used, reset_in_seconds }] = await Promise.all([
+      user?.limits?.max_requests_per_day ?? getPlanDailyLimit(plan),
+      getDailyUsage(email),
+    ]);
     const remaining = Math.max(0, limit - used);
 
     return {
@@ -424,8 +422,8 @@ export async function analyticsRoutes(fastify) {
     const todaySince = new Date(now - 24 * 60 * 60 * 1000);
     const hourSince = new Date(now - 60 * 60 * 1000);
 
-    const [user, dailyUsage, gatewayRows, legacyRows, tokenOverrides] = await Promise.all([
-      isPrivileged ? Promise.resolve(null) : getUser(email).catch(() => null),
+    const [user, dailyUsage, gatewayRows, legacyRows, tokenOverrides, sharedHourly] = await Promise.all([
+      isPrivileged ? null : request.accountQuota ?? getUser(email).catch(() => null),
       isPrivileged ? Promise.resolve({ used: 0, reset_in_seconds: null }) : getDailyUsage(email).catch(() => ({ used: 0, reset_in_seconds: null })),
       db.collection('gateway_usage_events').aggregate([
         { $match: { account_email: normalizedEmail, occurred_at: { $gte: windowSince } } },
@@ -464,6 +462,7 @@ export async function analyticsRoutes(fastify) {
         },
       ], { maxTimeMS: 3000 }).toArray().catch(() => []),
       getGatewayTokenLimits(),
+      getSharedAccountUsage(email).catch(() => null),
     ]);
 
     const plan = isPrivileged ? request.user.role : (user?.plan ?? 'free');
@@ -484,7 +483,7 @@ export async function analyticsRoutes(fastify) {
         observed_tokens: 0,
         estimated_tokens: 0,
         last_used: null,
-        hourly_limit: await policyCeilingForProduct(service, tokenOverrides),
+        hourly_limit: policyCeilingForProduct(service, tokenOverrides),
         operations: [],
       });
     }
@@ -507,7 +506,7 @@ export async function analyticsRoutes(fastify) {
           observed_tokens: 0,
           estimated_tokens: 0,
           last_used: null,
-          hourly_limit: await policyCeilingForProduct(product, tokenOverrides),
+          hourly_limit: policyCeilingForProduct(product, tokenOverrides),
           operations: [],
         });
       }
@@ -564,7 +563,6 @@ export async function analyticsRoutes(fastify) {
 
     const totalToday = services.reduce((sum, s) => sum + s.requests_today, 0);
     const totalWindow = services.reduce((sum, s) => sum + s.requests_window, 0);
-    const sharedHourly = await getSharedAccountUsage(email).catch(() => null);
 
     return {
       days,

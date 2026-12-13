@@ -4,6 +4,8 @@ Every HTTP endpoint of the AiMagic backend (Fastify), with inputs, outputs and e
 
 All paths are relative to the server base URL, for example `https://your-host`. All bodies are JSON (`Content-Type: application/json`) unless an endpoint says multipart.
 
+Local development uses port 3001 for Fastify and 3000 for Next. `PORT` overrides the Fastify default. Production and the Docker container listen on 3000 by default. Compose publishes the API on `AIMAGIC_HOST_PORT` (3001) and Grafana on `GRAFANA_HOST_PORT` (3002). Set both variables to retain a different host mapping. Set `FRONTEND_URL` to the Next origin for the mail callback and `CORS_ORIGINS` to any extra browser origins. Next uses `BACKEND_API_URL` for private HTTP and `NEXT_PUBLIC_API_BASE_URL` for the public Live origin. Match the backend's `WEB_BFF_SHARED_SECRET` to Next's server-only `BACKEND_WEB_BFF_SECRET`, and set `EMAIL_API_SECRET` on both servers.
+
 ## Contents
 
 1. [Conventions](#1-conventions)
@@ -117,6 +119,8 @@ There are three token kinds.
 
 Send a 6 digit OTP to the email. Access: public. Throttled: 5 per minute per IP, 3 per 10 minutes per email.
 
+For a per-app session, send the same optional `client` on login and verification. The accepted values are `web`, `flow`, `dictation`, `interview`, `extension`, `cli`, `coatcard` and `admin-mobile`. Login echoes the accepted client as `session_client`. Staff mobile sign-in requires a staff account and uses its own OTP. Omitting the client selects the legacy shared session.
+
 Body:
 
 | Field | Type | Required |
@@ -163,13 +167,13 @@ Access: any. Response `200`: `{ "email": "a@b.com", "role": "user" }`
 
 #### `POST /auth/v2/installations/session`
 
-Exchange a session JWT for an installation token pair. Access: any (session JWT). Support sessions get `403`.
+Exchange a session JWT for an installation token pair. Support and staff mobile sessions receive `403`.
 
 Body:
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `product` | string | yes | `flow`, `interview`, `dictation` |
+| `product` | string | yes | `flow`, `interview`, `dictation`, `coatcard`. Coatcard currently uses legacy inference. Check `/v1/ai/models` for available operations. |
 | `platform` | string | yes | `windows`, `macos`, `linux`, `android` |
 | `version` | string | yes | App version, 1 to 100 chars |
 | `public_key` | string | no | 16 to 4096 chars |
@@ -188,7 +192,7 @@ Response `200`:
 }
 ```
 
-Errors: `403 ACCOUNT_UNAVAILABLE`, `403 FORBIDDEN`.
+Errors include `403 ACCOUNT_UNAVAILABLE`, `403 FORBIDDEN`, `409 SESSION_SUPERSEDED` on a competing login and `503 UNAVAILABLE` on a temporary storage failure.
 
 #### `POST /auth/v2/installations/refresh`
 
@@ -196,13 +200,15 @@ Rotate the refresh token. Access: public (the refresh token is the credential).
 
 Body: `{ "refresh_token": "<32-256 chars>", "installation_id": "<8-128 chars>" }` (both required).
 
-Response `200`: same shape as the session endpoint above. The old refresh token stops working. Reusing an old one returns `401` and revokes the family.
+Response `200` returns the rotated token pair, installation ID, product and user. A 30-second retry window permits recovery from a lost response. Later reuse revokes the family. A mismatched installation ID is rejected before rotation.
 
 Errors: `401 UNAUTHORIZED` (`Invalid refresh token` or `Refresh token replayed`), `403 FORBIDDEN` (installation mismatch).
 
 #### `POST /auth/v2/installations/logout`
 
 Body: `{ "refresh_token": "...", "installation_id": "..." }` (`refresh_token` required, `installation_id` optional). Access: public. Response `200`: `{ "logged_out": true }`
+
+Logout resolves the installation from the refresh token. An unknown token or a mismatched ID leaves other installations untouched. Web logout uses the same binding with the server-only BFF header. A v2 access token sent to `POST /auth/logout` signs out its own installation.
 
 ### 2.3 Web sessions (BFF only)
 
@@ -535,6 +541,7 @@ Response `201`:
 ```json
 {
   "session_id": "uuid",
+  "installation_id": "uuid",
   "ticket": "<one-use string>",
   "ticket_expires_at": "2026-12-04T10:00:30.000Z",
   "connect_path": "/v1/ai/live/connect",
@@ -543,7 +550,7 @@ Response `201`:
 }
 ```
 
-The ticket lives 30 seconds. If unused, the session is cancelled. Replay with the same `Idempotency-Key` returns `200 { session_id, state }`.
+Send both returned IDs in the first WebSocket `hello`. The ticket lives 30 seconds. If unused, the session is cancelled. Replay with the same `Idempotency-Key` returns `200 { session_id, state }`.
 
 Errors: `400 INVALID_REQUEST`, `401 UNAUTHORIZED`, `403 CAPABILITY_DENIED`, `409 IDEMPOTENCY_CONFLICT`, `429 QUOTA_EXCEEDED`, `503 GATEWAY_UNAVAILABLE`.
 
@@ -644,7 +651,7 @@ Body:
 | `model` | string | Must be a supported model or in the active fallback chain, else `400 INVALID_MODEL`. Default: the configured primary model with fallbacks |
 | `temperature` | number 0 to 2 | |
 | `maxOutputTokens` | integer >= 1 | |
-| `systemInstruction` | string 1 to 8192 chars | |
+| `systemInstruction` | string 1 to 32768 chars | Legacy generation and streaming only. Gateway profiles have separate UTF-8 byte caps. |
 | `history` | array (max 200) | `{ role: "user"\|"model"\|"function", text?, parts? }` |
 | `thinkingBudget` | integer 0 to 24576 | |
 | `responseModalities` | string[] | For example `["AUDIO"]` |

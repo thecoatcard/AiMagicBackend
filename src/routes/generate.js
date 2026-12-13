@@ -1,5 +1,6 @@
 import { runGenerate, runEmbed } from '../services/orchestrator.js';
 import { checkUserRateLimit, refundQuota } from '../middleware/rateLimiter.js';
+import { checkGenerationEnabled } from '../middleware/systemChecks.js';
 import { parseFileToContent } from '../services/fileParsers.js';
 import { ALL_SUPPORTED_MODELS, getActiveFallbackModels } from '../redis/modelConfig.js';
 
@@ -72,10 +73,30 @@ const historySchema = {
 
 export { imagesSchema, historySchema, filesSchema };
 
+// Check shape and model eligibility before either route consumes the daily quota.
+export async function validateGenerationInput(request, reply) {
+  const { prompt, images, files, parts, model } = request.body;
+  const badRequest = error => reply.code(400).send({ error, code: 'BAD_REQUEST' });
+  if (!prompt && !images?.length && !files?.length && !parts?.length) {
+    return badRequest('Either prompt, images, files, or parts must be provided');
+  }
+  for (const image of images ?? []) {
+    if (image.type === 'url') {
+      if (!image.url) return badRequest('Images of type "url" must include a "url" field');
+      if (!image.url.startsWith('https://')) return badRequest('Image URLs must use HTTPS');
+    } else if (!image.data) {
+      return badRequest('Images of type "base64" must include a "data" field');
+    }
+  }
+  if (model && !ALL_SUPPORTED_MODELS.includes(model) && !(await getActiveFallbackModels()).includes(model)) {
+    return reply.code(400).send({ error: "Model '" + model + "' is not supported", code: 'INVALID_MODEL' });
+  }
+}
+
 export async function generateRoutes(fastify) {
   fastify.post('/v1/generate', {
     bodyLimit: 20 * 1024 * 1024, // base64 images and files
-    preHandler: checkUserRateLimit,
+    preHandler: [checkGenerationEnabled, validateGenerationInput, checkUserRateLimit],
     schema: {
       body: {
         type: 'object',
@@ -102,46 +123,13 @@ export async function generateRoutes(fastify) {
     const { prompt, images, files, model, temperature, maxOutputTokens,
             systemInstruction, history, thinkingBudget, responseModalities, speechConfig, parts, tools, toolConfig } = request.body;
  
-    // Validate user-supplied model — accept hard-coded defaults AND admin-configured fallback models
-    if (model && !ALL_SUPPORTED_MODELS.includes(model)) {
-      const fallbackModels = await getActiveFallbackModels();
-      if (!fallbackModels.includes(model)) {
-        reply.status(400);
-        return { error: `Model '${model}' is not supported`, code: 'INVALID_MODEL' };
-      }
-    }
-
-    // Must have at least one content part
-    if (!prompt && (!images || images.length === 0) && (!files || files.length === 0) && (!parts || parts.length === 0)) {
-      reply.status(400);
-      return { error: 'Either prompt, images, files, or parts must be provided', code: 'BAD_REQUEST' };
-    }
- 
-    // Validate: base64 images must have data; url images must have url
-    if (images) {
-      for (const img of images) {
-        const t = img.type ?? 'base64';
-        if (t === 'base64' && !img.data) {
-          reply.status(400);
-          return { error: 'Images of type "base64" must include a "data" field', code: 'BAD_REQUEST' };
-        }
-        if (t === 'url' && !img.url) {
-          reply.status(400);
-          return { error: 'Images of type "url" must include a "url" field', code: 'BAD_REQUEST' };
-        }
-        if (t === 'url' && !img.url.startsWith('https://')) {
-          reply.status(400);
-          return { error: 'Image URLs must use HTTPS', code: 'BAD_REQUEST' };
-        }
-      }
-    }
- 
     // Parse files (PDF → inline binary part, Excel/CSV → extracted text)
     let parsedFiles;
     if (files?.length) {
       try {
         parsedFiles = files.map(f => parseFileToContent(f));
       } catch (err) {
+        await refundQuota(request.user.email, 1).catch(() => {});
         reply.status(400);
         return { error: err.message, code: 'BAD_REQUEST' };
       }

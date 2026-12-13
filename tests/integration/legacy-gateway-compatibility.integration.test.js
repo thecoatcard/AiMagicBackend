@@ -18,6 +18,24 @@ afterAll(async () => { await app.close(); });
 afterEach(() => { vi.mocked(getTicketById).mockClear(); vi.mocked(getToolsBucket).mockClear(); });
 
 describe('legacy gateway compatibility', () => {
+  it.each([
+    ['/v1/generate', { prompt: 'hello' }],
+    ['/v1/generate/stream', { prompt: 'hello' }],
+    ['/v1/generate/batch', { prompts: ['hello'] }],
+  ])('applies the admin generation toggle before charging quota for %s', async (url, payload) => {
+    const { isGenerationEnabled } = await import('../../src/redis/systemConfig.js');
+    const { checkUserRateLimit, checkBatchRateLimit } = await import('../../src/middleware/rateLimiter.js');
+    checkUserRateLimit.mockClear();
+    checkBatchRateLimit.mockClear();
+    isGenerationEnabled.mockResolvedValueOnce(false);
+    const res = await app.inject({ method: 'POST', url, payload,
+      headers: { authorization: 'Bearer ' + makeAdminToken() } });
+    expect(res.statusCode).toBe(503);
+    expect(res.json().code).toBe('GENERATION_DISABLED');
+    expect(checkUserRateLimit).not.toHaveBeenCalled();
+    expect(checkBatchRateLimit).not.toHaveBeenCalled();
+  });
+
   it('preserves bearer auth and synchronous generation response shapes', async () => {
     const headers = { authorization: `Bearer ${makeToken()}` };
     const auth = await app.inject({ method: 'GET', url: '/auth/me', headers });
@@ -197,16 +215,38 @@ describe('legacy gateway compatibility', () => {
     const res = await app.inject({
       method: 'POST',
       url: '/v1/generate/stream',
-      headers: { authorization: `Bearer ${makeToken()}` },
+      headers: { authorization: `Bearer ${makeToken()}`, origin: 'http://localhost:3000' },
       payload: { prompt: 'Say hello', model: 'test-model' },
     });
 
     expect(res.statusCode).toBe(200);
     expect(res.headers['content-type']).toContain('text/event-stream');
+    expect(res.headers['access-control-allow-origin']).toBe('http://localhost:3000');
+    expect(res.headers['access-control-expose-headers']).toContain('X-Request-Id');
     expect(res.headers['x-model-used']).toBe('test-model');
     expect(res.headers['x-request-id']).toBeTruthy();
     expect(res.body).toContain(`data: ${JSON.stringify(chunk)}`);
     expect(res.body).toContain('data: [DONE]');
+  });
+
+  it('filters fragmented Gemma events and preserves split UTF-8 in the visible text', async () => {
+    const { getActiveFallbackModels } = await import('../../src/redis/modelConfig.js');
+    getActiveFallbackModels.mockResolvedValueOnce(['gemma-4-test']);
+    const parts = [{ text: 'private', thought: true }, { text: 'नमस्ते' }];
+    const frame = Buffer.from('data:' + JSON.stringify({ candidates: [{ content: { parts } }] }) + '\r\n\r\n');
+    const split = frame.indexOf('न') + 1;
+    streamGenerateContent.mockResolvedValueOnce({
+      status: 200, bodyStream: Readable.from([frame.subarray(0, split), frame.subarray(split)]),
+    });
+    const res = await app.inject({
+      method: 'POST', url: '/v1/generate/stream',
+      headers: { authorization: 'Bearer ' + makeToken(), origin: 'https://unlisted.example.test' },
+      payload: { prompt: 'hi', model: 'gemma-4-test' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['access-control-allow-origin']).toBeUndefined();
+    expect(res.body).toContain('नमस्ते');
+    expect(res.body).not.toContain('private');
   });
 
   describe('GET /v1/tickets/:id/screenshot', () => {

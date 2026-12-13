@@ -79,9 +79,9 @@ describe.skipIf(!primaryUrl || !failoverUrl)('gateway quota recovery across two 
       throw new Error('The two Redis fixtures must be different instances');
     }
     // Logical database 8 keeps flushdb away from db 0 and from the sibling suites that use db 9.
-    const options = { db: 8, connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null };
-    first = new Redis(primaryUrl, options);
-    second = new Redis(failoverUrl, options);
+    const options = { connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null };
+    first = new Redis(new URL('/8', primaryUrl).href, options);
+    second = new Redis(new URL('/8', failoverUrl).href, options);
     await Promise.all([first.ping(), second.ping()]);
   });
 

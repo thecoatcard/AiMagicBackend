@@ -116,9 +116,11 @@ export function createGatewayWiring({
 
   async function common({ user, profile, input, fastPathEnabled }) {
     if (input.tools?.some(name => !isMappedTool(name))) return null;
-    const credentialId = await pick(user, { product: user.product }, fastPathEnabled);
+    const [credentialId, overrides] = await Promise.all([
+      pick(user, { product: user.product }, fastPathEnabled),
+      getTokenLimitOverrides(),
+    ]);
     if (!credentialId) return null;
-    const overrides = await getTokenLimitOverrides();
     const tokenLimit = overrides?.[user.product] ?? profile.limits.tokens;
     return {
       credentialId,

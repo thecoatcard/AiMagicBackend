@@ -76,8 +76,8 @@ describe.skipIf(!mongoUrl || !redisUrl)('gateway execution with disposable Mongo
     mongo = new MongoClient(mongoUrl, { serverSelectionTimeoutMS: 3000 });
     await mongo.connect();
     db = mongo.db(`gateway_test_${randomUUID().replaceAll('-', '')}`);
-    redis = new Redis(redisUrl, {
-      db: SUITE_REDIS_DB, connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null,
+    redis = new Redis(new URL('/' + SUITE_REDIS_DB, redisUrl).href, {
+      connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null,
     });
     await redis.ping();
   });
@@ -134,8 +134,8 @@ describe.skipIf(!mongoUrl || !redisUrl)('gateway execution with disposable Mongo
     fixture.reservation.limits = { requests: 3, tokens: 30, concurrent: 1 };
 
     const firstRedis = redis;
-    const secondary = new Redis(secondaryRedisUrl, {
-      db: SUITE_REDIS_DB, connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null,
+    const secondary = new Redis(new URL('/' + SUITE_REDIS_DB, secondaryRedisUrl).href, {
+      connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null,
     });
     let started;
     let complete;

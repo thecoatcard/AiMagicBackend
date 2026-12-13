@@ -75,6 +75,11 @@ describe('Auth Integration', () => {
       const headers = { authorization: `Bearer ${verified.json().token}` };
       expect((await app.inject({ url: '/auth/me', headers })).json().role).toBe('admin');
       expect((await app.inject({ url: '/v1/ai/models', headers })).statusCode).toBe(403);
+      const install = await app.inject({
+        method: 'POST', url: '/auth/v2/installations/session', headers,
+        payload: { product: 'flow', platform: 'windows', version: '1' },
+      });
+      expect(install.statusCode).toBe(403);
     });
 
     it('denies an ordinary user and rejects a stale admin role', async () => {
@@ -93,6 +98,28 @@ describe('Auth Integration', () => {
 
   // ── POST /auth/verify ──────────────────────────────────────────────────────
   describe('POST /auth/verify', () => {
+    it.each(['web', 'flow', 'dictation', 'interview', 'coatcard', 'extension', 'cli'])(
+      'keeps the %s slot from OTP request through device logout', async client => {
+        const { invalidateSession } = await import('../../src/auth/session.js');
+        const identity = { email: 'user@test.com', client };
+        const login = await app.inject({ method: 'POST', url: '/auth/login', payload: identity });
+        expect(login.json().session_client).toBe(client);
+        const verified = await app.inject({
+          method: 'POST', url: '/auth/verify', payload: { ...identity, otp: '123456' },
+        });
+        expect(verified.statusCode).toBe(200);
+        const headers = { authorization: 'Bearer ' + verified.json().token };
+        expect((await app.inject({ url: '/auth/me', headers })).json().email).toBe(identity.email);
+        expect((await app.inject({ method: 'POST', url: '/auth/logout', headers })).statusCode).toBe(200);
+        expect(invalidateSession).toHaveBeenLastCalledWith(identity.email, 'new-session-id', client);
+      },
+    );
+
+    it('does not honor an old admin claim after demotion', async () => {
+      const headers = { authorization: 'Bearer ' + makeToken({ role: 'admin' }) };
+      expect((await app.inject({ url: '/v1/users', headers })).statusCode).toBe(403);
+    });
+
     it('opens the session using the account email stored before case normalization', async () => {
       const { getOrCreateUser, updatePreviousOtp } = await import('../../src/db/users.js');
       const { createSession } = await import('../../src/auth/session.js');
