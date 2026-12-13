@@ -61,6 +61,22 @@ const CLASSES = {
       realtimeInputConfig: { automaticActivityDetection: { silenceDurationMs: 600, prefixPaddingMs: 200 } },
     },
   },
+  // Review-only native audio conversation. Never inherits web or Interview
+  // access; capacity is deliberately lower than the existing web profile.
+  coatcard_voice: {
+    model: 'live_voice',
+    tools: [],
+    limits: {
+      ...COMMON_LIMITS, maxSessionMs: 5 * 60_000, idleTimeoutMs: 30_000,
+      maxBytesPerSecond: 128 * KIB, maxInputBytesTotal: 12 * MIB,
+    },
+    reservation: { requests: 12, tokens: 180_000, concurrent: 1, estimatedTokens: 15_000 },
+    config: {
+      responseModalities: ['AUDIO'], inputTranscription: true, outputTranscription: true,
+      toolDeclarations: [],
+      realtimeInputConfig: { automaticActivityDetection: { silenceDurationMs: 1000, prefixPaddingMs: 200 } },
+    },
+  },
   // AiMagic web chat — full-duplex voice conversation with Gemini Live
   web_voice: {
     model: 'live_voice',
@@ -109,6 +125,30 @@ export const LIVE_CAPABILITY_PROFILES = deepFreeze({
   interview: { interview_live: liveOperation('interview') },
   dictation: { dictation_live: liveOperation('transcribe') },
 });
+
+// Deliberately absent from every production profile table. Native installation
+// registration is an identity binding, not a Coatcard Live entitlement.
+const COATCARD_LIVE_FIXTURE = deepFreeze({ coatcard_live: liveOperation('coatcard_voice') });
+
+/** Isolated fixture for policy tests; do not pass its result to server wiring. */
+export async function coatcardLivePolicyFixture({
+  enabled = false, checkEntitlement, user, input,
+} = {}) {
+  if (enabled !== true || typeof checkEntitlement !== 'function' ||
+      user?.sessionVersion !== 'v2' || user.product !== 'coatcard' ||
+      !user.email || !user.installationId || input?.operation !== 'coatcard_live' ||
+      input.model !== 'live_voice' || !Array.isArray(input.tools) || input.tools.length !== 0) {
+    return null;
+  }
+  try {
+    if (await checkEntitlement({
+      accountEmail: user.email, installationId: user.installationId, product: 'coatcard',
+    }) !== true) return null;
+  } catch {
+    return null;
+  }
+  return COATCARD_LIVE_FIXTURE.coatcard_live;
+}
 
 /** HTTP profiles plus Live profiles. A name used by both tables is a bug. */
 export function mergeLiveProfiles(base, live = LIVE_CAPABILITY_PROFILES) {
