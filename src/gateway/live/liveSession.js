@@ -323,7 +323,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
 
   async function onControl(text) {
     if (closed) return;
-    const parsed = parseClientControlFrame(text, limits);
+    const parsed = parseClientControlFrame(text, { ...limits, coatcardHello: handle.operation === 'coatcard_live' });
     if (!parsed.ok) {
       return parsed.code === 'FRAME_TOO_LARGE'
         ? violation(LIVE_CLOSE.TOO_BIG, 'FRAME_TOO_LARGE', 'frame_too_large')
@@ -335,9 +335,24 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       if (frame.session_id !== handle.sessionId || frame.installation_id !== handle.installationId) {
         return violation(LIVE_CLOSE.FORBIDDEN, 'FORBIDDEN', 'binding_mismatch');
       }
+      if (handle.operation === 'coatcard_live') {
+        const proof = await deps.validateAccessToken(frame.access_token).catch(() => null);
+        if (closed) return;
+        if (!proof?.valid || proof.email?.toLowerCase() !== handle.accountEmail || proof.product !== handle.product ||
+            proof.installationId !== handle.installationId || !(proof.expiresAt > deps.now())) {
+          return violation(LIVE_CLOSE.FORBIDDEN, 'FORBIDDEN', 'invalid_installation_bearer');
+        }
+        // A fresh bearer must not lengthen the authority already bound to the ticket.
+        authExp = Math.min(authExp, proof.expiresAt);
+      }
       return connect();
     }
     if (phase !== 'open') return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'frame_before_ready');
+
+    if (handle.operation === 'coatcard_live' && (['text', 'video', 'tool_result'].includes(frame.type) ||
+        (frame.type === 'audio_end' && frame.cleanup))) {
+      return violation(LIVE_CLOSE.FORBIDDEN, 'FORBIDDEN', 'coatcard_audio_only');
+    }
 
     switch (frame.type) {
       case 'ping':
@@ -369,6 +384,14 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   async function connect() {
     phase = 'connecting';
     clearTimeout(helloTimer);
+    if (handle.operation === 'coatcard_live' && !(await deps.authorizeCoatcard?.(handle).catch(() => false))) {
+      if (!closed) finish({ code: LIVE_CLOSE.REVOKED, errorCode: 'SESSION_REVOKED', status: 'CANCELLED', reason: 'revoked', graceful: false });
+      return;
+    }
+    if (closed) return;
+    if (handle.operation === 'coatcard_live' && deps.now() >= authExp) {
+      return violation(LIVE_CLOSE.TOKEN_EXPIRED, 'TOKEN_EXPIRED', 'ticket_auth_expired');
+    }
     upstream.onFrame(onUpstreamFrame);
     // Include credential loading and provider setup, even before heartbeat and idle timers start.
     const connectTimer = setTimeout(() => {
@@ -384,6 +407,9 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       clearTimeout(connectTimer);
     }
     if (closed) return;
+    if (handle.operation === 'coatcard_live' && deps.now() >= authExp) {
+      return violation(LIVE_CLOSE.TOKEN_EXPIRED, 'TOKEN_EXPIRED', 'ticket_auth_expired');
+    }
     phase = 'open';
     startTimers();
     sendJson({
@@ -542,7 +568,8 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         accountEmail: handle.accountEmail, installationId: handle.installationId, product: handle.product,
       });
       authFailures = 0;
-      if (allowed !== true) {
+      const entitled = handle.operation !== 'coatcard_live' || await deps.authorizeCoatcard?.(handle);
+      if (allowed !== true || entitled !== true) {
         finish({ code: LIVE_CLOSE.REVOKED, errorCode: 'SESSION_REVOKED', status: 'CANCELLED', reason: 'revoked', graceful: false });
       }
     } catch {
@@ -565,6 +592,11 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         result.product !== handle.product) {
       return violation(LIVE_CLOSE.FORBIDDEN, 'FORBIDDEN', 'reauth_binding_mismatch');
     }
+    if (handle.operation === 'coatcard_live' && !(await deps.authorizeCoatcard?.(handle).catch(() => false))) {
+      if (!closed) finish({ code: LIVE_CLOSE.REVOKED, errorCode: 'SESSION_REVOKED', status: 'CANCELLED', reason: 'revoked', graceful: false });
+      return;
+    }
+    if (closed) return;
     if (!(result.expiresAt > authExp)) return violation(LIVE_CLOSE.TOKEN_EXPIRED, 'TOKEN_EXPIRED', 'reauth_not_newer');
     authExp = result.expiresAt;
     sendJson({ type: 'auth_extended', expires_at: new Date(authExp).toISOString() });

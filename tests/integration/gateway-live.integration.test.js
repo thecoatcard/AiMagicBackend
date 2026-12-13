@@ -1,6 +1,9 @@
 import Fastify from 'fastify';
 import { WebSocket } from 'ws';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createCoatcardLiveGrant } from '../../src/gateway/live/coatcardLiveGrant.js';
+import { createGatewayLiveWiring } from '../../src/gateway/gatewayLiveWiring.js';
+import { gatewayCapabilitiesRoutes } from '../../src/routes/gatewayCapabilities.js';
 import { gatewayLiveRoutes } from '../../src/routes/gatewayLive.js';
 import { createLiveDurability } from '../../src/gateway/live/liveDurability.js';
 import { createLiveTicketStore, createMemoryTicketBackend } from '../../src/gateway/live/liveTicketStore.js';
@@ -36,12 +39,13 @@ async function waitFor(check, ms = 4000) {
   throw new Error('condition not met in time');
 }
 
-async function boot({ limits = {}, enabled = true, storeOptions = {}, authTtlMs = 3_600_000, upstreamOptions = {} } = {}) {
+async function boot({ limits = {}, enabled = true, storeOptions = {}, authTtlMs = 3_600_000, upstreamOptions = {}, coatcard = null } = {}) {
   const stores = createFakeLiveDeps(storeOptions);
   const ctx = { ...stores, upstreams: [], authTtlMs, upstreamOptions };
   const memory = createMemoryTicketBackend();
   const options = {
-    profiles,
+    profiles: coatcard?.profiles ?? profiles,
+    authorizeCoatcard: coatcard?.authorizeCoatcard,
     ticketStore: createLiveTicketStore({ backend: memory }),
     durability: createLiveDurability(stores.deps),
     getLiveSession: async ({ sessionId, accountEmail, installationId, product }) => {
@@ -72,6 +76,7 @@ async function boot({ limits = {}, enabled = true, storeOptions = {}, authTtlMs 
       if (header) request.user = { ...JSON.parse(header), sessionVersion: 'v2' };
     });
     scope.register(gatewayLiveRoutes, options);
+    scope.register(gatewayCapabilitiesRoutes, { profiles: options.profiles, authorizeCoatcard: options.authorizeCoatcard, liveEnabled: enabled });
   });
   await app.listen({ port: 0, host: '127.0.0.1' });
   running.push(() => app.close());
@@ -497,5 +502,111 @@ describe('live gateway integration', () => {
     });
     expect(again.status).toBe(200);
     expect(await again.json()).toEqual({ session_id: created.session_id, state: 'CANCELLED' });
+  });
+});
+
+describe('native Coatcard Live pilot integration', () => {
+  const installationId = '8443c719-73c2-43c3-9e84-3e1fe115dd03';
+  const ownerId = '123456789abcdef123456789';
+  const user = { email: 'pilot@example.test', installationId, product: 'coatcard' };
+  const payload = { operation: 'coatcard_live', model: 'live_voice', tools: [] };
+  const modelHeaders = { 'x-test-user': JSON.stringify(user) };
+  const grantPair = ownerId + ':' + installationId;
+  function wiring({ enabled = true, allowlist = grantPair } = {}) {
+    let active = true;
+    let accountId = ownerId;
+    const candidate = createGatewayLiveWiring({ coatcardGrant: createCoatcardLiveGrant({
+      enabled, allowlist,
+      findUser: async () => ({ _id: accountId, status: 'active', email: user.email }),
+      findInstallation: async () => ({ installation_id: installationId, state: active ? 'active' : 'revoked',
+        product: user.product, account_email: user.email, revoked_at: active ? null : new Date() }),
+    }) });
+    return { candidate, revoke: () => { active = false; }, recycle: () => { accountId = '555456789abcdef123456789'; } };
+  }
+  function token(t) {
+    t.tokens = { verified: { ...user, valid: true, expiresAt: Date.now() + 7200_000 } };
+    return { authorization: 'Bearer verified' };
+  }
+
+  it('is off by default and denies the wrong product, nonexistent grants, and recycled account identity', async () => {
+    const off = await boot({ coatcard: wiring({ enabled: false }).candidate });
+    expect((await createSession(off, { user, payload })).status).toBe(403);
+    const enrolled = wiring();
+    const t = await boot({ coatcard: enrolled.candidate });
+    expect((await createSession(t, { user: { ...user, product: 'flow' }, payload })).status).toBe(403);
+    expect((await createSession(t, { user: { ...user, installationId: 'different' }, payload })).status).toBe(403);
+    expect((await createSession(t, { user, payload: { ...payload, tools: ['report_question'] } })).status).toBe(403);
+    const before = await t.app.inject({ url: '/v1/ai/models', headers: modelHeaders });
+    expect(before.json().operations.some(x => x.operation === 'coatcard_live')).toBe(true);
+    enrolled.recycle();
+    expect((await createSession(t, { user, payload })).status).toBe(403);
+    const after = await t.app.inject({ url: '/v1/ai/models', headers: modelHeaders });
+    expect(after.json().operations.some(x => x.operation === 'coatcard_live')).toBe(false);
+    expect(t.state.sessions.size).toBe(0);
+  });
+
+  it('refuses consumed tickets without bearer and refuses revoked grants before provider startup', async () => {
+    const enrolled = wiring();
+    const t = await boot({ coatcard: enrolled.candidate });
+    const noBearer = await createSession(t, { user, payload });
+    expect(noBearer.status).toBe(201);
+    const missing = connect(t, noBearer.json.ticket);
+    await missing.opened;
+    missing.hello(noBearer.json.session_id, installationId);
+    await missing.closed;
+    expect(t.upstreams[0]?.sent).toHaveLength(0);
+    const revoked = await createSession(t, { user, payload });
+    expect(revoked.status).toBe(201);
+    enrolled.revoke();
+    expect(await connect(t, revoked.json.ticket, { headers: token(t) }).rejected).toBe(403);
+    expect(t.upstreams.length).toBe(1);
+    await waitFor(() => t.state.releases.credential === 2);
+  });
+
+  async function openCoatcard(t) {
+    const created = await createSession(t, { user, payload });
+    expect(created.status).toBe(201);
+    const client = connect(t, created.json.ticket, { headers: token(t) });
+    await client.opened;
+    client.send({ type: 'hello', session_id: created.json.session_id, installation_id: installationId, access_token: 'verified' });
+    await waitFor(() => client.has('ready'));
+    return { client, upstream: t.upstreams.at(-1) };
+  }
+
+  it('sends and receives audio, surfaces transcripts, and uses durable close accounting', async () => {
+    const t = await boot({ coatcard: wiring().candidate });
+    const { client, upstream } = await openCoatcard(t);
+    client.ws.send(pcm(3200));
+    await waitFor(() => upstream.sent.length === 1);
+    expect(upstream.sent[0].type).toBe('audio');
+    upstream.emit({ type: 'audio', data: pcm(4800) });
+    upstream.emit({ type: 'transcript', role: 'input', text: 'hello', final: true });
+    await waitFor(() => client.binary.length === 1 && client.has('transcript'));
+    expect(client.binary[0]).toEqual(pcm(4800));
+    client.send({ type: 'close' });
+    await client.closed;
+    await waitFor(() => t.state.releases.credential === 1);
+    expect(t.state.events).toHaveLength(1);
+    expect(t.state.events[0].status).toBe('SUCCEEDED');
+  });
+
+  it('revokes an open session on reauth even with another valid same-installation JWT', async () => {
+    const enrolled = wiring();
+    const t = await boot({ coatcard: enrolled.candidate });
+    const { client } = await openCoatcard(t);
+    enrolled.revoke();
+    client.send({ type: 'reauth', access_token: 'verified' });
+    await client.closed;
+    expect(client.has('auth_extended')).toBe(false);
+    await waitFor(() => t.state.releases.credential === 1);
+    expect(t.state.events[0].status).toBe('CANCELLED');
+  });
+
+  it('rejects text on the audio-only pilot without forwarding it upstream', async () => {
+    const t = await boot({ coatcard: wiring().candidate });
+    const { client, upstream } = await openCoatcard(t);
+    client.send({ type: 'text', text: 'must not forward' });
+    await client.closed;
+    expect(upstream.sent).toHaveLength(0);
   });
 });

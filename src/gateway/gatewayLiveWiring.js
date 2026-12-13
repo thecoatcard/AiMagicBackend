@@ -1,6 +1,7 @@
 import { selectGatewayCredentialId } from '../db/credentials.js';
 import { GATEWAY_CAPABILITY_PROFILES } from './capabilityPolicy.js';
-import { LIVE_CAPABILITY_PROFILES, mergeLiveProfiles } from './liveProfiles.js';
+import { pilotLiveProfiles, mergeLiveProfiles } from './liveProfiles.js';
+import { createCoatcardLiveGrant } from './live/coatcardLiveGrant.js';
 import { createGeminiLiveUpstream } from './live/geminiLiveUpstream.js';
 
 /**
@@ -12,11 +13,13 @@ import { createGeminiLiveUpstream } from './live/geminiLiveUpstream.js';
 export function createGatewayLiveWiring({
   selectCredential = selectGatewayCredentialId,
   getAssignedModel = async () => null,
-  profiles = mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES, LIVE_CAPABILITY_PROFILES),
+  coatcardGrant = createCoatcardLiveGrant(),
+  profiles = mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES, pilotLiveProfiles(coatcardGrant.enabled)),
   createUpstreamImpl = createGeminiLiveUpstream,
 } = {}) {
   return {
     profiles,
+    authorizeCoatcard: coatcardGrant.authorize,
 
     async prepareLive({ user, profile, input }) {
       if (profile?.kind !== 'live') return null;

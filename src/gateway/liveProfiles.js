@@ -150,6 +150,10 @@ export async function coatcardLivePolicyFixture({
   return COATCARD_LIVE_FIXTURE.coatcard_live;
 }
 
+export function pilotLiveProfiles(enabled) {
+  return enabled === true ? { ...LIVE_CAPABILITY_PROFILES, coatcard: COATCARD_LIVE_FIXTURE } : LIVE_CAPABILITY_PROFILES;
+}
+
 /** HTTP profiles plus Live profiles. A name used by both tables is a bug. */
 export function mergeLiveProfiles(base, live = LIVE_CAPABILITY_PROFILES) {
   const merged = {};

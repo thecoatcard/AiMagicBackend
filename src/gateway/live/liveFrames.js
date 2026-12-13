@@ -26,7 +26,7 @@ function image(value, maxChars) {
  * rebuilt frame (only known fields), or { ok: false, code } where code is
  * INVALID_FRAME or FRAME_TOO_LARGE. Ordering rules live in the session.
  */
-export function parseClientControlFrame(text, { maxMessageBytes }) {
+export function parseClientControlFrame(text, { maxMessageBytes, coatcardHello = false }) {
   if (Buffer.byteLength(text) > maxMessageBytes) return { ok: false, code: 'FRAME_TOO_LARGE' };
   let frame;
   try { frame = JSON.parse(text); } catch { return { ok: false, code: 'INVALID_FRAME' }; }
@@ -34,9 +34,13 @@ export function parseClientControlFrame(text, { maxMessageBytes }) {
   const bad = { ok: false, code: 'INVALID_FRAME' };
   switch (frame.type) {
     case 'hello':
-      if (!exactKeys(frame, ['type', 'session_id', 'installation_id']) ||
-          !ID.test(frame.session_id ?? '') || !ID.test(frame.installation_id ?? '')) return bad;
-      return { ok: true, frame: { type: 'hello', session_id: frame.session_id, installation_id: frame.installation_id } };
+      if (!exactKeys(frame, coatcardHello ? ['type', 'session_id', 'installation_id', 'access_token'] : ['type', 'session_id', 'installation_id']) ||
+          !ID.test(frame.session_id ?? '') || !ID.test(frame.installation_id ?? '') ||
+          (coatcardHello && (typeof frame.access_token !== 'string' ||
+            !frame.access_token.length || frame.access_token.length > MAX_TOKEN_CHARS))) return bad;
+      return { ok: true, frame: { type: 'hello', session_id: frame.session_id, installation_id: frame.installation_id,
+        ...(coatcardHello && { access_token: frame.access_token }),
+      } };
     case 'close':
       return exactKeys(frame, ['type']) ? { ok: true, frame: { type: frame.type } } : bad;
     case 'audio_end': {

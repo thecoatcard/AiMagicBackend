@@ -69,6 +69,7 @@ export function attachLiveRelay({
       return cancelConsumed(record, 'ticket_auth_expired');
     }
     const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
+    const isCoatcard = record.handle.operation === 'coatcard_live';
     if (bearer) {
       // Optional second proof. A different installation's token is refused.
       const auth = await deps.validateAccessToken(bearer).catch(() => null);
@@ -78,6 +79,10 @@ export function attachLiveRelay({
         reject(socket, 403);
         return cancelConsumed(record, 'binding_mismatch');
       }
+    }
+    if (isCoatcard && !(await deps.authorizeCoatcard?.(record.handle).catch(() => false))) {
+      reject(socket, 403);
+      return cancelConsumed(record, 'coatcard_grant_revoked');
     }
     if (draining) {
       reject(socket, 503);

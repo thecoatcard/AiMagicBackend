@@ -53,6 +53,7 @@ export async function gatewayCapabilitiesRoutes(fastify, {
   profiles = mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES, LIVE_CAPABILITY_PROFILES),
   httpEnabled = false,
   liveEnabled = false,
+  authorizeCoatcard = async () => false,
 } = {}) {
   function requireInstallation(request, reply) {
     reply.header('Cache-Control', 'no-store');
@@ -64,10 +65,19 @@ export async function gatewayCapabilitiesRoutes(fastify, {
     return user;
   }
 
+  async function profilesForUser(user) {
+    const productProfiles = Object.hasOwn(profiles, user.product) ? profiles[user.product] : null;
+    if (!productProfiles?.coatcard_live) return productProfiles;
+    const { coatcard_live, ...other } = productProfiles;
+    return liveEnabled && await authorizeCoatcard({
+      accountEmail: user.email, installationId: user.installationId, product: user.product,
+    }) ? productProfiles : other;
+  }
+
   fastify.get('/v1/ai/models', async (request, reply) => {
     const user = requireInstallation(request, reply);
     if (!user) return;
-    const productProfiles = Object.hasOwn(profiles, user.product) ? profiles[user.product] : null;
+    const productProfiles = await profilesForUser(user);
     return {
       policy_version: GATEWAY_POLICY_VERSION,
       product: user.product,
@@ -78,7 +88,7 @@ export async function gatewayCapabilitiesRoutes(fastify, {
   fastify.get('/v1/ai/status', async (request, reply) => {
     const user = requireInstallation(request, reply);
     if (!user) return;
-    const productProfiles = Object.hasOwn(profiles, user.product) ? profiles[user.product] : null;
+    const productProfiles = await profilesForUser(user);
     const hasHttp = Boolean(productProfiles && Object.values(productProfiles).some(p => p.kind !== 'live'));
     const hasLive = Boolean(productProfiles && Object.values(productProfiles).some(p => p.kind === 'live'));
     const http = httpEnabled && hasHttp;

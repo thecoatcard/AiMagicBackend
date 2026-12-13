@@ -1,27 +1,38 @@
-# Coatcard Live: contract fixture, not a release
+# Coatcard Live: staged pilot, off by default
 
-At production source baseline e21b153 the native installation endpoint
-already accepts `product: "coatcard"` for an authenticated account. Use the
-existing OTP sign-in followed by `POST /auth/v2/installations/session`,
-platform/version registration, and securely stored rotating installation
-refresh credentials. Refresh uses the same installation ID. Do not relabel
-a Flow/Web token or copy refresh credentials. Legacy installs should obtain a
-fresh Coatcard installation session; no product-name DB backfill is needed.
+Both `GATEWAY_LIVE_ENABLED=true` and the independent
+`GATEWAY_COATCARD_LIVE_ENABLED=true` plus valid explicit grants are required.
+There is no Coatcard Live entitlement inferred from Premium, email,
+installation registration or an existing Flow/Web/Interview grant. Empty,
+malformed or conflicting grants disable the pilot. The system will not infer
+that a legacy session belongs to a recreated account.
 
-Proposed Live request: `POST /v1/ai/live/sessions` with a current v2 bearer,
-a new Idempotency-Key per attempt, and
-`{"operation":"coatcard_live","model":"live_voice","tools":[]}`. The fixture
-tests policy only. Deployed routes and capability discovery are unchanged.
+An operator must independently verify a fresh OTP login to the intended
+immutable account and capture its newly issued native Coatcard installation
+UUID; do not enroll a stale session restored from cache or accept emailed IDs
+without verification. After separately verifying these IDs, configure the
+comma-separated pairs `<24-hex immutable Mongo users._id>:<native installation UUID>`
+(maximum 25). Configuration is operator-managed and read on process startup.
+Remove the pair or disable the feature and restart to withdraw the grant;
+revoking the installation or deactivating/deleting the account does not need
+a config reload. A newly registered or recreated account cannot inherit a
+previous pair even if the email is reused. No DB migration or changes to login
+or refresh issuance are required.
 
-The backend has no verified product entitlement for Coatcard Live. The
-ability to register an installation does not prove access; Premium alone is
-not a documented Coatcard Live entitlement. Before connecting server routes,
-establish authoritative server-controlled enrollment and an independent
-opt-in switch. Check active account, product-bound v2 installation and
-eligibility on discovery, admission, upgrade before provider connection,
-and during periodic/reauth authorization so revoked grants end a session.
-Capacity is proposed only; review quotas, shared balance and credential/model
-scope rather than expanding existing limits. If launch is audio-only, reject
-video/text/cleanup frames in the relay; its generic implementation permits
-them independent of the fixture. Verify on isolated accounts against a fake
-upstream before considering a real pilot. No deployment or secrets needed.
+Use only the product-bound native v2 bearer and rotating installation refresh.
+`POST /v1/ai/live/sessions` with a fresh Idempotency-Key on each session plus
+`{"operation":"coatcard_live","model":"live_voice","tools":[]}`.
+Upgrade with the issued single-use ticket subprotocol; then send the normal
+`hello` session and installation identifiers plus `access_token` (native v2
+access token, never the refresh token); no token in the URL. No provider call
+can start before fresh hello proof and entitlement pass. Only the Coatcard
+operation accepts this extra hello field. The relay rejects video, text,
+tool-result and cleanup instructions for this audio-only pilot.
+
+No production deployment or enrollments have been performed. Before opening
+a staged real pilot verify product credential scope, assigned audio model, the
+approved quotas and actual mic/playback on an owned pilot installation. Record
+readiness and first-audio timing without recording auth tokens or audio. An
+unenrolled account should not discover or use the operation. Roll back by
+disabling the independent Coatcard feature and redeploying; no existing
+product's profile or quota is changed.

@@ -46,7 +46,7 @@ export async function gatewayLiveRoutes(fastify, {
   profiles = GATEWAY_CAPABILITY_PROFILES, prepareLive, createUpstream,
   ticketStore, durability, getLiveSession = getLiveSessionRecord,
   checkAuthorization, validateAccessToken, authExpiryMs, now = Date.now, log,
-  drainGraceMs = 0, onRelay, cleanup,
+  drainGraceMs = 0, onRelay, cleanup, authorizeCoatcard = async () => false,
 } = {}) {
   const enabled = typeof prepareLive === 'function' && typeof createUpstream === 'function';
   let relay = null;
@@ -80,7 +80,7 @@ export async function gatewayLiveRoutes(fastify, {
     log ??= (event, fields) => fastify.log.warn({ event, ...fields }, 'live gateway');
     relay = attachLiveRelay({
       server: fastify.server, ticketStore, durability, createUpstream, log, drainGraceMs,
-      deps: { now, checkAuthorization, validateAccessToken, onConsumed: forgetTicket, ...(cleanup && { cleanup }) },
+      deps: { now, checkAuthorization, validateAccessToken, authorizeCoatcard, onConsumed: forgetTicket, ...(cleanup && { cleanup }) },
     });
     // Node's server.close waits for upgraded sockets. Drain them before that wait.
     fastify.addHook('preClose', async () => {
@@ -120,6 +120,10 @@ export async function gatewayLiveRoutes(fastify, {
       const expiresAt = await authExpiryMs(request);
       if (!Number.isFinite(expiresAt) || expiresAt <= now()) return problem(reply, 401, 'UNAUTHORIZED', 'Installation session required');
       if (reply.raw.destroyed) return;
+      if (input.operation === 'coatcard_live' && (user.product !== 'coatcard' || !(await authorizeCoatcard({
+        accountEmail: user.email, installationId: user.installationId, product: user.product,
+      })))) return problem(reply, 403, 'CAPABILITY_DENIED', 'The requested capability is unavailable');
+      signal.throwIfAborted();
       const prepared = await prepareLive({ user, profile: policy.profile, input: { operation: input.operation, model: input.model }, signal });
       signal.throwIfAborted();
       if (!prepared) return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
