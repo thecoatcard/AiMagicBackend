@@ -73,7 +73,16 @@ function signInFailure(error, reply) {
   return reply.code(503).send({ error: 'Sign-in temporarily unavailable', code: 'UNAVAILABLE' });
 }
 
-export async function authRoutes(fastify) {
+export async function authRoutes(fastify, { checkCoatcardLive = async () => false } = {}) {
+  const canCheckCoatcardLive = user => Boolean(user?.email && !user.impersonated &&
+    !user.supportSession && user.sessionClient !== ADMIN_MOBILE_CLIENT && user.sessionVersion !== 'v2');
+
+  fastify.get('/auth/v2/coatcard/live/availability', { preHandler: [authenticate] }, async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return { available: canCheckCoatcardLive(request.user) && await checkCoatcardLive(request.user) };
+  });
+
+
   fastify.post('/auth/v2/web/session', {
     preHandler: [authenticate, requireWebBff],
     schema: {
@@ -150,6 +159,7 @@ export async function authRoutes(fastify) {
         required: ['product', 'platform', 'version'],
         properties: {
           product: { type: 'string', enum: ['flow', 'interview', 'dictation', 'coatcard'] },
+          purpose: { type: 'string', enum: ['coatcard_live'] },
           platform: { type: 'string', enum: ['windows', 'macos', 'linux', 'android'] },
           version: { type: 'string', minLength: 1, maxLength: 100 },
           public_key: { type: 'string', minLength: 16, maxLength: 4096 },
@@ -159,6 +169,18 @@ export async function authRoutes(fastify) {
   }, async (request, reply) => {
     if (request.user?.impersonated || request.user?.supportSession) {
       return reply.status(403).send({ error: 'Support sessions cannot register installations', code: 'FORBIDDEN' });
+    }
+    if (request.body.purpose === 'coatcard_live') {
+      reply.header('Cache-Control', 'no-store');
+      if (request.body.product !== 'coatcard') {
+        return reply.code(400).send({ error: 'Invalid installation purpose', code: 'INVALID_REQUEST' });
+      }
+      if (!canCheckCoatcardLive(request.user)) {
+        return reply.code(403).send({ error: 'Installation sign-in unavailable', code: 'FORBIDDEN' });
+      }
+      if (!await checkCoatcardLive(request.user)) {
+        return reply.code(503).send({ error: 'Live voice temporarily unavailable', code: 'GATEWAY_UNAVAILABLE' });
+      }
     }
     try {
       const session = await createInstallationSession({
