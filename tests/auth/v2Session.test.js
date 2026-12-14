@@ -72,6 +72,7 @@ vi.mock('../../src/db/users.js', () => ({
 
 import { createInstallationSession, logoutInstallationSession, rotateInstallationSession, validateInstallationAccessToken } from '../../src/auth/v2Session.js';
 import { revokeInstallation } from '../../src/db/installations.js';
+import { getMaxSessionsUser } from '../../src/redis/systemConfig.js';
 
 beforeEach(() => {
   state.installations.length = 0;
@@ -172,6 +173,14 @@ describe('v2 installation session lifecycle', () => {
 
 describe('per product session limit', () => {
   const login = (product, email = 'user@example.test') => createInstallationSession({ accountEmail: email, role: 'user', product, platform: product === 'web' ? 'web' : 'windows', version: '1.0.0' });
+
+  it('keeps a new installation usable if a saved session limit is below one', async () => {
+    getMaxSessionsUser.mockResolvedValueOnce(-2);
+    const session = await login('flow');
+    expect(session.superseded).toBe(0);
+    expect(state.installations).toHaveLength(1);
+    expect(state.installations[0].state).toBe('active');
+  });
 
   it('keeps one active login per product and signs the previous device out', async () => {
     const first = await login('flow');

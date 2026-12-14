@@ -1,7 +1,7 @@
 // Cleans the final transcript of a Live session inside the gateway, so the client does not send the text
 // back in a second HTTP request. It runs the same text generation as POST /v1/ai/generate (same profile,
 // quota, key rotation and usage records), just from the session instead of a request.
-import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../capabilityPolicy.js';
 import { getSharedAccountQuota } from '../sharedAccountQuota.js';
 import { executeFastRequest } from '../fast/executeFastRequest.js';
@@ -46,7 +46,7 @@ export function createLiveCleanup({ prepare, profiles = GATEWAY_CAPABILITY_PROFI
         signal,
         request: {
           accountEmail: user.email, installationId: user.installationId, product: user.product, operation,
-          idempotencyKey: randomUUID(),
+          idempotencyKey: createHash('sha256').update(JSON.stringify([handle.sessionId, MODEL, parsed])).digest('hex').slice(0, 36),
           payload: { model: MODEL, input: { ...parsed }, tools: [] },
         },
       });

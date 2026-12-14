@@ -82,7 +82,7 @@ function isActiveUser(user) {
  * interview each have their own slot.
  */
 async function enforceInstallationLimit({ accountEmail, role, product, keep }) {
-  const limit = (role === 'admin' || role === 'owner') ? await getMaxSessionsAdmin() : await getMaxSessionsUser();
+  const limit = Math.max(1, (role === 'admin' || role === 'owner') ? await getMaxSessionsAdmin() : await getMaxSessionsUser());
   const active = await listActiveInstallations(accountEmail, product);
   // Concurrent sign-ins must agree on the winners (newest, then Mongo _id).
   // Keeping each caller's own installation can revoke both of them.
