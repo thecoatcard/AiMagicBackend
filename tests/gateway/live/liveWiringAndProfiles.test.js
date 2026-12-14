@@ -31,6 +31,27 @@ describe('live profiles and gatewayLiveWiring', () => {
     expect(authorizeGatewayCapability({ product: 'dictation', operation: 'dictation_live', model: 'live_stt', tools: ['report_question'] }, merged).allowed).toBe(false);
   });
 
+  it('wires Coatcard voice without tools, cross-product access, or relaxed admission', async () => {
+    const selectCredential = vi.fn().mockResolvedValue(credentialId);
+    const wiring = createGatewayLiveWiring({ selectCredential });
+    const input = { operation: 'coatcard_live', model: 'live_voice', tools: [] };
+    const user = { product: 'coatcard' };
+    const profile = wiring.profiles.coatcard.coatcard_live;
+    expect(authorizeGatewayCapability({ ...user, ...input }, wiring.profiles).allowed).toBe(true);
+    expect(authorizeGatewayCapability({ ...input, product: 'web' }, wiring.profiles).allowed).toBe(false);
+    expect(authorizeGatewayCapability({ ...user, ...input, tools: ['report_question'] }, wiring.profiles).allowed).toBe(false);
+    expect(authorizeGatewayCapability({ ...user, ...input, model: 'live_stt' }, wiring.profiles).allowed).toBe(false);
+    const prepared = await wiring.prepareLive({ user, profile, input });
+    expect(selectCredential).toHaveBeenCalledExactlyOnceWith(user);
+    expect(prepared.reservation).toMatchObject({
+      limits: { requests: 30, tokens: 600_000, concurrent: 2 },
+      units: { requests: 1, tokens: 30_000, concurrent: 1 },
+    });
+    expect(profile.live.config).toMatchObject({
+      responseModalities: ['AUDIO'], inputTranscription: true, outputTranscription: true,
+    });
+  });
+
   it('throws when a live profile collides with an HTTP profile name', () => {
     const colliding = { web: { web_chat: LIVE_CAPABILITY_PROFILES.flow.flow_live } };
     expect(() => mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES, colliding)).toThrow(/collides/);

@@ -88,6 +88,26 @@ describe('GET /v1/ai/models and GET /v1/ai/status', () => {
     });
   });
 
+  it('advertises only Coatcard Live and keeps it unavailable without Live wiring', async () => {
+    const headers = { authorization: `Bearer ${tokenFor('coatcard')}` };
+    const models = await appEnabled.inject({ method: 'GET', url: '/v1/ai/models', headers });
+    expect(models.statusCode).toBe(200);
+    expect(models.json().operations).toEqual([expect.objectContaining({
+      operation: 'coatcard_live', models: ['live_voice'], tools: [], enabled: true,
+    })]);
+    const enabled = await appEnabled.inject({ method: 'GET', url: '/v1/ai/status', headers });
+    expect(enabled.json()).toMatchObject({ product: 'coatcard', capabilities: { http: false, live: true } });
+    const disabled = await appDisabled.inject({ method: 'GET', url: '/v1/ai/status', headers });
+    expect(disabled.json()).toMatchObject({ status: 'unavailable', capabilities: { http: false, live: false } });
+    const noCredential = await appEnabled.inject({
+      method: 'POST', url: '/v1/ai/live/sessions',
+      headers: { ...headers, 'idempotency-key': 'coatcard-no-credential' },
+      payload: { operation: 'coatcard_live', model: 'live_voice', tools: [] },
+    });
+    expect(noCredential.statusCode).toBe(503);
+    expect(noCredential.json().code).toBe('GATEWAY_UNAVAILABLE');
+  });
+
   it('reports unavailable when neither HTTP nor Live wiring is active', async () => {
     const res = await appDisabled.inject({
       method: 'GET',
