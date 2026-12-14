@@ -28,15 +28,30 @@ function requireProduct(product) {
   return product;
 }
 
+// The original default pool predates Coatcard. Match the complete set only,
+// regardless of ordering. Keep narrower assignments and stored scopes intact.
+const ORIGINAL_POOL = ['web', 'flow', 'dictation', 'interview', 'api'];
+
 function productScope(product) {
-  const products = product === SHARED_PROVIDER_PRODUCT ? SHARED_PROVIDER_PRODUCTS : null;
-  return {
+  const base = {
     owner: 'platform',
     kind: 'provider_api_key',
     state: 'active',
     quarantined: { $ne: true },
-    'scope.products': products
-      ? { $type: 'array', $in: products }
+  };
+  if (product === 'coatcard') {
+    return {
+      ...base,
+      $or: [
+        { 'scope.products': { $type: 'array', $eq: product } },
+        { 'scope.products': { $all: ORIGINAL_POOL, $size: ORIGINAL_POOL.length } },
+      ],
+    };
+  }
+  return {
+    ...base,
+    'scope.products': product === SHARED_PROVIDER_PRODUCT
+      ? { $type: 'array', $in: SHARED_PROVIDER_PRODUCTS }
       : { $type: 'array', $eq: requireProduct(product) },
   };
 }

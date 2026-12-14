@@ -30,6 +30,20 @@ describe('selectGatewayCredentialId()', () => {
     await expect(selectGatewayCredentialId({ product: 'Bad Product' })).rejects.toThrow(TypeError);
   });
 
+  it('allows Coatcard only by explicit scope or the complete original default pool', async () => {
+    find.mockReturnValue({ limit: () => ({ toArray: async () => [] }) });
+    await selectGatewayCredentialId({ product: 'coatcard' });
+    const filter = find.mock.lastCall[0];
+    expect(filter).toMatchObject({
+      owner: 'platform', kind: 'provider_api_key', state: 'active',
+      quarantined: { $ne: true }, gateway_cooldown_until: { $not: { $gt: expect.any(Date) } },
+    });
+    expect(filter.$or).toEqual([
+      { 'scope.products': { $type: 'array', $eq: 'coatcard' } },
+      { 'scope.products': { $all: ['web', 'flow', 'dictation', 'interview', 'api'], $size: 5 } },
+    ]);
+  });
+
   it('excludes credentials already tried for this model', async () => {
     find.mockReturnValue({ limit: () => ({ toArray: async () => [] }) });
     await selectGatewayCredentialId({ product: 'web', excludeIds: [id] });

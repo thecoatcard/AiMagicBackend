@@ -17,6 +17,7 @@ describe('seedGatewayCredentials', () => {
 
   it('registers api as a gateway product without accepting it for installations', async () => {
     expect(GATEWAY_PRODUCTS).toContain('api');
+    expect(GATEWAY_PRODUCTS).toContain('coatcard');
     await expect(createInstallation({
       accountEmail: 'developer@example.test', product: 'api', platform: 'windows', version: '1',
     })).rejects.toThrow('Unsupported product');

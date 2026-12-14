@@ -190,7 +190,7 @@ describe('legacy key bulk import routes', () => {
     });
     expect(promoteStagedCredentialToGateway).toHaveBeenCalledWith({
       credentialId: credId,
-      products: ['web', 'flow', 'dictation', 'interview', 'api'],
+      products: ['web', 'flow', 'dictation', 'interview', 'api', 'coatcard'],
     });
     expect(createEncryptedCredential).not.toHaveBeenCalled();
   });
