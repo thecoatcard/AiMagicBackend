@@ -53,7 +53,9 @@ export function createGatewayLiveWiring({
         credentialId: handle.credentialId,
         credentialLease: handle.credentialLease,
         providerModel,
-        config: profile.live.config,
+        config: handle.product === 'coatcard' && !handle.tools?.includes('maya_chat')
+          ? LIVE_CAPABILITY_PROFILES.web.web_live.live.config
+          : profile.live.config,
         closeTimeoutMs: handle.limits.upstreamCloseTimeoutMs,
       });
     },

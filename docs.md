@@ -526,6 +526,12 @@ Response `200`:
 
 Real-time audio sessions (speech to text, voice chat, interview agent). Create a session over HTTP, then connect with the one-use ticket.
 
+### Coatcard desktop chat
+
+Start with `{"operation":"coatcard_live","model":"live_voice","tools":["maya_chat"]}` using a Coatcard installation token. Omitting tools keeps the voice-only setup. The gateway supplies Maya’s voice instructions and advertises a single desktop function for opted-in sessions.
+
+A `maya_chat` call carries `args.request`, a natural-language request for the desktop agent. Route it through chat with the active workspace, mode and permission prompts. Return a `tool_result` with the matching call ID and name, plus a response object containing the result or an error. Cancel pending work on `tool_cancel` or disconnect. A tool request never grants approval.
+
 ### 4.1 `POST /v1/ai/live/sessions`
 
 Headers: `Authorization`, `Idempotency-Key`. Body (max 4 KB, no other fields):
@@ -534,7 +540,7 @@ Headers: `Authorization`, `Idempotency-Key`. Body (max 4 KB, no other fields):
 |---|---|---|
 | `operation` | string | yes. A live operation: `web_live`, `flow_live`, `interview_live`, `dictation_live` |
 | `model` | string | yes. `live_voice` or `live_stt` as listed by `/v1/ai/models` |
-| `tools` | string[] | no. For `interview_live` only `report_question` |
+| `tools` | string[] | Optional. `interview_live` accepts `report_question`. `coatcard_live` accepts `maya_chat`. |
 
 Response `201`:
 

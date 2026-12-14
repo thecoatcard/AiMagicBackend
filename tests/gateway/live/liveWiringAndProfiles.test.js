@@ -31,7 +31,7 @@ describe('live profiles and gatewayLiveWiring', () => {
     expect(authorizeGatewayCapability({ product: 'dictation', operation: 'dictation_live', model: 'live_stt', tools: ['report_question'] }, merged).allowed).toBe(false);
   });
 
-  it('wires Coatcard voice without tools, cross-product access, or relaxed admission', async () => {
+  it('keeps voice-only Coatcard sessions compatible without relaxing admission', async () => {
     const selectCredential = vi.fn().mockResolvedValue(credentialId);
     const wiring = createGatewayLiveWiring({ selectCredential });
     const input = { operation: 'coatcard_live', model: 'live_voice', tools: [] };
@@ -50,6 +50,21 @@ describe('live profiles and gatewayLiveWiring', () => {
     expect(profile.live.config).toMatchObject({
       responseModalities: ['AUDIO'], inputTranscription: true, outputTranscription: true,
     });
+  });
+
+  it('declares the chat bridge only for opted-in Coatcard Live sessions', () => {
+    const wiring = createGatewayLiveWiring({ createUpstreamImpl: ({ config }) => config });
+    const handle = { product: 'coatcard', operation: 'coatcard_live', model: 'live_voice', tools: ['maya_chat'], limits: wiring.profiles.coatcard.coatcard_live.live.limits };
+    expect(authorizeGatewayCapability(handle, wiring.profiles).allowed).toBe(true);
+    const setup = wiring.createUpstream({ handle });
+    expect(setup.toolDeclarations.map(t => t.name)).toEqual(['maya_chat']);
+    for (const rule of ['maya_chat', 'Maya AI', 'Composio', 'approval cards', 'Plan mode', 'user’s language', 'Do not speak passwords']) {
+      expect(setup.systemInstruction).toContain(rule);
+    }
+    const old = wiring.createUpstream({ handle: { ...handle, tools: [] } });
+    expect(old.toolDeclarations).toBeUndefined();
+    expect(old.systemInstruction).toBeUndefined();
+    expect(authorizeGatewayCapability({ ...handle, product: 'web', operation: 'web_live' }, wiring.profiles).allowed).toBe(false);
   });
 
   it('throws when a live profile collides with an HTTP profile name', () => {

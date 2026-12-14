@@ -130,7 +130,7 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
   async function checkCoatcardLive(user) {
     const profile = liveGateway.profiles?.coatcard?.coatcard_live;
     if (!liveRelay || liveRelay.isDraining() || profile?.kind !== 'live' ||
-        !profile.models.includes('live_voice') || profile.tools.length !== 0) return false;
+        !profile.models.includes('live_voice') || profile.tools.some(name => name !== 'maya_chat')) return false;
     try {
       // Preparation checks for an eligible credential without acquiring a lease or calling a provider.
       const prepared = await liveGateway.prepareLive({
