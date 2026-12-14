@@ -125,7 +125,24 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
 
   // Public routes — no auth required
   fastify.register(healthRoutes);
-  fastify.register(authRoutes);
+  const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring({ getAssignedModel }) : {});
+  let liveRelay;
+  async function checkCoatcardLive(user) {
+    const profile = liveGateway.profiles?.coatcard?.coatcard_live;
+    if (!liveRelay || liveRelay.isDraining() || profile?.kind !== 'live' ||
+        !profile.models.includes('live_voice') || profile.tools.length !== 0) return false;
+    try {
+      // Preparation checks for an eligible credential without acquiring a lease or calling a provider.
+      const prepared = await liveGateway.prepareLive({
+        user: { ...user, product: 'coatcard' }, profile,
+        input: { operation: 'coatcard_live', model: 'live_voice', tools: [] },
+      });
+      return Boolean(prepared?.credentialId) && !liveRelay.isDraining();
+    } catch {
+      return false;
+    }
+  }
+  fastify.register(authRoutes, { checkCoatcardLive });
   fastify.register(developerOpenApiRoutes, { prefix: '/api/v1' });
   const apiGateway = developerApi?.gateway ?? createGatewayWiring({
     getAssignedModel: getApiAssignedModel,
@@ -159,7 +176,6 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
     // generate, stream, batch — rate-limited per user (via route-level preHandler)
     instance.register(generateRoutes);
     const httpGateway = gateway ?? (config.gatewayHttpEnabled ? createGatewayWiring({ getAssignedModel, resolveTextModels: resolveAdminTextModels, getTokenLimitOverrides: getGatewayTokenLimits }) : {});
-    const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring({ getAssignedModel }) : {});
     instance.register(gatewayInferenceRoutes, httpGateway);
     instance.register(gatewayCapabilitiesRoutes, {
       ...(liveGateway.profiles && { profiles: liveGateway.profiles }),
@@ -169,7 +185,9 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
     instance.register(gatewayStatusRoutes);
     instance.register(gatewayUsageRoutes);
     // Live stays unavailable until GATEWAY_LIVE_ENABLED=true or the server supplies prepareLive and createUpstream.
-    instance.register(gatewayLiveRoutes, { ...liveGateway, cleanup: liveGateway.cleanup ?? createLiveCleanup({ prepare: httpGateway.prepare }) });
+    instance.register(gatewayLiveRoutes, { ...liveGateway, cleanup: liveGateway.cleanup ?? createLiveCleanup({ prepare: httpGateway.prepare }),
+      onRelay(relay) { liveRelay = relay; liveGateway.onRelay?.(relay); },
+    });
     instance.register(streamRoutes);
     instance.register(batchRoutes);
     instance.register(batchStatusRoutes);

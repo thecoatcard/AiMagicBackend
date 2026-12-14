@@ -5,6 +5,8 @@ import { buildProviderOptions } from '../../src/gateway/geminiRequestOptions.js'
 
 const mocks = vi.hoisted(() => ({
   getActiveInstallation: vi.fn(),
+  selectCredential: vi.fn(),
+  createInstallationSession: vi.fn(),
 }));
 
 vi.mock('../../src/db/installations.js', async importOriginal => ({
@@ -12,6 +14,10 @@ vi.mock('../../src/db/installations.js', async importOriginal => ({
   getActiveInstallation: mocks.getActiveInstallation,
 }));
 
+vi.mock('../../src/auth/v2Session.js', async importOriginal => ({
+  ...await importOriginal(),
+  createInstallationSession: mocks.createInstallationSession,
+}));
 let appEnabled;
 let appDisabled;
 
@@ -27,7 +33,7 @@ function tokenFor(product, id = `${product}-inst`) {
 beforeAll(async () => {
   const { buildServer } = await import('../../src/server.js');
   const { createGatewayLiveWiring } = await import('../../src/gateway/gatewayLiveWiring.js');
-  const liveWiring = createGatewayLiveWiring({ selectCredential: async () => null });
+  const liveWiring = createGatewayLiveWiring({ selectCredential: mocks.selectCredential });
   appEnabled = buildServer({
     gateway: {
       ...liveWiring,
@@ -45,6 +51,8 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
+  mocks.selectCredential.mockReset().mockResolvedValue(null);
+  mocks.createInstallationSession.mockReset();
   mocks.getActiveInstallation.mockImplementation(async installationId => {
     const product = installationId.replace(/-inst$/, '');
     return {
@@ -106,6 +114,38 @@ describe('GET /v1/ai/models and GET /v1/ai/status', () => {
     });
     expect(noCredential.statusCode).toBe(503);
     expect(noCredential.json().code).toBe('GATEWAY_UNAVAILABLE');
+  });
+
+  it('preflights without enrollment and rejects unavailable Coatcard voice before installation creation', async () => {
+    const headers = { authorization: `Bearer ${makeToken({ email: 'user@test.com', role: 'user' })}` };
+    const url = '/auth/v2/coatcard/live/availability';
+    const enroll = '/auth/v2/installations/session';
+    const payload = { product: 'coatcard', platform: 'windows', version: '1.0', purpose: 'coatcard_live' };
+    expect((await appEnabled.inject({ method: 'GET', url })).statusCode).toBe(401);
+    const disabled = await appDisabled.inject({ method: 'GET', url, headers });
+    expect(disabled.json()).toEqual({ available: false });
+    expect(disabled.headers['cache-control']).toBe('no-store');
+    expect(mocks.selectCredential).not.toHaveBeenCalled();
+    const absent = await appEnabled.inject({ method: 'GET', url, headers });
+    expect(absent.json()).toEqual({ available: false });
+    expect((await appEnabled.inject({ method: 'POST', url: enroll, headers, payload })).statusCode).toBe(503);
+    expect((await appDisabled.inject({ method: 'POST', url: enroll, headers, payload })).statusCode).toBe(503);
+    expect((await appEnabled.inject({ method: 'POST', url: enroll, headers, payload: { ...payload, product: 'flow' } })).statusCode).toBe(400);
+    expect(mocks.createInstallationSession).not.toHaveBeenCalled();
+
+    mocks.selectCredential.mockResolvedValue('3cdc5326-2007-4f53-8c97-c42603049dec');
+    expect((await appEnabled.inject({ method: 'GET', url, headers })).json()).toEqual({ available: true });
+    expect(mocks.createInstallationSession).not.toHaveBeenCalled();
+    mocks.selectCredential.mockResolvedValueOnce(null);
+    expect((await appEnabled.inject({ method: 'POST', url: enroll, headers, payload })).statusCode).toBe(503);
+    expect(mocks.createInstallationSession).not.toHaveBeenCalled();
+    mocks.createInstallationSession.mockResolvedValue({
+      installation: { installation_id: 'coatcard-inst', product: 'coatcard' },
+      accessToken: 'fake-access', refreshToken: 'fake-refresh', superseded: 0,
+    });
+    const eligible = await appEnabled.inject({ method: 'POST', url: enroll, headers, payload });
+    expect(eligible.statusCode).toBe(200);
+    expect(mocks.createInstallationSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ product: 'coatcard' }));
   });
 
   it('reports unavailable when neither HTTP nor Live wiring is active', async () => {
