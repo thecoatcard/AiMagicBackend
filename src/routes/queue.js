@@ -3,14 +3,34 @@ import { getBatch } from '../db/batches.js';
 
 const BATCH_CHUNK_SIZE = 50;
 
+const QUEUE_PAUSE_PROBE_TIMEOUT_MS = 500;
+
+async function readQueuePauseState(queue) {
+  if (typeof queue.isPaused !== 'function') return undefined;
+  let timer;
+  try {
+    const paused = await Promise.race([
+      queue.isPaused(),
+      new Promise(resolve => { timer = setTimeout(resolve, QUEUE_PAUSE_PROBE_TIMEOUT_MS); }),
+    ]);
+    return typeof paused === 'boolean' ? paused : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function queueRoutes(fastify) {
   // GET /v1/queue/status — queue health and counts
   fastify.get('/v1/queue/status', async () => {
     const queue = getQueue();
     const counts = await queue.getJobCounts('waiting', 'active', 'completed', 'failed', 'delayed', 'paused');
+    const paused = await readQueuePauseState(queue);
     return {
       queue: queue.name,
       counts,
+      ...(paused === undefined ? {} : { paused }),
     };
   });
 

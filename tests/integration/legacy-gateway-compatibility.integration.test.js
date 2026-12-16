@@ -180,6 +180,65 @@ describe('legacy gateway compatibility', () => {
     expect(queue.getJobCounts).toHaveBeenCalledWith('waiting', 'active', 'completed', 'failed', 'delayed', 'paused');
   });
 
+  it.each([
+    ['paused even with zero paused jobs', () => true, true],
+    ['running even with previously counted paused jobs', () => false, false],
+    ['probe failure', () => { throw new Error('private probe failure'); }, undefined],
+    ['non-boolean response', () => null, undefined],
+    ['non-responsive probe', () => new Promise(() => {}), undefined],
+  ])('reports the real global pause state or omits it: %s', async (_name, read, paused) => {
+    const counts = { waiting: 2, active: 1, completed: 4, failed: 0, delayed: 0, paused: paused === false ? 3 : 0 };
+    const queue = {
+      name: 'gemini-batch',
+      getJobCounts: vi.fn().mockResolvedValue(counts),
+      isPaused: vi.fn(async () => read()),
+      pause: vi.fn(),
+      resume: vi.fn(),
+    };
+    vi.mocked(getQueue).mockReturnValue(queue);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/queue/status',
+      headers: { authorization: `Bearer ${makeOwnerToken()}` },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ queue: queue.name, counts, ...(paused === undefined ? {} : { paused }) });
+    expect(queue.isPaused).toHaveBeenCalledOnce();
+    expect(queue.pause).not.toHaveBeenCalled();
+    expect(queue.resume).not.toHaveBeenCalled();
+  });
+
+  it('does not probe queue state when job counts fail', async () => {
+    const queue = {
+      getJobCounts: vi.fn().mockRejectedValue(new Error('queue counts unavailable')),
+      isPaused: vi.fn(),
+    };
+    vi.mocked(getQueue).mockReturnValue(queue);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/queue/status',
+      headers: { authorization: `Bearer ${makeOwnerToken()}` },
+    });
+    expect(res.statusCode).toBe(500);
+    expect(queue.isPaused).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['anonymous', undefined, 401],
+    ['member', makeToken, 403],
+    ['admin', makeAdminToken, 403],
+  ])('does not expose the owner queue status or call BullMQ to %s', async (_role, token, status) => {
+    const getQueueMock = vi.mocked(getQueue);
+    getQueueMock.mockClear();
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/queue/status',
+      ...(token ? { headers: { authorization: `Bearer ${token()}` } } : {}),
+    });
+    expect(res.statusCode).toBe(status);
+    expect(getQueueMock).not.toHaveBeenCalled();
+  });
+
   it('preserves model discovery and user analytics response envelopes', async () => {
     const headers = { authorization: `Bearer ${makeToken()}` };
     const models = await app.inject({ method: 'GET', url: '/v1/models/available', headers });
