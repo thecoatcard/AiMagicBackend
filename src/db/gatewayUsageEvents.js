@@ -22,6 +22,18 @@ const USAGE_COUNTERS = {
   audioOutputDurationMs: 'audio_output_duration_ms',
 };
 
+export const RELAY_AUDIO_COUNTERS = Object.freeze([
+  'audio_input_bytes', 'audio_output_bytes', 'audio_input_duration_ms', 'audio_output_duration_ms',
+]);
+export const RELAY_AUDIO_USAGE_SOURCE = 'estimated';
+
+// These four counters are relay PCM measurements, never provider billing counters.
+// Derive provenance at the response boundary so historical immutable records decode the same way.
+export function withRelayAudioSource(usage) {
+  if (!usage || !RELAY_AUDIO_COUNTERS.some(field => Number.isSafeInteger(usage[field]) && usage[field] >= 0)) return usage;
+  return { ...usage, audio_source: RELAY_AUDIO_USAGE_SOURCE };
+}
+
 function requireUuid(value, field) {
   if (typeof value !== 'string' || !UUID.test(value)) throw new TypeError(`${field} must be a UUID`);
   return value.toLowerCase();

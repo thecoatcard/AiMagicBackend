@@ -142,16 +142,22 @@ describe('POST /v1/ai/generate', () => {
     expectNoAdmission();
   });
 
-  it('denies a blocked account and an unavailable installation store', async () => {
+  it('denies a blocked installation account without admitting the request', async () => {
     const email = 'blocked@test.com';
-    mocks.getActiveInstallation
-      .mockResolvedValueOnce(installFor({ email }))
-      .mockRejectedValueOnce(new Error('fixture database unavailable'));
+    mocks.getActiveInstallation.mockResolvedValueOnce(installFor({ email }));
 
-    expect((await post({ token: installationToken({ email }) })).statusCode).toBe(401);
+    const blocked = await post({ token: installationToken({ email }) });
+    expect(blocked.statusCode).toBe(401);
+    expect(blocked.json()).toEqual({ error: 'account_unavailable', code: 'UNAUTHORIZED' });
+    expectNoAdmission();
+  });
+
+  it('fails closed with a sanitized 503 when installation storage is unavailable', async () => {
+    mocks.getActiveInstallation.mockRejectedValueOnce(new Error('fixture database unavailable'));
+
     const unavailable = await post();
     expect(unavailable.statusCode).toBe(503);
-    expect(unavailable.json().code).toBe('UNAVAILABLE');
+    expect(unavailable.json()).toEqual({ error: 'Authentication service is unavailable', code: 'UNAVAILABLE' });
     expect(unavailable.body).not.toContain('fixture database unavailable');
     expectNoAdmission();
   });

@@ -10,6 +10,7 @@ try {
       apply: { type: 'boolean', default: false },
       'page-size': { type: 'string', default: '500' },
       'max-pages': { type: 'string', default: '10' },
+      resume: { type: 'string' },
     },
   });
   if (!values.database || values.database !== process.env.MONGODB_NAME || !process.env.MONGODB_URI) {
@@ -20,10 +21,11 @@ try {
     apply: values.apply,
     pageSize: Number(values['page-size']),
     maxPages: Number(values['max-pages']),
+    resume: values.resume,
   });
   console.info(JSON.stringify(summary));
 } catch {
-  console.error('Gateway purge failed. Check MongoDB and --database <configured-db> [--apply] [--page-size <n>] [--max-pages <n>].');
+  console.error('Gateway purge failed. Check MongoDB and --database <configured-db> [--apply] [--page-size <n>] [--max-pages <n>] [--resume start|<token>].');
   process.exitCode = 1;
 } finally {
   await client?.close();

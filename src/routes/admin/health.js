@@ -1,4 +1,5 @@
 import { getDb } from '../../db/client.js';
+import { groupGatewayRequests } from '../../db/gatewayUsageAggregation.js';
 import { getRedis } from '../../redis/client.js';
 import { getPoolStats } from '../../redis/keyPool.js';
 import { getQueue } from '../../queue/index.js';
@@ -8,7 +9,9 @@ import { config as nodeConfig } from '../../config.js';
 
 export async function adminHealthRoutes(fastify) {
   // ── GET /v1/admin/health — full system health snapshot ─────────────────────
-  fastify.get('/v1/admin/health', async () => {
+  fastify.get('/v1/admin/health', async (request) => {
+    const now = new Date();
+    const includeGatewayFailures = request.user?.role === 'owner';
     const [
       mongoResult, 
       redisResult, 
@@ -16,31 +19,46 @@ export async function adminHealthRoutes(fastify) {
       queueResult, 
       configResult, 
       failureResult,
+      gatewayFailureResult,
       queueWaitSummary,
       genLatencySummary
     ] = await Promise.allSettled([
       checkMongo(),
       checkRedis(),
       getPoolStats(),
-      getQueue().getJobCounts('waiting', 'active', 'completed', 'failed', 'delayed', 'paused'),
+      checkQueue(),
       getAllSystemConfig(),
       getFailureRateCount(5),
+      includeGatewayFailures ? countGatewayFailures(now) : null,
       getMetricSummary('gemini_queue_wait_ms'),
       getMetricSummary('gemini_request_duration_ms')
     ]);
 
-    const cfg = configResult.status === 'fulfilled' ? configResult.value : {};
-    const failCount = failureResult.status === 'fulfilled' ? failureResult.value : 0;
-    const threshold = parseInt(cfg.alert_failure_threshold, 10) || 10;
-    const activeJobs = queueResult.status === 'fulfilled' ? queueResult.value.active : 0;
+    const configAvailable = configResult.status === 'fulfilled' && configResult.value && typeof configResult.value === 'object';
+    const cfg = configAvailable ? configResult.value : {};
+    const failCount = measuredCount(failureResult);
+    const gatewayFailCount = measuredCount(gatewayFailureResult);
+    const threshold = configAvailable ? (parseInt(cfg.alert_failure_threshold, 10) || 10) : null;
+    const queueAvailable = validCounts(queueResult, queueStates);
+    const poolAvailable = validCounts(poolResult, ['active', 'cooldown', 'disabled', 'total']);
+    const activeJobs = queueAvailable ? queueResult.value.active : 0;
     const concurrency = nodeConfig.workerConcurrency || 1;
+    const probeStatus = {
+      mongo: dependencyStatus(mongoResult),
+      redis: dependencyStatus(redisResult),
+      key_pool: poolAvailable ? 'healthy' : 'unknown',
+      queue: queueAvailable ? 'healthy' : 'unknown',
+      system_config: configAvailable ? 'healthy' : 'unknown',
+      failure_rate: failCount !== null ? 'healthy' : 'unknown',
+      ...(includeGatewayFailures && { gateway_failure_rate: gatewayFailCount !== null ? 'healthy' : 'unknown' }),
+    };
 
     // --- Sync Gauges for Real-time Monitoring ---
-    if (poolResult.status === 'fulfilled') {
+    if (poolAvailable) {
       activeKeysGauge.set(poolResult.value.active);
       cooldownKeysGauge.set(poolResult.value.cooldown + poolResult.value.disabled);
     }
-    if (queueResult.status === 'fulfilled') {
+    if (queueAvailable) {
       const q = queueResult.value;
       queueSizeGauge.set({ state: 'waiting' }, q.waiting);
       queueSizeGauge.set({ state: 'active' }, q.active);
@@ -53,17 +71,22 @@ export async function adminHealthRoutes(fastify) {
 
     // Determine System Pulse
     let pulse = 'healthy';
-    if (failCount > threshold * 2) pulse = 'critical';
-    else if (failCount > threshold || (activeJobs / concurrency) > 0.9) pulse = 'degraded';
+    // The legacy buckets and persisted gateway outcomes are independent signals, not an additive count.
+    const exceeds = (multiple) => threshold !== null && [failCount, gatewayFailCount]
+      .some(count => count !== null && count > threshold * multiple);
+    if (exceeds(2)) pulse = 'critical';
+    else if (exceeds(1) || (activeJobs / concurrency) > 0.9
+      || Object.values(probeStatus).some((status) => status !== 'healthy')) pulse = 'degraded';
 
     return {
-      timestamp:     new Date().toISOString(),
+      timestamp:     now.toISOString(),
       pulse,
-      load_pct:      Math.min(100, Math.round((activeJobs / concurrency) * 100)),
+      probe_status:  probeStatus,
+      ...(queueAvailable ? { load_pct: Math.min(100, Math.round((activeJobs / concurrency) * 100)) } : {}),
       mongo:         settle(mongoResult),
       redis:         settle(redisResult),
-      key_pool:      settle(poolResult),
-      queue:         settle(queueResult),
+      key_pool:      poolAvailable ? poolResult.value : unavailable(),
+      queue:         queueAvailable ? queueResult.value : unavailable(),
       latency: {
         queue_wait:  settle(queueWaitSummary),
         generation: settle(genLatencySummary)
@@ -72,6 +95,9 @@ export async function adminHealthRoutes(fastify) {
         last_5_min:           failCount,
         alert_threshold:      threshold,
       },
+      ...(includeGatewayFailures && {
+        gateway_failure_rate: { last_5_min: gatewayFailCount, alert_threshold: threshold, source: 'durably_recorded' },
+      }),
       system_config: {
         maintenance_mode:     cfg.maintenance_mode    === '1',
         generation_enabled:   cfg.generation_enabled  === '1',
@@ -85,9 +111,44 @@ export async function adminHealthRoutes(fastify) {
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
+const queueStates = ['waiting', 'active', 'completed', 'failed', 'delayed', 'paused'];
+const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+
+function measuredCount(result) {
+  return result.status === 'fulfilled' && isCount(result.value) ? result.value : null;
+}
+
+async function countGatewayFailures(now) {
+  const db = await getDb();
+  // Keep this as an indexed time-slice only. Queued/in-flight outcomes are not available yet.
+  const [result] = await db.collection('gateway_usage_events').aggregate([
+    { $match: { occurred_at: { $gte: new Date(now.getTime() - 5 * 60 * 1000), $lt: now } } },
+    ...groupGatewayRequests(),
+    { $match: { status: 'FAILED' } },
+    { $count: 'failed' },
+  ], { maxTimeMS: 1500, readConcern: { level: 'majority' } }).toArray();
+  return result === undefined ? 0 : result.failed;
+}
+
+function unavailable() {
+  return { status: 'error', error: 'Probe unavailable' };
+}
+
+function validCounts(result, fields) {
+  return result.status === 'fulfilled' && fields.every((field) => isCount(result.value?.[field]));
+}
+
+function dependencyStatus(result) {
+  if (result.status !== 'fulfilled') return 'unknown';
+  return result.value?.status === 'up' ? 'healthy' : 'unhealthy';
+}
+
 function settle(result) {
-  if (result.status === 'fulfilled') return result.value;
-  return { status: 'error', error: result.reason?.message ?? 'unknown' };
+  return result.status === 'fulfilled' ? result.value : unavailable();
+}
+
+async function checkQueue() {
+  return getQueue().getJobCounts(...queueStates);
 }
 
 async function checkMongo() {
@@ -107,7 +168,8 @@ async function checkMongo() {
 async function checkRedis() {
   const redis = getRedis();
   const start = Date.now();
-  await redis.ping();
+  const ping = await redis.ping();
+  if (ping !== 'PONG') return { status: 'degraded' };
   const latencyMs = Date.now() - start;
 
   const info = await redis.info('memory');

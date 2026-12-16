@@ -7,46 +7,127 @@ import { keyRing } from './keyRing.js';
 import { sharedProviderPool } from '../sharedProviderPool.js';
 
 const MAX_ATTEMPTS = 9;
-const RETRY_BUFFER_MAX = 1_000;
+const MAX_UNPUBLISHED_FINISHES = 1_000;
 const RETRY_EVERY_MS = 5_000;
+const SHUTDOWN_DRAIN_MS = 5_000;
+const SHUTDOWN_RETRY_MS = 250;
 
 // Finish work runs after the response is ready. The set lets shutdown wait for it.
 const pending = new Set();
-// Jobs whose Redis write failed. They are retried here until Redis answers.
+// Each potentially created admission reserves a slot until its Redis job is published.
+// That bounds the sum of active requests, first writes, and queued/in-flight retries.
+let reservedFinishes = 0;
 const retryBuffer = [];
 let retryTimer = null;
+let activeRetry = null;
+let shutdownDrain = null;
+let stopRetrying = false;
 
 function runInBackground(task) {
   const tracked = task.finally(() => pending.delete(tracked)).catch(() => {});
   pending.add(tracked);
 }
 
-function scheduleRetry() {
-  if (retryTimer || retryBuffer.length === 0) return;
-  retryTimer = setTimeout(async () => {
-    retryTimer = null;
-    const batch = retryBuffer.splice(0);
-    for (const args of batch) {
-      try { await fastFinish(args); } catch { if (retryBuffer.length < RETRY_BUFFER_MAX) retryBuffer.push(args); }
-    }
+async function publishFinish(entry) {
+  try {
+    await entry.write(entry.args);
+    reservedFinishes--;
+  } catch {
+    // The admission already reserved this slot; a failed publication never discards the job.
+    retryBuffer.push(entry);
     scheduleRetry();
+  }
+}
+
+function retryFinishes() {
+  if (activeRetry) return activeRetry;
+  if (stopRetrying || !retryBuffer.length) return;
+  const batch = retryBuffer.splice(0);
+  activeRetry = (async () => {
+    for (let i = 0; i < batch.length; i++) {
+      if (stopRetrying) {
+        // The process is closing. Keep unattempted jobs in the outstanding accounting.
+        retryBuffer.unshift(...batch.slice(i));
+        break;
+      }
+      await publishFinish(batch[i]);
+    }
+  })().finally(() => {
+    activeRetry = null;
+    scheduleRetry();
+  });
+  return activeRetry;
+}
+
+function scheduleRetry() {
+  if (shutdownDrain || retryTimer || activeRetry || retryBuffer.length === 0) return;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    void retryFinishes();
   }, RETRY_EVERY_MS);
   retryTimer.unref?.();
 }
 
 function finishInBackground(deps, args) {
-  runInBackground(Promise.resolve().then(() => deps.finish(args)).catch(() => {
-    if (retryBuffer.length < RETRY_BUFFER_MAX) retryBuffer.push(args);
-    scheduleRetry();
-  }));
+  const entry = { write: value => deps.finish(value), args };
+  if (stopRetrying) {
+    retryBuffer.push(entry);
+    return;
+  }
+  runInBackground(Promise.resolve().then(() => publishFinish(entry)));
 }
 
-/** Waits for finish writes that are still running. Used at shutdown and in tests. */
+/** Waits for current finish writes and makes a pass over queued retries. */
 export async function flushFastFinishes() {
   await Promise.allSettled([...pending]);
-  if (retryBuffer.length === 0) return;
-  const batch = retryBuffer.splice(0);
-  await Promise.allSettled(batch.map(args => fastFinish(args)));
+  clearRetryTimer();
+  await retryFinishes();
+}
+
+function clearRetryTimer() {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+}
+
+/** Stop admissions and drain acknowledged finishes until the shutdown budget is exhausted. */
+export function drainFastFinishes({ timeoutMs = SHUTDOWN_DRAIN_MS, retryDelayMs = SHUTDOWN_RETRY_MS } = {}) {
+  if (shutdownDrain) return shutdownDrain;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000 ||
+      !Number.isSafeInteger(retryDelayMs) || retryDelayMs < 1 || retryDelayMs > 30_000) {
+    throw new TypeError('Fast finish drain times must be bounded positive integers');
+  }
+  clearRetryTimer();
+  // Assign the shared promise before starting the drain, so callbacks cannot re-arm the normal timer.
+  shutdownDrain = Promise.resolve().then(async () => {
+    let timer;
+    const deadline = new Promise(resolve => {
+      timer = setTimeout(() => {
+        stopRetrying = true;
+        resolve();
+      }, timeoutMs);
+    });
+    try {
+      while (!stopRetrying && (reservedFinishes > 0 || pending.size || activeRetry)) {
+        const attempt = retryFinishes();
+        await Promise.race([Promise.allSettled([...pending, attempt]), deadline]);
+        if (stopRetrying || (reservedFinishes === 0 && pending.size === 0 && !activeRetry)) break;
+        let nextPass;
+        try {
+          await Promise.race([new Promise(resolve => { nextPass = setTimeout(resolve, retryDelayMs); }), deadline]);
+        } finally {
+          clearTimeout(nextPass);
+        }
+      }
+      return {
+        drained: reservedFinishes === 0 && pending.size === 0 && !activeRetry,
+        outstanding: reservedFinishes,
+        backgroundTasks: pending.size,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+  return shutdownDrain;
 }
 
 function safeUsage(usage) {
@@ -81,6 +162,9 @@ export async function executeFastRequest({
   let finalState = null;
   const attempts = [];
   let heldLease = null;
+  if (shutdownDrain || reservedFinishes >= MAX_UNPUBLISHED_FINISHES) return { status: 'unavailable' };
+  reservedFinishes++;
+  let finishHandedOff = false;
   try {
     admitted = await deps.admit({ request, reservation, maxProviderMs, signal });
     timing.admit = Math.round(performance.now() - begun);
@@ -136,6 +220,7 @@ export async function executeFastRequest({
         outcome = { status: STATE.FAILED, retryable: true };
       }
 
+      const finishedAt = new Date().toISOString();
       let next = null;
       if (outcome.status === STATE.FAILED && outcome.retryable === true && retry && attemptNumber < MAX_ATTEMPTS && !signal?.aborted) {
         try {
@@ -146,7 +231,7 @@ export async function executeFastRequest({
         } catch { next = null; }
         if (next && typeof next.dispatch !== 'function') next = null;
       }
-      attempts.push({ ...attempt, status: outcome.status, latency_ms: latencyMs, retries: attemptNumber - 1,
+      attempts.push({ ...attempt, finished_at: finishedAt, status: outcome.status, latency_ms: latencyMs, retries: attemptNumber - 1,
         ...(next && { retry_planned: true }), usage: safeUsage(outcome.usage) });
       if (!durable) deps.ring.release(id, token);
       else if (outcome.status !== STATE.UNRESOLVED) runInBackground(pool.release(durable));
@@ -165,50 +250,55 @@ export async function executeFastRequest({
     finalState ??= providerMayHaveRun ? STATE.UNRESOLVED : STATE.CANCELLED;
     return { status: providerMayHaveRun ? 'unresolved' : 'unavailable', requestId: admitted.requestId };
   } finally {
-    if (heldLease && !heldLease.durable) deps.ring.release(heldLease.id, heldLease.token);
-    if (heldLease?.durable && !providerMayHaveRun) runInBackground(pool.release(heldLease.durable));
-    if (admitted?.status === 'created') {
-      const state = finalState ?? STATE.CANCELLED;
-      // The client explicitly closed a stream. Its ambiguous outcome and
-      // quota charge stay recorded while its concurrency slot is reused.
-      const disconnectedStream = releaseConcurrencyOnDisconnect && signal?.aborted;
-      const releaseAmbiguousLease = state === STATE.UNRESOLVED && disconnectedStream;
-      const last = attempts.at(-1);
-      const usage = [...attempts].reverse().find(item => item.status === STATE.SUCCEEDED)?.usage ?? last?.usage ?? null;
-      console.info('[gateway] fast timing', { requestId: admitted.requestId, totalMs: Math.round(performance.now() - begun), ...timing });
-      // Everything below runs after the result is returned, so the response never waits for it.
-      finishInBackground(deps, {
-        lease: admitted.lease,
-        requestId: admitted.requestId,
-        state,
-        usage,
-        releaseLease: state !== STATE.UNRESOLVED || releaseAmbiguousLease,
-        job: {
-          request_id: admitted.requestId,
-          account_email: request.accountEmail.toLowerCase(),
-          ...(request.apiKeyId && { api_key_id: request.apiKeyId }),
-          installation_id: request.installationId,
-          product: request.product,
-          operation: request.operation,
-          idempotency_key: request.idempotencyKey,
-          payload_hash: admitted.payloadHash,
+    try {
+      if (heldLease && !heldLease.durable) deps.ring.release(heldLease.id, heldLease.token);
+      if (heldLease?.durable && !providerMayHaveRun) runInBackground(pool.release(heldLease.durable));
+      if (admitted?.status === 'created') {
+        const state = finalState ?? STATE.CANCELLED;
+        // The client explicitly closed a stream. Its ambiguous outcome and
+        // quota charge stay recorded while its concurrency slot is reused.
+        const disconnectedStream = releaseConcurrencyOnDisconnect && signal?.aborted;
+        const releaseAmbiguousLease = state === STATE.UNRESOLVED && disconnectedStream;
+        const last = attempts.at(-1);
+        const usage = [...attempts].reverse().find(item => item.status === STATE.SUCCEEDED)?.usage ?? last?.usage ?? null;
+        console.info('[gateway] fast timing', { requestId: admitted.requestId, totalMs: Math.round(performance.now() - begun), ...timing });
+        // Everything below runs after the result is returned, so the response never waits for it.
+        finishInBackground(deps, {
+          lease: admitted.lease,
+          requestId: admitted.requestId,
           state,
-          created_at: new Date(admitted.createdMs).toISOString(),
-          finished_at: new Date().toISOString(),
-          attempts,
           usage,
-          ...(releaseAmbiguousLease && { quota_released: true }),
-          // Lets quota recovery rebuild this reservation if Redis is lost while the request is in flight.
-          quota: {
-            units: reservation.units,
-            ...(reservation.sharedAccountQuota && { shared_account_quota: true }),
-            ...(admitted.lease.sharedQuotaBucket !== undefined && { shared_account_bucket: admitted.lease.sharedQuotaBucket }),
-            quota_ttl_seconds: reservation.quotaTtlSeconds,
-            lease_ttl_seconds: reservation.leaseTtlSeconds,
-            lease_token: admitted.lease.leaseToken,
+          releaseLease: state !== STATE.UNRESOLVED || releaseAmbiguousLease,
+          job: {
+            request_id: admitted.requestId,
+            account_email: request.accountEmail.toLowerCase(),
+            ...(request.apiKeyId && { api_key_id: request.apiKeyId }),
+            installation_id: request.installationId,
+            product: request.product,
+            operation: request.operation,
+            idempotency_key: request.idempotencyKey,
+            payload_hash: admitted.payloadHash,
+            state,
+            created_at: new Date(admitted.createdMs).toISOString(),
+            finished_at: new Date().toISOString(),
+            attempts,
+            usage,
+            ...(releaseAmbiguousLease && { quota_released: true }),
+            // Lets quota recovery rebuild this reservation if Redis is lost while the request is in flight.
+            quota: {
+              units: reservation.units,
+              ...(reservation.sharedAccountQuota && { shared_account_quota: true }),
+              ...(admitted.lease.sharedQuotaBucket !== undefined && { shared_account_bucket: admitted.lease.sharedQuotaBucket }),
+              quota_ttl_seconds: reservation.quotaTtlSeconds,
+              lease_ttl_seconds: reservation.leaseTtlSeconds,
+              lease_token: admitted.lease.leaseToken,
+            },
           },
-        },
-      });
+        });
+        finishHandedOff = true;
+      }
+    } finally {
+      if (!finishHandedOff) reservedFinishes--;
     }
   }
 }

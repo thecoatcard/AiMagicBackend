@@ -28,7 +28,7 @@ describe('fastFinish', () => {
     pipeline.hset.mockClear();
     pipeline.xadd.mockClear();
     pipeline.exec.mockReset();
-    pipeline.exec.mockResolvedValue([]);
+    pipeline.exec.mockResolvedValue([[null, 1], [null, '1-0']]);
   });
 
   it('adds the persist job without a MAXLEN cap', async () => {
@@ -40,6 +40,14 @@ describe('fastFinish', () => {
     expect(pipeline.xadd).toHaveBeenCalledWith(PERSIST_STREAM, '*', 'job', JSON.stringify(job));
     expect(pipeline.xadd.mock.calls[0]).not.toContain('MAXLEN');
   });
+
+  it.each([null, [], [[null, 1], [null, null]], [[null, 1], [new Error('synthetic XADD error'), null]]].map(response => ({ response })))(
+    'rejects unacknowledged gateway publication: %j', async ({ response }) => {
+      pipeline.exec.mockResolvedValueOnce(response);
+      await expect(fastFinish({ lease, requestId: 'r1', state: 'SUCCEEDED', job: {}, releaseLease: false }))
+        .rejects.toThrow();
+    },
+  );
 });
 
 const admitInput = {

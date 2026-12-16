@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { getDb } from '../../db/client.js';
 import {
   ADMISSION_STATES as STATE,
   claimAdmissionDispatch,
@@ -24,13 +25,27 @@ import { ensureGatewayExecutionIndexes } from '../executionIndexes.js';
 
 const ATTEMPT_NUMBER = 1;
 const LEASE_SLACK_MS = 30_000;
+const FINALIZATION_REPLAY_MS = 60_000;
+
+class LiveFinalizationConflict extends Error {
+  constructor(message) {
+    super(message);
+    this.retryable = false;
+  }
+}
+
+async function readTerminalMatch(collection, filter) {
+  return Boolean(await (await getDb()).collection(collection).findOne(filter, {
+    readConcern: { level: 'majority' }, readPreference: 'primary', projection: { _id: 1 },
+  }));
+}
 
 const realDeps = {
   createOrGetAdmission, confirmAdmissionReservation, claimAdmissionDispatch,
   claimAdmissionReservationAndDispatch, transitionAdmission,
   reserveGatewayQuota, finalizeGatewayReservation, acquireGatewayCredential, releaseGatewayCredential,
   beginProviderAttempt, finishProviderAttempt, appendGatewayUsageEvent,
-  createLiveSessionRecord, appendLiveCheckpoint, finishLiveSessionRecord,
+  createLiveSessionRecord, appendLiveCheckpoint, finishLiveSessionRecord, readTerminalMatch,
   ensureIndexes: () => Promise.all([ensureGatewayExecutionIndexes(), ensureLiveSessionIndexes()]),
 };
 
@@ -49,6 +64,7 @@ export function createLiveDurability(overrides = {}) {
   const useCombinedClaim = !overrides.confirmAdmissionReservation && !overrides.claimAdmissionDispatch;
   const useParallelAttemptAndSession = !overrides.beginProviderAttempt;
   const finalizing = new Map();
+  const byHandle = new WeakMap();
 
   async function admit({ user, operation, model, tools, idempotencyKey, prepared }) {
     const { reservation, credentialId, limits } = prepared;
@@ -188,42 +204,99 @@ export function createLiveDurability(overrides = {}) {
   }
 
   function finalize(handle, { status, reason, usage, latencyMs = null }) {
-    let pending = finalizing.get(handle.sessionId);
-    if (!pending) {
-      pending = persistTerminal(handle, { status, reason, usage, latencyMs });
-      finalizing.set(handle.sessionId, pending);
-      // Keep the guard long enough to absorb any late duplicate call.
-      setTimeout(() => finalizing.delete(handle.sessionId), 60_000).unref();
+    const sessionId = handle.sessionId;
+    let entry = byHandle.get(handle) ?? finalizing.get(sessionId);
+    if (!entry) {
+      // Only the first terminal proposal decides immutable usage. Keep the time as a primitive
+      // and pass a fresh Date to the writer, even after an ambiguous write or a later stage failure.
+      const event = Object.freeze({
+        attemptId: handle.attemptId, requestId: handle.requestId, credentialId: handle.credentialId,
+        accountEmail: handle.accountEmail, product: handle.product, operation: handle.operation,
+        status, latencyMs, retries: 0, usage: usage == null ? null : Object.freeze({ ...usage }),
+      });
+      entry = { event, reason, time: Date.now(), attemptWritten: false, admissionWritten: false,
+        sessionWritten: false, releases: {}, pending: null, timer: null };
     }
-    return pending;
+    if (entry.event.attemptId !== handle.attemptId || entry.event.requestId !== handle.requestId ||
+        entry.event.credentialId !== handle.credentialId || entry.event.accountEmail !== handle.accountEmail ||
+        entry.event.product !== handle.product || entry.event.operation !== handle.operation) {
+      return Promise.reject(new Error('Gateway live handle identity changed'));
+    }
+    byHandle.set(handle, entry);
+    if (entry.pending) return entry.pending;
+    finalizing.set(sessionId, entry);
+    const expire = () => {
+      clearTimeout(entry.timer);
+      // Copied handles can still join a late replay briefly; retaining a live original handle
+      // keeps its frozen identity through the WeakMap without retaining completed sessions.
+      entry.timer = setTimeout(() => {
+        if (finalizing.get(sessionId) === entry) finalizing.delete(sessionId);
+      }, FINALIZATION_REPLAY_MS);
+      entry.timer.unref?.();
+    };
+    expire();
+    entry.pending = Promise.resolve().then(() => persistTerminal(handle, entry)).then(
+      value => { expire(); return value; },
+      error => {
+        if (!(error instanceof LiveFinalizationConflict)) entry.pending = null;
+        expire();
+        throw error;
+      },
+    );
+    return entry.pending;
   }
 
-  async function persistTerminal(handle, { status, reason, usage, latencyMs }) {
-    const event = await deps.appendGatewayUsageEvent({
-      attemptId: handle.attemptId,
-      requestId: handle.requestId,
-      credentialId: handle.credentialId,
-      accountEmail: handle.accountEmail,
-      product: handle.product,
-      operation: handle.operation,
-      status,
-      occurredAt: new Date(),
-      latencyMs,
-      retries: 0,
-      usage: usage ?? null,
-    });
-    if (event.status !== 'created' && event.status !== 'replayed') throw new Error('Gateway usage write conflicted');
-    const finished = await deps.finishProviderAttempt({ requestId: handle.requestId, attemptNumber: ATTEMPT_NUMBER, state: status });
-    if (finished.status !== 'finished') throw new Error('Gateway attempt state changed');
-    mustTransition(await deps.transitionAdmission({ requestId: handle.requestId, from: STATE.DISPATCHING, to: status }));
-    await deps.finishLiveSessionRecord({ sessionId: handle.sessionId, status, reason });
+  async function persistTerminal(handle, entry) {
+    const { status } = entry.event;
+    const { reason } = entry;
+    const event = await deps.appendGatewayUsageEvent({ ...entry.event, occurredAt: new Date(entry.time) });
+    if (event.status === 'conflict') throw new LiveFinalizationConflict('Gateway usage write conflicted');
+    if (event.status !== 'created' && event.status !== 'replayed') throw new Error('Gateway usage write failed');
+    if (!entry.attemptWritten) {
+      const finished = await deps.finishProviderAttempt({ requestId: handle.requestId, attemptNumber: ATTEMPT_NUMBER, state: status });
+      if (finished.status !== 'finished' && !await deps.readTerminalMatch('gateway_provider_attempts', {
+        request_id: handle.requestId, attempt_id: handle.attemptId, attempt_number: ATTEMPT_NUMBER,
+        credential_id: handle.credentialId, credential_lease_token: handle.credentialLease.leaseToken, state: status,
+      })) throw new LiveFinalizationConflict('Gateway attempt state changed');
+      entry.attemptWritten = true;
+    }
+    if (!entry.admissionWritten) {
+      const transitioned = await deps.transitionAdmission({ requestId: handle.requestId, from: STATE.DISPATCHING, to: status });
+      if (transitioned.status !== 'transitioned' && !await deps.readTerminalMatch('gateway_requests', {
+        request_id: handle.requestId, account_email: handle.accountEmail, installation_id: handle.installationId,
+        product: handle.product, operation: handle.operation,
+        reservation_lease_token: handle.reservationLease.leaseToken, state: status,
+      })) throw new LiveFinalizationConflict('Gateway request state changed');
+      entry.admissionWritten = true;
+    }
+    if (!entry.sessionWritten) {
+      const finished = await deps.finishLiveSessionRecord({ sessionId: handle.sessionId, status, reason });
+      if (finished.status !== 'finished') {
+        const same = await deps.readTerminalMatch('gateway_live_sessions', {
+          _id: handle.sessionId, attempt_id: handle.attemptId, account_email: handle.accountEmail,
+          installation_id: handle.installationId, product: handle.product, operation: handle.operation,
+          state: status, close_reason: reason,
+        });
+        // Setup can fail before a Live row exists. Keep the original cancellation/release
+        // behavior when the row is genuinely absent, but not when a contradictory row exists.
+        if (!same && (reason !== 'setup_failed' || await deps.readTerminalMatch('gateway_live_sessions', { _id: handle.sessionId }))) {
+          throw new LiveFinalizationConflict('Gateway live session state changed');
+        }
+      }
+      entry.sessionWritten = true;
+    }
     if (status === STATE.UNRESOLVED) return { status, released: false };
-    // Exact-token leases: a repeated or late release cannot free someone else's lease.
-    const releases = await Promise.all([
-      deps.finalizeGatewayReservation(handle.reservationLease),
-      deps.releaseGatewayCredential(handle.credentialLease),
+    // Retry only a lease release that threw; preserve confirmed release results across stages.
+    const release = async (kind, run) => {
+      if (!Object.hasOwn(entry.releases, kind)) entry.releases[kind] = await run();
+    };
+    const releases = await Promise.allSettled([
+      release('reservation', () => deps.finalizeGatewayReservation(handle.reservationLease)),
+      release('credential', () => deps.releaseGatewayCredential(handle.credentialLease)),
     ]);
-    return { status, released: releases.every(ok => ok === true) };
+    const failed = releases.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
+    return { status, released: entry.releases.reservation === true && entry.releases.credential === true };
   }
 
   return { admit, checkpoint, finalize };

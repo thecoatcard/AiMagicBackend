@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { createLiveDurability } from '../../../src/gateway/live/liveDurability.js';
 import { LIVE_CLOSE, PLACEHOLDER_LIVE_LIMITS } from '../../../src/gateway/live/liveConstants.js';
@@ -76,6 +77,51 @@ describe('live session', () => {
     expect(t.state.events).toHaveLength(1);
     expect(t.state.releases).toEqual({ reservation: 1, credential: 1 });
     expect(t.deps.finishLiveSessionRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers a post-event persistence failure through WebSocket close without replaying the provider', async () => {
+    const t = await setup();
+    let stored;
+    t.deps.appendGatewayUsageEvent.mockImplementation(async event => {
+      if (stored) return { status: isDeepStrictEqual(stored, event) ? 'replayed' : 'conflict' };
+      stored = structuredClone(event);
+      t.state.events.push(stored);
+      return { status: 'created' };
+    });
+    t.deps.finishLiveSessionRecord.mockRejectedValueOnce(new Error('temporary write failure after usage save'));
+    t.socket.receiveJson({ type: 'close' });
+    await expect(t.session.done).resolves.toMatchObject({ status: 'SUCCEEDED', reason: 'client_close' });
+    expect(t.state.events).toHaveLength(1);
+    expect(t.deps.appendGatewayUsageEvent.mock.calls.map(([event]) => event)).toEqual([stored, stored]);
+    expect(t.deps.finishProviderAttempt).toHaveBeenCalledOnce();
+    expect(t.state.releases).toEqual({ reservation: 1, credential: 1 });
+    expect(t.upstream.connect).toHaveBeenCalledOnce();
+    expect(t.upstream.close).toHaveBeenCalledOnce();
+  });
+
+  it('does not retry a confirmed live usage conflict', async () => {
+    const t = await setup();
+    t.deps.appendGatewayUsageEvent.mockResolvedValue({ status: 'conflict' });
+    t.socket.receiveJson({ type: 'close' });
+    await expect(t.session.done).resolves.toMatchObject({ status: 'UNRESOLVED', reason: 'finalize_failed' });
+    expect(t.deps.appendGatewayUsageEvent).toHaveBeenCalledOnce();
+    expect(t.state.releases).toEqual({ reservation: 0, credential: 0 });
+    expect(t.upstream.close).toHaveBeenCalledOnce();
+  });
+
+  it('does not keep a live close waiting on a stalled additional persistence attempt', async () => {
+    const t = await setup();
+    t.deps.finishLiveSessionRecord.mockRejectedValueOnce(new Error('temporary write failure'))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      t.socket.receiveJson({ type: 'close' });
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(t.session.done).resolves.toMatchObject({ status: 'UNRESOLVED', reason: 'finalize_failed' });
+      expect(t.deps.finishLiveSessionRecord).toHaveBeenCalledTimes(2);
+      expect(t.upstream.close).toHaveBeenCalledOnce();
+      expect(t.state.releases).toEqual({ reservation: 0, credential: 0 });
+    } finally { vi.useRealTimers(); }
   });
 
   it('requires hello first and rejects a wrong installation', async () => {
@@ -330,7 +376,7 @@ describe('live session', () => {
     t.socket.receiveBinary(pcm(640));
     await waitFor(() => t.socket.frames().some(frame => frame.type === 'usage_checkpoint'));
     const frame = t.socket.frames().find(item => item.type === 'usage_checkpoint');
-    expect(frame.usage).toMatchObject({ source: 'estimated', audio_input_bytes: 640 });
+    expect(frame.usage).toMatchObject({ source: 'estimated', audio_source: 'estimated', audio_input_bytes: 640 });
     expect(t.state.checkpoints[0]).toMatchObject({ sequence: 1 });
     t.socket.receiveJson({ type: 'close' });
     await t.session.done;
@@ -340,6 +386,21 @@ describe('live session', () => {
     const result = await failing.session.done;
     expect(result.reason).toBe('accounting_unavailable');
     expect(failing.socket.closeCode).toBe(LIVE_CLOSE.UNAVAILABLE);
+  });
+
+  it('keeps provider tokens observed and marks relay PCM estimated on mixed checkpoints', async () => {
+    const t = await setup({ limits: { checkpointIntervalMs: 25 } });
+    t.socket.receiveBinary(pcm(640));
+    t.upstream.emit({ type: 'usage', counters: { inputTokens: 0, totalTokens: 7 } });
+    const observedFrame = () => t.socket.frames().find(frame => frame.type === 'usage_checkpoint' && frame.usage.source === 'observed');
+    await waitFor(() => observedFrame());
+    expect(observedFrame().usage).toMatchObject({
+      source: 'observed', input_tokens: 0, total_tokens: 7, audio_source: 'estimated',
+      audio_input_bytes: 640, audio_output_bytes: 0,
+    });
+    expect(observedFrame().usage).not.toHaveProperty('output_tokens');
+    t.socket.receiveJson({ type: 'close' });
+    await t.session.done;
   });
 
   it('reports observed usage when the provider supplies counters', async () => {

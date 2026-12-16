@@ -3,12 +3,14 @@ import {
   getTicketById,
   listTickets,
   updateTicket,
+  updateTicketWithNotesVersion,
   deleteTicket,
   getTicketStats,
   bulkCloseTickets,
   appendMessage,
   createDirectChat,
 } from '../db/tickets.js';
+import { TICKET_STATUSES as VALID_STATUSES } from '../db/ticketStatuses.js';
 import { requireAdmin, requireOwner } from '../auth/roles.js';
 import {
   notifyTicketCreated,
@@ -22,12 +24,12 @@ import path from 'path';
 import { ObjectId } from 'mongodb';
 import { deleteGridFSFile, getToolsBucket, uploadGridFSPart } from '../db/gridfs.js';
 
-const VALID_STATUSES   = ['open', 'in_progress', 'resolved', 'closed'];
+const ACCOUNT_EMAIL = /^[^\s@]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const VALID_PRIORITIES = ['low', 'medium', 'high'];
 
 function ticketForViewer(ticket, role) {
   if (role === 'admin' || role === 'owner') return ticket;
-  const { admin_notes, ...visible } = ticket;
+  const { admin_notes, admin_notes_version, ...visible } = ticket;
   return visible;
 }
 
@@ -250,6 +252,7 @@ export async function ticketsRoutes(fastify) {
           skip:     { type: 'integer', minimum: 0, default: 0 },
           // Admin-only filters
           email:    { type: 'string' },
+          include_status_counts: { type: 'boolean', default: false },
           search:   { type: 'string', maxLength: 100 },
           from:     { type: 'string' },
           to:       { type: 'string' },
@@ -257,8 +260,15 @@ export async function ticketsRoutes(fastify) {
       },
     },
   }, async (request, reply) => {
-    const { status, priority, limit, skip, email, search, from, to } = request.query;
+    const { status, priority, limit, skip, email, search, from, to, include_status_counts } = request.query;
     const isAdmin = request.user.role === 'admin' || request.user.role === 'owner';
+
+    if (include_status_counts) {
+      if (!isAdmin) return requireAdmin(request, reply);
+      if (typeof email !== 'string' || email.length > 320 || !ACCOUNT_EMAIL.test(email)) {
+        return reply.code(400).send({ error: 'A valid account email is required for the status counts', code: 'BAD_REQUEST' });
+      }
+    }
 
     let userEmail;
     if (isAdmin && email) {
@@ -275,7 +285,7 @@ export async function ticketsRoutes(fastify) {
 
     let result;
     try {
-      result = await listTickets({ userEmail, status, priority, limit, skip, search: adminSearch, from: adminFrom, to: adminTo });
+      result = await listTickets({ userEmail, status, priority, limit, skip, search: adminSearch, from: adminFrom, to: adminTo, includeStatusCounts: include_status_counts });
     } catch {
       reply.status(503);
       return { error: 'Database unavailable', code: 'DB_UNAVAILABLE' };
@@ -376,13 +386,36 @@ export async function ticketsRoutes(fastify) {
           status:         { type: 'string', enum: VALID_STATUSES },
           priority:       { type: 'string', enum: VALID_PRIORITIES },
           admin_notes:    { type: 'string', maxLength: 2000 },
+          expected_admin_notes_version: {
+            type: ['string', 'null'],
+            pattern: '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
+            maxLength: 36,
+          },
         },
         additionalProperties: false,
       },
     },
   }, async (request, reply) => {
-    const { status, priority, admin_notes } = request.body;
-    const updated = await updateTicket(request.params.id, { status, priority, admin_notes });
+    const { status, priority, admin_notes, expected_admin_notes_version } = request.body;
+    const guarded = Object.hasOwn(request.body, 'expected_admin_notes_version');
+    if (guarded && admin_notes === undefined) {
+      return reply.code(400).send({ code: 'BAD_REQUEST', error: 'A note is required with a note version' });
+    }
+    const changes = { status, priority, admin_notes };
+    let updated;
+    try {
+      if (guarded) {
+        const result = await updateTicketWithNotesVersion(request.params.id, changes, expected_admin_notes_version);
+        if (result.status === 'conflict') {
+          return reply.code(409).send({ code: 'TICKET_NOTE_CONFLICT', error: 'Private notes changed since you opened the editor. Reload and review before saving.' });
+        }
+        updated = result.ticket;
+      } else {
+        updated = await updateTicket(request.params.id, changes);
+      }
+    } catch {
+      return reply.code(503).send({ code: 'DB_UNAVAILABLE', error: 'Database unavailable' });
+    }
 
     if (!updated) {
       reply.status(404);

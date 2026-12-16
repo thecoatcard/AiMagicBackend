@@ -1,8 +1,19 @@
 import { runGenerate, runEmbed } from '../services/orchestrator.js';
 import { checkUserRateLimit, refundQuota } from '../middleware/rateLimiter.js';
 import { checkGenerationEnabled } from '../middleware/systemChecks.js';
+import { decrementUserUsage } from '../db/users.js';
 import { parseFileToContent } from '../services/fileParsers.js';
 import { ALL_SUPPORTED_MODELS, getActiveFallbackModels } from '../redis/modelConfig.js';
+
+const MAX_LEGACY_EMBED_TEXTS = 32;
+// The legacy endpoint accepts provider embedding model IDs, not typed gateway aliases.
+const LEGACY_EMBED_MODELS = new Set(['gemini-embedding-2-preview', 'gemini-embedding-2', 'gemini-embedding-001']);
+
+async function validateLegacyEmbedModel(request, reply) {
+  if (request.body.model !== undefined && !LEGACY_EMBED_MODELS.has(request.body.model)) {
+    return reply.code(400).send({ error: 'Unsupported embedding model', code: 'INVALID_MODEL' });
+  }
+}
 
 // Accepted image MIME types
 const IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
@@ -73,24 +84,44 @@ const historySchema = {
 
 export { imagesSchema, historySchema, filesSchema };
 
-// Check shape and model eligibility before either route consumes the daily quota.
-export async function validateGenerationInput(request, reply) {
-  const { prompt, images, files, parts, model } = request.body;
-  const badRequest = error => reply.code(400).send({ error, code: 'BAD_REQUEST' });
+async function validateLegacyGenerateInput(request, reply) {
+  const { prompt, images, files, parts } = request.body;
   if (!prompt && !images?.length && !files?.length && !parts?.length) {
-    return badRequest('Either prompt, images, files, or parts must be provided');
+    return reply.code(400).send({ error: 'Either prompt, images, files, or parts must be provided', code: 'BAD_REQUEST' });
   }
   for (const image of images ?? []) {
-    if (image.type === 'url') {
-      if (!image.url) return badRequest('Images of type "url" must include a "url" field');
-      if (!image.url.startsWith('https://')) return badRequest('Image URLs must use HTTPS');
-    } else if (!image.data) {
-      return badRequest('Images of type "base64" must include a "data" field');
+    const type = image.type ?? 'base64';
+    if (type === 'base64' && !image.data) {
+      return reply.code(400).send({ error: 'Images of type "base64" must include a "data" field', code: 'BAD_REQUEST' });
+    }
+    if (type === 'url' && !image.url) {
+      return reply.code(400).send({ error: 'Images of type "url" must include a "url" field', code: 'BAD_REQUEST' });
+    }
+    if (type === 'url' && !image.url.startsWith('https://')) {
+      return reply.code(400).send({ error: 'Image URLs must use HTTPS', code: 'BAD_REQUEST' });
     }
   }
+}
+
+// Both routes reject unconfigured models before charging. Only post-charge local parsing failures need a credit.
+export async function validateGenerationInput(request, reply) {
+  const rejected = await validateLegacyGenerateInput(request, reply);
+  if (reply.sent) return rejected;
+  const { model } = request.body;
   if (model && !ALL_SUPPORTED_MODELS.includes(model) && !(await getActiveFallbackModels()).includes(model)) {
     return reply.code(400).send({ error: "Model '" + model + "' is not supported", code: 'INVALID_MODEL' });
   }
+}
+
+// Only called by the sync handler after checkUserRateLimit accepted the request.
+// Privileged requests are counted in Mongo, not in the Redis rate-limit buckets.
+function creditLocalGenerateRejection(user) {
+  if (!user?.email) return;
+  if (user.role === 'admin' || user.role === 'owner') {
+    decrementUserUsage(user.email, 1);
+    return;
+  }
+  refundQuota(user.email, 1).catch(() => {});
 }
 
 export async function generateRoutes(fastify) {
@@ -100,7 +131,7 @@ export async function generateRoutes(fastify) {
     schema: {
       body: {
         type: 'object',
-        // prompt OR images (or both) must be present — enforced in handler
+        // At least one content part is required by the route preHandler.
         properties: {
           prompt:            { type: 'string', minLength: 1 },
           images:            imagesSchema,
@@ -129,7 +160,7 @@ export async function generateRoutes(fastify) {
       try {
         parsedFiles = files.map(f => parseFileToContent(f));
       } catch (err) {
-        await refundQuota(request.user.email, 1).catch(() => {});
+        creditLocalGenerateRejection(request.user);
         reply.status(400);
         return { error: err.message, code: 'BAD_REQUEST' };
       }
@@ -162,7 +193,7 @@ export async function generateRoutes(fastify) {
   });
 
   fastify.post('/v1/embeddings', {
-    preHandler: checkUserRateLimit,
+    preHandler: [validateLegacyEmbedModel, checkUserRateLimit],
     schema: {
       body: {
         type: 'object',
@@ -171,7 +202,7 @@ export async function generateRoutes(fastify) {
           text: { 
             anyOf: [
               { type: 'string', minLength: 1 },
-              { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 }
+              { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1, maxItems: MAX_LEGACY_EMBED_TEXTS }
             ]
           },
           model: { type: 'string' },

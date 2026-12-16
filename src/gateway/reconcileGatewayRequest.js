@@ -55,14 +55,15 @@ async function releaseReservation(request) {
 
 async function releaseCredential(request, attempt) {
   const leaseToken = attempt.credential_lease_token;
-  if (typeof leaseToken !== 'string' || !UUID.test(leaseToken)) return;
+  if (typeof leaseToken !== 'string' || !UUID.test(leaseToken)) return false;
   try {
-    await releaseGatewayCredential({
+    return await releaseGatewayCredential({
       credentialId: attempt.credential_id, leaseToken,
       product: credentialProductForPool(request.product, config.gatewaySharedPoolMode),
     });
   } catch {
     // The durable outcome is settled. MongoDB will allow reuse after expiry.
+    return false;
   }
 }
 
@@ -70,6 +71,8 @@ async function releaseCredential(request, attempt) {
  * Repairs split writes from the latest durable attempt. A failed attempt with
  * a planned retry cannot finalize the request while that retry is pending.
  * This path never invokes a provider or creates a replacement usage event.
+ * The release flags describe acknowledged releases in this call, not whether
+ * a lease was already absent. leaseReleased is true only if both were released.
  */
 export async function reconcileGatewayRequest(requestId) {
   if (typeof requestId !== 'string' || !UUID.test(requestId)) {
@@ -132,9 +135,11 @@ export async function reconcileGatewayRequest(requestId) {
       if (current.state !== state) return result('inconsistent');
     }
 
-    if (state === ADMISSION_STATES.UNRESOLVED) return result('reconciled', { state, leaseReleased: false });
-    const [leaseReleased] = await Promise.all([releaseReservation(request), releaseCredential(request, attempt)]);
-    return result('reconciled', { state, leaseReleased });
+    const [reservationReleased, credentialReleased] = state === ADMISSION_STATES.UNRESOLVED
+      ? [false, false]
+      : await Promise.all([releaseReservation(request), releaseCredential(request, attempt)]);
+    return result('reconciled', { state, reservationReleased, credentialReleased,
+      leaseReleased: reservationReleased && credentialReleased });
   } catch {
     return result('unavailable');
   }

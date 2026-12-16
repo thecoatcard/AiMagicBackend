@@ -25,8 +25,10 @@ import {
 } from '../services/notifications.js';
 import { recordAuditLog, writeAuditLog } from '../db/auditLog.js';
 import { createSupportGrant } from '../auth/supportImpersonation.js';
+import { registerUserDraftRoute } from './userDraft.js';
 
 export async function usersRoutes(fastify) {
+  registerUserDraftRoute(fastify);
   // ── GET /v1/users/me — own profile (any authenticated user) ────────────────
   // NOTE: must be registered before the /:email param route
   fastify.get('/v1/users/me', async (request) => {

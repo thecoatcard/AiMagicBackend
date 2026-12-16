@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { aggregate as aggregateRows } from '../helpers/gatewayUsageFixture.js';
 import Fastify from 'fastify';
 import { MongoClient } from 'mongodb';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -99,11 +100,11 @@ describe('gateway usage HTTP reads', () => {
   });
 
   it('separates observed, estimated and missing totals within a half-open window', async () => {
-    groups = [
+    groups = [{ logical: [{ requests: 3, attempts: 4, succeeded: 2, failed: 1, cancelled: 0, unresolved: 0 }], usage: [
       { _id: 'observed', event_count: 2, input_tokens: 0, input_tokens_count: 2 },
       { _id: 'estimated', event_count: 1, output_tokens: 4, output_tokens_count: 1 },
       { _id: 'missing', event_count: 1 },
-    ];
+    ] }];
     const response = await app.inject(`/v1/ai/usage?${new URLSearchParams(window)}`);
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({
@@ -111,11 +112,48 @@ describe('gateway usage HTTP reads', () => {
       observed: { event_count: 2, counters: { input_tokens: 0 } },
       estimated: { event_count: 1, counters: { output_tokens: 4 } },
       missing: { event_count: 1 },
+      request_count: 3, attempt_count: 4, request_outcomes: { succeeded: 2, failed: 1, cancelled: 0, unresolved: 0 },
     });
     expect(aggregate).toHaveBeenCalledWith([
       { $match: { ...lookupScope, occurred_at: { $gte: new Date(window.from), $lt: new Date(window.to) } } },
-      { $group: expect.any(Object) },
+      { $facet: { logical: expect.any(Array), usage: expect.any(Array) } },
     ], expect.objectContaining({ readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: 3000 }));
+  });
+
+  it('keeps observed tokens and attempt counts while aggregating all relay audio as estimated', async () => {
+    records = [
+      event(1, { source: 'observed', input_tokens: 0, total_tokens: 7, audio_input_bytes: 640, audio_output_bytes: 0 }),
+      event(2, { source: 'estimated', audio_input_bytes: 320, audio_input_duration_ms: 10 }),
+      event(3, { source: 'observed', input_tokens: 4 }),
+      event(4, null),
+      { ...event(5, { source: 'observed', input_tokens: 3 }), account_email: 'other@example.test' },
+    ];
+    aggregate.mockImplementationOnce(pipeline => ({ toArray: async () => aggregateRows(records, pipeline) }));
+    const response = await app.inject('/v1/ai/usage?' + new URLSearchParams(window));
+    expect(response.statusCode).toBe(200);
+    const result = response.json();
+    expect(result.observed).toEqual({ event_count: 2, counters: { input_tokens: 4, total_tokens: 7 } });
+    expect(result.estimated).toEqual({ event_count: 1, audio_event_count: 2,
+      counters: { audio_input_bytes: 960, audio_output_bytes: 0, audio_input_duration_ms: 10 } });
+    expect(result.missing).toEqual({ event_count: 1 });
+    expect(result).toMatchObject({ request_count: 4, attempt_count: 4 });
+  });
+
+  it('marks relay audio, including zero-only measurements, separately on installed usage events', async () => {
+    records = [
+      event(1, { source: 'observed', total_tokens: 7, audio_input_bytes: 640 }),
+      event(2, { source: 'estimated', audio_output_bytes: 0 }),
+      event(3, { source: 'observed', input_tokens: 0 }),
+      event(4, null),
+    ];
+    const response = await app.inject('/v1/ai/usage/events');
+    expect(response.statusCode).toBe(200);
+    expect(response.json().events.map(item => item.usage)).toEqual([
+      { source: 'observed', total_tokens: 7, audio_input_bytes: 640, audio_source: 'estimated' },
+      { source: 'estimated', audio_output_bytes: 0, audio_source: 'estimated' },
+      { source: 'observed', input_tokens: 0 }, null,
+    ]);
+    expect(records[0].usage).not.toHaveProperty('audio_source');
   });
 
   it('rejects malformed page options, invalid dates, and overlong windows before storage', async () => {
@@ -132,6 +170,58 @@ describe('gateway usage HTTP reads', () => {
     expect(getDb).not.toHaveBeenCalled();
   });
 
+
+  it('accepts a fall-DST Dictation calendar month without broadening account, product, or half-open scope', async () => {
+    // Europe/Berlin, October 2026: midnight-to-midnight crosses the one-hour fall-back.
+    const start = '2026-09-30T22:00:00.000Z';
+    const end = '2026-10-31T23:00:00.000Z';
+    const url = '/v1/ai/usage?' + new URLSearchParams({ from: start, to: end });
+    activeUser = { ...user, product: 'dictation' };
+    const dictation = { product: 'dictation', operation: 'dictation_live' };
+    records = [
+      { ...event(1, null), ...dictation, occurred_at: new Date(start) },
+      { ...event(2, null), ...dictation, occurred_at: new Date(new Date(end).getTime() - 1) },
+      { ...event(3, null), ...dictation, occurred_at: new Date(end) },
+      { ...event(4, null), ...dictation, account_email: 'other@example.test', occurred_at: new Date(start) },
+      { ...event(5, null), occurred_at: new Date(start) },
+    ];
+    aggregate.mockImplementationOnce(pipeline => ({ toArray: async () => aggregateRows(records, pipeline) }));
+
+    const response = await app.inject(url);
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ from: start, to: end, request_count: 2, attempt_count: 2 });
+    expect(aggregate).toHaveBeenCalledTimes(1);
+    expect(aggregate.mock.calls[0][0][0]).toEqual({
+      $match: { account_email: 'owner@example.test', product: 'dictation', occurred_at: { $gte: new Date(start), $lt: new Date(end) } },
+    });
+
+    getDb.mockClear();
+    for (const product of ['web', 'flow', 'interview', 'coatcard', 'api']) {
+      activeUser = { ...user, product, role: 'owner' };
+      const rejected = await app.inject(url);
+      expect(rejected.statusCode).toBe(400);
+      expect(rejected.json().error).toContain('31 days');
+      expect((await app.inject(url + '&product=dictation')).statusCode).toBe(400);
+    }
+    activeUser = { ...user, product: 'dictation', sessionVersion: 'legacy' };
+    expect((await app.inject(url)).statusCode).toBe(401);
+    expect(getDb).not.toHaveBeenCalled();
+  });
+
+  it('caps authenticated Dictation at exactly 32 elapsed days and still rejects reversed/empty windows', async () => {
+    activeUser = { ...user, product: 'dictation' };
+    const summary = (from, to) => app.inject('/v1/ai/usage?' + new URLSearchParams({ from, to }));
+    const start = '2026-10-01T00:00:00.000Z';
+    const atLimit = '2026-11-02T00:00:00.000Z';
+    expect((await summary(start, atLimit)).statusCode).toBe(200);
+    getDb.mockClear();
+    for (const [from, to] of [[start, '2026-11-02T00:00:00.001Z'], [atLimit, start], [start, start]]) {
+      const result = await summary(from, to);
+      expect(result.statusCode).toBe(400);
+      expect(result.json().error).toContain('32 days');
+    }
+    expect(getDb).not.toHaveBeenCalled();
+  });
   it('sanitizes storage errors', async () => {
     getDb.mockRejectedValueOnce(new Error('fixture internal Mongo error'));
     const response = await app.inject('/v1/ai/usage/events');

@@ -81,7 +81,10 @@ vi.mock('../../src/metrics/index.js', () => ({
 
 import { runGenerate } from '../../src/services/orchestrator.js';
 import { generateContent } from '../../src/services/gemini.js';
-import { recordFailure } from '../../src/redis/modelHealth.js';
+import { recordFailure, recordSuccess } from '../../src/redis/modelHealth.js';
+import { returnKey, recordKeySuccess } from '../../src/redis/keyPool.js';
+import { logRequest } from '../../src/db/logger.js';
+import { requestsTotal } from '../../src/metrics/index.js';
 
 const okPayload = {
   candidates: [{ content: { parts: [{ text: 'response text' }] } }]
@@ -144,6 +147,27 @@ describe('EMPTY_RESPONSE detection', () => {
 
     expect(result.code).toBe('EMPTY_RESPONSE');
     expect(result.httpStatus).toBe(502);
+    expect(logRequest).toHaveBeenCalledTimes(1);
+    expect(logRequest).toHaveBeenCalledWith(expect.objectContaining({ request_id: result.request_id, status: 'empty', operation: 'generation' }));
+    expect(requestsTotal.inc).toHaveBeenCalledTimes(1);
+    expect(requestsTotal.inc).toHaveBeenCalledWith(expect.objectContaining({ status: 'empty' }));
+    expect(recordSuccess).not.toHaveBeenCalled();
+    expect(recordKeySuccess).not.toHaveBeenCalled();
+    expect(returnKey).toHaveBeenCalledTimes(1);
+    expect(generateContent).toHaveBeenCalledTimes(1);
+  });
+
+  it('records one terminal success for a usable reply', async () => {
+    generateContent.mockResolvedValue({ status: 200, data: okPayload, latencyMs: 10 });
+    const result = await runGenerate({ prompt: 'hi', model: 'gemini-2.5-flash' });
+    expect(result.text).toBe('response text');
+    expect(logRequest).toHaveBeenCalledTimes(1);
+    expect(logRequest).toHaveBeenCalledWith(expect.objectContaining({ request_id: result.request_id, status: 'success', operation: 'generation' }));
+    expect(requestsTotal.inc).toHaveBeenCalledTimes(1);
+    expect(requestsTotal.inc).toHaveBeenCalledWith(expect.objectContaining({ status: 'success' }));
+    expect(recordSuccess).toHaveBeenCalledTimes(1);
+    expect(recordKeySuccess).toHaveBeenCalledTimes(1);
+    expect(returnKey).toHaveBeenCalledTimes(1);
   });
 
   it('returns EMPTY_RESPONSE for 200 with only thought parts (filtered out)', async () => {
@@ -201,5 +225,42 @@ describe('EMPTY_RESPONSE detection', () => {
 
     expect(result.code).toBeUndefined();
     expect(result.audio).toBe('base64audiobytes');
+    expect(result.mimeType).toBe('audio/mp3');
+    expect(result).not.toHaveProperty('audioParts');
+  });
+
+  it.each(['audio/pcm;rate=24000', 'audio/L16;rate=24000'])('combines the decoded bytes of padded %s chunks in order', async mimeType => {
+    generateContent.mockResolvedValue({
+      status: 200,
+      data: { candidates: [{ content: { parts: [
+        { inlineData: { mimeType, data: 'AQI=' } },
+        { text: 'caption' },
+        { inlineData: { mimeType, data: 'AwQ=' } },
+      ] } }] },
+      latencyMs: 10,
+    });
+    const result = await runGenerate({ prompt: 'say hello', model: 'gemini-2.5-flash' });
+    expect(result).toMatchObject({ text: 'caption', audio: 'AQIDBA==', mimeType });
+    expect([...Buffer.from(result.audio, 'base64')]).toEqual([1, 2, 3, 4]);
+    expect(result).not.toHaveProperty('audioParts');
+  });
+
+  it.each([
+    ['audio/wav', 'audio/wav', 'AwQ='],
+    ['audio/mp3', 'audio/ogg', 'AwQ='],
+    ['audio/pcm;rate=24000', 'audio/pcm;rate=16000', 'AwQ='],
+    ['audio/pcm;rate=24000', 'audio/pcm;rate=24000', 'not+valid==='],
+  ])('keeps incompatible parts separate (%s / %s)', async (firstMime, secondMime, secondData) => {
+    const audioParts = [{ mimeType: firstMime, data: 'AQI=' }, { mimeType: secondMime, data: secondData }];
+    generateContent.mockResolvedValue({
+      status: 200,
+      data: { candidates: [{ content: { parts: [
+        { inlineData: { mimeType: 'image/png', data: 'ignored' } },
+        ...audioParts.map(inlineData => ({ inlineData })),
+      ] } }] },
+      latencyMs: 10,
+    });
+    const result = await runGenerate({ prompt: 'say hello', model: 'gemini-2.5-flash' });
+    expect(result).toMatchObject({ audio: 'AQI=', mimeType: firstMime, audioParts });
   });
 });

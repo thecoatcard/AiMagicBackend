@@ -1,3 +1,4 @@
+import { aggregate as aggregateUsageFixture } from '../helpers/gatewayUsageFixture.js';
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import jwt from 'jsonwebtoken';
@@ -258,17 +259,20 @@ describe('Developer API console routes', () => {
       { date: '2026-12-01', key_id: replacement.key_id, requests: 1, prompt_tokens: 7, completion_tokens: 4, errors: 0 },
       { date: '2026-12-31', key_id: original.key_id, requests: 1, prompt_tokens: 0, completion_tokens: 0, errors: 0 },
     ];
-    usageAggregate.mockReturnValueOnce({ toArray: async () => days.map(({ date, key_id, ...counts }) => ({
-      _id: { date, key_id }, ...counts,
-    })) });
+    usageAggregate.mockReturnValueOnce({ toArray: async () => [{
+      tokens: days.map(({ date, key_id, prompt_tokens, completion_tokens }) => ({ _id: { date, key_id }, prompt_tokens, completion_tokens })),
+      completed: days.map(({ date, key_id, requests, errors }) => ({ _id: { date, key_id }, requests, errors })),
+    }] });
     const response = await send('GET', usageWindow);
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ timezone: 'UTC', days });
     expect(usageCollection).toHaveBeenCalledWith('gateway_usage_events');
     const [pipeline] = usageAggregate.mock.calls[0];
-    const groups = pipeline.filter(stage => stage.$group).map(stage => stage.$group._id);
+    const groups = pipeline[1].$facet.completed.filter(stage => stage.$group).map(stage => stage.$group._id);
     expect(groups[0]).toMatchObject({ key_id: '$api_key_id', request_id: '$request_id' });
-    expect(groups[1]).toEqual({ date: '$_id.date', key_id: '$_id.key_id' });
+    expect(groups[1]).toEqual({
+      date: { $dateToString: { date: '$completed_at', format: '%Y-%m-%d', timezone: 'UTC' } }, key_id: '$_id.key_id',
+    });
     expect(pipeline[0].$match).toMatchObject({
       account_email: email,
       product: 'api',
@@ -286,6 +290,38 @@ describe('Developer API console routes', () => {
     expect(usageAggregate.mock.calls[0][0][0].$match).toMatchObject({
       account_email: email, product: 'api', api_key_id: 'foreign-id',
     });
+  });
+
+  it('attributes a cross-midnight retry to the final UTC day without moving observed tokens', async () => {
+    const rows = [];
+    const event = (time, id, status, usage, fields = {}) => ({
+      account_email: email, product: 'api', api_key_id: original.key_id, request_id: id,
+      occurred_at: new Date(time), status, usage, ...fields,
+    });
+    const observed = (input_tokens, output_tokens) => ({ source: 'observed', input_tokens, output_tokens });
+    rows.push(
+      event('2026-11-30T23:59:59.999Z', 'before', 'SUCCEEDED', observed(99, 99)),
+      event('2026-12-01T23:59:59.999Z', 'retry', 'FAILED', observed(3, 1), { retry_planned: true }),
+      event('2026-12-02T00:00:00.000Z', 'retry', 'SUCCEEDED', observed(7, 2)),
+      event('2026-12-01T08:00:00.000Z', 'old-shape', 'FAILED', observed(1, 0)),
+      event('2026-12-02T08:00:00.000Z', 'old-shape', 'SUCCEEDED', observed(2, 0)),
+      event('2026-12-02T10:00:00.000Z', 'other-key', 'SUCCEEDED', observed(87, 87), { api_key_id: replacement.key_id }),
+      event('2026-12-02T10:00:00.000Z', 'other-account', 'SUCCEEDED', observed(86, 86), { account_email: 'foreign@example.test' }),
+      event('2026-12-02T10:00:00.000Z', 'other-product', 'SUCCEEDED', observed(85, 85), { product: 'flow' }),
+      event('2026-12-02T13:00:00.000Z', 'pending', 'FAILED', null, { retry_planned: true }),
+      event('2026-12-03T00:00:00.000Z', 'after', 'SUCCEEDED', observed(98, 98)),
+    );
+    usageAggregate.mockImplementation(pipeline => ({ toArray: async () => aggregateUsageFixture(rows, pipeline) }));
+    const range = '&key_id=' + original.key_id;
+    const response = await send('GET', usageUrl + '?from=2026-12-01&to=2026-12-02' + range);
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ timezone: 'UTC', days: [
+      { date: '2026-12-01', key_id: original.key_id, requests: 0, prompt_tokens: 4, completion_tokens: 1, errors: 0 },
+      { date: '2026-12-02', key_id: original.key_id, requests: 2, prompt_tokens: 9, completion_tokens: 2, errors: 0 },
+    ] });
+    const yesterday = await send('GET', usageUrl + '?from=2026-12-01&to=2026-12-01' + range);
+    // In a historical slice absent legacy markers cannot reveal future retries; the flagged retry is not counted.
+    expect(yesterday.json().days[0]).toMatchObject({ requests: 1, errors: 1, prompt_tokens: 4 });
   });
 
   it.skipIf(!mongoUrl)('aggregates actual attempt events without leaking or double-counting requests', async () => {

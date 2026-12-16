@@ -64,6 +64,7 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
   const start = Date.now();
   const providerKey = keyIsMaterial !== true && isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
 
+  const requestSignal = deadlineSignal(timeoutMs, signal);
   let statusCode, resBody;
   try {
     ({ statusCode, body: resBody } = await pool.request({
@@ -74,10 +75,11 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
         'x-goog-api-key': providerKey
       },
       body,
-      signal: deadlineSignal(timeoutMs, signal),
+      signal: requestSignal,
     }));
   } catch (err) {
-    if (isTimeoutError(err)) {
+    if (signal?.aborted) throw signal.reason;
+    if (isTimeoutError(err) || (requestSignal?.aborted && isTimeoutError(requestSignal.reason))) {
       const timeoutErr = new Error('Request timed out');
       timeoutErr.code = 'TIMEOUT';
       timeoutErr.originalCode = err.code;
@@ -86,22 +88,25 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
     throw err;
   }
 
-  if (maxResponseBytes !== undefined) {
-    try {
-      const data = await readBoundedJson(resBody, maxResponseBytes);
-      return { status: statusCode, data, latencyMs: Date.now() - start };
-    } catch {
-      resBody.destroy();
-      return { status: statusCode, data: null, parseError: true, latencyMs: Date.now() - start };
-    }
-  }
-
+  const bounded = maxResponseBytes !== undefined;
   try {
-    const rawData = await resBody.json();
-    return { status: statusCode, data: rawData, latencyMs: Date.now() - start };
-  } catch {
-    // Non-JSON upstream response — drain body and surface a parse error flag
-    await resBody.dump().catch(() => {});
+    const data = bounded ? await readBoundedJson(resBody, maxResponseBytes) : await resBody.json();
+    return { status: statusCode, data, latencyMs: Date.now() - start };
+  } catch (err) {
+    if (signal?.aborted) {
+      resBody.destroy();
+      throw signal.reason;
+    }
+    if (isTimeoutError(err) || (requestSignal?.aborted && isTimeoutError(requestSignal.reason))) {
+      // Do not wait to drain a stopped or timed-out response.
+      resBody.destroy();
+      const timeoutErr = new Error('Request timed out');
+      timeoutErr.code = 'TIMEOUT';
+      timeoutErr.originalCode = err.code;
+      throw timeoutErr;
+    }
+    if (bounded) resBody.destroy();
+    else await resBody.dump().catch(() => {});
     return { status: statusCode, data: null, parseError: true, latencyMs: Date.now() - start };
   }
 }

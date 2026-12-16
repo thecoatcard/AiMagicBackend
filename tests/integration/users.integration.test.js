@@ -24,6 +24,17 @@ describe('User Profile Integration', () => {
     },
   );
 
+
+  it('protects the draft save from unauthenticated and ordinary-account requests', async () => {
+    const payload = {
+      expected: { plan: 'free', role: 'user', premium_expires_at: null, max_requests_per_min: 60, max_requests_per_day: null },
+      changes: { limits: { max_requests_per_min: 80 } },
+    };
+    const url = '/v1/users/user%2Btag%40example.test/draft';
+    expect((await app.inject({ method: 'PATCH', url, payload })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'PATCH', url, headers, payload })).statusCode).toBe(403);
+  });
+
   describe('GET /v1/users/me', () => {
     it('should return user document with expected shape', async () => {
       const res = await app.inject({ method: 'GET', url: '/v1/users/me', headers });

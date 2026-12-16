@@ -234,3 +234,62 @@ describe('embedding requests with bounded transport', () => {
     ]);
   });
 });
+
+describe('generateContent after response headers', () => {
+  function responseBody(read) {
+    return {
+      destroy: vi.fn(), dump: vi.fn().mockResolvedValue(undefined), json: vi.fn(read),
+      async *[Symbol.asyncIterator]() { yield await read(); },
+    };
+  }
+
+  it.each([false, true])('classifies a body timeout and closes the body (bounded=%s)', async bounded => {
+    const body = responseBody(async () => {
+      throw Object.assign(new Error('Body exceeded deadline'), { code: 'UND_ERR_BODY_TIMEOUT' });
+    });
+    mockPool.instance.request.mockResolvedValueOnce({ statusCode: 200, body });
+    await expect(generateContent('key', 'model', 'hello', {}, 5000, bounded ? { maxResponseBytes: 64 } : {}))
+      .rejects.toMatchObject({ code: 'TIMEOUT', originalCode: 'UND_ERR_BODY_TIMEOUT' });
+    expect(body.destroy).toHaveBeenCalledOnce();
+    expect(body.dump).not.toHaveBeenCalled();
+  });
+
+  it('recognizes a post-header deadline even if the transport wraps the reason', async () => {
+    let deadline;
+    const body = responseBody(() => new Promise((resolve, reject) => {
+      const fail = () => reject(Object.assign(new Error('Wrapped abort'), { code: 'UND_ERR_ABORTED' }));
+      if (deadline.aborted) fail();
+      else deadline.addEventListener('abort', fail, { once: true });
+    }));
+    mockPool.instance.request.mockImplementationOnce(async ({ signal }) => {
+      deadline = signal;
+      return { statusCode: 200, body };
+    });
+    await expect(generateContent('key', 'model', 'hello', {}, 10, { maxResponseBytes: 64 }))
+      .rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(body.destroy).toHaveBeenCalledOnce();
+    expect(body.dump).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('propagates caller cancellation (bounded=%s)', async bounded => {
+    const caller = new AbortController();
+    const reason = new Error('Caller cancelled');
+    const body = responseBody(async () => {
+      caller.abort(reason);
+      throw new DOMException('Aborted while reading', 'AbortError');
+    });
+    mockPool.instance.request.mockResolvedValueOnce({ statusCode: 200, body });
+    const transport = { signal: caller.signal, ...(bounded && { maxResponseBytes: 64 }) };
+    await expect(generateContent('key', 'model', 'hello', {}, undefined, transport)).rejects.toBe(reason);
+    expect(body.destroy).toHaveBeenCalledOnce();
+    expect(body.dump).not.toHaveBeenCalled();
+  });
+
+  it('still reports malformed bounded JSON as a parse error', async () => {
+    const body = responseBody(async () => Buffer.from('{not json}'));
+    mockPool.instance.request.mockResolvedValueOnce({ statusCode: 200, body });
+    await expect(generateContent('key', 'model', 'hello', {}, 5000, { maxResponseBytes: 64 }))
+      .resolves.toMatchObject({ status: 200, data: null, parseError: true });
+    expect(body.destroy).toHaveBeenCalledOnce();
+  });
+});

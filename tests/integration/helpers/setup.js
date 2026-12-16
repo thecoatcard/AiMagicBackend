@@ -185,6 +185,7 @@ vi.mock('../../../src/db/users.js', () => ({
   setUserPlan: vi.fn(),
   deleteUser: vi.fn(),
   incrementUserUsage: vi.fn(),
+  decrementUserUsage: vi.fn(),
   updatePreviousOtp: vi.fn(),
 }));
 

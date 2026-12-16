@@ -215,6 +215,22 @@ export async function updatePreviousOtp(email, otp) {
   );
 }
 
+export async function commitUserDraft(email, expectedFields, set, unset) {
+  const db = await getDb();
+  const col = db.collection('users');
+  const target = await col.findOne({ email }, { projection: { _id: 1 } });
+  if (!target) return { status: 'missing' };
+  const update = {
+    ...(Object.keys(set).length && { $set: set }),
+    ...(Object.keys(unset).length && { $unset: unset }),
+  };
+  const previous = await col.findOneAndUpdate({ _id: target._id, email, ...expectedFields }, update, {
+    returnDocument: 'before', upsert: false,
+    projection: { _id: 1, referred_by: 1 },
+  });
+  return previous ? { status: 'saved', referredBy: previous.referred_by } : { status: 'conflict' };
+}
+
 /**
  * Update a user's plan (free / premium).
  * Also clears any custom max_requests_per_day override so the plan limit

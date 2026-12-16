@@ -1,6 +1,7 @@
 import { LIVE_CLOSE, LIVE_ERRORS } from './liveConstants.js';
 import { assertUpstreamLive } from './liveUpstream.js';
 import { buildUsage, parseClientControlFrame, providerUsageFrom, toClientFrame } from './liveFrames.js';
+import { RELAY_AUDIO_USAGE_SOURCE } from '../../db/gatewayUsageEvents.js';
 
 const OPEN = 1;
 const MAX_PENDING_CALLS = 64;
@@ -35,11 +36,35 @@ function publicUsage(usage) {
     ...(usage.inputTokens !== undefined && { input_tokens: usage.inputTokens }),
     ...(usage.outputTokens !== undefined && { output_tokens: usage.outputTokens }),
     ...(usage.totalTokens !== undefined && { total_tokens: usage.totalTokens }),
+    audio_source: RELAY_AUDIO_USAGE_SOURCE,
     audio_input_bytes: usage.audioInputBytes,
     audio_output_bytes: usage.audioOutputBytes,
     audio_input_duration_ms: usage.audioInputDurationMs,
     audio_output_duration_ms: usage.audioOutputDurationMs,
   };
+}
+
+const FINALIZATION_RETRY_BUDGET_MS = 750;
+
+async function finalizeWithRetry(durability, handle, outcome) {
+  try {
+    return await durability.finalize(handle, outcome);
+  } catch (error) {
+    if (error?.retryable === false || error instanceof TypeError) throw error;
+    // Retry persistence, never the provider. Do not extend socket close/shutdown
+    // indefinitely if a storage operation stalls during this additional attempt.
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(() => durability.finalize(handle, outcome)),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Live finalization retry deadline exceeded')), FINALIZATION_RETRY_BUDGET_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 /**
@@ -224,7 +249,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       const confirmed = await stopped;
       const finalStatus = confirmed ? status : 'UNRESOLVED';
       const usage = buildUsage({ inBytes, outBytes, provider: providerUsage });
-      const terminal = await durability.finalize(handle, {
+      const terminal = await finalizeWithRetry(durability, handle, {
         status: finalStatus,
         reason: confirmed ? reason : `${reason}_unconfirmed`,
         usage,

@@ -129,10 +129,17 @@ describe('Native installation auth & admin gateway usage analytics', () => {
     });
     expect(userRes.statusCode).toBe(403);
 
+    const blockedCursor = await app.inject({
+      method: 'GET',
+      url: '/v1/admin/ai/usage?event_cursor=synthetic',
+      headers: { authorization: 'Bearer ' + makeToken({ role: 'user' }) },
+    });
+    expect(blockedCursor.statusCode).toBe(403);
+
     const now = new Date('2026-12-01T00:00:00.000Z');
     const aggregateResults = [
       [{ _id: 'flow', requests: 12, succeeded: 11, failed: 1, cancelled: 0, unresolved: 0, observed_tokens: 5000, estimated_tokens: 0 }],
-      [{ _id: 'alice@test.com', requests: 12, succeeded: 11, failed: 1, products: ['flow', 'dictation'], observed_tokens: 5000, estimated_tokens: 0, last_active: now }],
+      [{ counts: [{ total: 1 }], rows: [{ _id: 'alice@test.com', requests: 12, succeeded: 11, failed: 1, products: ['flow', 'dictation'], observed_tokens: 5000, estimated_tokens: 0, last_active: now }] }],
     ];
     let aggIdx = 0;
     vi.mocked(getDb).mockResolvedValue({
@@ -168,6 +175,7 @@ describe('Native installation auth & admin gateway usage analytics', () => {
     expect(adminRes.json()).toMatchObject({
       totals: { total_requests: 12, succeeded: 11, failed: 1, observed_tokens: 5000 },
       by_product: [{ product: 'flow', requests: 12 }],
+      by_user_page: { total: 1, has_more: false, next_cursor: null },
       by_user: [{ email: 'alice@test.com', requests: 12, products: ['dictation', 'flow'] }],
       recent_events: [{ email: 'alice@test.com', product: 'flow', operation: 'flow_chat' }],
     });

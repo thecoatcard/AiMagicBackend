@@ -65,11 +65,16 @@ export async function notifyAccountUnblocked(email) {
 /**
  * Sent when an admin changes a user's plan.
  */
-export async function notifyPlanChanged(email, { oldPlan, newPlan, newLimit, expiresAt }) {
-  if (!await notificationEnabled('email_status_enabled')) return;
+export async function notifyPlanChanged(email, { oldPlan, newPlan, newLimit, expiresAt }, { confirmDispatch = false } = {}) {
+  const enabled = confirmDispatch
+    ? await getSystemConfig('email_status_enabled') !== '0'
+    : await notificationEnabled('email_status_enabled');
+  if (!enabled) return;
   const PLAN_ORDER = ['free', 'premium'];
   const isUpgrade = PLAN_ORDER.indexOf(newPlan) > PLAN_ORDER.indexOf(oldPlan);
-  send(email, 'planChanged', { email, oldPlan, newPlan, newLimit, isUpgrade, expiresAt });
+  const data = { email, oldPlan, newPlan, newLimit, isUpgrade, expiresAt };
+  if (confirmDispatch) await sendEmail(email, 'planChanged', data);
+  else send(email, 'planChanged', data);
 }
 
 /**

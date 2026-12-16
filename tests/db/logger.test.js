@@ -27,6 +27,12 @@ describe('logRequest()', () => {
   });
 });
 
+it('writes attributed legacy terminal requests only into the legacy portfolio source', async () => {
+  mockDb.collection.mockClear();
+  logRequest({ request_id: 'portfolio-legacy-fixture', user_email: 'fixture@example.test', status: 'success' });
+  await vi.waitFor(() => expect(mockDb.collection).toHaveBeenCalledExactlyOnceWith('requests'));
+});
+
 describe('logError()', () => {
   beforeEach(() => { vi.clearAllMocks(); });
 

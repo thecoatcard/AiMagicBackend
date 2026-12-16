@@ -13,7 +13,7 @@ import { startWorker, stopWorker } from './queue/worker.js';
 import { getQueue, closeQueue } from './queue/index.js';
 import { getRedis, redisEvents } from './redis/client.js';
 import { syncAllBackups, warmupRedis } from './redis/sync.js';
-import { activeKeysGauge, cooldownKeysGauge, gatewayPersistBacklogGauge, queueSizeGauge, workerActiveGauge } from './metrics/index.js';
+import { activeKeysGauge, cooldownKeysGauge, queueSizeGauge, setGatewayPersistBacklogMetrics, workerActiveGauge } from './metrics/index.js';
 import { notifyAdminQueueBacklog, notifyAdminDailySummary, notifyAdminHighFailureRate } from './services/notifications.js';
 import { startFastPathRefresh } from './gateway/fast/fastPathFlag.js';
 import { startApiKeyRingRefresh } from './gateway/fast/keyRing.js';
@@ -30,7 +30,7 @@ import { ensureLiveSessionIndexes } from './db/gatewayLiveSessions.js';
 import { enableGatewayQuotaRecovery, ensureGatewayQuotaReady, isGatewayQuotaRecoveryEnabled } from './redis/gatewayReservation.js';
 import { gatewayQuotaJournal } from './db/gatewayQuotaJournal.js';
 import { startGatewayReconciliation } from './gateway/gatewayReconciliationWorker.js';
-import { flushFastFinishes } from './gateway/fast/executeFastRequest.js';
+import { drainFastFinishes } from './gateway/fast/executeFastRequest.js';
 import { startFastPersistWorker, getPersistBacklog, isPersistBacklogHigh } from './gateway/fast/persistWorker.js';
 import { startGatewayKeyHealthSweep } from './gateway/keyHealthSweep.js';
 import { flushGatewayReleases } from './gateway/executeGatewayRequest.js';
@@ -203,7 +203,11 @@ const handleShutdown = async (signal) => {
   await server.close();
   server.log.info('[Server] HTTP listener closed');
   await flushGatewayReleases();
-  await flushFastFinishes();
+  const fastFinishDrain = await drainFastFinishes();
+  if (!fastFinishDrain.drained) {
+    server.log.warn({ outstanding: fastFinishDrain.outstanding, backgroundTasks: fastFinishDrain.backgroundTasks },
+      '[gateway] fast finish shutdown deadline expired');
+  }
   stopFastPathRefresh();
   await stopFastPersistWorker();
 
@@ -304,10 +308,9 @@ setInterval(async () => {
       notifyAdminHighFailureRate({ failureCount, timeWindowMinutes: 5, threshold: failThreshold });
     }
 
-    // D. Fast path persist backlog (getPersistBacklog never throws; length is null when Redis fails)
+    // D. Fast path persist backlog (each probe can independently be unknown)
     const backlog = await getPersistBacklog();
-    if (backlog.length !== null) gatewayPersistBacklogGauge.set({ kind: 'length' }, backlog.length);
-    if (backlog.pending !== null) gatewayPersistBacklogGauge.set({ kind: 'pending' }, backlog.pending);
+    setGatewayPersistBacklogMetrics(backlog);
     if (isPersistBacklogHigh(backlog)) {
       server.log.error({ backlog }, '[gateway] persist backlog is high');
     }

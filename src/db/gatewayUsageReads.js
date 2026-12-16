@@ -1,8 +1,10 @@
 import { getDb } from './client.js';
+import { RELAY_AUDIO_COUNTERS, RELAY_AUDIO_USAGE_SOURCE, withRelayAudioSource } from './gatewayUsageEvents.js';
+import { groupGatewayRequests, gatewayRequestTotals } from './gatewayUsageAggregation.js';
 import { PROVIDER_ATTEMPT_STATES } from './providerAttempts.js';
 
 const READ_OPTIONS = { readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: 3000 };
-const MAX_WINDOW_MS = 31 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const EVENT_PREFIX = 'attempt-final:';
@@ -10,7 +12,7 @@ const LABEL = /^[a-z][a-z0-9_-]{0,63}$/;
 const STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'UNRESOLVED']);
 const COUNTERS = [
   'input_tokens', 'output_tokens', 'total_tokens', 'cached_input_tokens', 'reasoning_tokens',
-  'audio_input_bytes', 'audio_output_bytes', 'audio_input_duration_ms', 'audio_output_duration_ms',
+  ...RELAY_AUDIO_COUNTERS,
 ];
 const EVENT_PROJECTION = Object.fromEntries([
   '_id', 'request_id', 'operation', 'status', 'occurred_at', 'latency_ms', 'retries',
@@ -61,7 +63,7 @@ function publicUsage(usage) {
   const counters = Object.fromEntries(COUNTERS.filter(field =>
     Object.hasOwn(usage, field) && Number.isSafeInteger(usage[field]) && usage[field] >= 0)
     .map(field => [field, usage[field]]));
-  return Object.keys(counters).length > 0 ? { source: usage.source, ...counters } : null;
+  return Object.keys(counters).length > 0 ? withRelayAudioSource({ source: usage.source, ...counters }) : null;
 }
 
 function publicEvent(doc) {
@@ -119,6 +121,9 @@ function usageGrouping() {
   return {
     _id: { $cond: [{ $in: ['$usage.source', ['observed', 'estimated']] }, '$usage.source', 'missing'] },
     event_count: { $sum: 1 },
+    audio_event_count: { $sum: { $cond: [
+      { $or: RELAY_AUDIO_COUNTERS.map(counter => ({ $isNumber: '$usage.' + counter })) }, 1, 0,
+    ] } },
     ...fields,
   };
 }
@@ -133,28 +138,50 @@ export async function summarizeGatewayUsage(scope, { from, to } = {}) {
   const filter = scopedFilter(scope);
   const start = readDate(from);
   const end = readDate(to);
-  if (!start || !end || end <= start || end - start > MAX_WINDOW_MS) {
-    throw new InvalidGatewayUsageQuery('A UTC ISO usage window of at most 31 days is required');
+  // Dictation requests a device-calendar month. A fall-back transition can make it longer than 31 elapsed days.
+  const maxDays = filter.product === 'dictation' ? 32 : 31;
+  if (!start || !end || end <= start || end - start > maxDays * DAY_MS) {
+    throw new InvalidGatewayUsageQuery('A UTC ISO usage window of at most ' + maxDays + ' days is required');
   }
 
   const collection = (await getDb()).collection('gateway_usage_events');
-  const groups = await collection.aggregate([
+  const [result] = await collection.aggregate([
     { $match: { ...filter, occurred_at: { $gte: start, $lt: end } } },
-    { $group: usageGrouping() },
+    { $facet: {
+      usage: [{ $group: usageGrouping() }],
+      logical: [...groupGatewayRequests(), { $group: { _id: null, ...gatewayRequestTotals() } }],
+    } },
   ], READ_OPTIONS).toArray();
   const summary = {
     from: start.toISOString(), to: end.toISOString(),
     observed: { event_count: 0, counters: {} },
     estimated: { event_count: 0, counters: {} },
     missing: { event_count: 0 },
+    request_count: 0, attempt_count: 0, request_outcomes: { succeeded: 0, failed: 0, cancelled: 0, unresolved: 0 },
   };
-  for (const group of groups) {
+  const logical = result?.logical?.[0];
+  if (logical) {
+    summary.request_count = safeCount(logical.requests);
+    summary.attempt_count = safeCount(logical.attempts);
+    for (const field of Object.keys(summary.request_outcomes)) summary.request_outcomes[field] = safeCount(logical[field]);
+  }
+  for (const group of result?.usage ?? []) {
     if (!['observed', 'estimated', 'missing'].includes(group._id)) continue;
     const bucket = summary[group._id];
     bucket.event_count = safeCount(group.event_count);
     if (group._id === 'missing') continue;
+    const audio = summary[RELAY_AUDIO_USAGE_SOURCE];
+    if (group.audio_event_count > 0) {
+      audio.audio_event_count = safeCount((audio.audio_event_count ?? 0) + safeCount(group.audio_event_count));
+    }
     for (const counter of COUNTERS) {
-      if (group[`${counter}_count`] > 0) bucket.counters[counter] = safeCount(group[counter]);
+      if (!(group[counter + '_count'] > 0)) continue;
+      const count = safeCount(group[counter]);
+      if (RELAY_AUDIO_COUNTERS.includes(counter)) {
+        audio.counters[counter] = safeCount((audio.counters[counter] ?? 0) + count);
+      } else {
+        bucket.counters[counter] = count;
+      }
     }
   }
   return summary;
@@ -168,7 +195,8 @@ function sumObserved(counter) {
 export async function summarizeDeveloperUsage(accountEmail, { start, end, keyId }) {
   const scope = scopedFilter({ accountEmail, product: 'api' });
   const collection = (await getDb()).collection('gateway_usage_events');
-  const rows = await collection.aggregate([
+  const utcDay = date => ({ $dateToString: { date, format: '%Y-%m-%d', timezone: 'UTC' } });
+  const [result] = await collection.aggregate([
     {
       $match: {
         ...scope,
@@ -176,37 +204,46 @@ export async function summarizeDeveloperUsage(accountEmail, { start, end, keyId 
         occurred_at: { $gte: start, $lt: end },
       },
     },
-    {
-      $group: {
-        _id: {
-          date: { $dateToString: { date: '$occurred_at', format: '%Y-%m-%d', timezone: 'UTC' } },
-          key_id: '$api_key_id',
-          request_id: '$request_id',
-        },
-        // A successful attempt is terminal. Earlier failed attempts can still have observed usage.
-        succeeded: { $max: { $cond: [{ $eq: ['$status', PROVIDER_ATTEMPT_STATES.SUCCEEDED] }, 1, 0] } },
+    { $facet: {
+      // Provider costs belong to the day of each attempt, including provisionally failed retries.
+      tokens: [{ $group: {
+        _id: { date: utcDay('$occurred_at'), key_id: '$api_key_id' },
         prompt_tokens: sumObserved('input_tokens'),
         completion_tokens: sumObserved('output_tokens'),
-      },
-    },
-    {
-      $group: {
-        _id: { date: '$_id.date', key_id: '$_id.key_id' },
-        requests: { $sum: 1 },
-        prompt_tokens: { $sum: '$prompt_tokens' },
-        completion_tokens: { $sum: '$completion_tokens' },
-        errors: { $sum: { $subtract: [1, '$succeeded'] } },
-      },
-    },
-    { $sort: { '_id.date': 1, '_id.key_id': 1 } },
+      } }],
+      completed: [
+        // Older events may not have retry_planned; keep compatibility and deduplicate across the window.
+        { $match: { retry_planned: { $ne: true } } },
+        { $group: {
+          _id: { key_id: '$api_key_id', request_id: '$request_id' },
+          completed_at: { $max: '$occurred_at' },
+          succeeded: { $max: { $cond: [{ $eq: ['$status', PROVIDER_ATTEMPT_STATES.SUCCEEDED] }, 1, 0] } },
+        } },
+        { $group: {
+          _id: { date: utcDay('$completed_at'), key_id: '$_id.key_id' },
+          requests: { $sum: 1 },
+          errors: { $sum: { $subtract: [1, '$succeeded'] } },
+        } },
+      ],
+    } },
   ], READ_OPTIONS).toArray();
 
-  return rows.map(row => ({
-    date: row._id.date,
-    key_id: row._id.key_id,
-    requests: safeCount(row.requests),
-    prompt_tokens: safeCount(row.prompt_tokens),
-    completion_tokens: safeCount(row.completion_tokens),
-    errors: safeCount(row.errors),
-  }));
+  const days = new Map();
+  function day(row) {
+    const { date, key_id } = row._id;
+    const key = JSON.stringify([date, key_id]);
+    if (!days.has(key)) days.set(key, { date, key_id, requests: 0, prompt_tokens: 0, completion_tokens: 0, errors: 0 });
+    return days.get(key);
+  }
+  for (const row of result?.tokens ?? []) {
+    const promptTokens = safeCount(row.prompt_tokens);
+    const completionTokens = safeCount(row.completion_tokens);
+    if (promptTokens || completionTokens) Object.assign(day(row), {
+      prompt_tokens: promptTokens, completion_tokens: completionTokens,
+    });
+  }
+  for (const row of result?.completed ?? []) Object.assign(day(row), {
+    requests: safeCount(row.requests), errors: safeCount(row.errors),
+  });
+  return [...days.values()].sort((a, b) => a.date.localeCompare(b.date) || a.key_id.localeCompare(b.key_id, 'en', { sensitivity: 'variant' }));
 }
