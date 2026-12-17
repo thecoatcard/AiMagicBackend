@@ -64,6 +64,70 @@ describe('Composio routes', () => {
     } finally { await app.close(); }
   });
 
+  it('CA02 verifies an exact toolkit after paging the SDK exact filter, without fuzzy search', async () => {
+    state.saved.clear();
+    const other = { slug: 'notion-preview', isNoAuth: false, connection: { isActive: false } };
+    const wanted = { slug: 'notion', isNoAuth: false, connection: { isActive: true, connectedAccount: { id: 'fixture-id', status: 'ACTIVE' } } };
+    const toolkits = vi.fn().mockResolvedValueOnce({ items: [other], cursor: 'second', totalPages: 2 })
+      .mockResolvedValueOnce({ items: [wanted], cursor: null, totalPages: 2 });
+    const sdk = { create: vi.fn(async () => ({ id: 'fixture-session', toolkits })) };
+    const app = await appFor(sdk);
+    try {
+      const response = await app.inject({ url: '/v1/composio/toolkit-status?toolkit=notion', headers: { 'x-test-user': 'b@example.com' } });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ toolkit: 'notion', connectionState: 'connected' });
+      expect(response.headers['cache-control']).toBe('private, no-store');
+      expect(sdk.create).toHaveBeenCalledExactlyOnceWith('aimagic_user-b');
+      expect(toolkits.mock.calls.map(([option]) => option)).toEqual([{ toolkits: ['notion'], limit: 2 }, { toolkits: ['notion'], limit: 2, cursor: 'second' }]);
+      expect(toolkits.mock.calls.every(([, options]) => options.signal instanceof AbortSignal && options.maxRetries === 0)).toBe(true);
+    } finally { await app.close(); }
+  });
+
+  it('CA02 treats absent, duplicate and incomplete exact results as unknown and preserves provider quota', async () => {
+    state.saved.clear();
+    const unlinked = { slug: 'gmail', isNoAuth: false, connection: { isActive: false } };
+    const toolkits = vi.fn()
+      .mockResolvedValueOnce({ items: [], cursor: null, totalPages: 1 })
+      .mockResolvedValueOnce({ items: [unlinked, unlinked], cursor: null, totalPages: 1 })
+      .mockResolvedValueOnce({ items: [unlinked], cursor: 'a', totalPages: 4 })
+      .mockResolvedValueOnce({ items: [], cursor: 'b', totalPages: 4 })
+      .mockResolvedValueOnce({ items: [], cursor: 'c', totalPages: 4 })
+      .mockRejectedValueOnce(Object.assign(new Error('fixture quota limit'), { status: 429 }));
+    const session = { id: 'fixture-session', toolkits };
+    const app = await appFor({ create: vi.fn(async () => session), use: vi.fn(async () => session) });
+    try {
+      const read = () => app.inject({ url: '/v1/composio/toolkit-status?toolkit=gmail' });
+      for (let i = 0; i < 3; i++) {
+        const response = await read();
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toEqual({ toolkit: 'gmail', connectionState: 'unknown' });
+      }
+      expect(toolkits).toHaveBeenCalledTimes(5);
+      const quota = await read();
+      expect(quota.statusCode).toBe(429);
+      expect(quota.json().code).toBe('COMPOSIO_LIMIT');
+      expect((await app.inject({ url: '/v1/composio/toolkit-status?toolkit=unknown' })).statusCode).toBe(400);
+      expect(toolkits).toHaveBeenCalledTimes(6);
+    } finally { await app.close(); }
+  });
+
+  it('CA02 keeps an expired exact lookup unknown even after a late positive result', async () => {
+    state.saved.clear();
+    const timeout = new AbortController();
+    const clock = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timeout.signal);
+    const toolkits = vi.fn(async () => {
+      timeout.abort();
+      return { items: [{ slug: 'github', isNoAuth: false, connection: { isActive: true, connectedAccount: { id: 'fixture-id', status: 'ACTIVE' } } }] };
+    });
+    const app = await appFor({ create: async () => ({ id: 'fixture-session', toolkits }) });
+    try {
+      const response = await app.inject({ url: '/v1/composio/toolkit-status?toolkit=github' });
+      expect(response.json()).toEqual({ toolkit: 'github', connectionState: 'unknown' });
+      expect(clock).toHaveBeenCalledWith(5_000);
+      expect(toolkits).toHaveBeenCalledOnce();
+    } finally { clock.mockRestore(); await app.close(); }
+  });
+
   it('uses verified account ID, reuses session, and keeps accounts isolated', async () => {
     state.saved.clear();
     const session = { id: 'session-a', toolkits: vi.fn(async () => ({ items: [{ slug: 'gmail', name: 'Gmail', connection: { isActive: true, connectedAccount: { id: 'account-a' } } }], cursor: null, totalPages: 1 })), search: vi.fn(async () => ({ results: ['GMAIL_FETCH_EMAILS'] })), authorize: vi.fn(async () => ({ id: 'link-1', redirectUrl: 'https://connect.composio.dev/link/1', status: 'INITIATED' })), execute: vi.fn(async () => ({ resultType: 'completed', data: 'ok' })) };

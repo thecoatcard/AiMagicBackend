@@ -107,6 +107,97 @@ describe('runGenerate() — success', () => {
     expect(result.model).toBe('gemini-2.5-flash');
   });
 
+  it('projects ordered visible provider parts and preserves the legacy response fields', async () => {
+    const usageMetadata = { promptTokenCount: 3 };
+    generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 50, data: {
+      usageMetadata,
+      candidates: [{
+        finishReason: 'STOP',
+        content: { parts: [
+          { text: 'one', thoughtSignature: 'opaque-one', providerNote: 'unused' },
+          { text: 'private thought', thought: true, thoughtSignature: 'ignored' },
+          { functionCall: { id: 'call-1', name: 'lookup', args: { topic: 'trees' }, extra: 'unused' }, thoughtSignature: 'opaque-two' },
+          { text: 'two' },
+          { unknownField: 'unused', thoughtSignature: 'ignored' },
+        ] },
+      }, { finishReason: 'SAFETY' }],
+    } });
+    const result = await runGenerate({ prompt: 'hi', model: 'gemini-2.5-flash' });
+    const functionCall = { id: 'call-1', name: 'lookup', args: { topic: 'trees' } };
+    expect(result).toMatchObject({
+      text: 'onetwo', model: 'gemini-2.5-flash', finishReason: 'STOP',
+      functionCalls: [functionCall], audio: null, mimeType: null, usageMetadata,
+    });
+    expect(result.parts).toEqual([
+      { text: 'one', thoughtSignature: 'opaque-one' },
+      { functionCall, thoughtSignature: 'opaque-two' },
+      { text: 'two' },
+    ]);
+  });
+
+  it.each(['SAFETY', 'MAX_TOKENS', 'UNEXPECTED_TOOL_CALL'])('does not return callable parts after %s', async finishReason => {
+    generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 50, data: { candidates: [{
+      finishReason, content: { parts: [
+        { text: 'partial', thoughtSignature: 'not-reusable' },
+        { functionCall: { name: 'lookup', args: {} } },
+      ] },
+    }] } });
+    const result = await runGenerate({ prompt: 'hi', model: 'gemini-2.5-flash' });
+    expect(result).toMatchObject({ text: 'partial', finishReason, functionCalls: null, parts: [{ text: 'partial' }] });
+    expect(generateContent).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([undefined, 'FINISH_REASON_UNSPECIFIED'])('keeps the legacy absent terminal reason (%s)', async finishReason => {
+    generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 50, data: { candidates: [{
+      finishReason, content: { parts: [{ functionCall: { name: 'lookup', args: {} } }] },
+    }] } });
+    const result = await runGenerate({ prompt: 'hi', model: 'gemini-2.5-flash' });
+    expect(result).not.toHaveProperty('finishReason');
+    expect(result.functionCalls).toEqual([{ name: 'lookup', args: {} }]);
+  });
+
+  it('maps an unrecognized explicit terminal to OTHER without forwarding provider strings or calls', async () => {
+    generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 50, data: { candidates: [{
+      finishReason: 'arbitrary provider string',
+      content: { parts: [{ text: 'partial' }, { functionCall: { name: 'lookup', args: {} } }] },
+    }] } });
+    expect(await runGenerate({ prompt: 'hi', model: 'gemini-2.5-flash' }))
+      .toMatchObject({ finishReason: 'OTHER', functionCalls: null, parts: [{ text: 'partial' }] });
+  });
+
+  it('keeps known prompt block reason on empty rejection and never emits provider details', async () => {
+    generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 50, data: {
+      promptFeedback: { blockReason: 'PROHIBITED_CONTENT', blockReasonMessage: 'private detail' },
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ functionCall: { name: 'lookup', args: {} } }] } }],
+    } });
+    expect(await runGenerate({ prompt: 'hi', model: 'gemini-2.5-flash' })).toEqual({
+      error: 'Provider returned no content', code: 'EMPTY_RESPONSE',
+      finishReason: 'BLOCKED:PROHIBITED_CONTENT', httpStatus: 502, request_id: expect.any(String),
+    });
+  });
+
+  it('returns a typed malformed-terminal error when there is no usable content', async () => {
+    const usageMetadata = { promptTokenCount: 3 };
+    generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 50, data: {
+      usageMetadata: { ...usageMetadata, providerExtra: 'unused' },
+      candidates: [{ finishReason: 'MALFORMED_FUNCTION_CALL', finishMessage: 'private detail' }],
+    } });
+    expect(await runGenerate({ prompt: 'hi', model: 'gemini-2.5-flash' })).toEqual({
+      error: 'Provider returned no content', code: 'MALFORMED_FUNCTION_CALL',
+      finishReason: 'MALFORMED_FUNCTION_CALL', usageMetadata, httpStatus: 502, request_id: expect.any(String),
+    });
+    expect(generateContent).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses scrubbed Gemma text for both response representations', async () => {
+    generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 50, data: { candidates: [{
+      finishReason: 'STOP', content: { parts: [{ text: '<think>private</think>answer', thoughtSignature: 'unused' }] },
+    }] } });
+    expect(await runGenerate({ prompt: 'hi', model: 'gemma-4' })).toMatchObject({
+      text: 'answer', parts: [{ text: 'answer' }],
+    });
+  });
+
   it('includes request_id and latency_ms', async () => {
     const result = await runGenerate({ prompt: 'hi', model: 'gemini-2.5-flash' });
     expect(result.request_id).toBeTruthy();

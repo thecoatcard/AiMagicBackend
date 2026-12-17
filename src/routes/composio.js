@@ -75,6 +75,41 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
     });
   });
 
+  fastify.get('/v1/composio/toolkit-status', async (request, reply) => {
+    const toolkit = request.query?.toolkit;
+    if (!['gmail', 'github', 'notion'].includes(toolkit)) return reply.code(400).send({ error: 'Invalid toolkit' });
+    reply.header('Cache-Control', 'private, no-store');
+    return withSession(request, reply, async (session) => {
+      const unknown = { toolkit, connectionState: 'unknown' };
+      const signal = AbortSignal.timeout(5_000);
+      const seen = new Set();
+      let cursor, match;
+      for (let index = 0; index < 3; index++) {
+        let page;
+        try {
+          page = await session.toolkits({ toolkits: [toolkit], limit: 2, ...(cursor ? { cursor } : {}) }, { signal, maxRetries: 0 });
+        } catch (error) {
+          if (signal.aborted) return unknown;
+          throw error;
+        }
+        if (signal.aborted || !Array.isArray(page?.items)) return unknown;
+        for (const item of page.items) {
+          if (item?.slug !== toolkit) continue;
+          if (match) return unknown;
+          match = item;
+        }
+        cursor = page.cursor;
+        if (cursor == null) {
+          if (!match || (Number.isInteger(page.totalPages) && page.totalPages > index + 1)) return unknown;
+          return { toolkit, connectionState: toolkitConnectionState(match.isNoAuth, match.connection) };
+        }
+        if (typeof cursor !== 'string' || !cursor || cursor.length > 1024 || seen.has(cursor)) return unknown;
+        seen.add(cursor);
+      }
+      return unknown;
+    });
+  });
+
   fastify.get('/v1/composio/search', async (request, reply) => {
     const query = String(request.query?.q ?? '').trim().slice(0, 200);
     if (!query) return reply.code(400).send({ error: 'Search query required' });

@@ -31,6 +31,58 @@ export function maskKey(key) {
   return key.slice(0, 4) + '…' + hash + '…' + key.slice(-4);
 }
 
+const GENERATE_FINISH_REASONS = new Set([
+  'STOP', 'MAX_TOKENS', 'SAFETY', 'RECITATION', 'LANGUAGE', 'OTHER',
+  'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'MALFORMED_FUNCTION_CALL',
+  'IMAGE_SAFETY', 'UNEXPECTED_TOOL_CALL', 'TOO_MANY_TOOL_CALLS',
+  'MISSING_THOUGHT_SIGNATURE', 'NO_IMAGE', 'IMAGE_PROHIBITED_CONTENT',
+  'IMAGE_OTHER', 'IMAGE_RECITATION',
+]);
+const GENERATE_BLOCK_REASONS = new Set([
+  'SAFETY', 'OTHER', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'IMAGE_SAFETY', 'JAILBREAK',
+]);
+
+function generateFinishReason(data, candidate) {
+  const block = data?.promptFeedback?.blockReason;
+  if (GENERATE_BLOCK_REASONS.has(block)) return `BLOCKED:${block}`;
+  const reason = candidate?.finishReason;
+  if (typeof reason !== 'string' || !reason || reason === 'FINISH_REASON_UNSPECIFIED') return undefined;
+  // Unknown explicit terminal reasons are not equivalent to legacy omission.
+  return GENERATE_FINISH_REASONS.has(reason) ? reason : 'OTHER';
+}
+
+function publicGenerateUsage(data) {
+  const metadata = data?.usageMetadata;
+  const entries = ['promptTokenCount', 'candidatesTokenCount', 'thoughtsTokenCount',
+    'cachedContentTokenCount', 'toolUsePromptTokenCount', 'totalTokenCount']
+    .filter(key => Number.isSafeInteger(metadata?.[key]) && metadata[key] >= 0)
+    .map(key => [key, metadata[key]]);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
+function publicGenerateParts(parts, { includeCalls, signatureAllowed }) {
+  return parts.flatMap(part => {
+    if (!part || part.thought || part.inlineData) return [];
+    const signature = signatureAllowed && typeof part.thoughtSignature === 'string'
+      && part.thoughtSignature.length > 0 && part.thoughtSignature.length <= 65_536
+      ? { thoughtSignature: part.thoughtSignature } : {};
+    const call = part.functionCall;
+    if (call) {
+      if (!includeCalls || typeof call.name !== 'string' || !call.name.trim()) return [];
+      return [{
+        functionCall: {
+          name: call.name,
+          ...(typeof call.id === 'string' && call.id ? { id: call.id } : {}),
+          // Keep invalid args invalid for the client's existing tool-call guard.
+          ...(Object.hasOwn(call, 'args') ? { args: call.args } : {}),
+        },
+        ...signature,
+      }];
+    }
+    return typeof part.text === 'string' && part.text ? [{ text: part.text, ...signature }] : [];
+  });
+}
+
 /**
  * Core generate-with-retry logic shared by the HTTP route and BullMQ worker.
  *
@@ -201,20 +253,30 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       requestsTotal.inc({ model: currentModel, status: 'success' });
       requestDuration.observe({ model: currentModel }, Date.now() - wallStart);
       if (retries > 0) retriesTotal.inc({ model: currentModel }, retries);
-      const parts = result.data?.candidates?.[0]?.content?.parts || [];
-      let responseText = parts
-        .filter(p => !p.thought && !p.inlineData)
-        .map(p => p.text || '')
-        .join('') || '';
+      const candidate = result.data?.candidates?.[0];
+      const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+      const finishReason = generateFinishReason(result.data, candidate);
+      const includeCalls = finishReason === undefined || finishReason === 'STOP';
+      const gemma = currentModel.startsWith('gemma-4');
+      let visibleParts = publicGenerateParts(parts, {
+        includeCalls,
+        signatureAllowed: !gemma && (finishReason === undefined || finishReason === 'STOP'),
+      });
+      let responseText = visibleParts.map(p => p.text ?? '').join('');
 
-      const audioParts = parts.filter(p => p.inlineData?.mimeType?.startsWith('audio/'));
+      const audioParts = parts.filter(p => p?.inlineData?.mimeType?.startsWith('audio/'));
       const audioData = audioParts.length > 0 ? audioParts[0].inlineData.data : null;
       const audioMimeType = audioParts.length > 0 ? audioParts[0].inlineData.mimeType : null;
 
-      const functionCalls = parts.filter(p => p.functionCall).map(p => p.functionCall);
+      const functionCalls = visibleParts.flatMap(p => p.functionCall ? [p.functionCall] : []);
 
-      if (currentModel && currentModel.startsWith('gemma-4')) {
+      if (gemma) {
         responseText = responseText.replace(/(?:<\|channel>thought|<(?:think|thought)>)[\s\S]*?(?:<channel\|>|<\/(?:think|thought)>|$)/gi, '').trim();
+        // Never expose Gemma's inline thought markup through the additive field.
+        visibleParts = [
+          ...(responseText ? [{ text: responseText }] : []),
+          ...visibleParts.filter(p => p.functionCall),
+        ];
       }
 
       // Detect empty response: provider returned 200 but no usable content
@@ -222,7 +284,15 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
         logError({ type: 'empty_response', model: currentModel, key_masked: lastKeyMasked, message: 'Provider returned 200 with no usable content' });
         logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'empty', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
         requestsTotal.inc({ model: currentModel, status: 'empty' });
-        return { error: 'Provider returned no content', code: 'EMPTY_RESPONSE', request_id: reqId, httpStatus: 502 };
+        const failedUsage = finishReason === 'MALFORMED_FUNCTION_CALL' ? publicGenerateUsage(result.data) : undefined;
+        return {
+          error: 'Provider returned no content',
+          code: finishReason === 'MALFORMED_FUNCTION_CALL' ? finishReason : 'EMPTY_RESPONSE',
+          ...(finishReason ? { finishReason } : {}),
+          ...(failedUsage ? { usageMetadata: failedUsage } : {}),
+          request_id: reqId,
+          httpStatus: 502,
+        };
       }
 
       // ── Hivemind: store prompt+response for future context retrieval ────
@@ -248,6 +318,8 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
         audio: audioData,
         mimeType: audioMimeType,
         functionCalls: functionCalls.length > 0 ? functionCalls : null,
+        ...(visibleParts.length ? { parts: visibleParts } : {}),
+        ...(finishReason ? { finishReason } : {}),
         model: currentModel,
         usageMetadata: result.data?.usageMetadata,
         request_id: reqId,
