@@ -1,5 +1,5 @@
 import { createOtpValue, persistOtp, verifyOtp } from '../auth/otp.js';
-import { ADMIN_MOBILE_CLIENT, createSession, invalidateSession, SESSION_CLIENTS } from '../auth/session.js';
+import { ADMIN_MOBILE_CLIENT, COATCARD_DESKTOP_CLIENT, createSession, invalidateSession, SESSION_CLIENTS } from '../auth/session.js';
 import { mobileStaffRole } from '../auth/roles.js';
 import { sendEmail } from '../services/email.js';
 // Removed: import { otpTemplate } from '../services/emailTemplates.js';
@@ -76,6 +76,12 @@ function signInFailure(error, reply) {
 export async function authRoutes(fastify, { checkCoatcardLive = async () => false } = {}) {
   const canCheckCoatcardLive = user => Boolean(user?.email && !user.impersonated &&
     !user.supportSession && user.sessionClient !== ADMIN_MOBILE_CLIENT && user.sessionVersion !== 'v2');
+
+  // Passive compatibility discovery: no account, policy or installation state is exposed.
+  fastify.get('/auth/capabilities', async (_request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return { otp: { coatcardScoped: true } };
+  });
 
   fastify.get('/auth/v2/coatcard/live/availability', { preHandler: [authenticate] }, async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
@@ -324,6 +330,8 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
   }, async (request, reply) => {
     const { email, client } = request.body;
     const mobile = client === ADMIN_MOBILE_CLIENT;
+    const coatcard = client === COATCARD_DESKTOP_CLIENT;
+    const otpScope = mobile || coatcard ? client : undefined;
 
     // Check if registration/login is enabled
     const registrationOn = await isRegistrationEnabled();
@@ -353,7 +361,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     let isPrevious = false;
 
     // If opted-in, check if there's a valid previous OTP to reuse
-    if (!mobile && existingUser?.allow_previous_otp && existingUser.previous_otp) {
+    if (!otpScope && existingUser?.allow_previous_otp && existingUser.previous_otp) {
       const now = new Date();
       const expiry = existingUser.previous_otp_expires_at ? new Date(existingUser.previous_otp_expires_at) : null;
       if (expiry && expiry > now) {
@@ -376,7 +384,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     }
 
     // Email succeeded → persist OTP to Redis.
-    if (mobile) await persistOtp(email, otp, ADMIN_MOBILE_CLIENT);
+    if (otpScope) await persistOtp(email, otp, otpScope);
     else await persistOtp(email, otp);
 
     return { 
@@ -408,13 +416,15 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
   }, async (request, reply) => {
     const { otp, referralCode, client } = request.body;
     const mobile = client === ADMIN_MOBILE_CLIENT;
+    const coatcard = client === COATCARD_DESKTOP_CLIENT;
+    const otpScope = mobile || coatcard ? client : undefined;
     const email = mobile ? request.body.email.toLowerCase() : request.body.email;
-    const result = mobile ? await verifyOtp(email, otp, ADMIN_MOBILE_CLIENT) : await verifyOtp(email, otp);
+    const result = otpScope ? await verifyOtp(email, otp, otpScope) : await verifyOtp(email, otp);
     let authResult = result;
 
     // If OTP is invalid, check if user has previous OTP enabled and it matches
     // Guard against too_many_attempts lockout bypass
-    if (!mobile && !authResult.valid && result.reason !== 'too_many_attempts') {
+    if (!otpScope && !authResult.valid && result.reason !== 'too_many_attempts') {
       const user = await getUserForLogin(email);
       if (user?.allow_previous_otp && user.previous_otp === otp) {
         const now = new Date();
@@ -442,7 +452,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     const accountEmail = userDoc.email;
 
     // If they logged in with a FRESH OTP, update their previous_otp for next time
-    if (!mobile && !authResult.isPrevious) {
+    if (!otpScope && !authResult.isPrevious) {
       await updatePreviousOtp(accountEmail, otp);
     }
 
@@ -460,6 +470,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
 
     return {
       token,
+      ...(coatcard ? { session_client: COATCARD_DESKTOP_CLIENT } : {}),
       message: wasSuperseded
         ? 'Logged in. Your oldest session on another device has been invalidated.'
         : 'Logged in successfully.',

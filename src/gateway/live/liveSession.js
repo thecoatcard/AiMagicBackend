@@ -149,15 +149,16 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   }
 
   function enqueue(data, binary = false) {
-    if (closed) return;
+    if (closed) return false;
     const size = binary ? data.length : Buffer.byteLength(data);
     if (queue.length >= limits.maxQueueFrames || queuedBytes + size > limits.maxQueueBytes) {
       finish({ code: LIVE_CLOSE.SLOW_CONSUMER, errorCode: 'SLOW_CONSUMER', status: 'CANCELLED', reason: 'slow_consumer', graceful: false });
-      return;
+      return false;
     }
     queue.push({ data, binary, size });
     queuedBytes += size;
     void pump();
+    return true;
   }
 
   const sendJson = frame => enqueue(JSON.stringify(frame));
@@ -290,7 +291,6 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       return violation(LIVE_CLOSE.TOO_BIG, 'FRAME_TOO_LARGE', 'frame_too_large');
     }
     if (!withinRate(buffer.length)) return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', 'rate_limited');
-    lastActivity = now();
     if (pendingInbound >= limits.maxQueueFrames) return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', 'inbound_backlog');
     pendingInbound += 1;
     inbound = inbound.then(() => (isBinary ? onAudio(buffer) : onControl(buffer.toString('utf8'))))
@@ -319,6 +319,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   async function sendUpstream(frame) {
     const sent = await within(upstream.sendFrame(frame).then(() => true), limits.slowConsumerMs, false);
     if (!sent && !closed) finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'upstream_send_timeout', graceful: false });
+    if (sent && !closed && phase === 'open' && frame.type !== 'audio_end') lastActivity = now();
   }
 
   async function onControl(text) {
@@ -385,6 +386,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     }
     if (closed) return;
     phase = 'open';
+    lastActivity = now();
     startTimers();
     sendJson({
       type: 'ready',
@@ -415,14 +417,19 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     const out = toClientFrame(frame, { maxMessageBytes: limits.maxMessageBytes, toolNames });
     if (!out) return log('live_upstream_frame_dropped', { session_id: handle.sessionId, type: typeof frame?.type === 'string' ? frame.type : 'unknown' });
     if (out.denied) return sendJson({ type: 'warning', code: out.denied });
-    if (out.binary) { outBytes += out.binary.length; return enqueue(out.binary, true); }
+    if (out.binary) {
+      outBytes += out.binary.length;
+      if (enqueue(out.binary, true) && phase === 'open' && out.binary.length % 2 === 0) lastActivity = now();
+      return;
+    }
     trackCleanup(out.json);
     if (out.json.type === 'tool_call') {
       if (pendingCalls.size >= MAX_PENDING_CALLS) return sendJson({ type: 'warning', code: 'TOOL_NOT_ALLOWED' });
       pendingCalls.set(out.json.call_id, out.json.name);
     }
     if (out.json.type === 'tool_cancel') for (const id of out.json.call_ids) pendingCalls.delete(id);
-    enqueue(JSON.stringify(out.json));
+    const carriesText = (out.json.type === 'text' || out.json.type === 'transcript') && out.json.text.trim().length > 0;
+    if (enqueue(JSON.stringify(out.json)) && phase === 'open' && carriesText) lastActivity = now();
   }
 
   // ---- transcript cleanup ---------------------------------------------------

@@ -194,6 +194,79 @@ describe('live session', () => {
     expect(t.socket.closeCode).toBe(LIVE_CLOSE.FORBIDDEN);
   });
 
+  it.each([
+    { type: 'transcript', role: 'output', text: 'Synthetic reply', final: true },
+    { type: 'text', text: 'Synthetic reply' },
+    { type: 'audio', data: pcm(16) },
+  ])('refreshes conversational idle for valid provider $type and then closes on silence', async (frame) => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let time = Date.now();
+      const t = await setup({ limits: { idleTimeoutMs: 60 }, depsOverride: { now: () => time } });
+      time += 45;
+      t.upstream.emit(frame);
+      await waitFor(() => t.socket.sent.length === 2);
+      time += 15;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(t.socket.closeCode).toBeNull();
+      time += 45;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(await t.session.done).toMatchObject({ status: 'CANCELLED', reason: 'idle_timeout' });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('answers live keepalives but they do not refresh conversational idle', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let time = Date.now();
+      const t = await setup({ limits: { idleTimeoutMs: 60 }, depsOverride: { now: () => time } });
+      time += 45;
+      t.socket.receiveJson({ type: 'ping', id: 'heartbeat' });
+      await waitFor(() => t.socket.frames().some(frame => frame.type === 'pong'));
+      t.upstream.emit({ type: 'transcript', role: 'input', text: '', final: true, finished: true });
+      t.upstream.emit({ type: 'usage', counters: { outputTokens: 0 } });
+      time += 15;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(await t.session.done).toMatchObject({ reason: 'idle_timeout' });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('a pending provider send does not refresh conversational idle', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    let finishSend;
+    try {
+      let time = Date.now();
+      const t = await setup({
+        limits: { idleTimeoutMs: 60 },
+        depsOverride: { now: () => time },
+        upstreamOptions: { onSend: () => new Promise(resolve => { finishSend = resolve; }) },
+      });
+      time += 45;
+      t.socket.receiveJson({ type: 'text', text: 'Synthetic request' });
+      await waitFor(() => Boolean(finishSend));
+      time += 15;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(await t.session.done).toMatchObject({ reason: 'idle_timeout' });
+    } finally { finishSend?.(); vi.useRealTimers(); }
+  });
+
+  it('keeps the absolute live cap during ongoing provider output', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let time = Date.now();
+      const t = await setup({ limits: { idleTimeoutMs: 60, maxSessionMs: 100 }, depsOverride: { now: () => time } });
+      time += 45;
+      t.upstream.emit({ type: 'text', text: 'Synthetic first reply' });
+      time += 45;
+      t.upstream.emit({ type: 'audio', data: pcm(16) });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(t.socket.closeCode).toBeNull();
+      time += 10;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(await t.session.done).toMatchObject({ reason: 'max_duration' });
+    } finally { vi.useRealTimers(); }
+  });
+
   it('times out an idle session and a missing hello', async () => {
     const idle = await setup({ limits: { idleTimeoutMs: 60 } });
     await idle.session.done;

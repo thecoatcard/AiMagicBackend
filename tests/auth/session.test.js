@@ -142,3 +142,14 @@ describe('per client session slots', () => {
     expect(mockRedis.zscore.mock.calls.at(-1)[0]).toBe('sessions:v2:user@test.com:flow');
   });
 });
+
+it('uses different authenticated session keys for ordinary Coatcard, Flow and unnamed app sign-ins', async () => {
+  mockRedis.eval.mockClear().mockResolvedValue(0);
+  for (const client of ['coatcard', 'flow', null]) {
+    const result = await createSession('member@example.test', 'user', 'free', client);
+    expect(jwt.verify(result.token, SECRET).client).toBe(client ?? undefined);
+  }
+  expect(mockRedis.eval.mock.calls.map(call => call[2])).toEqual([
+    'sessions:v2:member@example.test:coatcard', 'sessions:v2:member@example.test:flow', 'sessions:v2:member@example.test',
+  ]);
+});

@@ -30,6 +30,40 @@ describe('Composio routes', () => {
     } finally { await app.close(); }
   });
 
+  it('adds precise marketplace connection states without changing the legacy Boolean', async () => {
+    state.saved.clear();
+    const account = (status) => ({ id: 'fixture-connection', status });
+    const items = [
+      { slug: 'active', isNoAuth: false, connection: { isActive: true, connectedAccount: account('ACTIVE') } },
+      { slug: 'unlinked', isNoAuth: false, connection: { isActive: false } },
+      { slug: 'waiting', isNoAuth: false, connection: { isActive: false, connectedAccount: account('INITIATED') } },
+      { slug: 'creating', isNoAuth: false, connection: { isActive: false, connectedAccount: account('INITIALIZING') } },
+      { slug: 'expired', isNoAuth: false, connection: { isActive: false, connectedAccount: account('EXPIRED') } },
+      { slug: 'missing', isNoAuth: false },
+      { slug: 'unfamiliar', isNoAuth: false, connection: { isActive: false, connectedAccount: account('OTHER') } },
+      { slug: 'contradictory', isNoAuth: false, connection: { isActive: true, connectedAccount: account('INITIATED') } },
+      { slug: 'public', isNoAuth: true },
+    ];
+    const session = { id: 'fixture-session', toolkits: vi.fn(async () => ({ items, cursor: 'keep-cursor', totalPages: 2 })) };
+    const app = await appFor({ create: vi.fn(async () => session) });
+    try {
+      const response = await app.inject({ url: '/v1/composio/toolkits' });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({ cursor: 'keep-cursor', totalPages: 2 });
+      expect(response.json().items.map(({ slug, connected, connectionState }) => [slug, connected, connectionState])).toEqual([
+        ['active', true, 'connected'],
+        ['unlinked', false, 'disconnected'],
+        ['waiting', false, 'pending'],
+        ['creating', false, 'pending'],
+        ['expired', false, 'disconnected'],
+        ['missing', false, 'unknown'],
+        ['unfamiliar', false, 'unknown'],
+        ['contradictory', true, 'unknown'],
+        ['public', false, 'no-auth'],
+      ]);
+    } finally { await app.close(); }
+  });
+
   it('uses verified account ID, reuses session, and keeps accounts isolated', async () => {
     state.saved.clear();
     const session = { id: 'session-a', toolkits: vi.fn(async () => ({ items: [{ slug: 'gmail', name: 'Gmail', connection: { isActive: true, connectedAccount: { id: 'account-a' } } }], cursor: null, totalPages: 1 })), search: vi.fn(async () => ({ results: ['GMAIL_FETCH_EMAILS'] })), authorize: vi.fn(async () => ({ id: 'link-1', redirectUrl: 'https://connect.composio.dev/link/1', status: 'INITIATED' })), execute: vi.fn(async () => ({ resultType: 'completed', data: 'ok' })) };

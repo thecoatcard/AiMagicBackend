@@ -242,3 +242,47 @@ describe('Auth Integration', () => {
     });
   });
 });
+
+describe('Coatcard desktop OTP capability', () => {
+  it('advertises scoped protocol without requesting any code or exposing account state', async () => {
+    const { persistOtp, verifyOtp } = await import('../../src/auth/otp.js');
+    const calls = [persistOtp.mock.calls.length, verifyOtp.mock.calls.length];
+    const res = await app.inject({ method: 'GET', url: '/auth/capabilities' });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.json()).toEqual({ otp: { coatcardScoped: true } });
+    expect([persistOtp.mock.calls.length, verifyOtp.mock.calls.length]).toEqual(calls);
+  });
+
+  it('issues and verifies the negotiated Coatcard code in its own slot while Flow and older callers stay compatible', async () => {
+    const { persistOtp, verifyOtp } = await import('../../src/auth/otp.js');
+    const { createSession } = await import('../../src/auth/session.js');
+    const { updatePreviousOtp } = await import('../../src/db/users.js');
+    const payload = { email: 'user@test.com', client: 'coatcard' };
+    const before = updatePreviousOtp.mock.calls.length;
+    const login = await app.inject({ method: 'POST', url: '/auth/login', payload });
+    expect(login.statusCode).toBe(200);
+    expect(login.json().session_client).toBe('coatcard');
+    expect(persistOtp).toHaveBeenLastCalledWith(payload.email, '123456', 'coatcard');
+
+    const receipt = await app.inject({ method: 'POST', url: '/auth/verify', payload: { ...payload, otp: '123456' } });
+    expect(receipt.statusCode).toBe(200);
+    expect(receipt.json().session_client).toBe('coatcard');
+    expect(verifyOtp).toHaveBeenLastCalledWith(payload.email, '123456', 'coatcard');
+    expect(createSession.mock.calls.at(-1)?.[3]).toBe('coatcard');
+    expect(updatePreviousOtp).toHaveBeenCalledTimes(before);
+
+    const flow = await app.inject({ method: 'POST', url: '/auth/login', payload: { ...payload, client: 'flow' } });
+    expect(flow.statusCode).toBe(200);
+    expect(flow.json().session_client).toBe('flow');
+    expect(persistOtp).toHaveBeenLastCalledWith(payload.email, '123456');
+    const flowReceipt = await app.inject({ method: 'POST', url: '/auth/verify', payload: { ...payload, client: 'flow', otp: '123456' } });
+    expect(flowReceipt.statusCode).toBe(200);
+    expect(createSession.mock.calls.at(-1)?.[3]).toBe('flow');
+
+    const legacy = await app.inject({ method: 'POST', url: '/auth/login', payload: { email: payload.email } });
+    expect(legacy.statusCode).toBe(200);
+    expect(legacy.json()).not.toHaveProperty('session_client');
+    expect(persistOtp).toHaveBeenLastCalledWith(payload.email, '123456');
+  });
+});

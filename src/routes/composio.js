@@ -25,6 +25,19 @@ async function sessionFor(email, sdk) {
 
 const slug = /^[a-z][a-z0-9_-]{0,79}$/i;
 const toolSlug = /^[A-Z][A-Z0-9_]{1,119}$/;
+
+function toolkitConnectionState(isNoAuth, connection) {
+  if (isNoAuth === true) return 'no-auth';
+  if (isNoAuth !== false || typeof connection?.isActive !== 'boolean') return 'unknown';
+  const account = connection.connectedAccount;
+  if (account == null) return connection.isActive ? 'unknown' : 'disconnected';
+  if (typeof account.id !== 'string' || !account.id.trim() || typeof account.status !== 'string') return 'unknown';
+  if (account.status === 'ACTIVE') return connection.isActive ? 'connected' : 'unknown';
+  if (connection.isActive) return 'unknown';
+  if (['INITIALIZING', 'INITIATED'].includes(account.status)) return 'pending';
+  if (['FAILED', 'EXPIRED', 'INACTIVE', 'REVOKED'].includes(account.status)) return 'disconnected';
+  return 'unknown';
+}
 function readOnlyMetadata(metadata, tool) {
   const tags = Array.isArray(metadata.tags) ? metadata.tags : [];
   return tags.includes('readOnlyHint') && !tags.some(tag => ['createHint', 'updateHint', 'destructiveHint'].includes(tag))
@@ -58,7 +71,7 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
     const cursor = String(request.query?.cursor ?? '').slice(0, 300);
     return withSession(request, reply, async (session) => {
       const page = await session.toolkits({ limit: 50, ...(search && { search }), ...(cursor && { cursor }) });
-      return { items: page.items.map(({ slug, name, logo, isNoAuth, connection }) => ({ slug, name, logo, isNoAuth, connected: !!connection?.isActive, accountId: connection?.connectedAccount?.id ?? null })), cursor: page.cursor ?? null, totalPages: page.totalPages };
+      return { items: page.items.map(({ slug, name, logo, isNoAuth, connection }) => ({ slug, name, logo, isNoAuth, connected: !!connection?.isActive, accountId: connection?.connectedAccount?.id ?? null, connectionState: toolkitConnectionState(isNoAuth, connection) })), cursor: page.cursor ?? null, totalPages: page.totalPages };
     });
   });
 
