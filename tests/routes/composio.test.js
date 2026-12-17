@@ -22,6 +22,69 @@ async function appFor(sdk) {
 }
 
 describe('Composio routes', () => {
+  it('CA20 returns compact opt-in action names and counts while leaving the older search contract unchanged', async () => {
+    state.saved.clear();
+    const names = Array.from({ length: 16 }, (_, i) => `NOTION_ACTION_${i}`);
+    const raw = { success: true, results: [{ primaryToolSlugs: [...names, "COMPOSIO_GET_TOOL_SCHEMAS"], relatedToolSlugs: [names[0]], executionGuidance: 'Synthetic provider prose' }],
+      toolSchemas: { [names[0]]: { toolSlug: names[0], inputSchema: { type: 'object' }, description: 'Synthetic provider details' } },
+      toolkitConnectionStatuses: [{ currentUserInfo: { sample: 'Synthetic connected account data' } }] };
+    const session = { id: 'fixture-search', search: vi.fn(async () => raw) };
+    const app = await appFor({ create: async () => session, use: async () => session });
+    try {
+      const modern = await app.inject('/v1/composio/search?q=read%20notes&view=compact');
+      expect(modern.statusCode).toBe(200);
+      expect(modern.json()).toMatchObject({ status: 'available', resultCount: 12, matchCount: 16, truncated: true,
+        items: names.slice(0, 12).map(tool => ({ tool, summary: tool.toLowerCase().replaceAll('_', ' ') })) });
+      expect(modern.body).not.toContain('Synthetic');
+      expect(modern.body.length).toBeLessThan(3000);
+      const legacy = await app.inject('/v1/composio/search?q=read%20notes');
+      expect(legacy.json()).toEqual(raw);
+    } finally { await app.close(); }
+  });
+
+  it('CA20 returns only the exact bounded SDK input contract or an explicit unavailable schema', async () => {
+    state.saved.clear();
+    const tool = 'NOTION_FETCH_PAGE';
+    const inputParameters = { type: 'object', description: 'Synthetic provider instructions', required: ['id'],
+      properties: { id: { type: 'string', minLength: 1, examples: ['Synthetic example'], default: 'Synthetic default' } } };
+    const metadata = vi.fn()
+      .mockResolvedValueOnce({ slug: tool, inputParameters, outputParameters: { title: 'Synthetic output metadata' } })
+      .mockResolvedValueOnce({ slug: tool, inputParameters: { type: 'object', properties: Object.fromEntries(
+        Array.from({ length: 25 }, (_, i) => [`p${i}`, { type: 'string', enum: [String(i).padEnd(450, 'a')] }])) } })
+      .mockResolvedValueOnce({ slug: tool, inputParameters: { type: 'object', properties: { id: { unknownSchemaKeyword: true } } } });
+    const session = { id: 'fixture-schema', search: vi.fn(async () => ({ success: true, results: [{ primaryToolSlugs: [tool] }] })) };
+    const create = vi.fn(async () => session);
+    const use = vi.fn(async () => session);
+    const app = await appFor({ create, use, tools: { getRawComposioToolBySlug: metadata } });
+    try {
+      const url = `/v1/composio/tool-schema?tool=${tool}`;
+      expect((await app.inject({ url, headers: { 'x-test-user': 'absent@example.com' } })).statusCode).toBe(401);
+      expect(metadata).not.toHaveBeenCalled();
+      expect((await app.inject(url)).statusCode).toBe(428);
+      const search = await app.inject('/v1/composio/search?q=read%20notes&view=compact');
+      const proof = search.json().items[0].schemaProof;
+      expect(proof).toMatch(/^\d+\.[a-f0-9]{64}$/);
+      expect(proof).not.toContain('user-a');
+      const headers = { 'x-composio-schema-proof': proof };
+      expect((await app.inject({ url, headers: { ...headers, 'x-test-user': 'b@example.com' } })).statusCode).toBe(428);
+      expect((await app.inject({ url: '/v1/composio/tool-schema?tool=NOTION_LIST_PAGES', headers })).statusCode).toBe(428);
+      expect(metadata).not.toHaveBeenCalled();
+      const exact = await app.inject({ url, headers });
+      expect(exact.statusCode).toBe(200);
+      expect(exact.json()).toEqual({ tool, schemaStatus: 'available',
+        inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string', minLength: 1 } } } });
+      expect(metadata.mock.calls[0]).toEqual([tool, undefined, { signal: expect.any(AbortSignal), maxRetries: 0 }]);
+      expect((await app.inject({ url, headers })).json()).toEqual({ tool, schemaStatus: 'too_large' });
+      expect((await app.inject({ url, headers })).json()).toEqual({ tool, schemaStatus: 'unsupported' });
+      const expired = vi.spyOn(Date, 'now').mockReturnValue(Number(proof.split('.')[0]) + 1);
+      try { expect((await app.inject({ url, headers })).statusCode).toBe(428); }
+      finally { expired.mockRestore(); }
+      expect(metadata).toHaveBeenCalledTimes(3);
+      // Only the original search creates a session. No metadata read creates or attaches to one.
+      expect(create).toHaveBeenCalledExactlyOnceWith('aimagic_user-a');
+      expect(use).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
   it.each(['search','execute'])('CA10 aborts the owned SDK %s wait when the response socket closes', async (kind) => {
     state.saved.clear();
     let observed, check;

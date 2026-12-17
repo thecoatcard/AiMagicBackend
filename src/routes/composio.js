@@ -3,6 +3,7 @@ import { config } from '../config.js';
 import { Composio } from '@composio/core';
 import { getDb } from '../db/client.js';
 import { watchStreamDisconnect } from './streamCancellation.js';
+import { compactComposioSearch, exactComposioSchema, isDiscoverableTool } from './composioDiscovery.js';
 
 let client;
 function composio() {
@@ -71,6 +72,23 @@ async function exactToolkit(session, toolkit) {
   }
   return null;
 }
+const SCHEMA_PROOF_TTL_MS = 120_000;
+const schemaProofPattern = /^([1-9]\d{11,14})\.([a-f0-9]{64})$/;
+function schemaProofMac(owner, tool, expiresAt) {
+  return createHmac('sha256', config.jwtSecret).update(JSON.stringify(['composio-schema:v1', owner, tool, expiresAt])).digest('hex');
+}
+function schemaProof(owner, tool, now = Date.now()) {
+  const expiresAt = now + SCHEMA_PROOF_TTL_MS;
+  return `${expiresAt}.${schemaProofMac(owner, tool, expiresAt)}`;
+}
+function validSchemaProof(proof, owner, tool, now = Date.now()) {
+  const match = typeof proof === 'string' && schemaProofPattern.exec(proof);
+  if (!match) return false;
+  const expiresAt = Number(match[1]);
+  // Allow small clock skew between replicas, not arbitrarily future expiry.
+  if (!Number.isSafeInteger(expiresAt) || expiresAt <= now || expiresAt > now + SCHEMA_PROOF_TTL_MS + 5_000) return false;
+  return timingSafeEqual(Buffer.from(match[2], 'hex'), Buffer.from(schemaProofMac(owner, tool, expiresAt), 'hex'));
+}
 function disconnectMarker(owner, toolkit, accountId) {
   return createHmac('sha256', config.jwtSecret).update(JSON.stringify(['composio-disconnect:v1', owner, toolkit, accountId])).digest('hex');
 }
@@ -88,18 +106,23 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
       return reply.code(503).send({ error: 'Composio is not configured', code: 'COMPOSIO_UNAVAILABLE' });
   });
 
-  async function withSession(request, reply, operation) {
-    try {
-      const scope = await sessionFor(request.user.email, injectedClient ?? composio());
-      if (!scope) return reply.code(401).send({ error: 'Account unavailable', code: 'UNAUTHORIZED' });
-      return await operation(scope.session, scope.owner);
-    } catch (err) {
+  async function withBrokerErrors(request, reply, operation) {
+    try { return await operation(); }
+    catch (err) {
       const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status);
       request.log.error({ status: Number.isFinite(status) ? status : undefined, name: err?.name }, 'Composio request failed');
       if (status === 429 || /quota|limit exceeded/i.test(err?.message ?? ''))
         return reply.code(429).send({ error: 'Composio usage limit reached. Try again when the plan resets.', code: 'COMPOSIO_LIMIT' });
       return reply.code(502).send({ error: 'Composio is temporarily unavailable', code: 'COMPOSIO_ERROR' });
     }
+  }
+
+  async function withSession(request, reply, operation) {
+    return withBrokerErrors(request, reply, async () => {
+      const scope = await sessionFor(request.user.email, injectedClient ?? composio());
+      if (!scope) return reply.code(401).send({ error: 'Account unavailable', code: 'UNAUTHORIZED' });
+      return operation(scope.session, scope.owner);
+    });
   }
 
   fastify.get('/v1/composio/toolkits', async (request, reply) => {
@@ -133,11 +156,48 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
   fastify.get('/v1/composio/search', async (request, reply) => {
     const query = String(request.query?.q ?? '').trim().slice(0, 200);
     if (!query) return reply.code(400).send({ error: 'Search query required' });
+    const compact = request.query?.view === 'compact';
+    if (compact) reply.header('Cache-Control', 'private, no-store');
     const signal = watchStreamDisconnect(reply.raw, () => {});
-    return withSession(request, reply, async (session) => {
+    return withSession(request, reply, async (session, owner) => {
       if (signal.aborted) return;
-      try { return await session.search({ query }, { signal, maxRetries: 0 }); }
-      catch (error) { if (!signal.aborted) throw error; }
+      try {
+        const result = await session.search({ query }, { signal, maxRetries: 0 });
+        if (signal.aborted) return;
+        if (!compact) return result;
+        const catalogue = compactComposioSearch(result);
+        return { ...catalogue, items: catalogue.items.map(item => ({ ...item, schemaProof: schemaProof(owner, item.tool) })) };
+      } catch (error) { if (!signal.aborted) throw error; }
+    });
+  });
+
+  fastify.get('/v1/composio/tool-schema', async (request, reply) => {
+    const tool = request.query?.tool;
+    if (!isDiscoverableTool(tool)) return reply.code(400).send({ error: 'Invalid tool' });
+    reply.header('Cache-Control', 'private, no-store');
+    const signal = watchStreamDisconnect(reply.raw, () => {});
+    return withBrokerErrors(request, reply, async () => {
+      const email = request.user?.email;
+      if (!email) return reply.code(401).send({ error: 'Account unavailable', code: 'UNAUTHORIZED' });
+      const db = await getDb();
+      const account = await db.collection('users').findOne({ email }, { projection: { _id: 1 } });
+      if (!account) return reply.code(401).send({ error: 'Account unavailable', code: 'UNAUTHORIZED' });
+      if (signal.aborted) return;
+      const discovery = request.headers['x-composio-schema-proof'];
+      const owner = `aimagic_${account._id.toString()}`;
+      const discoveryRequired = () => reply.code(428).send({ error: 'Search for this action again before requesting its schema.', code: 'COMPOSIO_SCHEMA_DISCOVERY_REQUIRED' });
+      if (!validSchemaProof(discovery, owner, tool)) return discoveryRequired();
+      // This SDK endpoint retrieves catalogue metadata only: no connected account, user data or router session.
+      try {
+        const metadata = await (injectedClient ?? composio()).tools.getRawComposioToolBySlug(tool, undefined, { signal, maxRetries: 0 });
+        if (!signal.aborted) return validSchemaProof(discovery, owner, tool) ? exactComposioSchema(tool, metadata) : discoveryRequired();
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error?.name === 'ComposioToolNotFoundError' || error?.name === 'ComposioToolSchemaInvalidError') {
+          return { tool, schemaStatus: 'unsupported' };
+        }
+        throw error;
+      }
     });
   });
 
