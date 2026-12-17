@@ -12,6 +12,45 @@ function parseDate(value, fallback) {
   return Number.isFinite(d.getTime()) ? d : null;
 }
 
+/** Count logical recorded IDs within each independent ledger; one request may emit several attempts. */
+async function countRecordedRequests(collection, filter, emailField) {
+  const rows = await collection.aggregate([
+    { $match: {
+      ...filter,
+      request_id: { $type: 'string', $ne: '' },
+      ...(!(emailField in filter) && { [emailField]: { $type: 'string', $ne: '' } }),
+    } },
+    { $group: { _id: { account: '$' + emailField, request: '$request_id' } } },
+    { $count: 'requests' },
+  ], READ_OPTIONS).toArray();
+  const count = rows[0]?.requests ?? 0;
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid recorded request count');
+  return count;
+}
+
+async function coatcardCoverage(db, filter, from, to) {
+  const email = filter.account_email;
+  const unavailable = {
+    product: 'coatcard', coverage: 'unavailable',
+    recorded_legacy_requests: null, recorded_gateway_requests: null, total_recorded_requests: null,
+  };
+  try {
+    const [legacy, gateway] = await Promise.all([
+      countRecordedRequests(db.collection('requests'), {
+        client_product: 'coatcard',
+        created_at: { $gte: from, $lt: to },
+        ...(email && { user_email: email }),
+      }, 'user_email'),
+      countRecordedRequests(db.collection('gateway_usage_events'), { ...filter, product: 'coatcard' }, 'account_email'),
+    ]);
+    return {
+      product: 'coatcard', coverage: 'attributed_only',
+      recorded_legacy_requests: legacy, recorded_gateway_requests: gateway,
+      total_recorded_requests: legacy + gateway,
+    };
+  } catch { return unavailable; }
+}
+
 /**
  * Admin-only view of durable /v1/ai/* usage across all users and products
  * (web, flow, interview, dictation). Never exposes provider keys or credential IDs.
@@ -38,7 +77,8 @@ export async function adminGatewayUsageRoutes(fastify) {
     }
 
     try {
-      const col = (await getDb()).collection('gateway_usage_events');
+      const db = await getDb();
+      const col = db.collection('gateway_usage_events');
       const [events, byProductRaw, byUserRaw] = await Promise.all([
         col.find(filter, {
           ...READ_OPTIONS,
@@ -107,6 +147,7 @@ export async function adminGatewayUsageRoutes(fastify) {
         from: from.toISOString(),
         to: to.toISOString(),
         totals,
+        ...((!q.product || q.product === 'coatcard') && { product_coverage: await coatcardCoverage(db, filter, from, to) }),
         by_product: byProductRaw.map(r => ({
           product: r._id,
           requests: r.requests,
