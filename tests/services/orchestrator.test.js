@@ -330,6 +330,17 @@ describe('runGenerate() — success', () => {
     generateContent.mockResolvedValue({ status: 200, data: successPayload, latencyMs: 50 });
   });
 
+  it.each([
+    [['AUDIO'],'audio'], [['TEXT'],'text'], [['TEXT','AUDIO'],undefined], [undefined,undefined],
+  ])('records only explicit single requested modalities (%j)', async (responseModalities, wanted) => {
+    const result = await runGenerate({ prompt:'fixture', model:'gemini-2.5-flash', options:{responseModalities} });
+    expect(result.text).toBe('Hello world');
+    expect(logRequest).toHaveBeenCalledOnce();
+    const [row] = logRequest.mock.calls[0];
+    if (wanted) expect(row.requested_modality).toBe(wanted);
+    else expect(row).not.toHaveProperty('requested_modality');
+  });
+
   it('returns text on 200 response', async () => {
     const result = await runGenerate({ prompt: 'hi', model: 'gemini-2.5-flash' });
     expect(result.error).toBeUndefined();

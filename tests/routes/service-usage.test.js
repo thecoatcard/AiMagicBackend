@@ -58,6 +58,7 @@ it('calculates weighted usage and missing latency values from one user-scoped ag
       { model: 'b', requests: 1, success: 1, avg_latency_ms: 0, latency_samples: 0 },
     ],
     by_status: { success: 4, error: 1 },
+    by_requested_modality: { audio: 0, text: 0, unclassified: 5 },
   });
 });
 

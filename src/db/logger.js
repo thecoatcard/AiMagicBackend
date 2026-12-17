@@ -1,12 +1,14 @@
 import { getDb } from './client.js';
+import { observeLegacySuccessWriteFailure } from './legacyUsageCoverage.js';
 
 // Rate-limit error logging to once per 30s to avoid console flooding on MongoDB outage
 let _lastLogErrorTime = 0;
 const LOG_ERROR_INTERVAL_MS = 30_000;
 
-function fireAndForget(promise) {
+function fireAndForget(promise, onFailure) {
   promise.catch((err) => {
     const now = Date.now();
+    onFailure?.(now);
     if (now - _lastLogErrorTime > LOG_ERROR_INTERVAL_MS) {
       _lastLogErrorTime = now;
       console.error('[MongoDB] log write failed:', err.message);
@@ -36,7 +38,8 @@ export function logRequest(entry) {
         ...entry,
         created_at: completedAt,
       })
-    )
+    ),
+    entry.status === 'success' ? observeLegacySuccessWriteFailure : undefined,
   );
 }
 

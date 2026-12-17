@@ -1,4 +1,5 @@
 import { getDb } from '../db/client.js';
+import { recentLegacyUsageCoverage } from '../db/legacyUsageCoverage.js';
 import { getUser } from '../db/users.js';
 import { requireAdmin, requireOwner } from '../auth/roles.js';
 import { getDailyUsage } from '../middleware/rateLimiter.js';
@@ -158,12 +159,14 @@ export async function analyticsRoutes(fastify) {
     const matchStage = (isOwner || isAdmin) ? {} : { user_email: request.user.email };
     const matchFilter = Object.keys(matchStage).length > 0 ? [{ $match: matchStage }] : [];
 
-    // Read each request once. Return only the small model/status groups.
+    // Read each request once. Group by model/status and the fixed, non-identifying modality dimension.
     // Weight by measured samples, not request count, and retain compatible old numeric fallback.
     const groups = await db.collection('requests').aggregate([
       ...matchFilter,
       { $group: {
-        _id: { model: '$model', status: '$status' },
+        _id: { model: '$model', status: '$status', modality: {
+          $cond: [{ $in: ['$requested_modality', ['audio', 'text']] }, '$requested_modality', 'unclassified'],
+        } },
         count: { $sum: 1 },
         retries: { $sum: '$retries' },
         latency: { $sum: LEGACY_LATENCY },
@@ -173,9 +176,11 @@ export async function analyticsRoutes(fastify) {
     ]).toArray();
     const byModel = new Map();
     const byStatus = new Map();
+    const byRequestedModality = { audio: 0, text: 0, unclassified: 0 };
     const totals = { requests: 0, retries: 0, latency: 0, samples: 0, maximum: 0 };
     for (const row of groups) {
-      const { model = null, status = null } = row._id;
+      const { model = null, status = null, modality = null } = row._id;
+      byRequestedModality[modality === "audio" || modality === "text" ? modality : "unclassified"] += row.count;
       const item = byModel.get(model) ?? { model, requests: 0, success: 0, latency: 0, samples: 0 };
       item.requests += row.count;
       if (status === 'success') item.success += row.count;
@@ -203,6 +208,8 @@ export async function analyticsRoutes(fastify) {
         model: item.model, requests: item.requests, success: item.success, avg_latency_ms: average(item), latency_samples: item.samples,
       })),
       by_status: Object.fromEntries(byStatus),
+      by_requested_modality: byRequestedModality,
+      ...(isOwner && { recent_legacy_log_coverage: recentLegacyUsageCoverage() }),
     };
   });
 
@@ -402,6 +409,7 @@ export async function analyticsRoutes(fastify) {
       return {
         plan:             role,
         used_today:       0,
+        usage_measured:   false,
         limit:            null,
         remaining:        null,
         reset_in_seconds: null,
@@ -420,6 +428,7 @@ export async function analyticsRoutes(fastify) {
     return {
       plan,
       used_today:       used,
+      usage_measured:   true,
       limit,
       remaining,
       reset_in_seconds,

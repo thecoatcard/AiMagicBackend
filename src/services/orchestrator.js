@@ -6,6 +6,7 @@ import { generateContent, embedContent, batchEmbedContents, generateImage } from
 import { recordSuccess, recordFailure, getBestModel } from '../redis/modelHealth.js';
 import { ALL_SUPPORTED_MODELS, getActiveFallbackModels, getImageModels } from '../redis/modelConfig.js';
 import { logRequest, logError } from '../db/logger.js';
+import { requestedLegacyModality } from '../db/legacyRequestModality.js';
 import { notifyAdminNoKeys } from './notifications.js';
 import { recordFailureRateTick, isHivemindRuntimeEnabled } from '../redis/systemConfig.js';
 import { isHivemindEnabled, retrieveContext, storeContext, buildContextPrefix } from './hivemind.js';
@@ -183,8 +184,10 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
   const reqId = requestId ?? randomUUID();
   const wallStart = Date.now();
   const deadline = Date.now() + config.maxRetryWallMs;
+  const modality = requestedLegacyModality(options.responseModalities);
+  const logGenerationRequest = entry => logRequest({ ...entry, ...(modality && { requested_modality: modality }) });
   const finishCancelled = (selectedModel = model, keyMasked = null, retries = 0) => {
-    logRequest({ request_id: reqId, model: selectedModel, api_key_masked: keyMasked,
+    logGenerationRequest({ request_id: reqId, model: selectedModel, api_key_masked: keyMasked,
       latency_ms: Date.now() - wallStart, status: 'cancelled', retries,
       prompt_length: prompt?.length ?? 0, user_email: userEmail });
     return { error: 'The request was cancelled', code: 'REQUEST_CANCELLED', request_id: reqId, httpStatus: 499 };
@@ -275,7 +278,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     const exhausted = attempt > 0 && await isPoolExhausted();
     if (signal?.aborted) return finishCancelled(currentModel, lastKeyMasked, retries);
     if (exhausted) {
-      logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
+      logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
       requestsTotal.inc({ model: currentModel ?? 'unknown', status: 'pool_exhausted' });
       notifyAdminNoKeys();
       return { error: 'Key pool exhausted — all keys in cooldown', code: 'POOL_EXHAUSTED', request_id: reqId, httpStatus: 503 };
@@ -287,7 +290,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       return finishCancelled(currentModel, key ? maskKey(key) : lastKeyMasked, retries);
     }
     if (!key) {
-      logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
+      logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
       requestsTotal.inc({ model: currentModel ?? 'unknown', status: 'no_keys' });
       notifyAdminNoKeys();
       return { error: 'No API keys available', code: 'NO_KEYS', request_id: reqId, httpStatus: 503 };
@@ -309,7 +312,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       if (isCredentialError(err)) {
         if (await settleCredentialError(key, err) === 'skip') continue;
         logError({ type: 'credential', model: currentModel, key_masked: lastKeyMasked, message: err.code });
-        logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
+        logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
         requestsTotal.inc({ model: currentModel, status: 'error' });
         return { error: CREDENTIALS_UNAVAILABLE_MESSAGE, code: CREDENTIALS_UNAVAILABLE_CODE, request_id: reqId, httpStatus: 503 };
       }
@@ -332,7 +335,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
 
       await recordFailure(currentModel, 'other');
       logError({ type: 'other', model: currentModel, key_masked: lastKeyMasked, message: err.message });
-      logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
+      logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
       requestsTotal.inc({ model: currentModel, status: 'error' });
       return { error: err.message, code: 'UPSTREAM_ERROR', request_id: reqId, httpStatus: 502 };
     }
@@ -361,7 +364,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       await Promise.all([returnKey(key), recordSuccess(currentModel, result.latencyMs)]);
       recordKeySuccess(lastKeyMasked).catch(() => {});
       model429Count = 0; // Success -> reset counter
-      logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'success', retries, prompt_length: prompt?.length ?? 0, usage_metadata: result.data?.usageMetadata, user_email: userEmail });
+      logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'success', retries, prompt_length: prompt?.length ?? 0, usage_metadata: result.data?.usageMetadata, user_email: userEmail });
       requestsTotal.inc({ model: currentModel, status: 'success' });
       requestDuration.observe({ model: currentModel }, Date.now() - wallStart);
       if (retries > 0) retriesTotal.inc({ model: currentModel }, retries);
@@ -393,7 +396,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       // Detect empty response: provider returned 200 but no usable content
       if (!responseText && !audioData && functionCalls.length === 0) {
         logError({ type: 'empty_response', model: currentModel, key_masked: lastKeyMasked, message: 'Provider returned 200 with no usable content' });
-        logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'empty', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
+        logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'empty', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
         requestsTotal.inc({ model: currentModel, status: 'empty' });
         const failedUsage = finishReason === 'MALFORMED_FUNCTION_CALL' ? publicGenerateUsage(result.data) : undefined;
         return {
@@ -491,19 +494,19 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     await returnKey(key);
     await recordFailure(currentModel, 'other');
     logError({ type: String(result.status), model: currentModel, key_masked: lastKeyMasked, message: result.data?.error?.message });
-    logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs ?? 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
+    logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs ?? 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
     requestsTotal.inc({ model: currentModel, status: String(result.status) });
     return { error: result.data?.error?.message || 'Gemini API error', code: result.status, request_id: reqId, httpStatus: result.status };
   }
 
   if (!deadlineExceeded && providerAttempts > 0 && typedInputRejections === providerAttempts) {
-    logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: Date.now() - wallStart,
+    logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: Date.now() - wallStart,
       status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
     requestsTotal.inc({ model: currentModel ?? 'unknown', status: '400' });
     return { error: 'The model provider rejected the request', code: 'REQUEST_REJECTED_UPSTREAM',
       request_id: reqId, httpStatus: 400 };
   }
-  logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: deadlineExceeded ? 'deadline_exceeded' : 'exhausted', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
+  logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: deadlineExceeded ? 'deadline_exceeded' : 'exhausted', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
   requestsTotal.inc({ model: currentModel ?? 'unknown', status: deadlineExceeded ? 'deadline_exceeded' : 'exhausted' });
   if (deadlineExceeded) {
     return { error: 'Request deadline exceeded', lastError, code: 'DEADLINE_EXCEEDED', request_id: reqId, httpStatus: 503 };

@@ -6,6 +6,7 @@ import { recordSuccess, recordFailure, getBestModel } from '../redis/modelHealth
 import { getActiveFallbackModels } from '../redis/modelConfig.js';
 import { streamGenerateContent } from '../services/gemini.js';
 import { logRequest, logError } from '../db/logger.js';
+import { requestedLegacyModality } from '../db/legacyRequestModality.js';
 import { COATCARD_DESKTOP_CLIENT } from '../auth/session.js';
 import { checkUserRateLimit, refundQuota } from '../middleware/rateLimiter.js';
 import { checkGenerationEnabled } from '../middleware/systemChecks.js';
@@ -129,8 +130,10 @@ export async function streamRoutes(fastify) {
       last_dispatched_model: null,
       dispatches: 0,
     };
+    const modality = requestedLegacyModality(responseModalities);
     const logStreamRequest = entry => logRequest({
       ...entry,
+      ...(modality && { requested_modality: modality }),
       ...(attributed && { client_product: 'coatcard', user_email: userEmail.trim().toLowerCase() }),
       model_routing: { ...modelRouting },
     });

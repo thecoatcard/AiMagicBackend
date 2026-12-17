@@ -19,8 +19,8 @@ import { createInstallationSession, logoutAccessSession, logoutInstallationSessi
 
 /**
  * Redis-backed throttle. Increments key and sets TTL on first hit.
- * Returns true if the request is allowed, false if the limit is exceeded.
- * Fails open (returns true) if Redis is unavailable.
+ * Existing increment/expiry failures fail open; a TTL read failure never
+ * reverses an already-denied decision.
  */
 async function throttle(key, limit, windowSeconds, log) {
   try {
@@ -29,10 +29,20 @@ async function throttle(key, limit, windowSeconds, log) {
     if (count === 1) {
       await redis.expire(key, windowSeconds);
     }
-    return count <= limit;
-  } catch (err) {
-    log?.warn({ err, key }, '[auth] throttle redis error — failing open');
-    return true;
+    if (count <= limit) return { allowed: true };
+    try {
+      const ttl = await redis.ttl(key);
+      // Redis may report 0 for a remaining fraction of a second.
+      if (Number.isInteger(ttl) && ttl >= 0 && ttl <= windowSeconds) {
+        return { allowed: false, retryAfter: Math.max(1, ttl) };
+      }
+    } catch {
+      // A denied request stays denied; do not invent a new window.
+    }
+    return { allowed: false };
+  } catch {
+    log?.warn('[auth] throttle redis error - failing open');
+    return { allowed: true };
   }
 }
 
@@ -40,16 +50,18 @@ async function authThrottlePreHandler(request, reply, scope, ipLimit, ipWindow, 
   const ip = request.ip || 'unknown';
   const email = (request.body?.email || '').toLowerCase();
 
-  const ipOk = await throttle(`auth_throttle:${scope}:ip:${ip}`, ipLimit, ipWindow, request.log);
-  if (!ipOk) {
+  const ipWindowState = await throttle(`auth_throttle:${scope}:ip:${ip}`, ipLimit, ipWindow, request.log);
+  if (!ipWindowState.allowed) {
     reply.status(429);
+    if (ipWindowState.retryAfter !== undefined) reply.header('Retry-After', String(ipWindowState.retryAfter));
     return reply.send({ error: 'Too many requests from this IP. Please try again later.', code: 'RATE_LIMITED' });
   }
 
   if (email) {
-    const emailOk = await throttle(`auth_throttle:${scope}:email:${email}`, emailLimit, emailWindow, request.log);
-    if (!emailOk) {
+    const emailWindowState = await throttle(`auth_throttle:${scope}:email:${email}`, emailLimit, emailWindow, request.log);
+    if (!emailWindowState.allowed) {
       reply.status(429);
+      if (emailWindowState.retryAfter !== undefined) reply.header('Retry-After', String(emailWindowState.retryAfter));
       return reply.send({ error: 'Too many requests for this email. Please try again later.', code: 'RATE_LIMITED' });
     }
   }
@@ -379,22 +391,36 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       otp = createOtpValue();
     }
 
+    // Store a usable code before asking the mail service to accept delivery.
     try {
-      await sendEmail(email, 'otp', { otp });
-    } catch (err) {
-      fastify.log.error({ err }, '[auth] failed to send OTP email');
-      reply.status(502);
-      return { error: 'Failed to send OTP email', code: 'EMAIL_ERROR' };
+      if (otpScope) await persistOtp(email, otp, otpScope);
+      else await persistOtp(email, otp);
+    } catch {
+      fastify.log.error('[auth] OTP persistence unavailable; email not attempted');
+      return reply.code(503).send({
+        error: 'Sign-in temporarily unavailable; no email was sent', code: 'UNAVAILABLE',
+        delivery_status: 'not_attempted',
+      });
     }
 
-    // Email succeeded → persist OTP to Redis.
-    if (otpScope) await persistOtp(email, otp, otpScope);
-    else await persistOtp(email, otp);
+    try {
+      await sendEmail(email, 'otp', { otp });
+    } catch {
+      // A failed acknowledgment does not prove non-delivery. Do not delete
+      // this or a newer code, and do not resend automatically.
+      fastify.log.error('[auth] OTP email acceptance not confirmed');
+      reply.status(502);
+      return {
+        error: 'Could not confirm the sign-in email. Check your inbox before requesting another code.',
+        code: 'EMAIL_ERROR', delivery_status: 'unknown',
+      };
+    }
 
     return { 
       message: isPrevious 
-        ? 'Your previous OTP has been sent to your email. It remains valid for the 3-day window.'
-        : 'OTP sent to your email. It expires in 10 minutes.',
+        ? 'Your previous OTP email was accepted for delivery. It remains valid for the 3-day window.'
+        : 'OTP email accepted for delivery. It expires in 10 minutes.',
+      delivery_status: 'accepted',
       isNewUser,
       ...(client && { session_client: client }),
     };

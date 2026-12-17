@@ -159,7 +159,7 @@ export async function getDailyUsage(email) {
   ]);
   return {
     used:        Number(count ?? 0),
-    reset_in_seconds: ttl > 0 ? ttl : 86400,
+    reset_in_seconds: count != null && Number.isInteger(ttl) && ttl >= 0 ? ttl : null,
   };
 }
 
