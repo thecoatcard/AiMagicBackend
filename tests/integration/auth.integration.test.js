@@ -250,7 +250,7 @@ describe('Coatcard desktop OTP capability', () => {
     const res = await app.inject({ method: 'GET', url: '/auth/capabilities' });
     expect(res.statusCode).toBe(200);
     expect(res.headers['cache-control']).toBe('no-store');
-    expect(res.json()).toEqual({ otp: { coatcardScoped: true } });
+    expect(res.json()).toEqual({ otp: { coatcardScoped: true }, desktop: { contractVersion: 1, nativeLiveEnrollment: true } });
     expect([persistOtp.mock.calls.length, verifyOtp.mock.calls.length]).toEqual(calls);
   });
 

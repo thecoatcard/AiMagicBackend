@@ -80,7 +80,8 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
   // Passive compatibility discovery: no account, policy or installation state is exposed.
   fastify.get('/auth/capabilities', async (_request, reply) => {
     reply.header('Cache-Control', 'no-store');
-    return { otp: { coatcardScoped: true } };
+    // Advertise implemented wire contracts, never account eligibility or the running deploy SHA.
+    return { otp: { coatcardScoped: true }, desktop: { contractVersion: 1, nativeLiveEnrollment: true } };
   });
 
   fastify.get('/auth/v2/coatcard/live/availability', { preHandler: [authenticate] }, async (request, reply) => {

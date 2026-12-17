@@ -149,16 +149,33 @@ export async function generateRoutes(fastify) {
     if (tools?.length)                    options.tools              = tools;
     if (toolConfig)                       options.toolConfig         = toolConfig;
  
-    const result = await runGenerate({ prompt: prompt ?? '', model, options, userEmail: request.user?.email });
-
-    if (result.error) {
-      if (request.user?.email) {
-        refundQuota(request.user.email, 1).catch(() => {});
+    const controller = new AbortController();
+    const responseStream = reply.raw;
+    const onClose = () => {
+      if (!responseStream.writableEnded) controller.abort();
+    };
+    responseStream.once('close', onClose);
+    if (responseStream.destroyed) onClose();
+    try {
+      const result = await runGenerate({
+        prompt: prompt ?? '', model, options, userEmail: request.user?.email, signal: controller.signal,
+      });
+      if (controller.signal.aborted) {
+        // A disconnect is not an upstream failure eligible for automatic refund.
+        reply.hijack();
+        return;
       }
-      reply.status(result.httpStatus ?? 500);
+      if (result.error) {
+        if (request.user?.email) {
+          refundQuota(request.user.email, 1).catch(() => {});
+        }
+        reply.status(result.httpStatus ?? 500);
+      }
+      const { httpStatus: _, ...response } = result;
+      return response;
+    } finally {
+      responseStream.removeListener('close', onClose);
     }
-    const { httpStatus: _, ...response } = result;
-    return response;
   });
 
   fastify.post('/v1/embeddings', {

@@ -85,6 +85,7 @@ import { runGenerate, maskKey } from '../../src/services/orchestrator.js';
 import { generateContent, embedContent, generateImage } from '../../src/services/gemini.js';
 import { getKey, returnKey, cooldownKey, evictUnavailableKey } from '../../src/redis/keyPool.js';
 import { recordFailure } from '../../src/redis/modelHealth.js';
+import { logRequest } from '../../src/db/logger.js';
 import { recordFailureRateTick } from '../../src/redis/systemConfig.js';
 import { runEmbed, runImageGeneration } from '../../src/services/orchestrator.js';
 
@@ -139,6 +140,57 @@ describe('native signed history model affinity', () => {
     generateContent.mockResolvedValueOnce({ status: 503 });
     expect(await runGenerate({ prompt: 'next', options })).toMatchObject({ model: second, text: 'Hello world' });
     expect(generateContent.mock.calls.map(args => args[1])).toEqual([first, second]);
+  });
+});
+
+describe('direct generation cancellation', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockConfig.maxRetryWallMs = 60_000;
+    mockConfig.maxRetries = 3;
+    getKey.mockResolvedValue('test-key-1234');
+  });
+
+  it('does not acquire a key when already cancelled', async () => {
+    const signal = AbortSignal.abort();
+    expect(await runGenerate({ prompt: 'fixture', signal })).toMatchObject({ code: 'REQUEST_CANCELLED' });
+    expect(getKey).not.toHaveBeenCalled();
+    expect(generateContent).not.toHaveBeenCalled();
+  });
+
+  it('returns a lease acquired while disconnecting without dispatching', async () => {
+    const controller = new AbortController();
+    getKey.mockImplementationOnce(async () => {
+      controller.abort();
+      return 'test-key-1234';
+    });
+    expect(await runGenerate({ prompt: 'fixture', signal: controller.signal })).toMatchObject({ code: 'REQUEST_CANCELLED' });
+    expect(returnKey).toHaveBeenCalledExactlyOnceWith('test-key-1234');
+    expect(generateContent).not.toHaveBeenCalled();
+  });
+
+  it.each(['late response', 'abort error'])('does not retry or record provider instability on %s after disconnect', async mode => {
+    const controller = new AbortController();
+    generateContent.mockImplementationOnce(async (...args) => {
+      expect(args[5]?.signal).toBe(controller.signal);
+      controller.abort();
+      if (mode === 'abort error') throw controller.signal.reason;
+      return { status: 503 };
+    });
+    expect(await runGenerate({ prompt: 'fixture', signal: controller.signal })).toMatchObject({ code: 'REQUEST_CANCELLED' });
+    expect(returnKey).toHaveBeenCalledExactlyOnceWith('test-key-1234');
+    expect(generateContent).toHaveBeenCalledTimes(1);
+    expect(recordFailure).not.toHaveBeenCalled();
+    expect(recordFailureRateTick).not.toHaveBeenCalled();
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'cancelled' }));
+  });
+
+  it('leaves worker callers independent of HTTP cancellation', async () => {
+    generateContent.mockResolvedValueOnce({ status: 200, data: successPayload, latencyMs: 2 });
+    expect(await runGenerate({ prompt: 'fixture', requestId: 'queue-fixture' })).toMatchObject({
+      request_id: 'queue-fixture', text: 'Hello world',
+    });
+    expect(generateContent.mock.calls[0]).toHaveLength(5);
   });
 });
 
@@ -232,7 +284,7 @@ describe('runGenerate() — success', () => {
   });
 
   it('returns a typed malformed-terminal error when there is no usable content', async () => {
-    const usageMetadata = { promptTokenCount: 3 };
+    const usageMetadata = { promptTokenCount: 3, responseTokenCount: 4 };
     generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 50, data: {
       usageMetadata: { ...usageMetadata, providerExtra: 'unused' },
       candidates: [{ finishReason: 'MALFORMED_FUNCTION_CALL', finishMessage: 'private detail' }],

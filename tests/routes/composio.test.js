@@ -64,21 +64,21 @@ describe('Composio routes', () => {
     } finally { await app.close(); }
   });
 
-  it('CA02 verifies an exact toolkit after paging the SDK exact filter, without fuzzy search', async () => {
+  it('CA06 verifies a generic exact toolkit after paging the SDK exact filter, without fuzzy search', async () => {
     state.saved.clear();
-    const other = { slug: 'notion-preview', isNoAuth: false, connection: { isActive: false } };
-    const wanted = { slug: 'notion', isNoAuth: false, connection: { isActive: true, connectedAccount: { id: 'fixture-id', status: 'ACTIVE' } } };
+    const other = { slug: 'slack-preview', isNoAuth: false, connection: { isActive: false } };
+    const wanted = { slug: 'slack', isNoAuth: false, connection: { isActive: true, connectedAccount: { id: 'fixture-id', status: 'ACTIVE' } } };
     const toolkits = vi.fn().mockResolvedValueOnce({ items: [other], cursor: 'second', totalPages: 2 })
       .mockResolvedValueOnce({ items: [wanted], cursor: null, totalPages: 2 });
     const sdk = { create: vi.fn(async () => ({ id: 'fixture-session', toolkits })) };
     const app = await appFor(sdk);
     try {
-      const response = await app.inject({ url: '/v1/composio/toolkit-status?toolkit=notion', headers: { 'x-test-user': 'b@example.com' } });
+      const response = await app.inject({ url: '/v1/composio/toolkit-status?toolkit=slack', headers: { 'x-test-user': 'b@example.com' } });
       expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({ toolkit: 'notion', connectionState: 'connected' });
+      expect(response.json()).toEqual({ toolkit: 'slack', connectionState: 'connected' });
       expect(response.headers['cache-control']).toBe('private, no-store');
       expect(sdk.create).toHaveBeenCalledExactlyOnceWith('aimagic_user-b');
-      expect(toolkits.mock.calls.map(([option]) => option)).toEqual([{ toolkits: ['notion'], limit: 2 }, { toolkits: ['notion'], limit: 2, cursor: 'second' }]);
+      expect(toolkits.mock.calls.map(([option]) => option)).toEqual([{ toolkits: ['slack'], limit: 2 }, { toolkits: ['slack'], limit: 2, cursor: 'second' }]);
       expect(toolkits.mock.calls.every(([, options]) => options.signal instanceof AbortSignal && options.maxRetries === 0)).toBe(true);
     } finally { await app.close(); }
   });
@@ -106,7 +106,7 @@ describe('Composio routes', () => {
       const quota = await read();
       expect(quota.statusCode).toBe(429);
       expect(quota.json().code).toBe('COMPOSIO_LIMIT');
-      expect((await app.inject({ url: '/v1/composio/toolkit-status?toolkit=unknown' })).statusCode).toBe(400);
+      expect((await app.inject({ url: '/v1/composio/toolkit-status?toolkit=%20invalid' })).statusCode).toBe(400);
       expect(toolkits).toHaveBeenCalledTimes(6);
     } finally { await app.close(); }
   });

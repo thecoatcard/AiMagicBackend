@@ -6,6 +6,7 @@ import { getKey } from '../../src/redis/keyPool.js';
 import { streamGenerateContent } from '../../src/services/gemini.js';
 import { requestDuration, requestsTotal } from '../../src/metrics/index.js';
 import { recordFailureRateTick } from '../../src/redis/systemConfig.js';
+import { config } from '../../src/config.js';
 
 const generate = (app, client) => app.inject({
   method: 'POST', url: '/v1/generate/stream',
@@ -52,6 +53,8 @@ it.each([
 ])('returns fixed safe text and the opaque request ID after %s', async (code, copy) => {
   const app = await buildTestServer();
   const marker = 'ordinary provider diagnostic fixture';
+  const oldIdleDeadline = config.streamIdleTimeoutMs;
+  config.streamIdleTimeoutMs = 5000;
   vi.mocked(recordFailureRateTick).mockClear();
   vi.mocked(logRequest).mockClear();
   vi.mocked(streamGenerateContent).mockResolvedValueOnce({
@@ -71,7 +74,7 @@ it.each([
     expect(response.body).toContain(JSON.stringify({error:copy, code, request_id:requestId}));
     expect(vi.mocked(logRequest)).toHaveBeenCalledWith(expect.objectContaining({request_id:requestId, status:'error'}));
     expect(recordFailureRateTick).toHaveBeenCalledOnce();
-  } finally { await app.close(); }
+  } finally { config.streamIdleTimeoutMs = oldIdleDeadline; await app.close(); }
 });
 
 it('keeps the product coverage route unavailable to ordinary users', async () => {

@@ -77,7 +77,7 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
 
   fastify.get('/v1/composio/toolkit-status', async (request, reply) => {
     const toolkit = request.query?.toolkit;
-    if (!['gmail', 'github', 'notion'].includes(toolkit)) return reply.code(400).send({ error: 'Invalid toolkit' });
+    if (typeof toolkit !== 'string' || !/^[a-z][a-z0-9_-]{0,79}$/.test(toolkit)) return reply.code(400).send({ error: 'Invalid toolkit' });
     reply.header('Cache-Control', 'private, no-store');
     return withSession(request, reply, async (session) => {
       const unknown = { toolkit, connectionState: 'unknown' };

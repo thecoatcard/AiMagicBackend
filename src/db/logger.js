@@ -28,11 +28,13 @@ function fireAndForget(promise) {
  * @param {object} [entry.usage_metadata]
  */
 export function logRequest(entry) {
+  // Pin completion before lazy connection/insert can cross a UTC bucket boundary.
+  const completedAt = new Date();
   fireAndForget(
     getDb().then(db =>
       db.collection('requests').insertOne({
         ...entry,
-        created_at: new Date(),
+        created_at: completedAt,
       })
     )
   );

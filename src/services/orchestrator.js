@@ -53,7 +53,7 @@ function generateFinishReason(data, candidate) {
 
 function publicGenerateUsage(data) {
   const metadata = data?.usageMetadata;
-  const entries = ['promptTokenCount', 'candidatesTokenCount', 'thoughtsTokenCount',
+  const entries = ['promptTokenCount', 'candidatesTokenCount', 'responseTokenCount', 'thoughtsTokenCount',
     'cachedContentTokenCount', 'toolUsePromptTokenCount', 'totalTokenCount']
     .filter(key => Number.isSafeInteger(metadata?.[key]) && metadata[key] >= 0)
     .map(key => [key, metadata[key]]);
@@ -164,10 +164,17 @@ function hasNativeSignedHistory(history) {
  * | Retries exhausted           | Return RETRIES_EXHAUSTED (503)                 |
  * | Other status code           | Return immediately (no retry)                  |
  */
-export async function runGenerate({ prompt, model, options = {}, requestId, userEmail } = {}) {
+export async function runGenerate({ prompt, model, options = {}, requestId, userEmail, signal } = {}) {
   const reqId = requestId ?? randomUUID();
   const wallStart = Date.now();
   const deadline = Date.now() + config.maxRetryWallMs;
+  const finishCancelled = (selectedModel = model, keyMasked = null, retries = 0) => {
+    logRequest({ request_id: reqId, model: selectedModel, api_key_masked: keyMasked,
+      latency_ms: Date.now() - wallStart, status: 'cancelled', retries,
+      prompt_length: prompt?.length ?? 0, user_email: userEmail });
+    return { error: 'The request was cancelled', code: 'REQUEST_CANCELLED', request_id: reqId, httpStatus: 499 };
+  };
+  if (signal?.aborted) return finishCancelled();
   const nativeSigned = hasNativeSignedHistory(options.history);
   if (nativeSigned && (!model ||
     (!ALL_SUPPORTED_MODELS.includes(model) && !(await getActiveFallbackModels()).includes(model)))) {
@@ -182,9 +189,11 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
   // ── Hivemind: retrieve relevant prior context for this user ────────────
   const hivemindRuntimeOn = Boolean(userEmail && prompt && isHivemindEnabled()) &&
     await isHivemindRuntimeEnabled().catch(() => true);
+  if (signal?.aborted) return finishCancelled();
   if (hivemindRuntimeOn) {
     try {
       const embedResult = await _embedForHivemind(prompt);
+      if (signal?.aborted) return finishCancelled();
       if (embedResult) {
         const snippets = await retrieveContext(userEmail, embedResult);
         const prefix = buildContextPrefix(snippets);
@@ -200,6 +209,8 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     }
   }
 
+  if (signal?.aborted) return finishCancelled();
+
   // No other model may see this signed history. Existing same-model key retries
   // are independent of this fallback sequence.
   const fallbackModels = nativeSigned ? [model] : await getActiveFallbackModels();
@@ -207,6 +218,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
   // If the user specified a model, start with it.
   // Otherwise pick the healthiest model from the fallback chain.
   let currentModel = model ?? await getBestModel(fallbackModels);
+  if (signal?.aborted) return finishCancelled(currentModel);
 
   // Short-circuit: admin may have removed every fallback model AND the caller
   // omitted `model`. Without this guard the loop would call generateContent()
@@ -226,6 +238,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
   let deadlineExceeded = false;
 
   for (let attempt = 0; attempt < config.maxRetries; attempt++) {
+    if (signal?.aborted) return finishCancelled(currentModel, lastKeyMasked, retries);
     if (attempt > 0) retries++;
 
     // Wall-clock deadline guard: abort before starting a new attempt if time is up
@@ -238,7 +251,9 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     const effectiveTimeoutMs = Math.min(config.requestTimeoutMs, Math.max(1000, remaining));
 
     // Circuit breaker: fast-fail if pool is completely exhausted
-    if (attempt > 0 && await isPoolExhausted()) {
+    const exhausted = attempt > 0 && await isPoolExhausted();
+    if (signal?.aborted) return finishCancelled(currentModel, lastKeyMasked, retries);
+    if (exhausted) {
       logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
       requestsTotal.inc({ model: currentModel ?? 'unknown', status: 'pool_exhausted' });
       notifyAdminNoKeys();
@@ -246,6 +261,10 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     }
 
     const key = await getKey();
+    if (signal?.aborted) {
+      if (key) await returnKey(key);
+      return finishCancelled(currentModel, key ? maskKey(key) : lastKeyMasked, retries);
+    }
     if (!key) {
       logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
       requestsTotal.inc({ model: currentModel ?? 'unknown', status: 'no_keys' });
@@ -256,8 +275,14 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
 
     let result;
     try {
-      result = await generateContent(key, currentModel, prompt, options, effectiveTimeoutMs);
+      result = signal
+        ? await generateContent(key, currentModel, prompt, options, effectiveTimeoutMs, { signal })
+        : await generateContent(key, currentModel, prompt, options, effectiveTimeoutMs);
     } catch (err) {
+      if (signal?.aborted) {
+        await returnKey(key);
+        return finishCancelled(currentModel, lastKeyMasked, retries);
+      }
       if (isCredentialError(err)) {
         if (await settleCredentialError(key, err) === 'skip') continue;
         logError({ type: 'credential', model: currentModel, key_masked: lastKeyMasked, message: err.code });
@@ -294,6 +319,11 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
       requestsTotal.inc({ model: currentModel, status: 'error' });
       return { error: err.message, code: 'UPSTREAM_ERROR', request_id: reqId, httpStatus: 502 };
+    }
+
+    if (signal?.aborted) {
+      await returnKey(key);
+      return finishCancelled(currentModel, lastKeyMasked, retries);
     }
 
     // Non-JSON upstream response: treat as a transient model-level error and switch model

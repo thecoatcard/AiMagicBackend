@@ -62,7 +62,9 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
     throw new TypeError('maxResponseBytes must be a positive safe integer');
   }
   const start = Date.now();
+  signal?.throwIfAborted();
   const providerKey = keyIsMaterial !== true && isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
+  signal?.throwIfAborted();
 
   let statusCode, resBody;
   try {
@@ -77,6 +79,7 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
       signal: deadlineSignal(timeoutMs, signal),
     }));
   } catch (err) {
+    signal?.throwIfAborted();
     if (isTimeoutError(err)) {
       const timeoutErr = new Error('Request timed out');
       timeoutErr.code = 'TIMEOUT';
@@ -89,19 +92,27 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
   if (maxResponseBytes !== undefined) {
     try {
       const data = await readBoundedJson(resBody, maxResponseBytes);
+      signal?.throwIfAborted();
       return { status: statusCode, data, latencyMs: Date.now() - start };
     } catch {
       resBody.destroy();
+      signal?.throwIfAborted();
       return { status: statusCode, data: null, parseError: true, latencyMs: Date.now() - start };
     }
   }
 
   try {
     const rawData = await resBody.json();
+    signal?.throwIfAborted();
     return { status: statusCode, data: rawData, latencyMs: Date.now() - start };
   } catch {
+    if (signal?.aborted) {
+      resBody.destroy();
+      signal.throwIfAborted();
+    }
     // Non-JSON upstream response — drain body and surface a parse error flag
     await resBody.dump().catch(() => {});
+    signal?.throwIfAborted();
     return { status: statusCode, data: null, parseError: true, latencyMs: Date.now() - start };
   }
 }
@@ -259,8 +270,13 @@ export async function generateImage(key, model, prompt, options = {}) {
 
   try {
     const rawData = await resBody.json();
+    signal?.throwIfAborted();
     return { status: statusCode, data: rawData, latencyMs: Date.now() - start };
   } catch {
+    if (signal?.aborted) {
+      resBody.destroy();
+      signal.throwIfAborted();
+    }
     await resBody.dump().catch(() => {});
     return { status: statusCode, data: null, parseError: true, latencyMs: Date.now() - start };
   }
