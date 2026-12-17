@@ -1,4 +1,5 @@
 import { getDb } from '../../db/client.js';
+import { reportedCoatcardAppVersion } from '../../gateway/reportedAppVersion.js';
 
 const PRODUCTS = new Set(['web', 'flow', 'interview', 'dictation', 'coatcard']);
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
@@ -59,6 +60,8 @@ export async function adminGatewayUsageRoutes(fastify) {
   fastify.get('/v1/admin/ai/usage', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     const q = request.query ?? {};
+    const canViewReportedVersion = request.user?.role === 'owner' &&
+      !request.user.impersonated && !request.user.supportSession;
     const now = new Date();
     const to = parseDate(q.to, now);
     const from = parseDate(q.from, new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000));
@@ -85,6 +88,7 @@ export async function adminGatewayUsageRoutes(fastify) {
           projection: {
             _id: 1, request_id: 1, account_email: 1, product: 1, operation: 1,
             status: 1, occurred_at: 1, latency_ms: 1, retries: 1, usage: 1,
+            ...(canViewReportedVersion && { reported_app_version: 1 }),
           },
         }).sort({ occurred_at: -1, _id: -1 }).limit(limit).toArray(),
         col.aggregate([
@@ -179,6 +183,9 @@ export async function adminGatewayUsageRoutes(fastify) {
           latency_ms: e.latency_ms ?? null,
           retries: e.retries ?? 0,
           usage: e.usage ?? null,
+          ...(canViewReportedVersion && {
+            reported_app_version: reportedCoatcardAppVersion(e.product, e.reported_app_version),
+          }),
         })),
       };
     } catch {

@@ -13,6 +13,7 @@ const reservation = {
   quotaTtlSeconds: 3600, leaseTtlSeconds: 3600,
 };
 const profiles = {
+  coatcard: { live_transcribe: { kind: 'live', models: ['live'], tools: ['report_question'] } },
   flow: { flow_live: { kind: 'live', models: ['live_stt'], tools: [] } },
   web: {
     live_transcribe: { kind: 'live', models: ['live'], tools: ['report_question'] },
@@ -127,6 +128,42 @@ async function openSession(t, options) {
 }
 
 describe('live gateway integration', () => {
+  it('snapshots an installation-scoped Coatcard version, never changes it on replay, and ignores unknown reports', async () => {
+    const t = await boot();
+    const user = { ...userA, product: 'coatcard' };
+    const version = value => ({ 'X-Coatcard-App-Version': value });
+    const key = 'coatcard-report-fixture';
+    const first = await createSession(t, { user, key, headers: version('1.2.3-beta.1') });
+    expect(first.status).toBe(201);
+    expect(first.json).not.toHaveProperty('reported_app_version');
+    const id = first.json.session_id;
+    const replay = await createSession(t, { user, key, headers: version('9.0.0') });
+    expect(replay.status).toBe(200);
+    expect(replay.json.session_id).toBe(id);
+    expect(t.state.sessions.get(id)).toMatchObject({
+      accountEmail: user.email, installationId: user.installationId, reportedAppVersion: '1.2.3-beta.1',
+    });
+    const another = { ...user, installationId: 'inst-2' };
+    const separate = await createSession(t, { user: another, key, headers: version('2.0.0') });
+    expect(separate.status).toBe(201);
+    expect(separate.json.session_id).not.toBe(id);
+    for (const entry of [
+      await createSession(t, { user, headers: version('1.2.3, 2.0.0') }),
+      await createSession(t, { user }),
+      await createSession(t, { user: userA, headers: version('1.2.3') }),
+    ]) {
+      expect(entry.status).toBe(201);
+      expect(t.state.sessions.get(entry.json.session_id)).not.toHaveProperty('reportedAppVersion');
+    }
+    const cancel = await fetch(t.base + '/v1/ai/live/sessions/' + id, {
+      method: 'DELETE', headers: { 'x-test-user': JSON.stringify(user) },
+    });
+    expect(cancel.status).toBe(200);
+    expect(t.state.events.find(event => event.requestId === id)).toMatchObject({
+      accountEmail: user.email, product: 'coatcard', reportedAppVersion: '1.2.3-beta.1',
+    });
+  });
+
   const flow = {
     user: { ...userA, product: 'flow' }, payload: { operation: 'flow_live', model: 'live_stt', tools: [] },
   };
@@ -169,6 +206,20 @@ describe('live gateway integration', () => {
     expect(t.state.events.map(e => e.status)).toEqual(['CANCELLED', 'SUCCEEDED']);
     expect(t.relay.activeCount()).toBe(0);
   });
+
+  it.each([['concurrent', 'concurrent'], ['requests', 'quota'], ['tokens', 'quota'], ['fixture-private-internal', undefined]])(
+    'LIVE-14/23 preserves legacy 429 and only adds safe admission reason for %s', async (reason, expected) => {
+      const t = await boot();
+      t.deps.reserveGatewayQuota.mockResolvedValueOnce({ allowed: false, reason });
+      const result = await createSession(t);
+      expect(result.status).toBe(429);
+      expect(result.json).toMatchObject({ code: 'QUOTA_EXCEEDED', error: 'Gateway quota exceeded for this request' });
+      if (expected) expect(result.json.limit_reason).toBe(expected);
+      else expect(result.json).not.toHaveProperty('limit_reason');
+      expect(JSON.stringify(result.json)).not.toContain('fixture-private-internal');
+      expect(t.upstreams).toHaveLength(0);
+    },
+  );
 
   it('never confirms Flow release if a lease no longer matches', async () => {
     const t = await boot();

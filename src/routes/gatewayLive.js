@@ -1,5 +1,6 @@
 import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
 import { getLiveSessionRecord } from '../db/gatewayLiveSessions.js';
+import { reportedCoatcardAppVersion } from '../gateway/reportedAppVersion.js';
 import { LIVE_CONNECT_PATH, LIVE_SUBPROTOCOL, normalizeLiveLimits } from '../gateway/live/liveConstants.js';
 import { createLiveDurability } from '../gateway/live/liveDurability.js';
 import { attachLiveRelay } from '../gateway/live/liveRelay.js';
@@ -15,8 +16,8 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const TICKET_STORE_GRACE_MS = 5000;
 const CREATOR_SWEEP_MS = 1000;
 
-function problem(reply, status, code, error, sessionId) {
-  return reply.code(status).send({ code, error, ...(sessionId && { session_id: sessionId }) });
+function problem(reply, status, code, error, sessionId, limitReason) {
+  return reply.code(status).send({ code, error, ...(sessionId && { session_id: sessionId }), ...(limitReason && { limit_reason: limitReason }) });
 }
 
 function parseBody(body) {
@@ -125,9 +126,11 @@ export async function gatewayLiveRoutes(fastify, {
       if (!prepared) return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
       const limits = normalizeLiveLimits(prepared.limits);
 
+      const reportedAppVersion = reportedCoatcardAppVersion(user.product, request.headers['x-coatcard-app-version']);
       const result = await durability.admit({
         user, operation: input.operation, model: input.model, tools: input.tools, idempotencyKey,
         prepared: { ...prepared, limits },
+        ...(reportedAppVersion && { reportedAppVersion }),
       });
       switch (result.status) {
         case 'admitted': break;
@@ -136,8 +139,11 @@ export async function gatewayLiveRoutes(fastify, {
           return reply.code(200).send({ session_id: result.requestId, state: result.state });
         case 'conflict':
           return problem(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This key was already used with a different payload', result.requestId);
-        case 'denied':
-          return problem(reply, 429, 'QUOTA_EXCEEDED', 'Gateway quota exceeded for this request', result.requestId);
+        case 'denied': {
+          const limitReason = result.reason === 'concurrent' ? 'concurrent'
+            : result.reason === 'requests' || result.reason === 'tokens' ? 'quota' : undefined;
+          return problem(reply, 429, 'QUOTA_EXCEEDED', 'Gateway quota exceeded for this request', result.requestId, limitReason);
+        }
         default:
           return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', result.requestId);
       }

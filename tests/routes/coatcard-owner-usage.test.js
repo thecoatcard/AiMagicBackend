@@ -11,6 +11,7 @@ const email = 'fixture@example.test';
 let app;
 let legacy;
 let gateway;
+let recent;
 
 function runCount(rows, pipe) {
   const [match, group, count] = pipe;
@@ -28,7 +29,11 @@ const g = (id, extras = {}) => ({account_email:email, product:'coatcard', reques
 const endpoint = (params = '') => '/v1/admin/ai/usage?from=' + from.toISOString() + '&to=' + to.toISOString() + params;
 
 beforeEach(async () => {
+  recent = [];
   app = Fastify();
+  app.addHook('preHandler', async request => {
+    request.user = { role: request.headers['x-fixture-role'] ?? 'owner', supportSession: request.headers['x-fixture-support'] === 'yes' };
+  });
   await app.register(adminGatewayUsageRoutes);
   legacy = vi.fn(pipe => ({toArray:async () => runCount([
     l('Legacy A'), l('Legacy A'), l('Unattributed', {client_product:undefined}), l('Unrelated app', {client_product:'flow'}),
@@ -46,7 +51,7 @@ beforeEach(async () => {
   vi.mocked(getDb).mockResolvedValue({ collection(name) {
     if (name === 'requests') return {aggregate:legacy};
     expect(name).toBe('gateway_usage_events');
-    return {aggregate:gateway, find:() => ({sort:() => ({limit:() => ({toArray:async () => []})})})};
+    return {aggregate:gateway, find:() => ({sort:() => ({limit:() => ({toArray:async () => recent})})})};
   }});
 });
 afterEach(async () => { await app.close(); });
@@ -60,6 +65,24 @@ describe('owner Coatcard recorded request coverage', () => {
       product_coverage:{ product:'coatcard', coverage:'attributed_only', recorded_legacy_requests:2, recorded_gateway_requests:2, total_recorded_requests:4 },
     });
     expect(legacy).toHaveBeenCalledExactlyOnceWith(expect.any(Array), {maxTimeMS:3000});
+  });
+
+  it('shows only package-shaped reported Coatcard versions in recent activity; historical or invalid is null', async () => {
+    recent = [
+      g('known', { reported_app_version: '1.2.3-rc.1' }),
+      g('historical'),
+      g('invalid', { reported_app_version: 'not a package version' }),
+      g('other', { product: 'flow', reported_app_version: '2.0.0' }),
+    ];
+    const response = await app.inject({ url: endpoint() });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().recent_events.map(row => [row.request_id, row.reported_app_version]))
+      .toEqual([['known', '1.2.3-rc.1'], ['historical', null], ['invalid', null], ['other', null]]);
+    for (const headers of [{ 'x-fixture-role': 'admin' }, { 'x-fixture-support': 'yes' }]) {
+      const restricted = await app.inject({ url: endpoint(), headers });
+      expect(restricted.statusCode).toBe(200);
+      expect(restricted.json().recent_events[0]).not.toHaveProperty('reported_app_version');
+    }
   });
 
   it('adds coverage to all-products queries but does not query legacy for other product filters', async () => {

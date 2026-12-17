@@ -45,6 +45,17 @@ describe('gateway usage event ledger', () => {
     expect(buildGatewayUsageEvent(input)).toEqual(store.insertOne.mock.calls[0][0]);
   });
 
+  it('stores only package-shaped advisory versions on Coatcard usage rows', async () => {
+    const coatcard = { ...input, product: 'coatcard', reportedAppVersion: '2.4.1-beta.2+linux-x64' };
+    await expect(appendGatewayUsageEvent(coatcard)).resolves.toMatchObject({ status: 'created' });
+    expect(store.events.get(eventId)).toHaveProperty('reported_app_version', coatcard.reportedAppVersion);
+    await expect(appendGatewayUsageEvent({ ...coatcard, reportedAppVersion: '3.0.0' })).resolves.toMatchObject({ status: 'conflict' });
+    for (const version of [null, '2.4.1\n', '01.1.0', 'version=2.4.1', '2.4.1, 3.0.0', '1.0.0-' + 'a'.repeat(64)]) {
+      expect(buildGatewayUsageEvent({ ...coatcard, reportedAppVersion: version })).not.toHaveProperty('reported_app_version');
+    }
+    expect(buildGatewayUsageEvent({ ...coatcard, product: 'flow' })).not.toHaveProperty('reported_app_version');
+  });
+
   it('copies the developer API key ID when one is supplied', () => {
     const apiKeyId = '0f58fea4-8b51-41ad-861b-5b4ffa62ec7d';
     expect(buildGatewayUsageEvent({ ...input, product: 'api', apiKeyId })).toHaveProperty('api_key_id', apiKeyId);
