@@ -85,7 +85,8 @@ import { runGenerate, maskKey } from '../../src/services/orchestrator.js';
 import { generateContent, embedContent, generateImage } from '../../src/services/gemini.js';
 import { getKey, returnKey, cooldownKey, evictUnavailableKey, classifyKeyFailure, disableKey, recordKeyFailure } from '../../src/redis/keyPool.js';
 import { requestsTotal } from '../../src/metrics/index.js';
-import { recordFailure } from '../../src/redis/modelHealth.js';
+import { getBestModel, recordFailure } from '../../src/redis/modelHealth.js';
+import { getActiveFallbackModels } from '../../src/redis/modelConfig.js';
 import { logRequest } from '../../src/db/logger.js';
 import { recordFailureRateTick } from '../../src/redis/systemConfig.js';
 import { runEmbed, runImageGeneration } from '../../src/services/orchestrator.js';
@@ -257,6 +258,62 @@ describe('legacy terminal provider rejection and quota counters', () => {
     expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'success' }));
     expect(requestsTotal.inc).toHaveBeenCalledExactlyOnceWith({ model: 'gemini-2.5-flash-lite', status: 'success' });
     mockConfig.maxRetries = 3;
+  });
+});
+
+describe('eligible model fallback order', () => {
+  const a = 'gemini-2.5-flash';
+  const b = 'gemini-2.5-flash-lite';
+  const c = 'gemini-2.5-pro';
+  const dispatchOrder = () => generateContent.mock.calls.map(args => args[1]);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockConfig.maxRetryWallMs = 60_000;
+    mockConfig.maxRetries = 3;
+    getKey.mockResolvedValue('test-key-1234');
+    generateContent.mockResolvedValue({ status: 200, data: successPayload, latencyMs: 2 });
+  });
+
+  it.each([503, 404, 'parse_error', 'TIMEOUT'])('keeps earlier eligible models after choosing a later healthy one: %s', async failure => {
+    getActiveFallbackModels.mockResolvedValueOnce([a, b, c]);
+    getBestModel.mockResolvedValueOnce(c);
+    if (failure === 'TIMEOUT') generateContent.mockRejectedValueOnce(Object.assign(new Error('fixture timeout'), { code: failure }));
+    else generateContent.mockResolvedValueOnce({ status: failure === 'parse_error' ? 200 : failure, parseError: failure === 'parse_error' });
+    expect(await runGenerate({ prompt: 'fixture' })).toMatchObject({ model: a, text: 'Hello world' });
+    expect(dispatchOrder()).toEqual([c, a]);
+  });
+
+  it('tries each eligible distinct model once during model switches even with duplicated config', async () => {
+    getActiveFallbackModels.mockResolvedValueOnce([a, c, a, b, c]);
+    getBestModel.mockResolvedValueOnce(c);
+    generateContent.mockResolvedValue({ status: 503 });
+    expect(await runGenerate({ prompt: 'fixture' })).toMatchObject({ code: 'RETRIES_EXHAUSTED' });
+    expect(dispatchOrder()).toEqual([c, a, b]);
+    expect(getBestModel.mock.calls.map(args => args[0])).toEqual([[a, c, b], [a, b], [b]]);
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model: b, status: 'exhausted' }));
+  });
+
+  it('refuses arbitrary first ranking without using a credential or substituting configured slot zero', async () => {
+    getBestModel.mockResolvedValueOnce('out-of-list');
+    expect(await runGenerate({ prompt: 'fixture' })).toMatchObject({ code: 'NO_MODELS' });
+    expect(getKey).not.toHaveBeenCalled();
+    expect(generateContent).not.toHaveBeenCalled();
+  });
+
+  it.each(['out-of-list', a])('refuses unexpected or already tried fallback ranking: %s', async unexpectedlyRanked => {
+    getBestModel.mockResolvedValueOnce(unexpectedlyRanked);
+    generateContent.mockResolvedValueOnce({ status: 503 });
+    expect(await runGenerate({ prompt: 'fixture', model: a })).toMatchObject({ code: 'RETRIES_EXHAUSTED' });
+    expect(dispatchOrder()).toEqual([a]);
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model: a, status: 'exhausted' }));
+  });
+
+  it('starts with the accepted explicit model outside configured fallback and does not mark other slots attempted', async () => {
+    getActiveFallbackModels.mockResolvedValueOnce([a, b]);
+    generateContent.mockResolvedValueOnce({ status: 503 });
+    expect(await runGenerate({ prompt: 'fixture', model: c })).toMatchObject({ model: a, text: 'Hello world' });
+    expect(dispatchOrder()).toEqual([c, a]);
   });
 });
 

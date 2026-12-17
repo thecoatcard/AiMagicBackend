@@ -228,11 +228,19 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
 
   // No other model may see this signed history. Existing same-model key retries
   // are independent of this fallback sequence.
-  const fallbackModels = nativeSigned ? [model] : await getActiveFallbackModels();
+  const fallbackModels = nativeSigned ? [model] : [...new Set(await getActiveFallbackModels())];
+  const triedModels = new Set();
+  async function nextFallback(prioritizeConfiguredOrder = false) {
+    const remaining = fallbackModels.filter(candidate => !triedModels.has(candidate));
+    if (!remaining.length) return null;
+    if (prioritizeConfiguredOrder) return remaining[0];
+    // A ranking result is advisory: it cannot introduce or repeat a model.
+    const selected = await getBestModel(remaining);
+    return remaining.includes(selected) ? selected : null;
+  }
 
-  // If the user specified a model, start with it.
-  // Otherwise pick the healthiest model from the fallback chain.
-  let currentModel = model ?? await getBestModel(fallbackModels);
+  // Explicitly approved models still take precedence over automatic ranking.
+  let currentModel = model ?? await nextFallback();
   if (signal?.aborted) return finishCancelled(currentModel);
 
   // Short-circuit: admin may have removed every fallback model AND the caller
@@ -241,10 +249,6 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
   if (!currentModel) {
     return { error: 'No models available', code: 'NO_MODELS', request_id: reqId, httpStatus: 503 };
   }
-
-  // Track position inside the fallback chain.
-  // -1 means we are currently on a user-specified model that is not in the chain.
-  let fallbackIndex = fallbackModels.indexOf(currentModel);
 
   let lastError = null;
   let retries = 0;
@@ -292,6 +296,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
 
     let result;
     providerAttempts++;
+    triedModels.add(currentModel);
     try {
       result = signal
         ? await generateContent(key, currentModel, prompt, options, effectiveTimeoutMs, { signal })
@@ -317,18 +322,11 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
         recordFailureRateTick().catch(() => {});
         lastError = 'timeout';
 
-        if (nativeSigned) break;
-        if (fallbackIndex === -1) {
-          // User's custom model timed out → start from beginning of fallback chain
-          fallbackIndex = 0;
-          currentModel = fallbackModels[0] ?? null;
-        } else {
-          // Advance to next lighter model in chain
-          fallbackIndex++;
-          currentModel = fallbackModels[fallbackIndex] ?? null;
-        }
-        model429Count = 0; // Reset counter for new model
-        if (!currentModel) break;
+        if (attempt + 1 >= config.maxRetries) break;
+        const nextModel = await nextFallback(true);
+        if (!nextModel) break;
+        currentModel = nextModel;
+        model429Count = 0;
         continue;
       }
 
@@ -351,11 +349,10 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       logError({ type: 'parse_error', model: currentModel, key_masked: lastKeyMasked, message: 'Non-JSON upstream response' });
       recordFailureRateTick().catch(() => {});
       lastError = 'parse_error';
-      const parseRemaining = fallbackIndex === -1 ? fallbackModels : fallbackModels.slice(fallbackIndex + 1);
-      if (parseRemaining.length === 0) break;
-      currentModel = await getBestModel(parseRemaining);
-      if (!currentModel) break;
-      fallbackIndex = fallbackModels.indexOf(currentModel);
+      if (attempt + 1 >= config.maxRetries) break;
+      const nextModel = await nextFallback();
+      if (!nextModel) break;
+      currentModel = nextModel;
       model429Count = 0;
       continue;
     }
@@ -482,19 +479,10 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       recordFailureRateTick().catch(() => {});
       lastError = type;
 
-      let remaining;
-      if (fallbackIndex === -1) {
-        // User's custom model failed → try all fallback models
-        remaining = fallbackModels;
-      } else {
-        // Skip the models we've already tried
-        remaining = fallbackModels.slice(fallbackIndex + 1);
-      }
-
-      if (remaining.length === 0) break;
-      currentModel = await getBestModel(remaining);
-      if (!currentModel) break;
-      fallbackIndex = fallbackModels.indexOf(currentModel);
+      if (attempt + 1 >= config.maxRetries) break;
+      const nextModel = await nextFallback();
+      if (!nextModel) break;
+      currentModel = nextModel;
       model429Count = 0; // Reset counter for new model
       continue;
     }
