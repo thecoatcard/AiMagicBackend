@@ -19,6 +19,7 @@ import { runEmbed } from '../services/orchestrator.js';
 import { config as appConfig } from '../config.js';
 import { getRedis } from '../redis/client.js';
 import { waitForStreamDrain, watchStreamDisconnect } from './streamCancellation.js';
+import { createLegacySseUsageObserver } from './legacySseUsage.js';
 import {
   requestsTotal,
   requestDuration,
@@ -114,7 +115,10 @@ export async function streamRoutes(fastify) {
     const logStreamRequest = entry => logRequest(attributed
       ? { ...entry, client_product: 'coatcard', user_email: userEmail.trim().toLowerCase() }
       : entry);
-    const promptLength = prompt?.length ?? 0;
+    // Explicit multimodal parts replace the fallback prompt. Count text only, never opaque media or tool fields.
+    const promptLength = Array.isArray(parts) && parts.length
+      ? parts.reduce((sum, part) => sum + (typeof part?.text === 'string' ? part.text.length : 0), 0)
+      : prompt?.length ?? 0;
     const wallStart = Date.now();
     const res = reply.raw;
     let retries = 0;
@@ -361,13 +365,8 @@ export async function streamRoutes(fastify) {
       }
 
       // ── Success — stream back to client ────────────────────────────────────
-      await Promise.all([returnKey(key), recordSuccess(currentModel, Date.now() - wallStart)]);
+      await returnKey(key);
       if (signal.aborted) return finishCancelled(currentModel);
-      recordKeySuccess(lastKeyMasked).catch(() => {});
-      model429Count = 0; // Success -> reset counter
-      requestsTotal.inc({ model: currentModel, status: 'success' });
-      requestDuration.observe({ model: currentModel }, Date.now() - wallStart);
-      if (retries > 0) retriesTotal.inc({ model: currentModel }, retries);
 
       reply.hijack();
 
@@ -390,10 +389,12 @@ export async function streamRoutes(fastify) {
       // Flush headers to client immediately — headers are lazy in Node.js HTTP.
       res.write(': ok\n\n');
 
-      let streamStatus = 'success';
+      let streamStatus = 'error';
       let streamedText = '';  // Accumulate for hivemind storage
       let inThoughtBlock = false;
       const isGemma4 = currentModel.startsWith('gemma-4');
+      const usage = createLegacySseUsageObserver();
+      const delivered = isGemma4 ? createLegacySseUsageObserver() : usage;
 
       // Stream idle timeout: if no data arrives for streamIdleTimeoutMs, destroy the stream.
       // This catches the case where Gemini returns 200 headers but never sends body data.
@@ -414,6 +415,7 @@ export async function streamRoutes(fastify) {
           if (res.writableEnded) break;
           if (!chunk || chunk.length === 0) continue;
 
+          usage.push(chunk);
           let outputChunk = chunk;
 
           // Strip Gemma 4 / DeepSeek thinking blocks natively on the backend stream
@@ -524,6 +526,7 @@ export async function streamRoutes(fastify) {
 
           // write() returns false when kernel send-buffer is full (backpressure).
           const ok = res.write(outputChunk);
+          if (isGemma4) delivered.push(outputChunk);
           if (!ok) {
             clearTimeout(idleTimer);
             await waitForStreamDrain(res, signal, config.streamIdleTimeoutMs);
@@ -531,9 +534,13 @@ export async function streamRoutes(fastify) {
           }
         }
         signal.throwIfAborted();
+        usage.finish();
+        delivered.finish();
+        if (usage.succeeded && delivered.succeeded) streamStatus = 'success';
       } catch (streamErr) {
         clearTimeout(idleTimer);
         streamStatus = signal.aborted ? 'cancelled' : 'error';
+        if (!signal.aborted && streamErr.code !== 'STREAM_DRAIN_TIMEOUT') recordFailureRateTick().catch(() => {});
         if (streamErr.code === 'STREAM_DRAIN_TIMEOUT') {
           // A blocked client cannot receive an SSE error frame. Close both ends.
           destroyUpstream();
@@ -548,6 +555,15 @@ export async function streamRoutes(fastify) {
         clearTimeout(idleTimer);
         destroyUpstream();
         if (!res.destroyed && !res.writableEnded) res.end();
+        usage.finish(); // Preserve completed usage frames even when transport fails after them.
+        const duration = Date.now() - wallStart;
+        requestsTotal.inc({ model: currentModel, status: streamStatus });
+        requestDuration.observe({ model: currentModel }, duration);
+        if (retries > 0) retriesTotal.inc({ model: currentModel }, retries);
+        if (streamStatus === 'success') {
+          void Promise.resolve().then(() => recordSuccess(currentModel, duration)).catch(() => {});
+          void Promise.resolve().then(() => recordKeySuccess(lastKeyMasked)).catch(() => {});
+        }
 
         // ── Hivemind: store prompt+response for future context (fire-and-forget)
         if (hivemindRuntimeOn && isHivemindEnabled() && userEmail && prompt && streamedText && streamStatus === 'success') {
@@ -583,11 +599,12 @@ export async function streamRoutes(fastify) {
           request_id: requestId,
           model: currentModel,
           api_key_masked: lastKeyMasked,
-          latency_ms: Date.now() - wallStart,
+          latency_ms: duration,
           status: streamStatus,
           retries,
           prompt_length: promptLength,
           user_email: userEmail,
+          ...(usage.latest && { usage_metadata: usage.latest }),
         });
       }
       return;
