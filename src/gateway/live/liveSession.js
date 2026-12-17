@@ -110,6 +110,9 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let pendingInbound = 0;
   let inbound = Promise.resolve();
   const pendingCalls = new Map();
+  // A provider cancellation can cross an already-sent desktop result in flight.
+  // Keep only recent IDs and names, never tool arguments or results.
+  const cancelledCalls = new Map();
   const refusedToolCalls = new Set();
   let providerGoAwaySent = false;
   let cleanupSpec = null;
@@ -376,6 +379,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       case 'reauth':
         return reauthorize(frame.access_token);
       case 'tool_result': {
+        if (cancelledCalls.get(frame.call_id) === frame.name) return;
         const name = pendingCalls.get(frame.call_id);
         if (name === undefined || name !== frame.name) return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'unknown_tool_call');
         if (!toolNames.has(name)) return violation(LIVE_CLOSE.INVALID_FRAME, 'TOOL_NOT_ALLOWED', 'tool_not_allowed');
@@ -461,7 +465,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     if (out.json.type === 'tool_call') {
       const { call_id, name } = out.json;
       // Do not overwrite an active call or send more than one refusal for an ID.
-      if (pendingCalls.has(call_id) || refusedToolCalls.has(call_id)) return;
+      if (pendingCalls.has(call_id) || cancelledCalls.has(call_id) || refusedToolCalls.has(call_id)) return;
       if (pendingCalls.size >= MAX_PENDING_CALLS) {
         if (refusedToolCalls.size >= MAX_TOOL_REFUSALS) {
           return finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'tool_capacity_exceeded', graceful: false });
@@ -476,9 +480,17 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       }
       pendingCalls.set(call_id, name);
     }
-    if (out.json.type === 'tool_cancel') for (const id of out.json.call_ids) pendingCalls.delete(id);
-    const carriesText = (out.json.type === 'text' || out.json.type === 'transcript') && out.json.text.trim().length > 0;
-    if (enqueue(JSON.stringify(out.json)) && phase === 'open' && carriesText) lastActivity = now();
+    if (out.json.type === 'tool_cancel') {
+      for (const id of out.json.call_ids) {
+        if (!pendingCalls.has(id)) continue;
+        cancelledCalls.set(id, pendingCalls.get(id));
+        pendingCalls.delete(id);
+        if (cancelledCalls.size > MAX_PENDING_CALLS) cancelledCalls.delete(cancelledCalls.keys().next().value);
+      }
+    }
+    const active = out.json.type === 'tool_call' ||
+      ((out.json.type === 'text' || out.json.type === 'transcript') && out.json.text.trim().length > 0);
+    if (enqueue(JSON.stringify(out.json)) && phase === 'open' && active) lastActivity = now();
   }
 
   // ---- transcript cleanup ---------------------------------------------------

@@ -3,7 +3,8 @@ import { config } from '../config.js';
 import { getKey, returnKey, cooldownKey, disableKey, recordKeySuccess, recordKeyFailure, isPoolExhausted, classifyKeyFailure } from '../redis/keyPool.js';
 import { isCredentialError, settleCredentialError, CREDENTIALS_UNAVAILABLE_CODE, CREDENTIALS_UNAVAILABLE_MESSAGE } from '../credentials/credentialFailure.js';
 import { generateContent, embedContent, batchEmbedContents, generateImage } from './gemini.js';
-import { recordSuccess, recordFailure, getBestModel } from '../redis/modelHealth.js';
+import { recordSuccess, recordFailure } from '../redis/modelHealth.js';
+import { createModelFallback, hasNativeSignedHistory } from './generationRouting.js';
 import { ALL_SUPPORTED_MODELS, getActiveFallbackModels, getImageModels } from '../redis/modelConfig.js';
 import { logRequest, logError } from '../db/logger.js';
 import { LEGACY_REQUEST_OPERATIONS } from '../db/legacyRequestOperations.js';
@@ -149,14 +150,6 @@ function isTypedGenerateInputRejection(result) {
         typeof violation?.field === 'string' && PORTABLE_INPUT_FIELDS.test(violation.field)));
 }
 
-function hasNativeSignedHistory(history) {
-  return Array.isArray(history) && history.some(turn =>
-    turn?.role === 'model' && Array.isArray(turn.parts) && turn.parts.some(part =>
-      typeof part?.thoughtSignature === 'string' && part.thoughtSignature.length > 0 &&
-      part.thoughtSignature !== 'skip_thought_signature_validator' &&
-      (typeof part.text === 'string' || typeof part.functionCall?.name === 'string')));
-}
-
 /**
  * Core generate-with-retry logic shared by the HTTP route and BullMQ worker.
  *
@@ -238,19 +231,10 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
 
   // No other model may see this signed history. Existing same-model key retries
   // are independent of this fallback sequence.
-  const fallbackModels = nativeSigned ? [model] : [...new Set(await getActiveFallbackModels())];
-  const triedModels = new Set();
-  async function nextFallback(prioritizeConfiguredOrder = false) {
-    const remaining = fallbackModels.filter(candidate => !triedModels.has(candidate));
-    if (!remaining.length) return null;
-    if (prioritizeConfiguredOrder) return remaining[0];
-    // A ranking result is advisory: it cannot introduce or repeat a model.
-    const selected = await getBestModel(remaining);
-    return remaining.includes(selected) ? selected : null;
-  }
+  const fallback = createModelFallback(nativeSigned ? [model] : await getActiveFallbackModels());
 
   // Explicitly approved models still take precedence over automatic ranking.
-  let currentModel = model ?? await nextFallback();
+  let currentModel = model ?? await fallback.next();
   if (signal?.aborted) return finishCancelled(currentModel);
 
   // Short-circuit: admin may have removed every fallback model AND the caller
@@ -306,7 +290,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
 
     let result;
     providerAttempts++;
-    triedModels.add(currentModel);
+    fallback.markAttempted(currentModel);
     try {
       result = signal
         ? await generateContent(key, currentModel, prompt, options, effectiveTimeoutMs, { signal })
@@ -333,7 +317,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
         lastError = 'timeout';
 
         if (attempt + 1 >= config.maxRetries) break;
-        const nextModel = await nextFallback(true);
+        const nextModel = await fallback.next(true);
         if (!nextModel) break;
         currentModel = nextModel;
         model429Count = 0;
@@ -360,7 +344,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       recordFailureRateTick().catch(() => {});
       lastError = 'parse_error';
       if (attempt + 1 >= config.maxRetries) break;
-      const nextModel = await nextFallback();
+      const nextModel = await fallback.next();
       if (!nextModel) break;
       currentModel = nextModel;
       model429Count = 0;
@@ -490,7 +474,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       lastError = type;
 
       if (attempt + 1 >= config.maxRetries) break;
-      const nextModel = await nextFallback();
+      const nextModel = await fallback.next();
       if (!nextModel) break;
       currentModel = nextModel;
       model429Count = 0; // Reset counter for new model

@@ -53,7 +53,7 @@ export function deadlineSignal(timeoutMs, signal) {
  */
 export async function generateContent(key, model, prompt, options = {}, timeoutMs, transport) {
   return requestGeminiJson(
-    key, `/v1beta/models/${model}:generateContent`, buildRequestBody(prompt, options), timeoutMs, transport,
+    key, `/v1beta/models/${model}:generateContent`, buildRequestBody(prompt, options, model), timeoutMs, transport,
   );
 }
 
@@ -141,7 +141,7 @@ async function readBoundedJson(body, limit) {
  * @throws {{ code: 'TIMEOUT' }} on timeout
  */
 export async function streamGenerateContent(key, model, prompt, options = {}, timeoutMs, { signal, keyIsMaterial } = {}) {
-  const body = buildRequestBody(prompt, options);
+  const body = buildRequestBody(prompt, options, model);
   const providerKey = keyIsMaterial !== true && isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
 
   let statusCode, bodyStream;
@@ -280,7 +280,7 @@ export async function generateImage(key, model, prompt, options = {}) {
   }
 }
 
-export function buildRequestBody(prompt, options = {}) {
+export function buildRequestBody(prompt, options = {}, model) {
   // ── Build the current user turn ────────────────────────────────────────────
   let parts = [];
 
@@ -316,10 +316,12 @@ export function buildRequestBody(prompt, options = {}) {
   // ── Assemble contents: prior history turns + current user turn ─────────────
   const contents = [];
   for (const turn of options.history ?? []) {
+    // Legacy clients use "function" for tool results. Gemini accepts user/model turns.
+    const role = turn.role === 'function' ? 'user' : turn.role;
     if (turn.parts && turn.parts.length > 0) {
-      contents.push({ role: turn.role, parts: turn.parts });
+      contents.push({ role, parts: turn.parts });
     } else {
-      contents.push({ role: turn.role, parts: [{ text: turn.text || '' }] });
+      contents.push({ role, parts: [{ text: turn.text || '' }] });
     }
   }
   contents.push({ role: 'user', parts });
@@ -338,10 +340,12 @@ export function buildRequestBody(prompt, options = {}) {
     generationConfig.speechConfig = options.speechConfig;
   }
 
-  // Thinking budget — supported by gemini-2.5-flash, gemini-2.5-pro, etc.
-  // Set to 0 to disable thinking; omit to use the model default.
+  // Flash Lite 3.5 rejects zero even for plain text. Honor the client's lowest
+  // setting per attempt, since a fallback may support zero but reject MINIMAL.
   if (options.thinkingBudget !== undefined) {
-    generationConfig.thinkingConfig = { thinkingBudget: options.thinkingBudget };
+    generationConfig.thinkingConfig = model === 'gemini-3.5-flash-lite' && options.thinkingBudget === 0
+      ? { thinkingLevel: 'MINIMAL' }
+      : { thinkingBudget: options.thinkingBudget };
   }
 
   const body = { contents, generationConfig };

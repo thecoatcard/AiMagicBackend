@@ -53,6 +53,41 @@ describe('non-stream provider caller cancellation', () => {
 });
 import { generateContent, embedContent, batchEmbedContents, streamGenerateContent } from '../../src/services/gemini.js';
 
+describe.each([generateContent, streamGenerateContent])('%s chat transport', send => {
+  async function body(model, options) {
+    mockPool.instance.request.mockResolvedValueOnce({ statusCode: 200, body: { json: async () => ({}) } });
+    await send('key', model, '', options);
+    return JSON.parse(mockPool.instance.request.mock.calls.at(-1)[0].body);
+  }
+
+  it('sends hi at minimal thinking on Flash Lite 3.5 and preserves the other budget modes', async () => {
+    const options = { parts: [{ text: 'hi' }], thinkingBudget: 0 };
+    const request = await body('gemini-3.5-flash-lite', options);
+    expect(request.contents).toEqual([{ role: 'user', parts: options.parts }]);
+    expect(request.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' });
+    expect((await body('gemini-2.5-flash', options)).generationConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    expect((await body('gemini-3.5-flash-lite', { ...options, thinkingBudget: 8192 })).generationConfig.thinkingConfig)
+      .toEqual({ thinkingBudget: 8192 });
+    expect((await body('gemini-3.5-flash-lite', { parts: options.parts })).generationConfig).not.toHaveProperty('thinkingConfig');
+  });
+
+  it('keeps declarations, call signatures and result IDs intact for legacy function turns', async () => {
+    const call = { id: 'call_1', name: 'lookup', args: { item: 'blue' } };
+    const history = [
+      { role: 'user', parts: [{ text: 'look up blue' }] },
+      { role: 'model', parts: [{ functionCall: call, thoughtSignature: 'signed' }] },
+      { role: 'function', parts: [{ functionResponse: { id: call.id, name: call.name, response: { output: 'Z41' } } }] },
+    ];
+    const tools = [{ functionDeclarations: [{ name: 'lookup', parametersJsonSchema: { type: 'object' } }] }];
+    const toolConfig = { functionCallingConfig: { mode: 'AUTO' } };
+    const parts = [{ text: 'Continue.' }];
+    const request = await body('gemini-3.5-flash-lite', { history, tools, toolConfig, parts, thinkingBudget: 0 });
+    expect(request).toMatchObject({ tools, toolConfig });
+    expect(request.contents).toEqual([history[0], history[1], { ...history[2], role: 'user' }, { role: 'user', parts }]);
+    expect(history[2].role).toBe('function');
+  });
+});
+
 describe('gemini service — module initialisation', () => {
   it('constructs Pool with the correct base URL', () => {
     expect(Pool).toHaveBeenCalledWith(

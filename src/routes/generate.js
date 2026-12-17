@@ -1,4 +1,5 @@
 import { runGenerate, runEmbed } from '../services/orchestrator.js';
+import { hasNativeSignedHistory } from '../services/generationRouting.js';
 import { checkUserRateLimit, refundQuota } from '../middleware/rateLimiter.js';
 import { checkGenerationEnabled } from '../middleware/systemChecks.js';
 import { decrementUserUsage } from '../db/users.js';
@@ -108,6 +109,11 @@ export async function validateGenerationInput(request, reply) {
   const rejected = await validateLegacyGenerateInput(request, reply);
   if (reply.sent) return rejected;
   const { model } = request.body;
+  if (!model && hasNativeSignedHistory(request.body.history)) {
+    return reply.code(400).send({
+      error: 'Native signed history requires an explicit supported model', code: 'SIGNED_HISTORY_MODEL_REQUIRED',
+    });
+  }
   if (model && !ALL_SUPPORTED_MODELS.includes(model) && !(await getActiveFallbackModels()).includes(model)) {
     return reply.code(400).send({ error: "Model '" + model + "' is not supported", code: 'INVALID_MODEL' });
   }

@@ -535,6 +535,24 @@ describe('live session', () => {
     expect(t.state.events[0].usage).toMatchObject({ source: 'observed', inputTokens: 10, outputTokens: 20 });
   });
 
+  it('ignores a racing cancelled Maya result and still completes the next call', async () => {
+    const t = await setup({ tools: ['maya_chat'] });
+    const call = id => ({ type: 'tool_call', call_id: id, name: 'maya_chat', args: { request: 'lookup' } });
+    const result = id => ({ type: 'tool_result', call_id: id, name: 'maya_chat', response: { result: 'Z41' } });
+    t.upstream.emit(call('first'));
+    t.upstream.emit({ type: 'tool_cancel', call_ids: ['first'] });
+    t.upstream.emit(call('first'));
+    t.upstream.emit(call('second'));
+    await waitFor(() => t.socket.frames().some(f => f.call_id === 'second'));
+    expect(t.socket.frames().filter(f => f.type === 'tool_call')).toEqual([call('first'), call('second')]);
+    t.socket.receiveJson(result('first'));
+    t.socket.receiveJson(result('second'));
+    await waitFor(() => t.upstream.sent.length > 0);
+    expect(t.upstream.sent).toEqual([result('second')]);
+    t.socket.receiveJson({ type: 'close' });
+    expect(await t.session.done).toMatchObject({ status: 'SUCCEEDED' });
+  });
+
   it('relays tool calls only for allowlisted tools and ties results to open calls', async () => {
     const t = await setup();
     t.upstream.emit({ type: 'tool_call', call_id: 'c1', name: 'report_question', args: { q: 'x' } });

@@ -2,7 +2,8 @@ import { randomUUID } from 'crypto';
 import { config } from '../config.js';
 import { getKey, returnKey, cooldownKey, disableKey, recordKeySuccess, recordKeyFailure, isPoolExhausted, classifyKeyFailure } from '../redis/keyPool.js';
 import { isCredentialError, settleCredentialError, CREDENTIALS_UNAVAILABLE_CODE, CREDENTIALS_UNAVAILABLE_MESSAGE } from '../credentials/credentialFailure.js';
-import { recordSuccess, recordFailure, getBestModel } from '../redis/modelHealth.js';
+import { recordSuccess, recordFailure } from '../redis/modelHealth.js';
+import { createModelFallback, hasNativeSignedHistory } from '../services/generationRouting.js';
 import { getActiveFallbackModels } from '../redis/modelConfig.js';
 import { streamGenerateContent } from '../services/gemini.js';
 import { logRequest, logError } from '../db/logger.js';
@@ -209,10 +210,10 @@ export async function streamRoutes(fastify) {
 
     if (signal.aborted) return finishCancelled(model);
     // ── Model selection — mirrors orchestrator.js logic ──────────────────────
-    const fallbackModels = await getActiveFallbackModels();
+    const fallback = createModelFallback(hasNativeSignedHistory(history) ? [model] : await getActiveFallbackModels());
     if (signal.aborted) return finishCancelled(model);
 
-    let currentModel = model ?? await getBestModel(fallbackModels);
+    let currentModel = model ?? await fallback.next();
     if (signal.aborted) return finishCancelled(currentModel);
 
     // Short-circuit: if admin removed all fallback models AND caller omitted
@@ -222,8 +223,6 @@ export async function streamRoutes(fastify) {
       reply.status(503);
       return { error: 'No models available', code: 'NO_MODELS', request_id: requestId };
     }
-
-    let fallbackIndex = fallbackModels.indexOf(currentModel); // -1 = custom model
 
     // Wall-clock request deadline — caps total retry time regardless of how
     // many attempts remain.
@@ -270,6 +269,7 @@ export async function streamRoutes(fastify) {
         if (modelRouting.dispatches === 0) modelRouting.first_dispatched_model = safeModelId(currentModel);
         modelRouting.last_dispatched_model = safeModelId(currentModel);
         modelRouting.dispatches++;
+        fallback.markAttempted(currentModel);
         result = await streamGenerateContent(key, currentModel, prompt ?? '', options, effectiveTimeoutMs, { signal });
         // Track for guaranteed teardown next iteration / on success.
         activeBodyStream = result.bodyStream ?? null;
@@ -298,16 +298,10 @@ export async function streamRoutes(fastify) {
           modelTimeoutsTotal.inc({ model: currentModel });
           recordFailureRateTick().catch(() => {});
 
-          // Fall back to next lighter model — same logic as orchestrator.js
-          if (fallbackIndex === -1) {
-            fallbackIndex = 0;
-            currentModel = fallbackModels[0] ?? null;
-          } else {
-            fallbackIndex++;
-            currentModel = fallbackModels[fallbackIndex] ?? null;
-          }
+          const nextModel = await fallback.next(true);
+          if (!nextModel) break;
+          currentModel = nextModel;
           model429Count = 0; // Reset counter for new model
-          if (!currentModel) break;
           continue;
         }
 
@@ -371,13 +365,9 @@ export async function streamRoutes(fastify) {
         if (result.status === 503) model503Total.inc({ model: currentModel });
         recordFailureRateTick().catch(() => {});
 
-        const remaining = fallbackIndex === -1
-          ? fallbackModels
-          : fallbackModels.slice(fallbackIndex + 1);
-        if (remaining.length === 0) break;
-        currentModel = await getBestModel(remaining);
-        if (!currentModel) break;
-        fallbackIndex = fallbackModels.indexOf(currentModel);
+        const nextModel = await fallback.next();
+        if (!nextModel) break;
+        currentModel = nextModel;
         model429Count = 0; // Reset counter for new model
         continue;
       }
