@@ -83,6 +83,52 @@ function publicGenerateParts(parts, { includeCalls, signatureAllowed }) {
   });
 }
 
+// Bound additional multipart representation and decoding work without changing the legacy first-part field.
+const MAX_AUDIO_PARTS = 64;
+const MAX_AUDIO_BASE64 = 23_040_000; // 180s of mono PCM16 at up to 48 kHz
+const MAX_AUDIO_MIME_BYTES = 256;
+
+function collectAudio(parts) {
+  const audioParts = [];
+  let first;
+  let encodedBytes = 0;
+  for (const part of parts) {
+    if (part?.thought === true) continue;
+    const { data, mimeType } = part?.inlineData ?? {};
+    if (typeof mimeType !== 'string' || !/^audio\//i.test(mimeType) || typeof data !== 'string' || !data.length) continue;
+    const audioPart = { data, mimeType };
+    first ??= audioPart;
+    encodedBytes += data.length;
+    if (audioParts.length === MAX_AUDIO_PARTS || (audioParts.length &&
+        (encodedBytes > MAX_AUDIO_BASE64 || Buffer.byteLength(first.mimeType) > MAX_AUDIO_MIME_BYTES ||
+         Buffer.byteLength(mimeType) > MAX_AUDIO_MIME_BYTES))) {
+      // Never expose a bounded prefix as a complete multipart answer; old clients retain first-part compatibility.
+      return { audio: first.data, mimeType: first.mimeType, audioParts: [], audioPartsIncomplete: true };
+    }
+    audioParts.push(audioPart);
+  }
+  if (!first) return { audio: null, mimeType: null };
+  const legacy = { audio: first.data, mimeType: first.mimeType };
+  if (audioParts.length === 1) return legacy;
+
+  if (/^audio\/(?:pcm|l16)(?:;|$)/i.test(first.mimeType) &&
+      audioParts.every(part => part.mimeType === first.mimeType)) {
+    const decoded = audioParts.map(({ data }) => {
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return null;
+      const bytes = Buffer.from(data, 'base64');
+      const canonical = bytes.toString('base64');
+      return bytes.length && bytes.length % 2 === 0 &&
+        (data === canonical || data === canonical.replace(/=+$/, '')) ? bytes : null;
+    });
+    if (decoded.every(Boolean)) return { audio: Buffer.concat(decoded).toString('base64'), mimeType: first.mimeType };
+  }
+  // The additive list repeats the legacy first part on the wire.
+  if (encodedBytes + first.data.length > MAX_AUDIO_BASE64) {
+    return { ...legacy, audioParts: [], audioPartsIncomplete: true };
+  }
+  return { ...legacy, audioParts };
+}
+
 /**
  * Core generate-with-retry logic shared by the HTTP route and BullMQ worker.
  *
@@ -264,9 +310,8 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       });
       let responseText = visibleParts.map(p => p.text ?? '').join('');
 
-      const audioParts = parts.filter(p => p?.inlineData?.mimeType?.startsWith('audio/'));
-      const audioData = audioParts.length > 0 ? audioParts[0].inlineData.data : null;
-      const audioMimeType = audioParts.length > 0 ? audioParts[0].inlineData.mimeType : null;
+      const audioResponse = collectAudio(parts);
+      const audioData = audioResponse.audio;
 
       const functionCalls = visibleParts.flatMap(p => p.functionCall ? [p.functionCall] : []);
 
@@ -315,8 +360,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
 
       return {
         text: responseText,
-        audio: audioData,
-        mimeType: audioMimeType,
+        ...audioResponse,
         functionCalls: functionCalls.length > 0 ? functionCalls : null,
         ...(visibleParts.length ? { parts: visibleParts } : {}),
         ...(finishReason ? { finishReason } : {}),
