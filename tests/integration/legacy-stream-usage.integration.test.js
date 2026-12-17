@@ -74,7 +74,7 @@ it('reports text-only early EOF as an error without changing bytes or inventing 
 });
 
 it.each(['STOP', 'MAX_TOKENS'])('records a genuine %s finish reason as success even without DONE', async finishReason => {
-  const wire = 'data: {"candidates":[{"finishReason":"' + finishReason + '"}]}\n\n'
+  const wire = 'data: {"candidates":[{"content":{"parts":[{"text":"fixture output"}]},"finishReason":"' + finishReason + '"}]}\n\n'
     + 'data: {"usageMetadata":{"totalTokenCount":17}}\n\n';
   vi.mocked(streamGenerateContent).mockResolvedValueOnce({ status: 200, bodyStream: Readable.from(split(wire)) });
   const response = await call();
@@ -89,10 +89,12 @@ it.each([
   ['comment-only stream', ': hello\n\n'],
   ['DONE without provider content', 'data: [DONE]\n\n'],
   ['usage-only followed by DONE', 'data: {"usageMetadata":{"totalTokenCount":2}}\n\ndata: [DONE]\n\n'],
+  ['STOP without output', 'data: {"candidates":[{"finishReason":"STOP"}]}\n\ndata: {"usageMetadata":{"totalTokenCount":17}}\n\n'],
+  ['MAX_TOKENS without output', 'data: {"candidates":[{"finishReason":"MAX_TOKENS"}]}\n\ndata: {"usageMetadata":{"totalTokenCount":17}}\n\n'],
   ['broken terminal JSON', 'data: {"candidates":[{"finishReason":"STOP"'],
   ['wrong terminal shape', 'data: {"finishReason":"STOP","candidates":[]}\n\n'],
   ['provider refusal followed by DONE', 'data: {"candidates":[{"finishReason":"SAFETY"}]}\n\ndata: [DONE]\n\n'],
-  ['error after otherwise valid finish reason', 'data: {"candidates":[{"finishReason":"STOP"}]}\n\ndata: {"error":"fixture"}\n\n'],
+  ['error after otherwise valid finish reason', 'data: {"candidates":[{"content":{"parts":[{"text":"fixture"}]},"finishReason":"STOP"}]}\n\ndata: {"error":"fixture"}\n\n'],
 ])('does not record success for %s and forwards the original body', async (_case, wire) => {
   vi.mocked(streamGenerateContent).mockResolvedValueOnce({ status: 200, bodyStream: Readable.from(split(wire)) });
   const response = await call();

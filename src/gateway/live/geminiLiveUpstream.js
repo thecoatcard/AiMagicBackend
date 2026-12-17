@@ -141,8 +141,11 @@ export function createGeminiLiveUpstream({
       if (drops > MAX_PROVIDER_DROPS) fail();
       return;
     }
-    if (isPlain(message.goAway)) goAway = true;
     if (isPlain(message.error)) return fail();
+    if (!goAway && isPlain(message.goAway)) {
+      goAway = true;
+      emit({ type: 'provider_going_away' });
+    }
     for (const frame of mapProviderMessage(message)) {
       if (frame.type === 'usage') {
         // Counters never go down, so a late smaller value cannot shrink the total.
@@ -215,8 +218,8 @@ export function createGeminiLiveUpstream({
           if (state === 'connecting') return settle(reject, new Error('Provider connect failed'));
           const wasOpen = state === 'open';
           state = 'closed';
-          // Normal close, or any close after goAway, is a clean provider end.
-          if (wasOpen) emitEnd(code === 1000 || goAway);
+          // A prior GoAway is advisory, not evidence that an abnormal close was successful.
+          if (wasOpen) emitEnd(code === 1000);
         });
       });
     } catch (error) {

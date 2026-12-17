@@ -1,5 +1,5 @@
 import { createOtpValue, persistOtp, verifyOtp } from '../auth/otp.js';
-import { ADMIN_MOBILE_CLIENT, createSession, invalidateSession, SESSION_CLIENTS } from '../auth/session.js';
+import { ADMIN_MOBILE_CLIENT, COATCARD_DESKTOP_CLIENT, createSession, invalidateSession, SESSION_CLIENTS } from '../auth/session.js';
 import { mobileStaffRole } from '../auth/roles.js';
 import { sendEmail } from '../services/email.js';
 // Removed: import { otpTemplate } from '../services/emailTemplates.js';
@@ -19,8 +19,8 @@ import { createInstallationSession, logoutAccessSession, logoutInstallationSessi
 
 /**
  * Redis-backed throttle. Increments key and sets TTL on first hit.
- * Returns true if the request is allowed, false if the limit is exceeded.
- * Fails open (returns true) if Redis is unavailable.
+ * Existing increment/expiry failures fail open; a TTL read failure never
+ * reverses an already-denied decision.
  */
 async function throttle(key, limit, windowSeconds, log) {
   try {
@@ -29,10 +29,20 @@ async function throttle(key, limit, windowSeconds, log) {
     if (count === 1) {
       await redis.expire(key, windowSeconds);
     }
-    return count <= limit;
-  } catch (err) {
-    log?.warn({ err, key }, '[auth] throttle redis error — failing open');
-    return true;
+    if (count <= limit) return { allowed: true };
+    try {
+      const ttl = await redis.ttl(key);
+      // Redis may report 0 for a remaining fraction of a second.
+      if (Number.isInteger(ttl) && ttl >= 0 && ttl <= windowSeconds) {
+        return { allowed: false, retryAfter: Math.max(1, ttl) };
+      }
+    } catch {
+      // A denied request stays denied; do not invent a new window.
+    }
+    return { allowed: false };
+  } catch {
+    log?.warn('[auth] throttle redis error - failing open');
+    return { allowed: true };
   }
 }
 
@@ -40,16 +50,18 @@ async function authThrottlePreHandler(request, reply, scope, ipLimit, ipWindow, 
   const ip = request.ip || 'unknown';
   const email = (request.body?.email || '').toLowerCase();
 
-  const ipOk = await throttle(`auth_throttle:${scope}:ip:${ip}`, ipLimit, ipWindow, request.log);
-  if (!ipOk) {
+  const ipWindowState = await throttle(`auth_throttle:${scope}:ip:${ip}`, ipLimit, ipWindow, request.log);
+  if (!ipWindowState.allowed) {
     reply.status(429);
+    if (ipWindowState.retryAfter !== undefined) reply.header('Retry-After', String(ipWindowState.retryAfter));
     return reply.send({ error: 'Too many requests from this IP. Please try again later.', code: 'RATE_LIMITED' });
   }
 
   if (email) {
-    const emailOk = await throttle(`auth_throttle:${scope}:email:${email}`, emailLimit, emailWindow, request.log);
-    if (!emailOk) {
+    const emailWindowState = await throttle(`auth_throttle:${scope}:email:${email}`, emailLimit, emailWindow, request.log);
+    if (!emailWindowState.allowed) {
       reply.status(429);
+      if (emailWindowState.retryAfter !== undefined) reply.header('Retry-After', String(emailWindowState.retryAfter));
       return reply.send({ error: 'Too many requests for this email. Please try again later.', code: 'RATE_LIMITED' });
     }
   }
@@ -76,6 +88,13 @@ function signInFailure(error, reply) {
 export async function authRoutes(fastify, { checkCoatcardLive = async () => false } = {}) {
   const canCheckCoatcardLive = user => Boolean(user?.email && !user.impersonated &&
     !user.supportSession && user.sessionClient !== ADMIN_MOBILE_CLIENT && user.sessionVersion !== 'v2');
+
+  // Passive compatibility discovery: no account, policy or installation state is exposed.
+  fastify.get('/auth/capabilities', async (_request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    // Advertise implemented wire contracts, never account eligibility or the running deploy SHA.
+    return { otp: { coatcardScoped: true }, desktop: { contractVersion: 1, nativeLiveEnrollment: true } };
+  });
 
   fastify.get('/auth/v2/coatcard/live/availability', { preHandler: [authenticate] }, async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
@@ -228,6 +247,9 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     const session = await rotateInstallationSession(request.body.refresh_token, {
       web: false, installationId: request.body.installation_id,
     });
+    if (session.status === 'installation_revoked') {
+      return reply.status(401).send({ error: 'installation_revoked', code: 'UNAUTHORIZED' });
+    }
     if (session.status === 'mismatch') {
       return reply.status(403).send({ error: 'Installation mismatch', code: 'FORBIDDEN' });
     }
@@ -324,6 +346,8 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
   }, async (request, reply) => {
     const { email, client } = request.body;
     const mobile = client === ADMIN_MOBILE_CLIENT;
+    const coatcard = client === COATCARD_DESKTOP_CLIENT;
+    const otpScope = mobile || coatcard ? client : undefined;
 
     // Check if registration/login is enabled
     const registrationOn = await isRegistrationEnabled();
@@ -353,7 +377,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     let isPrevious = false;
 
     // If opted-in, check if there's a valid previous OTP to reuse
-    if (!mobile && existingUser?.allow_previous_otp && existingUser.previous_otp) {
+    if (!otpScope && existingUser?.allow_previous_otp && existingUser.previous_otp) {
       const now = new Date();
       const expiry = existingUser.previous_otp_expires_at ? new Date(existingUser.previous_otp_expires_at) : null;
       if (expiry && expiry > now) {
@@ -367,22 +391,36 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       otp = createOtpValue();
     }
 
+    // Store a usable code before asking the mail service to accept delivery.
     try {
-      await sendEmail(email, 'otp', { otp });
-    } catch (err) {
-      fastify.log.error({ err }, '[auth] failed to send OTP email');
-      reply.status(502);
-      return { error: 'Failed to send OTP email', code: 'EMAIL_ERROR' };
+      if (otpScope) await persistOtp(email, otp, otpScope);
+      else await persistOtp(email, otp);
+    } catch {
+      fastify.log.error('[auth] OTP persistence unavailable; email not attempted');
+      return reply.code(503).send({
+        error: 'Sign-in temporarily unavailable; no email was sent', code: 'UNAVAILABLE',
+        delivery_status: 'not_attempted',
+      });
     }
 
-    // Email succeeded → persist OTP to Redis.
-    if (mobile) await persistOtp(email, otp, ADMIN_MOBILE_CLIENT);
-    else await persistOtp(email, otp);
+    try {
+      await sendEmail(email, 'otp', { otp });
+    } catch {
+      // A failed acknowledgment does not prove non-delivery. Do not delete
+      // this or a newer code, and do not resend automatically.
+      fastify.log.error('[auth] OTP email acceptance not confirmed');
+      reply.status(502);
+      return {
+        error: 'Could not confirm the sign-in email. Check your inbox before requesting another code.',
+        code: 'EMAIL_ERROR', delivery_status: 'unknown',
+      };
+    }
 
     return { 
       message: isPrevious 
-        ? 'Your previous OTP has been sent to your email. It remains valid for the 3-day window.'
-        : 'OTP sent to your email. It expires in 10 minutes.',
+        ? 'Your previous OTP email was accepted for delivery. It remains valid for the 3-day window.'
+        : 'OTP email accepted for delivery. It expires in 10 minutes.',
+      delivery_status: 'accepted',
       isNewUser,
       ...(client && { session_client: client }),
     };
@@ -408,13 +446,15 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
   }, async (request, reply) => {
     const { otp, referralCode, client } = request.body;
     const mobile = client === ADMIN_MOBILE_CLIENT;
+    const coatcard = client === COATCARD_DESKTOP_CLIENT;
+    const otpScope = mobile || coatcard ? client : undefined;
     const email = mobile ? request.body.email.toLowerCase() : request.body.email;
-    const result = mobile ? await verifyOtp(email, otp, ADMIN_MOBILE_CLIENT) : await verifyOtp(email, otp);
+    const result = otpScope ? await verifyOtp(email, otp, otpScope) : await verifyOtp(email, otp);
     let authResult = result;
 
     // If OTP is invalid, check if user has previous OTP enabled and it matches
     // Guard against too_many_attempts lockout bypass
-    if (!mobile && !authResult.valid && result.reason !== 'too_many_attempts') {
+    if (!otpScope && !authResult.valid && result.reason !== 'too_many_attempts') {
       const user = await getUserForLogin(email);
       if (user?.allow_previous_otp && user.previous_otp === otp) {
         const now = new Date();
@@ -442,7 +482,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     const accountEmail = userDoc.email;
 
     // If they logged in with a FRESH OTP, update their previous_otp for next time
-    if (!mobile && !authResult.isPrevious) {
+    if (!otpScope && !authResult.isPrevious) {
       await updatePreviousOtp(accountEmail, otp);
     }
 
@@ -460,6 +500,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
 
     return {
       token,
+      ...(coatcard ? { session_client: COATCARD_DESKTOP_CLIENT } : {}),
       message: wasSuperseded
         ? 'Logged in. Your oldest session on another device has been invalidated.'
         : 'Logged in successfully.',

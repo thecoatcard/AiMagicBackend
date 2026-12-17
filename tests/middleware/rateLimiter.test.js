@@ -124,11 +124,18 @@ describe('getDailyUsage()', () => {
     expect(result.reset_in_seconds).toBe(3600);
   });
 
-  it('should return 0 when no usage data', async () => {
+  it('returns a real zero and no reset time when the window key is missing', async () => {
     mockRedis.get.mockResolvedValue(null);
-    mockRedis.ttl.mockResolvedValue(-1);
+    mockRedis.ttl.mockResolvedValue(-2);
     const result = await getDailyUsage('user@test.com');
     expect(result.used).toBe(0);
-    expect(result.reset_in_seconds).toBe(86400);
+    expect(result.reset_in_seconds).toBeNull();
+  });
+
+  it('keeps a genuine zero-second expiring window and never invents expiry for a persistent key', async () => {
+    mockRedis.get.mockResolvedValue('0');
+    mockRedis.ttl.mockResolvedValueOnce(0).mockResolvedValueOnce(-1);
+    expect(await getDailyUsage('user@test.com')).toEqual({ used:0, reset_in_seconds:0 });
+    expect(await getDailyUsage('user@test.com')).toEqual({ used:0, reset_in_seconds:null });
   });
 });

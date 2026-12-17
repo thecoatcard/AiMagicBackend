@@ -250,7 +250,10 @@ describe('legacy gateway compatibility', () => {
     expect(logs.statusCode).toBe(200);
     expect(logs.json()).toEqual({ total: 0, limit: 50, skip: 0, logs: [] });
     expect(usage.statusCode).toBe(200);
-    expect(usage.json()).toEqual({ overall: null, by_model: [], by_status: {} });
+    expect(usage.json()).toEqual({
+      overall: null, by_model: [], by_status: {},
+      by_requested_modality: { text: 0, audio: 0, unclassified: 0 },
+    });
   });
 
   it('keeps owner key inventory masked and array-shaped', async () => {

@@ -4,9 +4,10 @@ import { getKey, returnKey, cooldownKey, disableKey, recordKeySuccess, recordKey
 import { isCredentialError, settleCredentialError, CREDENTIALS_UNAVAILABLE_CODE, CREDENTIALS_UNAVAILABLE_MESSAGE } from '../credentials/credentialFailure.js';
 import { generateContent, embedContent, batchEmbedContents, generateImage } from './gemini.js';
 import { recordSuccess, recordFailure, getBestModel } from '../redis/modelHealth.js';
-import { getActiveFallbackModels, getImageModels } from '../redis/modelConfig.js';
+import { ALL_SUPPORTED_MODELS, getActiveFallbackModels, getImageModels } from '../redis/modelConfig.js';
 import { logRequest, logError } from '../db/logger.js';
 import { LEGACY_REQUEST_OPERATIONS } from '../db/legacyRequestOperations.js';
+import { requestedLegacyModality } from '../db/legacyRequestModality.js';
 import { notifyAdminNoKeys } from './notifications.js';
 import { recordFailureRateTick, isHivemindRuntimeEnabled } from '../redis/systemConfig.js';
 import { isHivemindEnabled, retrieveContext, storeContext, buildContextPrefix } from './hivemind.js';
@@ -35,27 +36,125 @@ export function maskKey(key) {
   return key.slice(0, 4) + '…' + hash + '…' + key.slice(-4);
 }
 
-function collectAudio(parts) {
-  const audioParts = parts.map(part => part.inlineData)
-    .filter(part => part?.mimeType?.startsWith('audio/'))
-    .map(({ data, mimeType }) => ({ data, mimeType }));
-  const first = audioParts[0];
-  if (!first) return { audio: null, mimeType: null };
-  if (audioParts.length === 1) return { audio: first.data, mimeType: first.mimeType };
+const GENERATE_FINISH_REASONS = new Set([
+  'STOP', 'MAX_TOKENS', 'SAFETY', 'RECITATION', 'LANGUAGE', 'OTHER',
+  'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'MALFORMED_FUNCTION_CALL',
+  'IMAGE_SAFETY', 'UNEXPECTED_TOOL_CALL', 'TOO_MANY_TOOL_CALLS',
+  'MISSING_THOUGHT_SIGNATURE', 'NO_IMAGE', 'IMAGE_PROHIBITED_CONTENT',
+  'IMAGE_OTHER', 'IMAGE_RECITATION',
+]);
+const GENERATE_BLOCK_REASONS = new Set([
+  'SAFETY', 'OTHER', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'IMAGE_SAFETY', 'JAILBREAK',
+]);
 
-  // Only identical raw PCM formats can share a byte stream. Container parts
-  // have their own framing; preserve them in order without rewriting their bytes.
+function generateFinishReason(data, candidate) {
+  const block = data?.promptFeedback?.blockReason;
+  if (GENERATE_BLOCK_REASONS.has(block)) return `BLOCKED:${block}`;
+  const reason = candidate?.finishReason;
+  if (typeof reason !== 'string' || !reason || reason === 'FINISH_REASON_UNSPECIFIED') return undefined;
+  // Unknown explicit terminal reasons are not equivalent to legacy omission.
+  return GENERATE_FINISH_REASONS.has(reason) ? reason : 'OTHER';
+}
+
+function publicGenerateUsage(data) {
+  const metadata = data?.usageMetadata;
+  const entries = ['promptTokenCount', 'candidatesTokenCount', 'responseTokenCount', 'thoughtsTokenCount',
+    'cachedContentTokenCount', 'toolUsePromptTokenCount', 'totalTokenCount']
+    .filter(key => Number.isSafeInteger(metadata?.[key]) && metadata[key] >= 0)
+    .map(key => [key, metadata[key]]);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
+function publicGenerateParts(parts, { includeCalls, signatureAllowed }) {
+  return parts.flatMap(part => {
+    if (!part || part.thought || part.inlineData) return [];
+    const signature = signatureAllowed && typeof part.thoughtSignature === 'string'
+      && part.thoughtSignature.length > 0 && part.thoughtSignature.length <= 65_536
+      ? { thoughtSignature: part.thoughtSignature } : {};
+    const call = part.functionCall;
+    if (call) {
+      if (!includeCalls || typeof call.name !== 'string' || !call.name.trim()) return [];
+      return [{
+        functionCall: {
+          name: call.name,
+          ...(typeof call.id === 'string' && call.id ? { id: call.id } : {}),
+          // Keep invalid args invalid for the client's existing tool-call guard.
+          ...(Object.hasOwn(call, 'args') ? { args: call.args } : {}),
+        },
+        ...signature,
+      }];
+    }
+    return typeof part.text === 'string' && part.text ? [{ text: part.text, ...signature }] : [];
+  });
+}
+
+// Bound additional multipart representation and decoding work without changing the legacy first-part field.
+const MAX_AUDIO_PARTS = 64;
+const MAX_AUDIO_BASE64 = 23_040_000; // 180s of mono PCM16 at up to 48 kHz
+const MAX_AUDIO_MIME_BYTES = 256;
+
+function collectAudio(parts) {
+  const audioParts = [];
+  let first;
+  let encodedBytes = 0;
+  for (const part of parts) {
+    if (part?.thought === true) continue;
+    const { data, mimeType } = part?.inlineData ?? {};
+    if (typeof mimeType !== 'string' || !/^audio\//i.test(mimeType) || typeof data !== 'string' || !data.length) continue;
+    const audioPart = { data, mimeType };
+    first ??= audioPart;
+    encodedBytes += data.length;
+    if (audioParts.length === MAX_AUDIO_PARTS || (audioParts.length &&
+        (encodedBytes > MAX_AUDIO_BASE64 || Buffer.byteLength(first.mimeType) > MAX_AUDIO_MIME_BYTES ||
+         Buffer.byteLength(mimeType) > MAX_AUDIO_MIME_BYTES))) {
+      // Never expose a bounded prefix as a complete multipart answer; old clients retain first-part compatibility.
+      return { audio: first.data, mimeType: first.mimeType, audioParts: [], audioPartsIncomplete: true };
+    }
+    audioParts.push(audioPart);
+  }
+  if (!first) return { audio: null, mimeType: null };
+  const legacy = { audio: first.data, mimeType: first.mimeType };
+  if (audioParts.length === 1) return legacy;
+
   if (/^audio\/(?:pcm|l16)(?:;|$)/i.test(first.mimeType) &&
       audioParts.every(part => part.mimeType === first.mimeType)) {
     const decoded = audioParts.map(({ data }) => {
-      if (typeof data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return null;
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return null;
       const bytes = Buffer.from(data, 'base64');
       const canonical = bytes.toString('base64');
-      return bytes.length && (data === canonical || data === canonical.replace(/=+$/, '')) ? bytes : null;
+      return bytes.length && bytes.length % 2 === 0 &&
+        (data === canonical || data === canonical.replace(/=+$/, '')) ? bytes : null;
     });
     if (decoded.every(Boolean)) return { audio: Buffer.concat(decoded).toString('base64'), mimeType: first.mimeType };
   }
-  return { audio: first.data, mimeType: first.mimeType, audioParts };
+  // The additive list repeats the legacy first part on the wire.
+  if (encodedBytes + first.data.length > MAX_AUDIO_BASE64) {
+    return { ...legacy, audioParts: [], audioPartsIncomplete: true };
+  }
+  return { ...legacy, audioParts };
+}
+
+// A bare INVALID_ARGUMENT can mean model capability or a credential. Only
+// structured validation of portable text/role fields proves a request input error.
+const PORTABLE_INPUT_FIELDS = /^(?:contents\[\d+\]\.(?:role|parts\[\d+\]\.text)|(?:system_instruction|systemInstruction)\.parts\[\d+\]\.text)$/;
+function isTypedGenerateInputRejection(result) {
+  const error = result.data?.error;
+  if (result.status !== 400 || error?.status !== 'INVALID_ARGUMENT' || !Array.isArray(error.details)) return false;
+  const errors = error.details.filter(detail => detail?.['@type'] === 'type.googleapis.com/google.rpc.BadRequest');
+  return errors.length > 0 &&
+    error.details.every(detail => detail?.['@type'] === 'type.googleapis.com/google.rpc.BadRequest'
+      || detail?.['@type'] === 'type.googleapis.com/google.rpc.RequestInfo') &&
+    errors.every(detail => Array.isArray(detail.fieldViolations) && detail.fieldViolations.length > 0 &&
+      detail.fieldViolations.every(violation =>
+        typeof violation?.field === 'string' && PORTABLE_INPUT_FIELDS.test(violation.field)));
+}
+
+function hasNativeSignedHistory(history) {
+  return Array.isArray(history) && history.some(turn =>
+    turn?.role === 'model' && Array.isArray(turn.parts) && turn.parts.some(part =>
+      typeof part?.thoughtSignature === 'string' && part.thoughtSignature.length > 0 &&
+      part.thoughtSignature !== 'skip_thought_signature_validator' &&
+      (typeof part.text === 'string' || typeof part.functionCall?.name === 'string')));
 }
 
 /**
@@ -64,6 +163,7 @@ function collectAudio(parts) {
  * Model selection strategy:
  *  - User specifies model  → try it first; on timeout/503 fall back to the
  *    configured fallback chain (even if the model isn't in it).
+ *  - A native signed history can use only its explicit eligible model.
  *  - User omits model      → pick the healthiest model in the fallback chain.
  *
  * The fallback chain is admin-configurable via PATCH /v1/models/config.
@@ -84,17 +184,41 @@ function collectAudio(parts) {
  * | Retries exhausted           | Return RETRIES_EXHAUSTED (503)                 |
  * | Other status code           | Return immediately (no retry)                  |
  */
-export async function runGenerate({ prompt, model, options = {}, requestId, userEmail } = {}) {
+export async function runGenerate({ prompt, model, options = {}, requestId, userEmail, signal } = {}) {
   const reqId = requestId ?? randomUUID();
   const wallStart = Date.now();
   const deadline = Date.now() + config.maxRetryWallMs;
+  const modality = requestedLegacyModality(options.responseModalities);
+  const logGenerationRequest = entry => logRequest({
+    ...entry, operation: LEGACY_REQUEST_OPERATIONS.GENERATION,
+    ...(modality && { requested_modality: modality }),
+  });
+  const finishCancelled = (selectedModel = model, keyMasked = null, retries = 0) => {
+    logGenerationRequest({ request_id: reqId, model: selectedModel, api_key_masked: keyMasked,
+      latency_ms: Date.now() - wallStart, status: 'cancelled', retries,
+      prompt_length: prompt?.length ?? 0, user_email: userEmail });
+    return { error: 'The request was cancelled', code: 'REQUEST_CANCELLED', request_id: reqId, httpStatus: 499 };
+  };
+  if (signal?.aborted) return finishCancelled();
+  const nativeSigned = hasNativeSignedHistory(options.history);
+  if (nativeSigned && (!model ||
+    (!ALL_SUPPORTED_MODELS.includes(model) && !(await getActiveFallbackModels()).includes(model)))) {
+    return {
+      error: 'Native signed history requires an explicit supported model',
+      code: 'SIGNED_HISTORY_MODEL_REQUIRED',
+      request_id: reqId,
+      httpStatus: 400,
+    };
+  }
 
   // ── Hivemind: retrieve relevant prior context for this user ────────────
   const hivemindRuntimeOn = Boolean(userEmail && prompt && isHivemindEnabled()) &&
     await isHivemindRuntimeEnabled().catch(() => true);
+  if (signal?.aborted) return finishCancelled();
   if (hivemindRuntimeOn) {
     try {
       const embedResult = await _embedForHivemind(prompt);
+      if (signal?.aborted) return finishCancelled();
       if (embedResult) {
         const snippets = await retrieveContext(userEmail, embedResult);
         const prefix = buildContextPrefix(snippets);
@@ -110,12 +234,24 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     }
   }
 
-  // Load the current fallback chain (admin-configurable, stored in Redis)
-  const fallbackModels = await getActiveFallbackModels();
+  if (signal?.aborted) return finishCancelled();
 
-  // If the user specified a model, start with it.
-  // Otherwise pick the healthiest model from the fallback chain.
-  let currentModel = model ?? await getBestModel(fallbackModels);
+  // No other model may see this signed history. Existing same-model key retries
+  // are independent of this fallback sequence.
+  const fallbackModels = nativeSigned ? [model] : [...new Set(await getActiveFallbackModels())];
+  const triedModels = new Set();
+  async function nextFallback(prioritizeConfiguredOrder = false) {
+    const remaining = fallbackModels.filter(candidate => !triedModels.has(candidate));
+    if (!remaining.length) return null;
+    if (prioritizeConfiguredOrder) return remaining[0];
+    // A ranking result is advisory: it cannot introduce or repeat a model.
+    const selected = await getBestModel(remaining);
+    return remaining.includes(selected) ? selected : null;
+  }
+
+  // Explicitly approved models still take precedence over automatic ranking.
+  let currentModel = model ?? await nextFallback();
+  if (signal?.aborted) return finishCancelled(currentModel);
 
   // Short-circuit: admin may have removed every fallback model AND the caller
   // omitted `model`. Without this guard the loop would call generateContent()
@@ -124,17 +260,16 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     return { error: 'No models available', code: 'NO_MODELS', request_id: reqId, httpStatus: 503 };
   }
 
-  // Track position inside the fallback chain.
-  // -1 means we are currently on a user-specified model that is not in the chain.
-  let fallbackIndex = fallbackModels.indexOf(currentModel);
-
   let lastError = null;
   let retries = 0;
   let lastKeyMasked = null;
   let model429Count = 0; // Consecutive 429 tracking for currentModel
   let deadlineExceeded = false;
+  let providerAttempts = 0;
+  let typedInputRejections = 0;
 
   for (let attempt = 0; attempt < config.maxRetries; attempt++) {
+    if (signal?.aborted) return finishCancelled(currentModel, lastKeyMasked, retries);
     if (attempt > 0) retries++;
 
     // Wall-clock deadline guard: abort before starting a new attempt if time is up
@@ -147,7 +282,9 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     const effectiveTimeoutMs = Math.min(config.requestTimeoutMs, Math.max(1000, remaining));
 
     // Circuit breaker: fast-fail if pool is completely exhausted
-    if (attempt > 0 && await isPoolExhausted()) {
+    const exhausted = attempt > 0 && await isPoolExhausted();
+    if (signal?.aborted) return finishCancelled(currentModel, lastKeyMasked, retries);
+    if (exhausted) {
       logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
       requestsTotal.inc({ model: currentModel ?? 'unknown', status: 'pool_exhausted' });
       notifyAdminNoKeys();
@@ -155,6 +292,10 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     }
 
     const key = await getKey();
+    if (signal?.aborted) {
+      if (key) await returnKey(key);
+      return finishCancelled(currentModel, key ? maskKey(key) : lastKeyMasked, retries);
+    }
     if (!key) {
       logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
       requestsTotal.inc({ model: currentModel ?? 'unknown', status: 'no_keys' });
@@ -164,9 +305,17 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     lastKeyMasked = maskKey(key);
 
     let result;
+    providerAttempts++;
+    triedModels.add(currentModel);
     try {
-      result = await generateContent(key, currentModel, prompt, options, effectiveTimeoutMs);
+      result = signal
+        ? await generateContent(key, currentModel, prompt, options, effectiveTimeoutMs, { signal })
+        : await generateContent(key, currentModel, prompt, options, effectiveTimeoutMs);
     } catch (err) {
+      if (signal?.aborted) {
+        await returnKey(key);
+        return finishCancelled(currentModel, lastKeyMasked, retries);
+      }
       if (isCredentialError(err)) {
         if (await settleCredentialError(key, err) === 'skip') continue;
         logError({ type: 'credential', model: currentModel, key_masked: lastKeyMasked, message: err.code });
@@ -183,17 +332,11 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
         recordFailureRateTick().catch(() => {});
         lastError = 'timeout';
 
-        if (fallbackIndex === -1) {
-          // User's custom model timed out → start from beginning of fallback chain
-          fallbackIndex = 0;
-          currentModel = fallbackModels[0] ?? null;
-        } else {
-          // Advance to next lighter model in chain
-          fallbackIndex++;
-          currentModel = fallbackModels[fallbackIndex] ?? null;
-        }
-        model429Count = 0; // Reset counter for new model
-        if (!currentModel) break;
+        if (attempt + 1 >= config.maxRetries) break;
+        const nextModel = await nextFallback(true);
+        if (!nextModel) break;
+        currentModel = nextModel;
+        model429Count = 0;
         continue;
       }
 
@@ -204,6 +347,11 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       return { error: err.message, code: 'UPSTREAM_ERROR', request_id: reqId, httpStatus: 502 };
     }
 
+    if (signal?.aborted) {
+      await returnKey(key);
+      return finishCancelled(currentModel, lastKeyMasked, retries);
+    }
+
     // Non-JSON upstream response: treat as a transient model-level error and switch model
     if (result.parseError) {
       await returnKey(key);
@@ -211,11 +359,10 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       logError({ type: 'parse_error', model: currentModel, key_masked: lastKeyMasked, message: 'Non-JSON upstream response' });
       recordFailureRateTick().catch(() => {});
       lastError = 'parse_error';
-      const parseRemaining = fallbackIndex === -1 ? fallbackModels : fallbackModels.slice(fallbackIndex + 1);
-      if (parseRemaining.length === 0) break;
-      currentModel = await getBestModel(parseRemaining);
-      if (!currentModel) break;
-      fallbackIndex = fallbackModels.indexOf(currentModel);
+      if (attempt + 1 >= config.maxRetries) break;
+      const nextModel = await nextFallback();
+      if (!nextModel) break;
+      currentModel = nextModel;
       model429Count = 0;
       continue;
     }
@@ -224,19 +371,27 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       await returnKey(key);
       requestDuration.observe({ model: currentModel }, Date.now() - wallStart);
       if (retries > 0) retriesTotal.inc({ model: currentModel }, retries);
-      const parts = result.data?.candidates?.[0]?.content?.parts || [];
-      let responseText = parts
-        .filter(p => !p.thought && !p.inlineData)
-        .map(p => p.text || '')
-        .join('') || '';
-
+      const candidate = result.data?.candidates?.[0];
+      const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+      const finishReason = generateFinishReason(result.data, candidate);
+      const includeCalls = finishReason === undefined || finishReason === 'STOP';
+      const gemma = currentModel.startsWith('gemma-4');
+      let visibleParts = publicGenerateParts(parts, {
+        includeCalls,
+        signatureAllowed: !gemma && (finishReason === undefined || finishReason === 'STOP'),
+      });
+      let responseText = visibleParts.map(p => p.text ?? '').join('');
       const audioResponse = collectAudio(parts);
       const hasAudio = Boolean(audioResponse.audio || audioResponse.audioParts?.some(part => part.data));
+      const functionCalls = visibleParts.flatMap(p => p.functionCall ? [p.functionCall] : []);
 
-      const functionCalls = parts.filter(p => p.functionCall).map(p => p.functionCall);
-
-      if (currentModel && currentModel.startsWith('gemma-4')) {
+      if (gemma) {
         responseText = responseText.replace(/(?:<\|channel>thought|<(?:think|thought)>)[\s\S]*?(?:<channel\|>|<\/(?:think|thought)>|$)/gi, '').trim();
+        // Never expose Gemma's inline thought markup through the additive field.
+        visibleParts = [
+          ...(responseText ? [{ text: responseText }] : []),
+          ...visibleParts.filter(p => p.functionCall),
+        ];
       }
 
       // Detect empty response: provider returned 200 but no usable content
@@ -244,7 +399,15 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
         logError({ type: 'empty_response', model: currentModel, key_masked: lastKeyMasked, message: 'Provider returned 200 with no usable content' });
         logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'empty', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
         requestsTotal.inc({ model: currentModel, status: 'empty' });
-        return { error: 'Provider returned no content', code: 'EMPTY_RESPONSE', request_id: reqId, httpStatus: 502 };
+        const failedUsage = finishReason === 'MALFORMED_FUNCTION_CALL' ? publicGenerateUsage(result.data) : undefined;
+        return {
+          error: 'Provider returned no content',
+          code: finishReason === 'MALFORMED_FUNCTION_CALL' ? finishReason : 'EMPTY_RESPONSE',
+          ...(finishReason ? { finishReason } : {}),
+          ...(failedUsage ? { usageMetadata: failedUsage } : {}),
+          request_id: reqId,
+          httpStatus: 502,
+        };
       }
 
       await recordSuccess(currentModel, result.latencyMs);
@@ -275,6 +438,8 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
         text: responseText,
         ...audioResponse,
         functionCalls: functionCalls.length > 0 ? functionCalls : null,
+        ...(visibleParts.length ? { parts: visibleParts } : {}),
+        ...(finishReason ? { finishReason } : {}),
         model: currentModel,
         usageMetadata: result.data?.usageMetadata,
         request_id: reqId,
@@ -302,7 +467,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     const keyFailure = classifyKeyFailure(result);
     if (keyFailure) {
       await disableKey(key, keyFailure);
-      recordKeyFailure(lastKeyMasked).catch(() => {});
+      if (result.status !== 429) recordKeyFailure(lastKeyMasked).catch(() => {});
       logError({ type: keyFailure, model: currentModel, key_masked: lastKeyMasked, message: `Status ${result.status}: credential rejected` });
       recordFailureRateTick().catch(() => {});
       lastError = keyFailure;
@@ -311,8 +476,11 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
 
     // Handle 5xx and explicit 4xx switches (400, 404)
     if ([500, 502, 503, 504, 400, 404].includes(result.status) || (result.status === 429 && model429Count >= 3)) {
-      if (result.status !== 429) await returnKey(key);
-      recordKeyFailure(lastKeyMasked).catch(() => {});
+      if (result.status !== 429) {
+        await returnKey(key);
+        recordKeyFailure(lastKeyMasked).catch(() => {});
+      }
+      if (isTypedGenerateInputRejection(result)) typedInputRejections++;
 
       const type = String(result.status);
       await recordFailure(currentModel, result.status >= 500 ? '503' : 'other');
@@ -321,19 +489,10 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       recordFailureRateTick().catch(() => {});
       lastError = type;
 
-      let remaining;
-      if (fallbackIndex === -1) {
-        // User's custom model failed → try all fallback models
-        remaining = fallbackModels;
-      } else {
-        // Skip the models we've already tried
-        remaining = fallbackModels.slice(fallbackIndex + 1);
-      }
-
-      if (remaining.length === 0) break;
-      currentModel = await getBestModel(remaining);
-      if (!currentModel) break;
-      fallbackIndex = fallbackModels.indexOf(currentModel);
+      if (attempt + 1 >= config.maxRetries) break;
+      const nextModel = await nextFallback();
+      if (!nextModel) break;
+      currentModel = nextModel;
       model429Count = 0; // Reset counter for new model
       continue;
     }
@@ -347,6 +506,13 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     return { error: result.data?.error?.message || 'Gemini API error', code: result.status, request_id: reqId, httpStatus: result.status };
   }
 
+  if (!deadlineExceeded && providerAttempts > 0 && typedInputRejections === providerAttempts) {
+    logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: Date.now() - wallStart,
+      status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
+    requestsTotal.inc({ model: currentModel ?? 'unknown', status: '400' });
+    return { error: 'The model provider rejected the request', code: 'REQUEST_REJECTED_UPSTREAM',
+      request_id: reqId, httpStatus: 400 };
+  }
   logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: deadlineExceeded ? 'deadline_exceeded' : 'exhausted', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
   requestsTotal.inc({ model: currentModel ?? 'unknown', status: deadlineExceeded ? 'deadline_exceeded' : 'exhausted' });
   if (deadlineExceeded) {

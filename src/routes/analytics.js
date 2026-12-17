@@ -2,6 +2,7 @@ import { groupGatewayRequests, gatewayRequestTotals, gatewayTodayTotals, gateway
 import { getDb } from '../db/client.js';
 import { LEGACY_REQUEST_OPERATIONS } from '../db/legacyRequestOperations.js';
 import { MAX_PORTFOLIO_DAYS, PORTFOLIO_READ_OPTIONS, portfolioCoverage, portfolioWindow, readPortfolioGatewayOutcomes, readPortfolioTraffic } from '../db/portfolioAnalytics.js';
+import { recentLegacyUsageCoverage } from '../db/legacyUsageCoverage.js';
 import { getUser } from '../db/users.js';
 import { requireAdmin, requireOwner } from '../auth/roles.js';
 import { getDailyUsage } from '../middleware/rateLimiter.js';
@@ -23,6 +24,14 @@ function requestLogFilter({ model, status }) {
   if (status) filter.status = status;
   return filter;
 }
+const SUPPORT_ID_PATTERN = '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$';
+const SUPPORT_LOOKUP_MAX_MS = 3000;
+const SUPPORT_LOOKUP_FIELDS = {
+  _id: 0, request_id: 1, user_email: 1, client_product: 1, model: 1,
+  status: 1, latency_ms: 1, latency_measured: 1, retries: 1, created_at: 1,
+  'model_routing.requested_mode': 1, 'model_routing.requested_model': 1,
+  'model_routing.first_dispatched_model': 1, 'model_routing.last_dispatched_model': 1, 'model_routing.dispatches': 1,
+};
 const SERVICE_LABELS = {
   web: 'Web App',
   flow: 'AiMagic Flow',
@@ -44,6 +53,18 @@ const LEGACY_TOTAL_FIELDS = [
 function todaySummary(fields, row) {
   return Object.fromEntries(fields.map(field => [field, row?.['today_' + field] ?? 0]));
 }
+
+// Old zero milliseconds also encoded unmeasured failures. Only a measurement
+// flag can distinguish a real new zero; historical positive durations remain usable.
+const HAS_LEGACY_LATENCY = { $and: [
+  { $isNumber: '$latency_ms' },
+  { $gte: ['$latency_ms', 0] },
+  { $lte: ['$latency_ms', Number.MAX_SAFE_INTEGER] },
+  { $ne: ['$latency_measured', false] },
+  { $or: [{ $gt: ['$latency_ms', 0] }, { $eq: ['$latency_measured', true] }] },
+] };
+const LEGACY_LATENCY = { $cond: [HAS_LEGACY_LATENCY, '$latency_ms', null] };
+const LATENCY_SAMPLES = { $sum: { $cond: [HAS_LEGACY_LATENCY, 1, 0] } };
 
 function policyCeilingForProduct(product, overrides) {
   const ops = GATEWAY_CAPABILITY_PROFILES[product];
@@ -72,35 +93,43 @@ export async function analyticsRoutes(fastify) {
           skip:   { type: 'integer', minimum: 0, default: 0 },
           ...REQUEST_LOG_FILTER_SCHEMA,
           user_email: { type: 'string', format: 'email' },
+          request_id: { type: 'string', minLength: 1, maxLength: 128, pattern: SUPPORT_ID_PATTERN },
         },
       },
     },
   }, async (request, reply) => {
-    const { limit, skip, user_email } = request.query;
+    const { limit, skip, user_email, request_id } = request.query;
+    const exact = request_id !== undefined;
+    if (exact && skip > MAX_LIMIT) return reply.code(400).send({ error: 'Support lookup offset is out of range', code: 'INVALID_REQUEST' });
     const filter = requestLogFilter(request.query);
-    // Privileged users (admin/owner) can filter by user_email; others see only their own
-    const isPrivileged = request.user.role === 'owner' || request.user.role === 'admin';
-    if (isPrivileged && user_email) {
-      filter.user_email = user_email;
-    } else if (!isPrivileged || !user_email) {
-      if (!isPrivileged) filter.user_email = request.user.email;
+    // Existing listing access is unchanged. Exact support lookup is cross-account only for owners.
+    const canCrossAccount = request.user.role === 'owner' || (!exact && request.user.role === 'admin');
+    if (canCrossAccount && user_email) filter.user_email = user_email;
+    else if (!canCrossAccount) {
+      const ownEmail = request.user.email;
+      if (exact && (typeof ownEmail !== 'string' || !ownEmail.trim())) {
+        return reply.code(403).send({ error: 'Account required for support lookup', code: 'FORBIDDEN' });
+      }
+      filter.user_email = ownEmail;
     }
+    if (exact) filter.request_id = request_id;
 
     let db;
     try { db = await getDb(); } catch {
       reply.status(503); return { error: 'Database unavailable', code: 'DB_UNAVAILABLE' };
     }
-    const [docs, total] = await Promise.all([
-      db.collection('requests')
-        .find(filter, { projection: { _id: 0 } })
-        .sort({ created_at: -1 })
-        .skip(skip)
-        .limit(limit)
-        .toArray(),
-      db.collection('requests').countDocuments(filter),
-    ]);
-
-    return { total, limit, skip, logs: docs };
+    const collection = db.collection('requests');
+    const options = exact ? { projection: SUPPORT_LOOKUP_FIELDS, maxTimeMS: SUPPORT_LOOKUP_MAX_MS } : { projection: { _id: 0 } };
+    try {
+      const [docs, total] = await Promise.all([
+        collection.find(filter, options).sort({ created_at: -1 }).skip(skip).limit(limit).toArray(),
+        exact ? collection.countDocuments(filter, { maxTimeMS: SUPPORT_LOOKUP_MAX_MS }) : collection.countDocuments(filter),
+      ]);
+      return { total, limit, skip, logs: docs };
+    } catch (error) {
+      if (!exact) throw error;
+      return reply.code(503).send({ error: 'Support lookup temporarily unavailable', code: 'DB_UNAVAILABLE' });
+    }
   });
 
   // GET /v1/errors — paginated error log (admin only)
@@ -153,24 +182,28 @@ export async function analyticsRoutes(fastify) {
     const matchStage = (isOwner || isAdmin) ? {} : { user_email: request.user.email };
     const matchFilter = Object.keys(matchStage).length > 0 ? [{ $match: matchStage }] : [];
 
-    // Read each request once. Return only the small model/status groups.
-    // Count numeric samples separately to preserve Mongo $avg on missing latencies.
+    // Read each request once. Group by model/status and the fixed, non-identifying modality dimension.
+    // Weight by measured samples, not request count, and retain compatible old numeric fallback.
     const groups = await db.collection('requests').aggregate([
       ...matchFilter,
       { $group: {
-        _id: { model: '$model', status: '$status' },
+        _id: { model: '$model', status: '$status', modality: {
+          $cond: [{ $in: ['$requested_modality', ['audio', 'text']] }, '$requested_modality', 'unclassified'],
+        } },
         count: { $sum: 1 },
         retries: { $sum: '$retries' },
-        latency: { $sum: '$latency_ms' },
-        samples: { $sum: { $cond: [{ $isNumber: '$latency_ms' }, 1, 0] } },
-        maximum: { $max: '$latency_ms' },
+        latency: { $sum: LEGACY_LATENCY },
+        samples: LATENCY_SAMPLES,
+        maximum: { $max: LEGACY_LATENCY },
       } },
     ]).toArray();
     const byModel = new Map();
     const byStatus = new Map();
+    const byRequestedModality = { audio: 0, text: 0, unclassified: 0 };
     const totals = { requests: 0, retries: 0, latency: 0, samples: 0, maximum: 0 };
     for (const row of groups) {
-      const { model = null, status = null } = row._id;
+      const { model = null, status = null, modality = null } = row._id;
+      byRequestedModality[modality === "audio" || modality === "text" ? modality : "unclassified"] += row.count;
       const item = byModel.get(model) ?? { model, requests: 0, success: 0, latency: 0, samples: 0 };
       item.requests += row.count;
       if (status === 'success') item.success += row.count;
@@ -192,11 +225,14 @@ export async function analyticsRoutes(fastify) {
         total_retries: totals.retries,
         avg_latency_ms: average(totals),
         max_latency_ms: Math.round(totals.maximum),
+        latency_samples: totals.samples,
       } : null,
       by_model: [...byModel.values()].sort((a, b) => b.requests - a.requests).map(item => ({
-        model: item.model, requests: item.requests, success: item.success, avg_latency_ms: average(item),
+        model: item.model, requests: item.requests, success: item.success, avg_latency_ms: average(item), latency_samples: item.samples,
       })),
       by_status: Object.fromEntries(byStatus),
+      by_requested_modality: byRequestedModality,
+      ...(isOwner && { recent_legacy_log_coverage: recentLegacyUsageCoverage() }),
     };
   });
 
@@ -245,7 +281,8 @@ export async function analyticsRoutes(fastify) {
           total:    { $sum: 1 },
           success:  { $sum: { $cond: [{ $eq: ['$status', 'success'] }, 1, 0] } },
           errors:   { $sum: { $cond: [{ $ne:  ['$status', 'success'] }, 1, 0] } },
-          avg_latency_ms: { $avg: '$latency_ms' },
+          avg_latency_ms: { $avg: LEGACY_LATENCY },
+          latency_samples: LATENCY_SAMPLES,
         },
       },
       { $sort: { '_id.year': 1, '_id.month': 1, '_id.day': 1, '_id.hour': 1 } },
@@ -283,7 +320,8 @@ export async function analyticsRoutes(fastify) {
           total_requests: { $sum: 1 },
           success_count:  { $sum: { $cond: [{ $eq: ['$status', 'success'] }, 1, 0] } },
           error_count:    { $sum: { $cond: [{ $ne:  ['$status', 'success'] }, 1, 0] } },
-          avg_latency_ms: { $avg: '$latency_ms' },
+          avg_latency_ms: { $avg: LEGACY_LATENCY },
+          latency_samples: LATENCY_SAMPLES,
           last_request:   { $max: '$created_at' },
         },
       },
@@ -426,6 +464,7 @@ export async function analyticsRoutes(fastify) {
       return {
         plan:             role,
         used_today:       0,
+        usage_measured:   false,
         limit:            null,
         remaining:        null,
         reset_in_seconds: null,
@@ -444,6 +483,7 @@ export async function analyticsRoutes(fastify) {
     return {
       plan,
       used_today:       used,
+      usage_measured:   true,
       limit,
       remaining,
       reset_in_seconds,

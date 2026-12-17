@@ -28,9 +28,9 @@ function expr(node, row) {
   if (op === '$isNumber') return typeof expr(args, row) === 'number';
   if (op === '$and') return args.every(item => expr(item, row));
   if (op === '$or') return args.some(item => expr(item, row));
-  if (['$eq', '$ne', '$gte', '$gt', '$lt', '$in', '$ifNull'].includes(op)) {
+  if (['$eq', '$ne', '$gte', '$gt', '$lt', '$lte', '$in', '$ifNull'].includes(op)) {
     const [left, right] = expr(args, row);
-    return ({ $eq: () => left === right, $ne: () => left !== right, $gte: () => left >= right, $gt: () => left > right, $lt: () => left < right,
+    return ({ $eq: () => left === right, $ne: () => left !== right, $gte: () => left >= right, $gt: () => left > right, $lt: () => left < right, $lte: () => left <= right,
       $in: () => right.includes(left), $ifNull: () => left ?? right })[op]();
   }
   if (op?.startsWith('$')) throw Error('Unsupported expression: ' + op);

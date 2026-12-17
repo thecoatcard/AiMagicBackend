@@ -16,6 +16,41 @@ vi.mock('../../src/config.js', () => ({
 }));
 
 import { Pool } from 'undici';
+
+describe('non-stream provider caller cancellation', () => {
+  it('does not dispatch when caller already disconnected', async () => {
+    mockPool.instance.request.mockClear();
+    const signal = AbortSignal.abort(new Error('fixture client disconnected'));
+    await expect(generateContent('key', 'model', 'hello', {}, 5000, { signal })).rejects.toBe(signal.reason);
+    expect(mockPool.instance.request).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 4096])('preserves caller cancellation while reading response body (%s)', async maxResponseBytes => {
+    const controller = new AbortController();
+    const reason = new Error('fixture client disconnected');
+    const read = async () => {
+      controller.abort(reason);
+      throw new DOMException('Aborted', 'AbortError');
+    };
+    const body = { json: read, dump: vi.fn(), destroy: vi.fn(), async *[Symbol.asyncIterator]() { await read(); } };
+    mockPool.instance.request.mockResolvedValueOnce({ statusCode: 200, body });
+    await expect(generateContent('key', 'model', 'hello', {}, 5000,
+      { signal: controller.signal, maxResponseBytes })).rejects.toBe(reason);
+    expect(body.destroy).toHaveBeenCalledTimes(1);
+    expect(body.dump).not.toHaveBeenCalled();
+  });
+
+  it('keeps caller abort distinct even if transport reports a timeout', async () => {
+    const controller = new AbortController();
+    mockPool.instance.request.mockImplementationOnce(async ({ signal }) => {
+      controller.abort();
+      expect(signal.aborted).toBe(true);
+      throw new DOMException('Timed out', 'TimeoutError');
+    });
+    await expect(generateContent('key', 'model', 'hello', {}, 5000,
+      { signal: controller.signal })).rejects.toBe(controller.signal.reason);
+  });
+});
 import { generateContent, embedContent, batchEmbedContents, streamGenerateContent } from '../../src/services/gemini.js';
 
 describe('gemini service — module initialisation', () => {

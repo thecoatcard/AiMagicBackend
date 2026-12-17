@@ -62,7 +62,9 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
     throw new TypeError('maxResponseBytes must be a positive safe integer');
   }
   const start = Date.now();
+  signal?.throwIfAborted();
   const providerKey = keyIsMaterial !== true && isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
+  signal?.throwIfAborted();
 
   const requestSignal = deadlineSignal(timeoutMs, signal);
   let statusCode, resBody;
@@ -91,6 +93,7 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
   const bounded = maxResponseBytes !== undefined;
   try {
     const data = bounded ? await readBoundedJson(resBody, maxResponseBytes) : await resBody.json();
+    signal?.throwIfAborted();
     return { status: statusCode, data, latencyMs: Date.now() - start };
   } catch (err) {
     if (signal?.aborted) {
@@ -107,6 +110,7 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
     }
     if (bounded) resBody.destroy();
     else await resBody.dump().catch(() => {});
+    signal?.throwIfAborted();
     return { status: statusCode, data: null, parseError: true, latencyMs: Date.now() - start };
   }
 }
@@ -264,8 +268,13 @@ export async function generateImage(key, model, prompt, options = {}) {
 
   try {
     const rawData = await resBody.json();
+    signal?.throwIfAborted();
     return { status: statusCode, data: rawData, latencyMs: Date.now() - start };
   } catch {
+    if (signal?.aborted) {
+      resBody.destroy();
+      signal.throwIfAborted();
+    }
     await resBody.dump().catch(() => {});
     return { status: statusCode, data: null, parseError: true, latencyMs: Date.now() - start };
   }

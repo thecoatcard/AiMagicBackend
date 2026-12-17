@@ -7,7 +7,7 @@ it('accepts a final data event at clean EOF, ignores non-observed counters, and 
   observer.push(Buffer.from('data: {"\\u0075sageMetadata":{"totalTokenCount":0,"promptTokenCount":3.2,"unknown":999}}'));
   expect(observer.latest).toEqual({ totalTokenCount: 5, promptTokenCount: 1 });
   observer.finish();
-  expect(observer.latest).toEqual({ totalTokenCount: 0 });
+  expect(observer.latest).toEqual({ totalTokenCount: 0, promptTokenCount: 1 });
 });
 
 it('discards an oversized side-band event and resumes at the next true event boundary', () => {

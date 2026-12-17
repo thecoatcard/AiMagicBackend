@@ -1,0 +1,116 @@
+export const MAX_DISCOVERY_RESULTS = 12;
+export const MAX_ACTION_SCHEMA_BYTES = 8_000;
+const MAX_SCAN = 400;
+const slugPattern = /^[A-Z][A-Z0-9_]{1,119}$/;
+export const isDiscoverableTool = value => typeof value === 'string' && slugPattern.test(value) && !value.startsWith('COMPOSIO_');
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value) &&
+  [null, Object.prototype].includes(Object.getPrototypeOf(value));
+
+export function compactComposioSearch(search) {
+  if (search?.success !== true) return { status: 'unavailable', items: [], resultCount: 0, matchCount: null, truncated: false };
+  const matches = new Set();
+  let inspected = 0;
+  let partial = false;
+  const add = slug => {
+    if (++inspected > MAX_SCAN) { partial = true; return false; }
+    if (isDiscoverableTool(slug)) matches.add(slug);
+    return true;
+  };
+  if (Array.isArray(search.results)) {
+    for (const result of search.results) {
+      if (++inspected > MAX_SCAN) { partial = true; break; }
+      if (result?.error) continue;
+      for (const group of [result?.primaryToolSlugs, result?.relatedToolSlugs]) {
+        if (Array.isArray(group)) for (const slug of group) if (!add(slug)) break;
+        if (partial) break;
+      }
+      if (partial) break;
+    }
+  }
+  if (!partial && record(search.toolSchemas)) {
+    for (const slug in search.toolSchemas) {
+      if (!Object.hasOwn(search.toolSchemas, slug)) continue;
+      // Catalogue map keys are not membership evidence unless the SDK row names that same action.
+      if (!add(search.toolSchemas[slug]?.toolSlug === slug ? slug : undefined)) break;
+    }
+  }
+  const items = [...matches].slice(0, MAX_DISCOVERY_RESULTS).map(tool =>
+    // Catalogue prose may include model or execution guidance; derive labels instead.
+    ({ tool, summary: tool.toLowerCase().replaceAll('_', ' ').slice(0, 96) }));
+  return { status: 'available', items, resultCount: items.length,
+    matchCount: partial ? null : matches.size, truncated: partial || matches.size > items.length };
+}
+
+const annotations = new Set(['title', 'description', 'examples', 'example', 'default', '$comment', 'readOnly', 'writeOnly', 'deprecated']);
+const childMaps = new Set(['properties', 'patternProperties', 'dependentSchemas']);
+const children = new Set(['items', 'additionalProperties', 'contains', 'propertyNames', 'not', 'if', 'then', 'else']);
+const childLists = new Set(['allOf', 'anyOf', 'oneOf', 'prefixItems']);
+const numeric = new Set(['minItems', 'maxItems', 'minProperties', 'maxProperties', 'minLength', 'maxLength', 'minimum', 'maximum',
+  'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf', 'minContains', 'maxContains']);
+const types = new Set(['object', 'array', 'string', 'integer', 'number', 'boolean', 'null']);
+const UNSUPPORTED = Symbol('unsupported schema');
+const TOO_LARGE = Symbol('oversize schema');
+
+function boundedJsonInput(input) {
+  let count = 0;
+  let bytes = 0;
+  const spend = value => {
+    bytes += Buffer.byteLength(JSON.stringify(value)) + 1;
+    if (bytes > MAX_ACTION_SCHEMA_BYTES) throw TOO_LARGE;
+    return value;
+  };
+  const string = value => {
+    if (typeof value !== 'string' || /[\x00-\x1f\x7f]/.test(value)) throw UNSUPPORTED;
+    if (value.length > 600) throw TOO_LARGE;
+    if (/(?:bearer\s|AIza[0-9A-Za-z_-]{20,}|(?:ghp_|gho_|github_pat_|ntn_|sk-|cmp_)[0-9A-Za-z_-]{16,}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})/i.test(value)) throw UNSUPPORTED;
+    return spend(value);
+  };
+  const list = (value, fn) => {
+    if (!Array.isArray(value)) throw UNSUPPORTED;
+    if (value.length > 120) throw TOO_LARGE;
+    return value.map(fn);
+  };
+  const scalar = value => value === null || typeof value === 'boolean' || Number.isFinite(value) ? spend(value) : string(value);
+  const walk = (node, depth) => {
+    if (++count > 500 || depth > 14) throw TOO_LARGE;
+    if (typeof node === 'boolean') return spend(node);
+    if (!record(node)) throw UNSUPPORTED;
+    const result = Object.create(null);
+    for (const key of Object.keys(node)) {
+      if (annotations.has(key)) continue;
+      const value = node[key];
+      string(key);
+      if (childMaps.has(key)) {
+        if (!record(value)) throw UNSUPPORTED;
+        result[key] = Object.fromEntries(Object.keys(value).map(name => [string(name), walk(value[name], depth + 1)]));
+      } else if (children.has(key)) result[key] = walk(value, depth + 1);
+      else if (childLists.has(key)) result[key] = list(value, entry => walk(entry, depth + 1));
+      else if (key === 'type') {
+        const addType = name => { if (!types.has(name)) throw UNSUPPORTED; return string(name); };
+        result[key] = Array.isArray(value) ? list(value, addType) : addType(value);
+      } else if (key === 'required') result[key] = list(value, string);
+      else if (key === 'enum') result[key] = list(value, scalar);
+      else if (key === 'const') result[key] = scalar(value);
+      else if (key === 'pattern') result[key] = string(value);
+      else if (key === 'format' && typeof value === 'string' && /^[a-z][a-z0-9_-]{0,79}$/i.test(value)) result[key] = string(value);
+      else if (key === 'uniqueItems' && typeof value === 'boolean') result[key] = spend(value);
+      else if (numeric.has(key) && typeof value === 'number' && Number.isFinite(value)) result[key] = spend(value);
+      else throw UNSUPPORTED; // No reference fetching or silently partial validation constraints.
+    }
+    return result;
+  };
+  if (!record(input) || (input.type !== 'object' && !record(input.properties))) throw UNSUPPORTED;
+  const schema = walk(input, 0);
+  if (Buffer.byteLength(JSON.stringify(schema)) > MAX_ACTION_SCHEMA_BYTES) throw TOO_LARGE;
+  return schema;
+}
+
+export function exactComposioSchema(tool, metadata) {
+  const unsupported = { tool, schemaStatus: 'unsupported' };
+  if (!isDiscoverableTool(tool) || metadata?.slug !== tool) return unsupported;
+  try {
+    return { tool, schemaStatus: 'available', inputSchema: boundedJsonInput(metadata.inputParameters) };
+  } catch (error) {
+    return error === TOO_LARGE ? { tool, schemaStatus: 'too_large' } : unsupported;
+  }
+}

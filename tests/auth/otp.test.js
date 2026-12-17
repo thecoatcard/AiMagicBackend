@@ -45,6 +45,12 @@ describe('persistOtp()', () => {
     expect(mockRedis.set).toHaveBeenCalledWith('otp:user@test.com', '123456', 'EX', 600);
   });
 
+  it('rejects a missing storage acknowledgment before touching the attempts window', async () => {
+    mockRedis.set.mockResolvedValueOnce(null);
+    await expect(persistOtp('user@test.com', '123456', 'coatcard')).rejects.toThrow('not acknowledged');
+    expect(mockRedis.expire).not.toHaveBeenCalled();
+  });
+
   it('should EXPIRE the attempts key with the same TTL (does not DEL it)', async () => {
     await persistOtp('user@test.com', '123456');
     expect(mockRedis.expire).toHaveBeenCalledWith('otp_attempts:user@test.com', 600);

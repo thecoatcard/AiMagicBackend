@@ -132,6 +132,27 @@ it('preserves default legacy and user analytics envelopes and does not read gate
   expect(aggregations.gateway_usage_events).not.toHaveBeenCalled();
 });
 
+it('keeps default time series and user latency additive and only samples measured valid durations', async () => {
+  const account = 'latency-fixture@example.test';
+  const fake = (id, duration, measured) => ({
+    ...legacy(id, id, account, 'success', latest, duration),
+    ...(measured === undefined ? {} : {latency_measured: measured}),
+  });
+  rows.requests.splice(0, rows.requests.length,
+    fake('genuine-zero', 0, true),
+    fake('legacy-positive', 42),
+    fake('old-placeholder', 0),
+    fake('marked-missing', 99, false),
+    fake('exceeds-bound', Number.MAX_SAFE_INTEGER + 1, true));
+  const series = await app.inject('/v1/analytics/time-series?days=30');
+  const users = await app.inject('/v1/analytics/users?days=30');
+  expect(series.statusCode).toBe(200);
+  expect(users.statusCode).toBe(200);
+  expect(series.json().buckets).toMatchObject([{total:5, avg_latency_ms:21, latency_samples:2}]);
+  expect(users.json().users).toMatchObject([{email:account, total_requests:5, avg_latency_ms:21, latency_samples:2}]);
+  expect(aggregations.gateway_usage_events).not.toHaveBeenCalled();
+});
+
 it.each([traffic, instability])('rejects portfolio windows beyond the documented limit before storage: %s', async url => {
   const result = await app.inject(url.replace('days=30', 'days=32'));
   expect(result.statusCode).toBe(400);

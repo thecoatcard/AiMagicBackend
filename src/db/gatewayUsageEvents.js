@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { getDb } from './client.js';
+import { reportedCoatcardAppVersion } from '../gateway/reportedAppVersion.js';
 import { PROVIDER_ATTEMPT_STATES } from './providerAttempts.js';
 
 const COLLECTION = 'gateway_usage_events';
@@ -85,6 +86,7 @@ export function gatewayUsageScope({ accountEmail, product, operation, credential
 }
 
 function toFinalEvent(input) {
+  const version = reportedCoatcardAppVersion(input.product, input.reportedAppVersion);
   const attemptId = requireUuid(input.attemptId, 'attemptId');
   if (!TERMINAL_STATES.has(input.status)) throw new TypeError('status must be a terminal attempt state');
   if (!(input.occurredAt instanceof Date) || !Number.isFinite(input.occurredAt.getTime())) {
@@ -97,6 +99,7 @@ function toFinalEvent(input) {
     request_id: requireUuid(input.requestId, 'requestId'),
     ...gatewayUsageScope(input),
     ...(input.apiKeyId && { api_key_id: input.apiKeyId }),
+    ...(version && { reported_app_version: version }),
     status: input.status,
     occurred_at: new Date(input.occurredAt),
     latency_ms: input.latencyMs == null ? null : requireCount(input.latencyMs, 'latencyMs'),

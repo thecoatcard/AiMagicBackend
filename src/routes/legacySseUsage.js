@@ -6,7 +6,7 @@ const MAX_OBSERVED_TOKEN_COUNT = 2_147_483_647;
 const SUCCESS_FINISH_REASONS = new Set(['STOP', 'MAX_TOKENS']);
 const PROVIDER_TOKEN_COUNTERS = [
   'promptTokenCount', 'candidatesTokenCount', 'responseTokenCount', 'totalTokenCount',
-  'cachedContentTokenCount', 'thoughtsTokenCount',
+  'cachedContentTokenCount', 'thoughtsTokenCount', 'toolUsePromptTokenCount',
 ];
 
 function sanitizedUsage(metadata) {
@@ -45,6 +45,8 @@ export function createLegacySseUsageObserver() {
   let invalidData = false;
   let terminalSuccess = false;
   let providerFailure = false;
+  let ended = false;
+  let finished = false;
 
   function discardEvent() {
     dropped = true;
@@ -52,18 +54,22 @@ export function createLegacySseUsageObserver() {
     data = [];
   }
 
-  function finishEvent() {
-    if (!dropped && data.length) {
+  function finishEvent(completeFrame = true) {
+    if (dropped) invalidData = true;
+    if (!ended && !dropped && data.length) {
       const text = data.join('\n').trim();
       if (text === '[DONE]') {
-        // A marker without a well-formed provider result is not completion.
-        if (hasProviderOutput && !invalidData) terminalSuccess = true;
+        // An incomplete marker or a marker without output is not completion.
+        if (completeFrame && hasProviderOutput && !invalidData && !providerFailure) terminalSuccess = true;
+        else invalidData = true;
+        ended = true;
       } else if (text) {
         try {
           const event = JSON.parse(text);
           const snapshot = sanitizedUsage(event?.usageMetadata);
-          // Snapshots are cumulative. Replace, never add or invent missing counters.
-          if (snapshot) latest = snapshot;
+          // Cumulative updates can be sparse: replace each reported field,
+          // retain other observed counters without summing or inventing values.
+          if (snapshot) latest = { ...latest, ...snapshot };
           if (event?.error) providerFailure = true;
           const reason = event?.promptFeedback?.blockReason;
           if (typeof reason === 'string' && reason && reason !== 'BLOCK_REASON_UNSPECIFIED') providerFailure = true;
@@ -101,7 +107,7 @@ export function createLegacySseUsageObserver() {
   }
 
   function consume(text) {
-    if (text.length === 0) return;
+    if (ended || text.length === 0) return;
     let start = skipLf && text[0] === '\n' ? 1 : 0;
     skipLf = false;
     const newline = /[\r\n]/g;
@@ -109,6 +115,7 @@ export function createLegacySseUsageObserver() {
     for (let match; (match = newline.exec(text)) !== null;) {
       append(text.slice(start, match.index));
       finishLine();
+      if (ended) return;
       if (match[0] === '\r') {
         if (text[newline.lastIndex] === '\n') newline.lastIndex++;
         else if (newline.lastIndex === text.length) skipLf = true;
@@ -119,13 +126,36 @@ export function createLegacySseUsageObserver() {
   }
 
   return {
-    push(chunk) { consume(decoder.decode(typeof chunk === 'string' ? Buffer.from(chunk) : chunk, { stream: true })); },
-    finish() {
-      consume(decoder.decode());
-      if (hasLine) finishLine();
-      finishEvent();
+    push(chunk) {
+      if (ended || finished) return;
+      // Decode bounded slices too; the caller may deliver a large byte chunk.
+      const sliceSize = 64 * 1024;
+      if (typeof chunk === 'string') {
+        for (let i = 0; !ended && i < chunk.length; i += sliceSize) consume(chunk.slice(i, i + sliceSize));
+      } else {
+        for (let i = 0; !ended && i < chunk.byteLength; i += sliceSize) {
+          consume(decoder.decode(chunk.subarray(i, i + sliceSize), { stream: true }));
+        }
+      }
     },
-    get latest() { return latest; },
-    get succeeded() { return terminalSuccess && !providerFailure; },
+    finish({ clean = true } = {}) {
+      if (finished) return;
+      finished = true;
+      if (ended) return;
+      consume(decoder.decode());
+      if (clean) {
+        // Published compatibility: some providers close cleanly immediately
+        // after their final complete JSON event, without the blank separator.
+        // JSON parsing still rejects truncation, and [DONE] still needs framing.
+        if (hasLine) finishLine();
+        finishEvent(false);
+      } else {
+        if (dropped || data.length || line === 'data' || line.startsWith('data:')) invalidData = true;
+        line = '';
+        data = [];
+      }
+    },
+    get latest() { return latest ? { ...latest } : null; },
+    get succeeded() { return terminalSuccess && hasProviderOutput && !providerFailure && !invalidData; },
   };
 }

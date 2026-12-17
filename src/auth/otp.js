@@ -34,7 +34,8 @@ export async function persistOtp(email, otp, scope) {
 
   // Set OTP with TTL. Ensure attempts key has a TTL bounded by the OTP window
   // so attempts naturally expire (instead of growing forever or being reset).
-  await redis.set(otpKey(email, scope), otp, 'EX', ttlSeconds);
+  const acknowledgment = await redis.set(otpKey(email, scope), otp, 'EX', ttlSeconds);
+  if (acknowledgment !== 'OK') throw new Error('OTP persistence not acknowledged');
   // EXPIRE is a no-op if the key doesn't exist; harmless if no attempts yet.
   await redis.expire(attemptsKey(email, scope), ttlSeconds);
 }

@@ -22,6 +22,7 @@ import {
 import { beginProviderAttempt, finishProviderAttempt } from '../../db/providerAttempts.js';
 import { finalizeGatewayReservation, reserveGatewayQuota } from '../../redis/gatewayReservation.js';
 import { ensureGatewayExecutionIndexes } from '../executionIndexes.js';
+import { reportedCoatcardAppVersion } from '../reportedAppVersion.js';
 
 const ATTEMPT_NUMBER = 1;
 const LEASE_SLACK_MS = 30_000;
@@ -66,7 +67,7 @@ export function createLiveDurability(overrides = {}) {
   const finalizing = new Map();
   const byHandle = new WeakMap();
 
-  async function admit({ user, operation, model, tools, idempotencyKey, prepared }) {
+  async function admit({ user, operation, model, tools, idempotencyKey, prepared, reportedAppVersion }) {
     const { reservation, credentialId, limits } = prepared;
     const leaseMs = limits.maxSessionMs + limits.ticketTtlMs + limits.upstreamCloseTimeoutMs + LEASE_SLACK_MS;
     if (!(reservation?.leaseTtlSeconds * 1000 >= leaseMs)) {
@@ -85,6 +86,8 @@ export function createLiveDurability(overrides = {}) {
     if (status === 'replayed') return { status, requestId, state: admission.state };
     if (status === 'conflict') return { status, requestId };
     if (status !== 'created') throw new Error('Unexpected gateway admission result');
+    const version = reportedCoatcardAppVersion(admission.product, reportedAppVersion);
+    const report = version ? { reportedAppVersion: version } : {};
 
     let state = STATE.ADMITTED;
     let reservationLease;
@@ -144,7 +147,7 @@ export function createLiveDurability(overrides = {}) {
           }),
           deps.createLiveSessionRecord({
             sessionId: requestId, attemptId, accountEmail: admission.account_email,
-            installationId: admission.installation_id, product: admission.product, operation, model,
+            installationId: admission.installation_id, product: admission.product, operation, model, ...report,
           }),
         ]);
         if (attemptResult.status === 'rejected') {
@@ -157,7 +160,7 @@ export function createLiveDurability(overrides = {}) {
         handle = {
           sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: credentialLease.credentialId,
           accountEmail: admission.account_email, installationId: admission.installation_id,
-          product: admission.product, operation, model, tools, limits,
+          product: admission.product, operation, model, tools, limits, ...report,
           ...(prepared.providerModel && { providerModel: prepared.providerModel }),
           reservationLease, credentialLease,
         };
@@ -170,13 +173,13 @@ export function createLiveDurability(overrides = {}) {
         handle = {
           sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: credentialLease.credentialId,
           accountEmail: admission.account_email, installationId: admission.installation_id,
-          product: admission.product, operation, model, tools, limits,
+          product: admission.product, operation, model, tools, limits, ...report,
           ...(prepared.providerModel && { providerModel: prepared.providerModel }),
           reservationLease, credentialLease,
         };
         await deps.createLiveSessionRecord({
           sessionId: requestId, attemptId: attempt.attempt_id, accountEmail: admission.account_email,
-          installationId: admission.installation_id, product: admission.product, operation, model,
+          installationId: admission.installation_id, product: admission.product, operation, model, ...report,
         });
       }
       return { status: 'admitted', handle };
@@ -213,6 +216,7 @@ export function createLiveDurability(overrides = {}) {
         attemptId: handle.attemptId, requestId: handle.requestId, credentialId: handle.credentialId,
         accountEmail: handle.accountEmail, product: handle.product, operation: handle.operation,
         status, latencyMs, retries: 0, usage: usage == null ? null : Object.freeze({ ...usage }),
+        ...(handle.reportedAppVersion && { reportedAppVersion: handle.reportedAppVersion }),
       });
       entry = { event, reason, time: Date.now(), attemptWritten: false, admissionWritten: false,
         sessionWritten: false, releases: {}, pending: null, timer: null };

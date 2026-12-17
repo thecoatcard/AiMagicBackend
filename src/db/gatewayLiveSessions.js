@@ -1,5 +1,6 @@
 import { getDb } from './client.js';
 import { normalizeGatewayUsage } from './gatewayUsageEvents.js';
+import { reportedCoatcardAppVersion } from '../gateway/reportedAppVersion.js';
 
 const SESSIONS = 'gateway_live_sessions';
 const CHECKPOINTS = 'gateway_live_checkpoints';
@@ -9,7 +10,8 @@ const MAJORITY = { writeConcern: { w: 'majority' } };
 // one final event per attempt, and the usage reads reject any other event id.
 
 /** Durable session record. session_id equals the admission request_id. */
-export async function createLiveSessionRecord({ sessionId, attemptId, accountEmail, installationId, product, operation, model }) {
+export async function createLiveSessionRecord({ sessionId, attemptId, accountEmail, installationId, product, operation, model, reportedAppVersion }) {
+  const version = reportedCoatcardAppVersion(product, reportedAppVersion);
   const doc = {
     _id: sessionId,
     session_id: sessionId,
@@ -19,6 +21,7 @@ export async function createLiveSessionRecord({ sessionId, attemptId, accountEma
     product,
     operation,
     model,
+    ...(version && { reported_app_version: version }),
     state: 'OPEN',
     created_at: new Date(),
     updated_at: new Date(),

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { getDb } from '../../db/client.js';
 import { withRelayAudioSource } from '../../db/gatewayUsageEvents.js';
 import { groupGatewayRequests, gatewayRequestTotals, gatewayTokenTotals } from '../../db/gatewayUsageAggregation.js';
+import { reportedCoatcardAppVersion } from '../../gateway/reportedAppVersion.js';
 
 const PRODUCTS = new Set(['web', 'flow', 'interview', 'dictation', 'coatcard', 'api']);
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
@@ -63,6 +64,45 @@ function parseDate(value, fallback) {
   return Number.isFinite(d.getTime()) && d.toISOString() === normalized ? d : null;
 }
 
+/** Count logical recorded IDs within each independent ledger; one request may emit several attempts. */
+async function countRecordedRequests(collection, filter, emailField) {
+  const rows = await collection.aggregate([
+    { $match: {
+      ...filter,
+      request_id: { $type: 'string', $ne: '' },
+      ...(!(emailField in filter) && { [emailField]: { $type: 'string', $ne: '' } }),
+    } },
+    { $group: { _id: { account: '$' + emailField, request: '$request_id' } } },
+    { $count: 'requests' },
+  ], READ_OPTIONS).toArray();
+  const count = rows[0]?.requests ?? 0;
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid recorded request count');
+  return count;
+}
+
+async function coatcardCoverage(db, filter, from, to) {
+  const email = filter.account_email;
+  const unavailable = {
+    product: 'coatcard', coverage: 'unavailable',
+    recorded_legacy_requests: null, recorded_gateway_requests: null, total_recorded_requests: null,
+  };
+  try {
+    const [legacy, gateway] = await Promise.all([
+      countRecordedRequests(db.collection('requests'), {
+        client_product: 'coatcard',
+        created_at: { $gte: from, $lt: to },
+        ...(email && { user_email: email }),
+      }, 'user_email'),
+      countRecordedRequests(db.collection('gateway_usage_events'), { ...filter, product: 'coatcard' }, 'account_email'),
+    ]);
+    return {
+      product: 'coatcard', coverage: 'attributed_only',
+      recorded_legacy_requests: legacy, recorded_gateway_requests: gateway,
+      total_recorded_requests: legacy + gateway,
+    };
+  } catch { return unavailable; }
+}
+
 /**
  * Admin-only view of durable /v1/ai/* usage across all users and products
  * (web, flow, interview, dictation). Never exposes provider keys or credential IDs.
@@ -71,6 +111,8 @@ export async function adminGatewayUsageRoutes(fastify) {
   fastify.get('/v1/admin/ai/usage', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     const q = request.query ?? {};
+    const canViewReportedVersion = request.user?.role === 'owner' &&
+      !request.user.impersonated && !request.user.supportSession;
     const now = new Date();
     const to = parseDate(q.to, now);
     const from = to && parseDate(q.from, new Date(to.getTime() - 7 * 24 * 60 * 60 * 1000));
@@ -110,13 +152,15 @@ export async function adminGatewayUsageRoutes(fastify) {
     ] } : filter;
 
     try {
-      const col = (await getDb()).collection('gateway_usage_events');
+      const db = await getDb();
+      const col = db.collection('gateway_usage_events');
       const [eventRows, byProductRaw, byUserPage] = await Promise.all([
         col.find(eventFilter, {
           ...READ_OPTIONS,
           projection: {
             _id: 1, request_id: 1, account_email: 1, product: 1, operation: 1,
             status: 1, occurred_at: 1, latency_ms: 1, retries: 1, usage: 1,
+            ...(canViewReportedVersion && { reported_app_version: 1 }),
           },
         }).sort({ occurred_at: -1, _id: -1 }).limit(limit + 1).toArray(),
         col.aggregate([
@@ -181,6 +225,7 @@ export async function adminGatewayUsageRoutes(fastify) {
         from: from.toISOString(),
         to: to.toISOString(),
         totals,
+        ...((!q.product || q.product === 'coatcard') && { product_coverage: await coatcardCoverage(db, filter, from, to) }),
         by_product: byProductRaw.map(r => ({
           product: r._id,
           requests: r.requests,
@@ -225,6 +270,9 @@ export async function adminGatewayUsageRoutes(fastify) {
           latency_ms: e.latency_ms ?? null,
           retries: e.retries ?? 0,
           usage: withRelayAudioSource(e.usage ?? null),
+          ...(canViewReportedVersion && {
+            reported_app_version: reportedCoatcardAppVersion(e.product, e.reported_app_version),
+          }),
         })),
       };
     } catch {

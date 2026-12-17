@@ -111,6 +111,22 @@ describe('Native installation auth & admin gateway usage analytics', () => {
     expect(mocks.revokeRefreshTokensForInstallation).toHaveBeenCalledWith('inst-flow-1', 'logout');
   });
 
+  it('exposes only the confirmed native recovery outcome without account or device details', async () => {
+    const request = {
+      method: 'POST',
+      url: '/auth/v2/installations/refresh',
+      payload: { refresh_token: 'r'.repeat(48), installation_id: 'inst-demo-1' },
+    };
+    mocks.rotateInstallationSession.mockResolvedValueOnce({ status: 'installation_revoked' });
+    const revoked = await app.inject(request);
+    expect(revoked.statusCode).toBe(401);
+    expect(revoked.json()).toEqual({ error: 'installation_revoked', code: 'UNAUTHORIZED' });
+    mocks.rotateInstallationSession.mockResolvedValueOnce({ status: 'invalid' });
+    const unknown = await app.inject(request);
+    expect(unknown.statusCode).toBe(401);
+    expect(unknown.json()).toEqual({ error: 'Invalid refresh token', code: 'UNAUTHORIZED' });
+  });
+
   it('ignores an unrelated client-supplied device ID without revoking either device', async () => {
     const response = await app.inject({
       method: 'POST', url: '/auth/v2/installations/logout',

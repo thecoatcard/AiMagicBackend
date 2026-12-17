@@ -1,7 +1,87 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { buildTestServer, makeToken, makeExpiredToken } from './helpers/setup.js';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { buildTestServer, makeToken, makeExpiredToken, mockRedis } from './helpers/setup.js';
+import { persistOtp } from '../../src/auth/otp.js';
+import { sendEmail } from '../../src/services/email.js';
 
 let app;
+
+const postOtp = (url, payload = { email: 'user@test.com' }) => app.inject({ method: 'POST', url, payload });
+
+describe('OTP throttle and mail receipts', () => {
+  it('announces the observed active IP window and does not read an email window when denied', async () => {
+    mockRedis.incr.mockClear().mockResolvedValueOnce(6);
+    mockRedis.ttl.mockClear().mockResolvedValueOnce(19);
+    const response = await postOtp('/auth/login');
+    expect(response.statusCode).toBe(429);
+    expect(response.headers['retry-after']).toBe('19');
+    expect(response.json().code).toBe('RATE_LIMITED');
+    expect(mockRedis.incr).toHaveBeenCalledExactlyOnceWith('auth_throttle:login:ip:127.0.0.1');
+    expect(mockRedis.ttl).toHaveBeenCalledExactlyOnceWith('auth_throttle:login:ip:127.0.0.1');
+  });
+
+  it('uses the verify email window, not the login or IP rate limit', async () => {
+    mockRedis.incr.mockResolvedValueOnce(3).mockResolvedValueOnce(11);
+    mockRedis.ttl.mockClear().mockResolvedValueOnce(283);
+    const response = await postOtp('/auth/verify', { email: 'User@Test.com', otp: '123456' });
+    expect(response.statusCode).toBe(429);
+    expect(response.headers['retry-after']).toBe('283');
+    expect(mockRedis.ttl).toHaveBeenCalledExactlyOnceWith('auth_throttle:verify:email:user@test.com');
+  });
+
+  it.each([-2, -1, 999, 'not-a-ttl', 'read-error'])('does not invent a cooldown for %s', async ttl => {
+    mockRedis.incr.mockResolvedValueOnce(7);
+    if (ttl === 'read-error') mockRedis.ttl.mockRejectedValueOnce(new Error('fixture TTL unavailable'));
+    else mockRedis.ttl.mockResolvedValueOnce(ttl);
+    const response = await postOtp('/auth/login');
+    expect(response.statusCode).toBe(429);
+    expect(response.headers['retry-after']).toBeUndefined();
+  });
+
+  it('attempts no mail on storage failure and sanitizes the failure receipt', async () => {
+    sendEmail.mockClear();
+    persistOtp.mockRejectedValueOnce(new Error('private fixture details'));
+    const response = await postOtp('/auth/login', { email: 'user@test.com', client: 'coatcard' });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toMatchObject({ code: 'UNAVAILABLE', delivery_status: 'not_attempted' });
+    expect(response.body).not.toContain('private fixture');
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it('saves the scoped code before the mail call and calls acceptance distinct from inbox delivery', async () => {
+    persistOtp.mockClear();
+    sendEmail.mockClear().mockImplementationOnce(async () => {
+      expect(persistOtp).toHaveBeenCalledExactlyOnceWith('user@test.com', '123456', 'coatcard');
+    });
+    const response = await postOtp('/auth/login', { email: 'user@test.com', client: 'coatcard' });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ delivery_status: 'accepted', session_client: 'coatcard' });
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not resend, overwrite, or delete a newer saved OTP after an older mail acknowledgment is lost', async () => {
+    const fixtures = { acceptStarted: null, reject: null };
+    const acceptedStarted = new Promise(resolve => { fixtures.acceptStarted = resolve; });
+    persistOtp.mockClear();
+    sendEmail.mockClear().mockImplementationOnce(() => new Promise((_, reject) => {
+      fixtures.reject = reject;
+      fixtures.acceptStarted();
+    }));
+    mockRedis.del.mockClear();
+    const payload = { email: 'user@test.com', client: 'coatcard' };
+    const first = postOtp('/auth/login', payload);
+    await acceptedStarted;
+    const second = await postOtp('/auth/login', payload);
+    expect(second.json().delivery_status).toBe('accepted');
+    fixtures.reject(new Error('private fixture acceptance uncertainty'));
+    const response = await first;
+    expect(response.statusCode).toBe(502);
+    expect(response.json()).toMatchObject({ code: 'EMAIL_ERROR', delivery_status: 'unknown' });
+    expect(response.body).not.toContain('private fixture');
+    expect(persistOtp).toHaveBeenCalledTimes(2);
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+    expect(mockRedis.del).not.toHaveBeenCalled();
+  });
+});
 
 beforeAll(async () => { app = await buildTestServer(); });
 afterAll(async () => { await app.close(); });
@@ -240,5 +320,49 @@ describe('Auth Integration', () => {
       expect(body).toHaveProperty('email', 'user@test.com');
       expect(body).toHaveProperty('role');
     });
+  });
+});
+
+describe('Coatcard desktop OTP capability', () => {
+  it('advertises scoped protocol without requesting any code or exposing account state', async () => {
+    const { persistOtp, verifyOtp } = await import('../../src/auth/otp.js');
+    const calls = [persistOtp.mock.calls.length, verifyOtp.mock.calls.length];
+    const res = await app.inject({ method: 'GET', url: '/auth/capabilities' });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.json()).toEqual({ otp: { coatcardScoped: true }, desktop: { contractVersion: 1, nativeLiveEnrollment: true } });
+    expect([persistOtp.mock.calls.length, verifyOtp.mock.calls.length]).toEqual(calls);
+  });
+
+  it('issues and verifies the negotiated Coatcard code in its own slot while Flow and older callers stay compatible', async () => {
+    const { persistOtp, verifyOtp } = await import('../../src/auth/otp.js');
+    const { createSession } = await import('../../src/auth/session.js');
+    const { updatePreviousOtp } = await import('../../src/db/users.js');
+    const payload = { email: 'user@test.com', client: 'coatcard' };
+    const before = updatePreviousOtp.mock.calls.length;
+    const login = await app.inject({ method: 'POST', url: '/auth/login', payload });
+    expect(login.statusCode).toBe(200);
+    expect(login.json().session_client).toBe('coatcard');
+    expect(persistOtp).toHaveBeenLastCalledWith(payload.email, '123456', 'coatcard');
+
+    const receipt = await app.inject({ method: 'POST', url: '/auth/verify', payload: { ...payload, otp: '123456' } });
+    expect(receipt.statusCode).toBe(200);
+    expect(receipt.json().session_client).toBe('coatcard');
+    expect(verifyOtp).toHaveBeenLastCalledWith(payload.email, '123456', 'coatcard');
+    expect(createSession.mock.calls.at(-1)?.[3]).toBe('coatcard');
+    expect(updatePreviousOtp).toHaveBeenCalledTimes(before);
+
+    const flow = await app.inject({ method: 'POST', url: '/auth/login', payload: { ...payload, client: 'flow' } });
+    expect(flow.statusCode).toBe(200);
+    expect(flow.json().session_client).toBe('flow');
+    expect(persistOtp).toHaveBeenLastCalledWith(payload.email, '123456');
+    const flowReceipt = await app.inject({ method: 'POST', url: '/auth/verify', payload: { ...payload, client: 'flow', otp: '123456' } });
+    expect(flowReceipt.statusCode).toBe(200);
+    expect(createSession.mock.calls.at(-1)?.[3]).toBe('flow');
+
+    const legacy = await app.inject({ method: 'POST', url: '/auth/login', payload: { email: payload.email } });
+    expect(legacy.statusCode).toBe(200);
+    expect(legacy.json()).not.toHaveProperty('session_client');
+    expect(persistOtp).toHaveBeenLastCalledWith(payload.email, '123456');
   });
 });

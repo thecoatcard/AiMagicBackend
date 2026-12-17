@@ -7,6 +7,8 @@ import { getActiveFallbackModels } from '../redis/modelConfig.js';
 import { streamGenerateContent } from '../services/gemini.js';
 import { logRequest, logError } from '../db/logger.js';
 import { LEGACY_REQUEST_OPERATIONS } from '../db/legacyRequestOperations.js';
+import { requestedLegacyModality } from '../db/legacyRequestModality.js';
+import { COATCARD_DESKTOP_CLIENT } from '../auth/session.js';
 import { checkUserRateLimit, refundQuota } from '../middleware/rateLimiter.js';
 import { checkGenerationEnabled } from '../middleware/systemChecks.js';
 import { notifyAdminNoKeys } from '../services/notifications.js';
@@ -30,7 +32,7 @@ import {
   hivemindEmbeddingsTotal,
 } from '../metrics/index.js';
 
-const logGenerationRequest = entry => logRequest({ ...entry, operation: LEGACY_REQUEST_OPERATIONS.GENERATION });
+
 
 // A provider TCP chunk can end inside a UTF-8 character or a JSON field.
 // Only the Gemma filter needs complete lines. Other streams stay byte-for-byte.
@@ -51,8 +53,15 @@ async function* completeSseLines(body, onData) {
   if (pending) yield pending;
 }
 
+const streamReceipt = Symbol('streamReceipt');
+
 export async function streamRoutes(fastify) {
   fastify.post('/v1/generate/stream', {
+    onRequest: async (request, reply) => {
+      request[streamReceipt] = randomUUID();
+      reply.header('X-Request-Id', request[streamReceipt]);
+      reply.header('X-Generation-Admission', 'not-admitted');
+    },
     bodyLimit: 20 * 1024 * 1024, // base64 images and files
     preHandler: [checkGenerationEnabled, validateGenerationInput, checkUserRateLimit],
     schema: {
@@ -106,9 +115,35 @@ export async function streamRoutes(fastify) {
     if (tools?.length) options.tools = tools;
     if (toolConfig) options.toolConfig = toolConfig;
 
-    const requestId = randomUUID();
-    const userEmail = request.user?.email;
-    const promptLength = prompt?.length ?? 0;
+    const requestId = request[streamReceipt];
+    const user = request.user;
+    const userEmail = user?.email;
+    // A signed-in session's server-verified client slot is lineage, not binary attestation.
+    // Never infer a client from caller metadata, an older record, or the account alone.
+    const attributed = user?.sessionClient === COATCARD_DESKTOP_CLIENT && Boolean(user.sessionId)
+      && typeof userEmail === 'string' && Boolean(userEmail.trim()) && user.sessionVersion !== 'v2'
+      && !user.supportSession && !user.impersonated;
+    // The route has already validated the requested model against server configuration.
+    // Log only a compact model ID, never arbitrary caller text or provider details.
+    const safeModelId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value) ? value : null;
+    const modelRouting = {
+      requested_mode: model == null ? 'automatic' : 'explicit',
+      requested_model: safeModelId(model),
+      first_dispatched_model: null,
+      last_dispatched_model: null,
+      dispatches: 0,
+    };
+    const modality = requestedLegacyModality(responseModalities);
+    const logStreamRequest = entry => logRequest({
+      ...entry, operation: LEGACY_REQUEST_OPERATIONS.GENERATION,
+      ...(modality && { requested_modality: modality }),
+      ...(attributed && { client_product: 'coatcard', user_email: userEmail.trim().toLowerCase() }),
+      model_routing: { ...modelRouting },
+    });
+    // Explicit multimodal parts replace the fallback prompt. Count text only, never opaque media or tool fields.
+    const promptLength = Array.isArray(parts) && parts.length
+      ? parts.reduce((sum, part) => sum + (typeof part?.text === 'string' ? part.text.length : 0), 0)
+      : prompt?.length ?? 0;
     const wallStart = Date.now();
     const res = reply.raw;
     let retries = 0;
@@ -126,7 +161,7 @@ export async function streamRoutes(fastify) {
     function finishCancelled(currentModel) {
       destroyUpstream();
       reply.hijack();
-      logGenerationRequest({
+      logStreamRequest({
         request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked,
         latency_ms: Date.now() - wallStart, status: 'cancelled', retries,
         prompt_length: promptLength, user_email: userEmail,
@@ -219,7 +254,7 @@ export async function streamRoutes(fastify) {
         return finishCancelled(currentModel);
       }
       if (!key) {
-        logGenerationRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
+        logStreamRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
         requestsTotal.inc({ model: currentModel ?? 'unknown', status: 'no_keys' });
         notifyAdminNoKeys();
         if (userEmail) refundQuota(userEmail, 1).catch(() => {});
@@ -230,6 +265,11 @@ export async function streamRoutes(fastify) {
 
       let result;
       try {
+        reply.header('X-Generation-Admission', 'admitted');
+        // Count attempts that reach the provider adapter, not fallback selections or confirmed responses.
+        if (modelRouting.dispatches === 0) modelRouting.first_dispatched_model = safeModelId(currentModel);
+        modelRouting.last_dispatched_model = safeModelId(currentModel);
+        modelRouting.dispatches++;
         result = await streamGenerateContent(key, currentModel, prompt ?? '', options, effectiveTimeoutMs, { signal });
         // Track for guaranteed teardown next iteration / on success.
         activeBodyStream = result.bodyStream ?? null;
@@ -243,7 +283,7 @@ export async function streamRoutes(fastify) {
           if (signal.aborted) return finishCancelled(currentModel);
           if (outcome === 'skip') continue;
           logError({ type: 'credential', model: currentModel, key_masked: lastKeyMasked, message: err.code });
-          logGenerationRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
+          logStreamRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
           requestsTotal.inc({ model: currentModel, status: 'error' });
           if (userEmail) refundQuota(userEmail, 1).catch(() => {});
           reply.status(503);
@@ -272,7 +312,7 @@ export async function streamRoutes(fastify) {
         }
 
         logError({ type: 'other', model: currentModel, key_masked: lastKeyMasked, message: err.message });
-        logGenerationRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
+        logStreamRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
         requestsTotal.inc({ model: currentModel, status: 'error' });
         if (userEmail) refundQuota(userEmail, 1).catch(() => {});
         reply.status(502);
@@ -347,7 +387,7 @@ export async function streamRoutes(fastify) {
         await returnKey(key);
         await recordFailure(currentModel, 'other');
         logError({ type: String(result.status), model: currentModel, key_masked: lastKeyMasked, message: `Streaming error status: ${result.status}` });
-        logGenerationRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
+        logStreamRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
         requestsTotal.inc({ model: currentModel, status: String(result.status) });
         if (userEmail) refundQuota(userEmail, 1).catch(() => {});
         reply.status(result.status >= 400 && result.status < 600 ? result.status : 502);
@@ -357,9 +397,7 @@ export async function streamRoutes(fastify) {
       // ── Success — stream back to client ────────────────────────────────────
       await returnKey(key);
       if (signal.aborted) return finishCancelled(currentModel);
-      const headersLatencyMs = Date.now() - wallStart;
-      requestDuration.observe({ model: currentModel }, headersLatencyMs);
-      if (retries > 0) retriesTotal.inc({ model: currentModel }, retries);
+
 
       reply.hijack();
 
@@ -374,7 +412,6 @@ export async function streamRoutes(fastify) {
         'Cache-Control': 'no-cache, no-transform',
         'Connection': 'keep-alive',
         'X-Accel-Buffering': 'no',
-        'X-Request-Id': requestId,
         'X-Model-Used': currentModel,
       };
       res.writeHead(200, headers);
@@ -383,10 +420,12 @@ export async function streamRoutes(fastify) {
       res.write(': ok\n\n');
 
       let streamStatus = 'error';
-      const usage = createLegacySseUsageObserver();
+
       let streamedText = '';  // Accumulate for hivemind storage
       let inThoughtBlock = false;
       const isGemma4 = currentModel.startsWith('gemma-4');
+      const usage = createLegacySseUsageObserver();
+      const delivered = isGemma4 ? createLegacySseUsageObserver() : usage;
 
       // Stream idle timeout: if no data arrives for streamIdleTimeoutMs, destroy the stream.
       // This catches the case where Gemini returns 200 headers but never sends body data.
@@ -518,6 +557,7 @@ export async function streamRoutes(fastify) {
 
           // write() returns false when kernel send-buffer is full (backpressure).
           const ok = res.write(outputChunk);
+          if (isGemma4) delivered.push(outputChunk);
           if (!ok) {
             clearTimeout(idleTimer);
             await waitForStreamDrain(res, signal, config.streamIdleTimeoutMs);
@@ -526,30 +566,37 @@ export async function streamRoutes(fastify) {
         }
         signal.throwIfAborted();
         usage.finish();
-        if (usage.succeeded) streamStatus = 'success';
+        delivered.finish();
+        if (usage.succeeded && delivered.succeeded) streamStatus = 'success';
       } catch (streamErr) {
         clearTimeout(idleTimer);
         streamStatus = signal.aborted ? 'cancelled' : 'error';
+        if (!signal.aborted && streamErr.code !== 'STREAM_DRAIN_TIMEOUT') recordFailureRateTick().catch(() => {});
         if (streamErr.code === 'STREAM_DRAIN_TIMEOUT') {
           // A blocked client cannot receive an SSE error frame. Close both ends.
           destroyUpstream();
           res.destroy();
         } else if (!signal.aborted && !res.destroyed && !res.writableEnded) {
           const isIdleTimeout = streamErr.code === 'STREAM_IDLE_TIMEOUT';
-          const errMsg = isIdleTimeout ? 'Stream stalled: no data received from provider' : (streamErr.message || 'Unknown stream error');
+          const errMsg = isIdleTimeout ? 'Stream stalled: no data received from provider' : 'Stream interrupted before completion';
           const errCode = isIdleTimeout ? 'STREAM_IDLE_TIMEOUT' : 'STREAM_ERROR';
-          res.write(`data: ${JSON.stringify({ error: `Stream interrupted: ${errMsg}`, code: errCode })}\n\n`);
+          res.write(`data: ${JSON.stringify({ error: errMsg, code: errCode, request_id: requestId })}\n\n`);
         }
       } finally {
         clearTimeout(idleTimer);
         destroyUpstream();
         if (!res.destroyed && !res.writableEnded) res.end();
-
+        // Preserve completed usage frames on interruption, not unframed bytes.
+        usage.finish({ clean: false });
+        const duration = Date.now() - wallStart;
         requestsTotal.inc({ model: currentModel, status: streamStatus });
+        requestDuration.observe({ model: currentModel }, duration);
+        if (retries > 0) retriesTotal.inc({ model: currentModel }, retries);
         if (streamStatus === 'success') {
-          Promise.resolve().then(() => recordSuccess(currentModel, headersLatencyMs)).catch(() => {});
-          recordKeySuccess(lastKeyMasked).catch(() => {});
+          void Promise.resolve().then(() => recordSuccess(currentModel, duration)).catch(() => {});
+          void Promise.resolve().then(() => recordKeySuccess(lastKeyMasked)).catch(() => {});
         }
+
 
         // ── Hivemind: store prompt+response for future context (fire-and-forget)
         if (hivemindRuntimeOn && isHivemindEnabled() && userEmail && prompt && streamedText && streamStatus === 'success') {
@@ -581,11 +628,12 @@ export async function streamRoutes(fastify) {
         // Log to MongoDB so /v1/usage and /v1/logs include stream requests —
         // without this, stream requests are invisible to analytics even though
         // they count against quota (incrementUserUsage fires in the preHandler).
-        logGenerationRequest({
+        logStreamRequest({
           request_id: requestId,
           model: currentModel,
           api_key_masked: lastKeyMasked,
-          latency_ms: Date.now() - wallStart,
+          latency_ms: duration,
+          latency_measured: duration >= 0,
           status: streamStatus,
           ...(usage.latest && { usage_metadata: usage.latest }),
           retries,
@@ -602,7 +650,7 @@ export async function streamRoutes(fastify) {
     if (signal.aborted) return finishCancelled(currentModel);
     destroyUpstream();
     const exitStatus = deadlineExceeded ? 'deadline_exceeded' : 'exhausted';
-    logGenerationRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: exitStatus, retries, prompt_length: promptLength, user_email: userEmail });
+    logStreamRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: exitStatus, retries, prompt_length: promptLength, user_email: userEmail });
     requestsTotal.inc({ model: currentModel ?? 'unknown', status: exitStatus });
     if (userEmail) refundQuota(userEmail, 1).catch(() => {});
     reply.status(503);
