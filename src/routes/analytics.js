@@ -9,6 +9,14 @@ import { getSharedAccountUsage } from '../gateway/sharedAccountQuota.js';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
+const SUPPORT_ID_PATTERN = '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$';
+const SUPPORT_LOOKUP_MAX_MS = 3000;
+const SUPPORT_LOOKUP_FIELDS = {
+  _id: 0, request_id: 1, user_email: 1, client_product: 1, model: 1,
+  status: 1, latency_ms: 1, latency_measured: 1, retries: 1, created_at: 1,
+  'model_routing.requested_mode': 1, 'model_routing.requested_model': 1,
+  'model_routing.first_dispatched_model': 1, 'model_routing.last_dispatched_model': 1, 'model_routing.dispatches': 1,
+};
 const SERVICE_LABELS = {
   web: 'Web App',
   flow: 'AiMagic Flow',
@@ -59,37 +67,45 @@ export async function analyticsRoutes(fastify) {
           model:  { type: 'string' },
           status: { type: 'string', enum: ['success', 'error', 'exhausted'] },
           user_email: { type: 'string', format: 'email' },
+          request_id: { type: 'string', minLength: 1, maxLength: 128, pattern: SUPPORT_ID_PATTERN },
         },
       },
     },
   }, async (request, reply) => {
-    const { limit, skip, model, status, user_email } = request.query;
+    const { limit, skip, model, status, user_email, request_id } = request.query;
+    const exact = request_id !== undefined;
+    if (exact && skip > MAX_LIMIT) return reply.code(400).send({ error: 'Support lookup offset is out of range', code: 'INVALID_REQUEST' });
     const filter = {};
     if (model)  filter.model  = model;
     if (status) filter.status = status;
-    // Privileged users (admin/owner) can filter by user_email; others see only their own
-    const isPrivileged = request.user.role === 'owner' || request.user.role === 'admin';
-    if (isPrivileged && user_email) {
-      filter.user_email = user_email;
-    } else if (!isPrivileged || !user_email) {
-      if (!isPrivileged) filter.user_email = request.user.email;
+    // Existing listing access is unchanged. Exact support lookup is cross-account only for owners.
+    const canCrossAccount = request.user.role === 'owner' || (!exact && request.user.role === 'admin');
+    if (canCrossAccount && user_email) filter.user_email = user_email;
+    else if (!canCrossAccount) {
+      const ownEmail = request.user.email;
+      if (exact && (typeof ownEmail !== 'string' || !ownEmail.trim())) {
+        return reply.code(403).send({ error: 'Account required for support lookup', code: 'FORBIDDEN' });
+      }
+      filter.user_email = ownEmail;
     }
+    if (exact) filter.request_id = request_id;
 
     let db;
     try { db = await getDb(); } catch {
       reply.status(503); return { error: 'Database unavailable', code: 'DB_UNAVAILABLE' };
     }
-    const [docs, total] = await Promise.all([
-      db.collection('requests')
-        .find(filter, { projection: { _id: 0 } })
-        .sort({ created_at: -1 })
-        .skip(skip)
-        .limit(limit)
-        .toArray(),
-      db.collection('requests').countDocuments(filter),
-    ]);
-
-    return { total, limit, skip, logs: docs };
+    const collection = db.collection('requests');
+    const options = exact ? { projection: SUPPORT_LOOKUP_FIELDS, maxTimeMS: SUPPORT_LOOKUP_MAX_MS } : { projection: { _id: 0 } };
+    try {
+      const [docs, total] = await Promise.all([
+        collection.find(filter, options).sort({ created_at: -1 }).skip(skip).limit(limit).toArray(),
+        exact ? collection.countDocuments(filter, { maxTimeMS: SUPPORT_LOOKUP_MAX_MS }) : collection.countDocuments(filter),
+      ]);
+      return { total, limit, skip, logs: docs };
+    } catch (error) {
+      if (!exact) throw error;
+      return reply.code(503).send({ error: 'Support lookup temporarily unavailable', code: 'DB_UNAVAILABLE' });
+    }
   });
 
   // GET /v1/errors — paginated error log (admin only)

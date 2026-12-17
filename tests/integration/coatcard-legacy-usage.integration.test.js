@@ -3,6 +3,7 @@ import { expect, it, vi } from 'vitest';
 import { buildTestServer, makeToken } from './helpers/setup.js';
 import { logRequest } from '../../src/db/logger.js';
 import { getKey } from '../../src/redis/keyPool.js';
+import { getBestModel } from '../../src/redis/modelHealth.js';
 import { streamGenerateContent } from '../../src/services/gemini.js';
 import { requestDuration, requestsTotal } from '../../src/metrics/index.js';
 import { recordFailureRateTick } from '../../src/redis/systemConfig.js';
@@ -162,6 +163,46 @@ it('does not call plain EOF successful but keeps observed tokens', async () => {
     expect((await generate(app, 'coatcard')).statusCode).toBe(200);
     expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       status:'error', usage_metadata:{promptTokenCount:7},
+    }));
+  } finally { await app.close(); }
+});
+
+it.each([true,false])('records only the first and last adapter dispatches, not an unused fallback (dispatch fallback=%s)', async sendFallback => {
+  const app = await buildTestServer();
+  const dispatch = vi.mocked(streamGenerateContent);
+  dispatch.mockClear().mockResolvedValueOnce({status:503}).mockResolvedValueOnce(provider());
+  vi.mocked(getBestModel).mockResolvedValueOnce('fallback-1');
+  if (!sendFallback) vi.mocked(getKey).mockResolvedValueOnce('test-key').mockResolvedValueOnce(null);
+  vi.mocked(logRequest).mockClear();
+  try {
+    const response = await generate(app, 'coatcard');
+    expect(response.statusCode).toBe(sendFallback ? 200 : 503);
+    expect(dispatch.mock.calls.map(call => call[1])).toEqual(sendFallback ? ['test-model','fallback-1'] : ['test-model']);
+    expect(vi.mocked(logRequest)).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      model_routing:{
+        requested_mode:'explicit', requested_model:'test-model', first_dispatched_model:'test-model',
+        last_dispatched_model:sendFallback ? 'fallback-1' : 'test-model', dispatches:sendFallback ? 2 : 1,
+      },
+    }));
+  } finally {
+    dispatch.mockReset();
+    await app.close();
+  }
+});
+
+it('labels automatic routing without inventing a requested model', async () => {
+  const app = await buildTestServer();
+  vi.mocked(streamGenerateContent).mockResolvedValueOnce(provider());
+  vi.mocked(logRequest).mockClear();
+  try {
+    const response = await app.inject({
+      method:'POST', url:'/v1/generate/stream', headers:{authorization:'Bearer ' + makeToken({client:'coatcard'})},
+      payload:{prompt:'Fixture notes'},
+    });
+    expect(response.statusCode).toBe(200);
+    expect(vi.mocked(logRequest)).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      model_routing:{requested_mode:'automatic', requested_model:null,
+        first_dispatched_model:'test-model', last_dispatched_model:'test-model', dispatches:1},
     }));
   } finally { await app.close(); }
 });

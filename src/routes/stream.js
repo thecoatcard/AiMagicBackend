@@ -119,9 +119,21 @@ export async function streamRoutes(fastify) {
     const attributed = user?.sessionClient === COATCARD_DESKTOP_CLIENT && Boolean(user.sessionId)
       && typeof userEmail === 'string' && Boolean(userEmail.trim()) && user.sessionVersion !== 'v2'
       && !user.supportSession && !user.impersonated;
-    const logStreamRequest = entry => logRequest(attributed
-      ? { ...entry, client_product: 'coatcard', user_email: userEmail.trim().toLowerCase() }
-      : entry);
+    // The route has already validated the requested model against server configuration.
+    // Log only a compact model ID, never arbitrary caller text or provider details.
+    const safeModelId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value) ? value : null;
+    const modelRouting = {
+      requested_mode: model == null ? 'automatic' : 'explicit',
+      requested_model: safeModelId(model),
+      first_dispatched_model: null,
+      last_dispatched_model: null,
+      dispatches: 0,
+    };
+    const logStreamRequest = entry => logRequest({
+      ...entry,
+      ...(attributed && { client_product: 'coatcard', user_email: userEmail.trim().toLowerCase() }),
+      model_routing: { ...modelRouting },
+    });
     // Explicit multimodal parts replace the fallback prompt. Count text only, never opaque media or tool fields.
     const promptLength = Array.isArray(parts) && parts.length
       ? parts.reduce((sum, part) => sum + (typeof part?.text === 'string' ? part.text.length : 0), 0)
@@ -248,6 +260,10 @@ export async function streamRoutes(fastify) {
       let result;
       try {
         reply.header('X-Generation-Admission', 'admitted');
+        // Count attempts that reach the provider adapter, not fallback selections or confirmed responses.
+        if (modelRouting.dispatches === 0) modelRouting.first_dispatched_model = safeModelId(currentModel);
+        modelRouting.last_dispatched_model = safeModelId(currentModel);
+        modelRouting.dispatches++;
         result = await streamGenerateContent(key, currentModel, prompt ?? '', options, effectiveTimeoutMs, { signal });
         // Track for guaranteed teardown next iteration / on success.
         activeBodyStream = result.bodyStream ?? null;
