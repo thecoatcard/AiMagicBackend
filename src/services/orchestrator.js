@@ -4,7 +4,7 @@ import { getKey, returnKey, cooldownKey, disableKey, recordKeySuccess, recordKey
 import { isCredentialError, settleCredentialError, CREDENTIALS_UNAVAILABLE_CODE, CREDENTIALS_UNAVAILABLE_MESSAGE } from '../credentials/credentialFailure.js';
 import { generateContent, embedContent, batchEmbedContents, generateImage } from './gemini.js';
 import { recordSuccess, recordFailure, getBestModel } from '../redis/modelHealth.js';
-import { getActiveFallbackModels, getImageModels } from '../redis/modelConfig.js';
+import { ALL_SUPPORTED_MODELS, getActiveFallbackModels, getImageModels } from '../redis/modelConfig.js';
 import { logRequest, logError } from '../db/logger.js';
 import { notifyAdminNoKeys } from './notifications.js';
 import { recordFailureRateTick, isHivemindRuntimeEnabled } from '../redis/systemConfig.js';
@@ -129,12 +129,21 @@ function collectAudio(parts) {
   return { ...legacy, audioParts };
 }
 
+function hasNativeSignedHistory(history) {
+  return Array.isArray(history) && history.some(turn =>
+    turn?.role === 'model' && Array.isArray(turn.parts) && turn.parts.some(part =>
+      typeof part?.thoughtSignature === 'string' && part.thoughtSignature.length > 0 &&
+      part.thoughtSignature !== 'skip_thought_signature_validator' &&
+      (typeof part.text === 'string' || typeof part.functionCall?.name === 'string')));
+}
+
 /**
  * Core generate-with-retry logic shared by the HTTP route and BullMQ worker.
  *
  * Model selection strategy:
  *  - User specifies model  → try it first; on timeout/503 fall back to the
  *    configured fallback chain (even if the model isn't in it).
+ *  - A native signed history can use only its explicit eligible model.
  *  - User omits model      → pick the healthiest model in the fallback chain.
  *
  * The fallback chain is admin-configurable via PATCH /v1/models/config.
@@ -159,6 +168,16 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
   const reqId = requestId ?? randomUUID();
   const wallStart = Date.now();
   const deadline = Date.now() + config.maxRetryWallMs;
+  const nativeSigned = hasNativeSignedHistory(options.history);
+  if (nativeSigned && (!model ||
+    (!ALL_SUPPORTED_MODELS.includes(model) && !(await getActiveFallbackModels()).includes(model)))) {
+    return {
+      error: 'Native signed history requires an explicit supported model',
+      code: 'SIGNED_HISTORY_MODEL_REQUIRED',
+      request_id: reqId,
+      httpStatus: 400,
+    };
+  }
 
   // ── Hivemind: retrieve relevant prior context for this user ────────────
   const hivemindRuntimeOn = Boolean(userEmail && prompt && isHivemindEnabled()) &&
@@ -181,8 +200,9 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     }
   }
 
-  // Load the current fallback chain (admin-configurable, stored in Redis)
-  const fallbackModels = await getActiveFallbackModels();
+  // No other model may see this signed history. Existing same-model key retries
+  // are independent of this fallback sequence.
+  const fallbackModels = nativeSigned ? [model] : await getActiveFallbackModels();
 
   // If the user specified a model, start with it.
   // Otherwise pick the healthiest model from the fallback chain.
@@ -254,6 +274,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
         recordFailureRateTick().catch(() => {});
         lastError = 'timeout';
 
+        if (nativeSigned) break;
         if (fallbackIndex === -1) {
           // User's custom model timed out → start from beginning of fallback chain
           fallbackIndex = 0;

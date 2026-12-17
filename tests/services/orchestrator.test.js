@@ -39,6 +39,7 @@ vi.mock('../../src/redis/modelHealth.js', () => ({
 }));
 
 vi.mock('../../src/redis/modelConfig.js', () => ({
+  ALL_SUPPORTED_MODELS: ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-pro'],
   getActiveFallbackModels: vi.fn().mockResolvedValue(['gemini-2.5-flash', 'gemini-2.5-flash-lite']),
   getImageModels:          vi.fn().mockResolvedValue(['gemini-2.5-flash-image']),
 }));
@@ -86,6 +87,60 @@ import { getKey, returnKey, cooldownKey, evictUnavailableKey } from '../../src/r
 import { recordFailure } from '../../src/redis/modelHealth.js';
 import { recordFailureRateTick } from '../../src/redis/systemConfig.js';
 import { runEmbed, runImageGeneration } from '../../src/services/orchestrator.js';
+
+describe('native signed history model affinity', () => {
+  const first = 'gemini-2.5-flash';
+  const second = 'gemini-2.5-flash-lite';
+  const signed = { history: [{ role: 'model', parts: [
+    { functionCall: { name: 'lookup', args: {} }, thoughtSignature: 'fixture-opaque-signature' },
+  ] }] };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockConfig.maxRetryWallMs = 60_000;
+    mockConfig.maxRetries = 3;
+    getKey.mockResolvedValue('test-key-1234');
+    generateContent.mockResolvedValue({ status: 200, data: successPayload, latencyMs: 15 });
+  });
+
+  it.each([undefined, 'unrecognized-model'])('rejects missing/ineligible model before credentials (%s)', async model => {
+    expect(await runGenerate({ prompt: 'next', model, options: signed })).toMatchObject({
+      code: 'SIGNED_HISTORY_MODEL_REQUIRED', httpStatus: 400,
+    });
+    expect(getKey).not.toHaveBeenCalled();
+    expect(generateContent).not.toHaveBeenCalled();
+  });
+
+  it.each([503, 400, 404, 'parse_error', 'timeout'])('does not send signed history to a fallback after %s', async failure => {
+    if (failure === 'timeout') generateContent.mockRejectedValueOnce(Object.assign(new Error('fixture timeout'), { code: 'TIMEOUT' }));
+    else generateContent.mockResolvedValueOnce({
+      status: typeof failure === 'number' ? failure : 200, parseError: failure === 'parse_error',
+    });
+    expect(await runGenerate({ prompt: 'next', model: first, options: signed })).toMatchObject({
+      code: 'RETRIES_EXHAUSTED', httpStatus: 503,
+    });
+    expect(generateContent).toHaveBeenCalledTimes(1);
+    expect(generateContent.mock.calls[0].slice(1, 4)).toEqual([first, 'next', signed]);
+  });
+
+  it('rotates credentials on the explicit eligible model outside the configured fallback list', async () => {
+    getKey.mockResolvedValueOnce('fixture-key-one').mockResolvedValueOnce('fixture-key-two');
+    generateContent.mockResolvedValueOnce({ status: 429 });
+    const model = 'gemini-2.5-pro';
+    expect(await runGenerate({ prompt: 'next', model, options: signed })).toMatchObject({ model, text: 'Hello world' });
+    expect(generateContent.mock.calls.map(args => args.slice(0, 2))).toEqual([
+      ['fixture-key-one', model], ['fixture-key-two', model],
+    ]);
+  });
+
+  it.each([{}, { history: [{ role: 'model', parts: [
+    { functionCall: { name: 'lookup', args: {} }, thoughtSignature: 'skip_thought_signature_validator' },
+  ] }] }])('preserves auto fallback with unsigned or portable history', async options => {
+    generateContent.mockResolvedValueOnce({ status: 503 });
+    expect(await runGenerate({ prompt: 'next', options })).toMatchObject({ model: second, text: 'Hello world' });
+    expect(generateContent.mock.calls.map(args => args[1])).toEqual([first, second]);
+  });
+});
 
 const successPayload = {
   candidates: [{
