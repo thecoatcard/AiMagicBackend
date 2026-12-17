@@ -83,7 +83,8 @@ vi.mock('../../src/metrics/index.js', () => ({
 
 import { runGenerate, maskKey } from '../../src/services/orchestrator.js';
 import { generateContent, embedContent, generateImage } from '../../src/services/gemini.js';
-import { getKey, returnKey, cooldownKey, evictUnavailableKey } from '../../src/redis/keyPool.js';
+import { getKey, returnKey, cooldownKey, evictUnavailableKey, classifyKeyFailure, disableKey, recordKeyFailure } from '../../src/redis/keyPool.js';
+import { requestsTotal } from '../../src/metrics/index.js';
 import { recordFailure } from '../../src/redis/modelHealth.js';
 import { logRequest } from '../../src/db/logger.js';
 import { recordFailureRateTick } from '../../src/redis/systemConfig.js';
@@ -191,6 +192,71 @@ describe('direct generation cancellation', () => {
       request_id: 'queue-fixture', text: 'Hello world',
     });
     expect(generateContent.mock.calls[0]).toHaveLength(5);
+  });
+});
+
+describe('legacy terminal provider rejection and quota counters', () => {
+  const typed = (field = 'contents[0].parts[0].text') => ({ status: 400, latencyMs: 4, data: { error: {
+    status: 'INVALID_ARGUMENT', message: 'private fixture request',
+    details: [{ '@type': 'type.googleapis.com/google.rpc.BadRequest', fieldViolations: [{ field, description: 'private fixture detail' }] }],
+  } } });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockConfig.maxRetryWallMs = 60_000;
+    mockConfig.maxRetries = 3;
+    classifyKeyFailure.mockReturnValue(null);
+    getKey.mockResolvedValue('test-key-1234');
+  });
+
+  it('uses sanitized 400 only when provider terminal evidence is uniformly typed request input', async () => {
+    generateContent.mockResolvedValue(typed());
+    const result = await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash', requestId: 'fixture-request' });
+    expect(result).toEqual({
+      httpStatus: 400, code: 'REQUEST_REJECTED_UPSTREAM',
+      error: 'The model provider rejected the request', request_id: 'fixture-request',
+    });
+    expect(generateContent).toHaveBeenCalledTimes(2);
+    expect(returnKey).toHaveBeenCalledTimes(2);
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'error', request_id: 'fixture-request' }));
+    expect(requestsTotal.inc).toHaveBeenCalledExactlyOnceWith({ model: 'gemini-2.5-flash-lite', status: '400' });
+  });
+
+  it.each([
+    [503, true], [503, false], [404, false], [400, false],
+  ])('keeps %s plus typed input as mixed evidence (untyped first = %s)', async (status, mixedFirst) => {
+    const other = status === 400 ? typed('model') : { status };
+    generateContent.mockResolvedValueOnce(mixedFirst ? other : typed()).mockResolvedValueOnce(mixedFirst ? typed() : other);
+    expect(await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash' }))
+      .toMatchObject({ httpStatus: 503, code: 'RETRIES_EXHAUSTED' });
+    expect(generateContent).toHaveBeenCalledTimes(2);
+  });
+
+  it('retains credential failure behavior over input classification', async () => {
+    classifyKeyFailure.mockReturnValueOnce('key_invalid');
+    generateContent.mockResolvedValue(typed());
+    expect(await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash' }))
+      .toMatchObject({ httpStatus: 503, code: 'RETRIES_EXHAUSTED' });
+    expect(disableKey).toHaveBeenCalledExactlyOnceWith('test-key-1234', 'key_invalid');
+  });
+
+  it('does not suppress a successful existing fallback after typed input failure', async () => {
+    generateContent.mockResolvedValueOnce(typed()).mockResolvedValueOnce({ status: 200, data: successPayload, latencyMs: 1 });
+    expect(await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash' }))
+      .toMatchObject({ model: 'gemini-2.5-flash-lite', text: 'Hello world' });
+  });
+
+  it('counts each 429 key failure once including third, and still advances to the next model', async () => {
+    mockConfig.maxRetries = 4;
+    for (let i = 0; i < 3; i++) generateContent.mockResolvedValueOnce({ status: 429 });
+    generateContent.mockResolvedValueOnce({ status: 200, data: successPayload, latencyMs: 1 });
+    expect(await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash' }))
+      .toMatchObject({ model: 'gemini-2.5-flash-lite', retries: 3 });
+    expect(cooldownKey.mock.calls.map(args => args[2])).toEqual(['429_rate_limit', '429_rate_limit', '429_exhausted']);
+    expect(recordKeyFailure).toHaveBeenCalledTimes(3);
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'success' }));
+    expect(requestsTotal.inc).toHaveBeenCalledExactlyOnceWith({ model: 'gemini-2.5-flash-lite', status: 'success' });
+    mockConfig.maxRetries = 3;
   });
 });
 

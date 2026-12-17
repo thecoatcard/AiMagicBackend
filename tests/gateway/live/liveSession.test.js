@@ -66,6 +66,57 @@ describe('live session', () => {
     expect(t.socket.closeCode).toBe(LIVE_CLOSE.NORMAL);
   });
 
+  it('LIVE-17 warns once without terminating or dropping ordinary audio; an abnormal end remains failed', async () => {
+    const t = await setup();
+    t.upstream.emit({ type: 'provider_going_away', privateDetail: 'synthetic provider-only detail' });
+    t.upstream.emit({ type: 'provider_going_away' });
+    t.upstream.emit({ type: 'audio', data: Buffer.from([1, 2]) });
+    await waitFor(() => t.socket.sent.length >= 3);
+    expect(t.socket.frames().filter(frame => frame.type === 'warning')).toEqual([{ type: 'warning', code: 'PROVIDER_GOING_AWAY' }]);
+    expect(t.upstream.close).not.toHaveBeenCalled();
+    t.upstream.emit({ type: 'end', clean: false });
+    expect(await t.session.done).toMatchObject({ status: 'FAILED', reason: 'upstream_failed' });
+  });
+
+  it('LIVE-18 refuses one excess allowed call upstream and preserves pending work', async () => {
+    const t = await setup();
+    const tool = call_id => ({ type: 'tool_call', call_id, name: 'report_question', args: {} });
+    for (let i = 0; i < 64; i++) t.upstream.emit(tool('fixture-' + i));
+    t.upstream.emit(tool('fixture-0')); // a provider duplicate is not a second client action
+    t.upstream.emit(tool('fixture-excess'));
+    t.upstream.emit(tool('fixture-excess'));
+    await waitFor(() => t.socket.frames().filter(frame => frame.type === 'tool_call').length >= 64);
+    expect(t.socket.frames().filter(frame => frame.type === 'tool_call')).toHaveLength(64);
+    expect(t.socket.frames().filter(frame => frame.type === 'warning')).toEqual([{ type: 'warning', code: 'TOOL_BUSY' }]);
+    expect(t.upstream.sent).toEqual([{
+      type: 'tool_result', call_id: 'fixture-excess', name: 'report_question',
+      response: { error: 'Live tool capacity is busy. This request was not run.' },
+    }]);
+    t.socket.receiveJson({ type: 'tool_result', call_id: 'fixture-0', name: 'report_question', response: { ok: true } });
+    await waitFor(() => t.upstream.sent.some(frame => frame.call_id === 'fixture-0'));
+    t.upstream.emit(tool('fixture-next'));
+    await waitFor(() => t.socket.frames().some(frame => frame.call_id === 'fixture-next'));
+    t.socket.receiveJson({ type: 'close' });
+    expect(await t.session.done).toMatchObject({ status: 'SUCCEEDED' });
+  });
+
+  it('LIVE-18 bounds refusal work instead of accepting indefinite extra calls', async () => {
+    const t = await setup();
+    const tool = call_id => ({ type: 'tool_call', call_id, name: 'report_question', args: {} });
+    for (let i = 0; i < 64; i++) t.upstream.emit(tool('fixture-' + i));
+    for (let i = 0; i < 9; i++) t.upstream.emit(tool('fixture-excess-' + i));
+    expect(await t.session.done).toMatchObject({ status: 'FAILED', reason: 'tool_capacity_exceeded' });
+    expect(t.upstream.sent).toHaveLength(8);
+    expect(new Set(t.upstream.sent.map(frame => frame.call_id)).size).toBe(8);
+  });
+
+  it('LIVE-18 does not retry an upstream refusal send that rejected', async () => {
+    const t = await setup({ upstreamOptions: { failSend: true } });
+    for (let i = 0; i < 65; i++) t.upstream.emit({ type: 'tool_call', call_id: 'fixture-' + i, name: 'report_question', args: {} });
+    expect(await t.session.done).toMatchObject({ status: 'FAILED', reason: 'tool_refusal_send_failed' });
+    expect(t.upstream.sendFrame).toHaveBeenCalledOnce();
+  });
+
   it('finalizes only once when drain, close and socket loss race', async () => {
     const t = await setup();
     const first = t.session.drain();

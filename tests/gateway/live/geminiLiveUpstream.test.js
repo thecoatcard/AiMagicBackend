@@ -131,6 +131,39 @@ describe('geminiLiveUpstream', () => {
     await upstream.close();
   });
 
+  it.each([1000, 1011])('LIVE-17 sanitizes duplicate provider GoAway and keeps close outcome for code %i', async code => {
+    const url = await startMockProvider(ws => {
+      ws.on('message', raw => {
+        if (JSON.parse(raw.toString()).setup) { ws.send(JSON.stringify({ setupComplete: {} })); return; }
+        ws.send(JSON.stringify({ goAway: { timeLeft: '17s', note: 'fixture provider-only detail' } }));
+        ws.send(JSON.stringify({ goAway: {} }));
+        ws.send(JSON.stringify({ serverContent: {
+          modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQI=' } }] },
+        } }));
+        ws.close(code);
+      });
+    });
+    const upstream = createGeminiLiveUpstream({
+      url, credentialId: 'test', getMaterial: async () => SECRET, providerModel: 'test',
+      config: { responseModalities: ['AUDIO'] }, connectTimeoutMs: 1000,
+    });
+    const frames = [];
+    const ended = new Promise(resolve => upstream.onFrame(frame => {
+      frames.push(frame);
+      if (frame.type === 'end') resolve(frame);
+    }));
+    try {
+      await upstream.connect();
+      await upstream.sendFrame({ type: 'audio', data: Buffer.from([1, 2]) });
+      expect(await ended).toEqual({ type: 'end', clean: code === 1000 });
+      expect(frames).toEqual([
+        { type: 'provider_going_away' },
+        { type: 'audio', data: Buffer.from([1, 2]) },
+        { type: 'end', clean: code === 1000 },
+      ]);
+    } finally { await upstream.close(); }
+  });
+
   it('redacts errors and never leaks credential material on connect failure', async () => {
     const url = await startMockProvider(ws => {
       ws.close(1008, `bad key ${SECRET}`);

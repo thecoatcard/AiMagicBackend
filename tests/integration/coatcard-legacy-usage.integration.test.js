@@ -17,17 +17,37 @@ const provider = () => ({ status: 200, bodyStream: Readable.from([
   'data: {"candidates":[{"content":{"parts":[{"text":"Fixture response"}]},"finishReason":"STOP"}]}\n\n',
 ]) });
 
+it('OBS-15 assigns an opaque not-admitted receipt to a request validation failure, without a provider attempt', async () => {
+  const app = await buildTestServer();
+  vi.mocked(logRequest).mockClear();
+  vi.mocked(streamGenerateContent).mockClear();
+  try {
+    const response = await app.inject({
+      method: 'POST', url: '/v1/generate/stream',
+      headers: { authorization: 'Bearer ' + makeToken({ client:'coatcard' }), 'x-request-id': 'client-supplied' },
+      payload: { temperature:-1, parts:[{ text:'Fixture' }] },
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.headers['x-request-id']).toMatch(/^[a-f0-9-]{36}$/i);
+    expect(response.headers['x-generation-admission']).toBe('not-admitted');
+    expect(streamGenerateContent).not.toHaveBeenCalled();
+    expect(logRequest).not.toHaveBeenCalled();
+  } finally { await app.close(); }
+});
+
 it('attributes completed legacy streaming only to a verified Coatcard session slot', async () => {
   const app = await buildTestServer();
   vi.mocked(logRequest).mockClear();
   vi.mocked(streamGenerateContent).mockImplementation(async () => provider());
   try {
     for (const client of ['coatcard', undefined, 'flow']) {
-      expect((await generate(app, client)).statusCode).toBe(200);
+      const response = await generate(app, client);
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['x-generation-admission']).toBe('admitted');
     }
     const rows = vi.mocked(logRequest).mock.calls.map(([entry]) => entry);
     expect(rows).toHaveLength(3);
-    expect(rows[0]).toMatchObject({client_product:'coatcard', user_email:'user@test.com', status:'success'});
+    expect(rows[0]).toMatchObject({client_product:'coatcard', user_email:'user@test.com', status:'success', latency_measured:true});
     expect(rows[1]).not.toHaveProperty('client_product');
     expect(rows[2]).not.toHaveProperty('client_product');
     expect(new Set(rows.map(row => row.request_id)).size).toBe(3);

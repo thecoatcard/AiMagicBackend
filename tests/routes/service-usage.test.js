@@ -52,10 +52,10 @@ it('calculates weighted usage and missing latency values from one user-scoped ag
   expect(requestsAggregate).toHaveBeenCalledOnce();
   expect(requestsAggregate.mock.calls[0][0][0]).toEqual({ $match: { user_email: 'user@example.com' } });
   expect(result.json()).toEqual({
-    overall: { total_requests: 5, total_retries: 3, avg_latency_ms: 30, max_latency_ms: 60 },
+    overall: { total_requests: 5, total_retries: 3, avg_latency_ms: 30, max_latency_ms: 60, latency_samples: 3 },
     by_model: [
-      { model: 'a', requests: 4, success: 3, avg_latency_ms: 30 },
-      { model: 'b', requests: 1, success: 1, avg_latency_ms: 0 },
+      { model: 'a', requests: 4, success: 3, avg_latency_ms: 30, latency_samples: 3 },
+      { model: 'b', requests: 1, success: 1, avg_latency_ms: 0, latency_samples: 0 },
     ],
     by_status: { success: 4, error: 1 },
   });

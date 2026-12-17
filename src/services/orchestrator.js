@@ -129,6 +129,21 @@ function collectAudio(parts) {
   return { ...legacy, audioParts };
 }
 
+// A bare INVALID_ARGUMENT can mean model capability or a credential. Only
+// structured validation of portable text/role fields proves a request input error.
+const PORTABLE_INPUT_FIELDS = /^(?:contents\[\d+\]\.(?:role|parts\[\d+\]\.text)|(?:system_instruction|systemInstruction)\.parts\[\d+\]\.text)$/;
+function isTypedGenerateInputRejection(result) {
+  const error = result.data?.error;
+  if (result.status !== 400 || error?.status !== 'INVALID_ARGUMENT' || !Array.isArray(error.details)) return false;
+  const errors = error.details.filter(detail => detail?.['@type'] === 'type.googleapis.com/google.rpc.BadRequest');
+  return errors.length > 0 &&
+    error.details.every(detail => detail?.['@type'] === 'type.googleapis.com/google.rpc.BadRequest'
+      || detail?.['@type'] === 'type.googleapis.com/google.rpc.RequestInfo') &&
+    errors.every(detail => Array.isArray(detail.fieldViolations) && detail.fieldViolations.length > 0 &&
+      detail.fieldViolations.every(violation =>
+        typeof violation?.field === 'string' && PORTABLE_INPUT_FIELDS.test(violation.field)));
+}
+
 function hasNativeSignedHistory(history) {
   return Array.isArray(history) && history.some(turn =>
     turn?.role === 'model' && Array.isArray(turn.parts) && turn.parts.some(part =>
@@ -236,6 +251,8 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
   let lastKeyMasked = null;
   let model429Count = 0; // Consecutive 429 tracking for currentModel
   let deadlineExceeded = false;
+  let providerAttempts = 0;
+  let typedInputRejections = 0;
 
   for (let attempt = 0; attempt < config.maxRetries; attempt++) {
     if (signal?.aborted) return finishCancelled(currentModel, lastKeyMasked, retries);
@@ -274,6 +291,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     lastKeyMasked = maskKey(key);
 
     let result;
+    providerAttempts++;
     try {
       result = signal
         ? await generateContent(key, currentModel, prompt, options, effectiveTimeoutMs, { signal })
@@ -442,7 +460,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     const keyFailure = classifyKeyFailure(result);
     if (keyFailure) {
       await disableKey(key, keyFailure);
-      recordKeyFailure(lastKeyMasked).catch(() => {});
+      if (result.status !== 429) recordKeyFailure(lastKeyMasked).catch(() => {});
       logError({ type: keyFailure, model: currentModel, key_masked: lastKeyMasked, message: `Status ${result.status}: credential rejected` });
       recordFailureRateTick().catch(() => {});
       lastError = keyFailure;
@@ -451,8 +469,11 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
 
     // Handle 5xx and explicit 4xx switches (400, 404)
     if ([500, 502, 503, 504, 400, 404].includes(result.status) || (result.status === 429 && model429Count >= 3)) {
-      if (result.status !== 429) await returnKey(key);
-      recordKeyFailure(lastKeyMasked).catch(() => {});
+      if (result.status !== 429) {
+        await returnKey(key);
+        recordKeyFailure(lastKeyMasked).catch(() => {});
+      }
+      if (isTypedGenerateInputRejection(result)) typedInputRejections++;
 
       const type = String(result.status);
       await recordFailure(currentModel, result.status >= 500 ? '503' : 'other');
@@ -487,6 +508,13 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     return { error: result.data?.error?.message || 'Gemini API error', code: result.status, request_id: reqId, httpStatus: result.status };
   }
 
+  if (!deadlineExceeded && providerAttempts > 0 && typedInputRejections === providerAttempts) {
+    logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: Date.now() - wallStart,
+      status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
+    requestsTotal.inc({ model: currentModel ?? 'unknown', status: '400' });
+    return { error: 'The model provider rejected the request', code: 'REQUEST_REJECTED_UPSTREAM',
+      request_id: reqId, httpStatus: 400 };
+  }
   logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: deadlineExceeded ? 'deadline_exceeded' : 'exhausted', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
   requestsTotal.inc({ model: currentModel ?? 'unknown', status: deadlineExceeded ? 'deadline_exceeded' : 'exhausted' });
   if (deadlineExceeded) {

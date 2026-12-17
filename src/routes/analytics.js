@@ -19,6 +19,18 @@ const SERVICE_LABELS = {
 };
 const SERVICE_ORDER = ['web', 'flow', 'dictation', 'interview', 'api', 'legacy'];
 
+// Old zero milliseconds also encoded unmeasured failures. Only a measurement
+// flag can distinguish a real new zero; historical positive durations remain usable.
+const HAS_LEGACY_LATENCY = { $and: [
+  { $isNumber: '$latency_ms' },
+  { $gte: ['$latency_ms', 0] },
+  { $lte: ['$latency_ms', Number.MAX_SAFE_INTEGER] },
+  { $ne: ['$latency_measured', false] },
+  { $or: [{ $gt: ['$latency_ms', 0] }, { $eq: ['$latency_measured', true] }] },
+] };
+const LEGACY_LATENCY = { $cond: [HAS_LEGACY_LATENCY, '$latency_ms', null] };
+const LATENCY_SAMPLES = { $sum: { $cond: [HAS_LEGACY_LATENCY, 1, 0] } };
+
 function policyCeilingForProduct(product, overrides) {
   const ops = GATEWAY_CAPABILITY_PROFILES[product];
   if (!ops) return null;
@@ -131,16 +143,16 @@ export async function analyticsRoutes(fastify) {
     const matchFilter = Object.keys(matchStage).length > 0 ? [{ $match: matchStage }] : [];
 
     // Read each request once. Return only the small model/status groups.
-    // Count numeric samples separately to preserve Mongo $avg on missing latencies.
+    // Weight by measured samples, not request count, and retain compatible old numeric fallback.
     const groups = await db.collection('requests').aggregate([
       ...matchFilter,
       { $group: {
         _id: { model: '$model', status: '$status' },
         count: { $sum: 1 },
         retries: { $sum: '$retries' },
-        latency: { $sum: '$latency_ms' },
-        samples: { $sum: { $cond: [{ $isNumber: '$latency_ms' }, 1, 0] } },
-        maximum: { $max: '$latency_ms' },
+        latency: { $sum: LEGACY_LATENCY },
+        samples: LATENCY_SAMPLES,
+        maximum: { $max: LEGACY_LATENCY },
       } },
     ]).toArray();
     const byModel = new Map();
@@ -169,9 +181,10 @@ export async function analyticsRoutes(fastify) {
         total_retries: totals.retries,
         avg_latency_ms: average(totals),
         max_latency_ms: Math.round(totals.maximum),
+        latency_samples: totals.samples,
       } : null,
       by_model: [...byModel.values()].sort((a, b) => b.requests - a.requests).map(item => ({
-        model: item.model, requests: item.requests, success: item.success, avg_latency_ms: average(item),
+        model: item.model, requests: item.requests, success: item.success, avg_latency_ms: average(item), latency_samples: item.samples,
       })),
       by_status: Object.fromEntries(byStatus),
     };
@@ -210,7 +223,8 @@ export async function analyticsRoutes(fastify) {
           total:    { $sum: 1 },
           success:  { $sum: { $cond: [{ $eq: ['$status', 'success'] }, 1, 0] } },
           errors:   { $sum: { $cond: [{ $ne:  ['$status', 'success'] }, 1, 0] } },
-          avg_latency_ms: { $avg: '$latency_ms' },
+          avg_latency_ms: { $avg: LEGACY_LATENCY },
+          latency_samples: LATENCY_SAMPLES,
         },
       },
       { $sort: { '_id.year': 1, '_id.month': 1, '_id.day': 1, '_id.hour': 1 } },
@@ -248,7 +262,8 @@ export async function analyticsRoutes(fastify) {
           total_requests: { $sum: 1 },
           success_count:  { $sum: { $cond: [{ $eq: ['$status', 'success'] }, 1, 0] } },
           error_count:    { $sum: { $cond: [{ $ne:  ['$status', 'success'] }, 1, 0] } },
-          avg_latency_ms: { $avg: '$latency_ms' },
+          avg_latency_ms: { $avg: LEGACY_LATENCY },
+          latency_samples: LATENCY_SAMPLES,
           last_request:   { $max: '$created_at' },
         },
       },

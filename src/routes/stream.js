@@ -49,8 +49,15 @@ async function* completeSseLines(body, onData) {
   if (pending) yield pending;
 }
 
+const streamReceipt = Symbol('streamReceipt');
+
 export async function streamRoutes(fastify) {
   fastify.post('/v1/generate/stream', {
+    onRequest: async (request, reply) => {
+      request[streamReceipt] = randomUUID();
+      reply.header('X-Request-Id', request[streamReceipt]);
+      reply.header('X-Generation-Admission', 'not-admitted');
+    },
     bodyLimit: 20 * 1024 * 1024, // base64 images and files
     preHandler: [checkGenerationEnabled, validateGenerationInput, checkUserRateLimit],
     schema: {
@@ -104,7 +111,7 @@ export async function streamRoutes(fastify) {
     if (tools?.length) options.tools = tools;
     if (toolConfig) options.toolConfig = toolConfig;
 
-    const requestId = randomUUID();
+    const requestId = request[streamReceipt];
     const user = request.user;
     const userEmail = user?.email;
     // A signed-in session's server-verified client slot is lineage, not binary attestation.
@@ -240,6 +247,7 @@ export async function streamRoutes(fastify) {
 
       let result;
       try {
+        reply.header('X-Generation-Admission', 'admitted');
         result = await streamGenerateContent(key, currentModel, prompt ?? '', options, effectiveTimeoutMs, { signal });
         // Track for guaranteed teardown next iteration / on success.
         activeBodyStream = result.bodyStream ?? null;
@@ -381,7 +389,6 @@ export async function streamRoutes(fastify) {
         'Cache-Control': 'no-cache, no-transform',
         'Connection': 'keep-alive',
         'X-Accel-Buffering': 'no',
-        'X-Request-Id': requestId,
         'X-Model-Used': currentModel,
       };
       res.writeHead(200, headers);
@@ -600,6 +607,7 @@ export async function streamRoutes(fastify) {
           model: currentModel,
           api_key_masked: lastKeyMasked,
           latency_ms: duration,
+          latency_measured: duration >= 0,
           status: streamStatus,
           retries,
           prompt_length: promptLength,

@@ -4,6 +4,7 @@ import { buildUsage, parseClientControlFrame, providerUsageFrom, toClientFrame }
 
 const OPEN = 1;
 const MAX_PENDING_CALLS = 64;
+const MAX_TOOL_REFUSALS = 8;
 const MAX_CHECKPOINT_FAILURES = 3;
 const MAX_AUTH_FAILURES = 2;
 const CLOSE_GRACE_MS = 2000;
@@ -84,6 +85,8 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let pendingInbound = 0;
   let inbound = Promise.resolve();
   const pendingCalls = new Map();
+  const refusedToolCalls = new Set();
+  let providerGoAwaySent = false;
   let cleanupSpec = null;
   let cleanupState = 'idle'; // idle, running, done
   let cleanupQuiet = null;
@@ -407,6 +410,13 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
 
   function onUpstreamFrame(frame) {
     if (closed || phase === 'closing') return;
+    if (frame?.type === 'provider_going_away') {
+      if (phase === 'open' && !providerGoAwaySent) {
+        providerGoAwaySent = true;
+        sendJson({ type: 'warning', code: 'PROVIDER_GOING_AWAY' });
+      }
+      return;
+    }
     if (frame?.type === 'end') {
       return frame.clean === true
         ? finish({ code: LIVE_CLOSE.NORMAL, status: 'SUCCEEDED', reason: 'upstream_closed', graceful: true })
@@ -424,8 +434,22 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     }
     trackCleanup(out.json);
     if (out.json.type === 'tool_call') {
-      if (pendingCalls.size >= MAX_PENDING_CALLS) return sendJson({ type: 'warning', code: 'TOOL_NOT_ALLOWED' });
-      pendingCalls.set(out.json.call_id, out.json.name);
+      const { call_id, name } = out.json;
+      // Do not overwrite an active call or send more than one refusal for an ID.
+      if (pendingCalls.has(call_id) || refusedToolCalls.has(call_id)) return;
+      if (pendingCalls.size >= MAX_PENDING_CALLS) {
+        if (refusedToolCalls.size >= MAX_TOOL_REFUSALS) {
+          return finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'tool_capacity_exceeded', graceful: false });
+        }
+        refusedToolCalls.add(call_id);
+        if (refusedToolCalls.size === 1) sendJson({ type: 'warning', code: 'TOOL_BUSY' });
+        if (closed) return;
+        // The provider, not the client, owns this refused call. Send no arguments or tool output.
+        void sendUpstream({ type: 'tool_result', call_id, name, response: { error: 'Live tool capacity is busy. This request was not run.' } })
+          .catch(() => { if (!closed) finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'tool_refusal_send_failed', graceful: false }); });
+        return;
+      }
+      pendingCalls.set(call_id, name);
     }
     if (out.json.type === 'tool_cancel') for (const id of out.json.call_ids) pendingCalls.delete(id);
     const carriesText = (out.json.type === 'text' || out.json.type === 'transcript') && out.json.text.trim().length > 0;
