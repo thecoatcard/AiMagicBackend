@@ -2,9 +2,9 @@ import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
 import { getUser, getUserForLogin } from '../db/users.js';
 import { getRedis } from '../redis/client.js';
-import { createInstallation, getActiveInstallation, listActiveInstallations, revokeInstallation } from '../db/installations.js';
+import { createInstallation, getActiveInstallation, hasRevokedInstallation, listActiveInstallations, revokeInstallation } from '../db/installations.js';
 import { getMaxSessionsAdmin, getMaxSessionsUser } from '../redis/systemConfig.js';
-import { findActiveRefreshToken, issueRefreshToken, rotateRefreshToken, revokeRefreshFamily, revokeRefreshTokensForInstallation } from '../db/refreshTokens.js';
+import { findActiveRefreshToken, findRevokedRefreshBinding, issueRefreshToken, rotateRefreshToken, revokeRefreshFamily, revokeRefreshTokensForInstallation } from '../db/refreshTokens.js';
 
 export const ACCESS_TTL_SECONDS = 15 * 60;
 export const REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -131,7 +131,17 @@ export async function rotateInstallationSession(refreshToken, binding) {
   // Reject a mismatched device or product before consuming the refresh token.
   if (binding) {
     const result = await boundInstallation(refreshToken, binding);
-    if (result.status !== 'bound') return result;
+    if (result.status !== 'bound') {
+      // Preserve generic denial unless we can positively confirm a revoked Coatcard
+      // installation for this exact unexpired refresh credential and active account.
+      if (result.status === 'invalid' && !binding.web && binding.installationId) {
+        const installationId = binding.installationId;
+        const accountEmail = await findRevokedRefreshBinding(refreshToken, installationId);
+        if (accountEmail && await hasRevokedInstallation({ installationId, accountEmail, product: 'coatcard' }) &&
+            isActiveUser(await getUserForLogin(accountEmail))) return { status: 'installation_revoked' };
+      }
+      return result;
+    }
   }
   const rotated = await rotateRefreshToken(refreshToken, { ttlSeconds: REFRESH_TTL_SECONDS });
   if (rotated.status !== 'rotated') return rotated;
@@ -194,8 +204,12 @@ export async function validateInstallationAccessToken(token) {
       getActiveInstallation(payload.installation_id),
       getUser(payload.email),
     ]);
-    if (!installation || installation.account_email !== payload.email.toLowerCase() || installation.product !== payload.product) {
-      return { valid: false, reason: 'installation_revoked' };
+    const accountEmail = payload.email.toLowerCase();
+    if (!installation || installation.account_email !== accountEmail || installation.product !== payload.product) {
+      const revoked = !installation && isActiveUser(user) && await hasRevokedInstallation({
+        installationId: payload.installation_id, accountEmail, product: payload.product,
+      });
+      return { valid: false, reason: revoked ? 'installation_revoked' : 'invalid_token' };
     }
     if (!isActiveUser(user)) return { valid: false, reason: 'account_unavailable' };
     const result = {

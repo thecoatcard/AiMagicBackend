@@ -234,6 +234,9 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     const session = await rotateInstallationSession(request.body.refresh_token, {
       web: false, installationId: request.body.installation_id,
     });
+    if (session.status === 'installation_revoked') {
+      return reply.status(401).send({ error: 'installation_revoked', code: 'UNAUTHORIZED' });
+    }
     if (session.status === 'mismatch') {
       return reply.status(403).send({ error: 'Installation mismatch', code: 'FORBIDDEN' });
     }

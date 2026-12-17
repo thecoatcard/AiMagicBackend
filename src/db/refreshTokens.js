@@ -125,6 +125,16 @@ export async function findActiveRefreshToken(token) {
   });
 }
 
+// Advisory lookup only: never use this result to authorize a refresh.
+export async function findRevokedRefreshBinding(token, installationId) {
+  const row = await (await getDb()).collection(COLLECTION).findOne({
+    token_hash: hashRefreshToken(token), installation_id: installationId, used_at: null,
+    expires_at: { $gt: new Date() },
+  }, { projection: { account_email: 1, revoked_at: 1 } });
+  return row?.revoked_at instanceof Date && Number.isFinite(row.revoked_at.getTime())
+    ? row.account_email : null;
+}
+
 export async function revokeRefreshToken(token, reason = 'logout') {
   const tokenHash = hashRefreshToken(token);
   const record = await (await getDb()).collection(COLLECTION).findOne({ token_hash: tokenHash });

@@ -59,6 +59,13 @@ export async function revokeInstallation(installationId, reason = 'operator') {
   return result.modifiedCount === 1;
 }
 
+export async function hasRevokedInstallation({ installationId, accountEmail, product }) {
+  const row = await (await getDb()).collection(COLLECTION).findOne({
+    installation_id: installationId, account_email: accountEmail, product, state: 'revoked',
+  }, { projection: { revoked_at: 1 } });
+  return row?.revoked_at instanceof Date && Number.isFinite(row.revoked_at.getTime());
+}
+
 /**
  * Active installations of one product for an account, newest first.
  * The session limit is applied per product (web, flow, dictation, interview).

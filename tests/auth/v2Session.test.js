@@ -72,6 +72,7 @@ vi.mock('../../src/db/users.js', () => ({
 
 import { createInstallationSession, logoutInstallationSession, rotateInstallationSession, validateInstallationAccessToken } from '../../src/auth/v2Session.js';
 import { revokeInstallation } from '../../src/db/installations.js';
+import { revokeRefreshTokensForInstallation } from '../../src/db/refreshTokens.js';
 import { getMaxSessionsUser } from '../../src/redis/systemConfig.js';
 
 beforeEach(() => {
@@ -126,6 +127,44 @@ describe('v2 installation session lifecycle', () => {
     const second = await rotateInstallationSession(session.refreshToken, { web: true });
     expect(await validateInstallationAccessToken(second.accessToken)).toMatchObject({ valid: true, email });
   });
+
+  it('advises recovery only for a confirmed revoked Coatcard installation and its bound active account', async () => {
+    const session = await createInstallationSession({ ...input, product: 'coatcard', platform: 'windows' });
+    const id = session.installation.installation_id;
+    const binding = { web: false, installationId: id };
+    await revokeInstallation(id, 'operator');
+    await revokeRefreshTokensForInstallation(id, 'operator');
+    expect(await rotateInstallationSession(session.refreshToken, binding)).toEqual({ status: 'installation_revoked' });
+    expect(await validateInstallationAccessToken(session.accessToken)).toEqual({ valid: false, reason: 'installation_revoked' });
+    expect(state.refreshTokens).toHaveLength(1);
+    expect(state.refreshTokens[0].used_at).toBeNull();
+
+    state.users.get(input.accountEmail).status = 'blocked';
+    expect(await rotateInstallationSession(session.refreshToken, binding)).toEqual({ status: 'invalid' });
+    expect(await validateInstallationAccessToken(session.accessToken)).toEqual({ valid: false, reason: 'invalid_token' });
+  });
+
+  it.each(['refresh-family-only', 'no-installation-row', 'expired', 'consumed', 'different-product'])(
+    'keeps recovery unknown without authoritative proof (%s)',
+    async (scenario) => {
+      const session = await createInstallationSession({
+        ...input, product: scenario === 'different-product' ? 'flow' : 'coatcard', platform: 'windows',
+      });
+      const id = session.installation.installation_id;
+      if (scenario === 'no-installation-row') state.installations.length = 0;
+      else if (scenario !== 'refresh-family-only') await revokeInstallation(id, 'operator');
+      await revokeRefreshTokensForInstallation(id, 'operator');
+      if (scenario === 'expired') state.refreshTokens[0].expires_at = new Date(0);
+      if (scenario === 'consumed') state.refreshTokens[0].used_at = new Date();
+      expect(await rotateInstallationSession(session.refreshToken, { web: false, installationId: id }))
+        .toEqual({ status: 'invalid' });
+      if (scenario === 'no-installation-row') {
+        expect(await validateInstallationAccessToken(session.accessToken))
+          .toEqual({ valid: false, reason: 'invalid_token' });
+      }
+      expect(state.refreshTokens).toHaveLength(1);
+    },
+  );
 
   it('does not consume or revoke a token for another device or another session type', async () => {
     const web = await createInstallationSession(input);
