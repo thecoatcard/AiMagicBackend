@@ -6,7 +6,10 @@ vi.mock('prom-client', () => {
     inc() {}
   }
   class MockHistogram {
-    constructor(opts) { this.name = opts.name; }
+    constructor(opts) {
+      this.name = opts.name;
+      for (const registry of opts.registers ?? []) registry.registerMetric(this);
+    }
     observe() {}
   }
   class MockGauge {
@@ -14,8 +17,9 @@ vi.mock('prom-client', () => {
     set() {}
   }
   class MockRegistry {
-    registerMetric() {}
-    getMetricsAsJSON() { return Promise.resolve([]); }
+    entries = [];
+    registerMetric(metric) { this.entries.push(metric); }
+    getMetricsAsJSON() { return Promise.resolve(this.entries.map(({ name }) => ({ name }))); }
   }
   return {
     Registry: MockRegistry,
@@ -30,7 +34,7 @@ import {
   registry, requestsTotal, requestDuration, retriesTotal,
   keyCooldownsTotal, model503Total, modelTimeoutsTotal,
   activeKeysGauge, cooldownKeysGauge, queueSizeGauge,
-  workerActiveGauge, queueWaitDuration, batchCompletionDuration,
+  workerActiveGauge, queueWaitDuration,
 } from '../../src/metrics/index.js';
 
 describe('metrics', () => {
@@ -64,6 +68,11 @@ describe('metrics', () => {
     expect(cooldownKeysGauge).toBeDefined();
     expect(workerActiveGauge).toBeDefined();
     expect(queueWaitDuration).toBeDefined();
-    expect(batchCompletionDuration).toBeDefined();
+  });
+
+  it('does not publish an unimplemented whole-batch completion metric', async () => {
+    const names = (await registry.getMetricsAsJSON()).map(metric => metric.name);
+    expect(names).toContain('gemini_queue_wait_ms');
+    expect(names).not.toContain('gemini_batch_completion_ms');
   });
 });

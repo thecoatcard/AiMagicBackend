@@ -160,7 +160,7 @@ async function triggerDailySummary() {
   ]);
 
   notifyAdminDailySummary({
-    date:            new Date().toISOString().slice(0, 10),
+    date:            startUtc.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }),
     totalRequests:   stats?.totalRequests   ?? 0,
     successRequests: stats?.successRequests ?? 0,
     errorRequests:   stats?.errorRequests   ?? 0,

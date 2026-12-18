@@ -50,6 +50,26 @@ describe('warmupRedis()', () => {
 });
 
 describe('syncAllBackups()', () => {
+  it('refreshes the second target when a required operation fails on the first', async () => {
+    vi.clearAllMocks();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    loadSystemConfigFromDb.mockRejectedValueOnce(new Error('fixture down'));
+    try {
+      await expect(syncAllBackups()).rejects.toMatchObject({
+        name: 'AggregateError',
+        message: 'Redis synchronization failed for 1 of 2 targets',
+        errors: [expect.objectContaining({ message: 'Redis target #1 did not synchronize' })],
+      });
+      expect(loadSystemConfigFromDb).toHaveBeenCalledTimes(2);
+      const [first, second] = loadSystemConfigFromDb.mock.calls;
+      expect(first[0]).not.toBe(second[0]);
+      expect(first[0].quit).toHaveBeenCalledOnce();
+      expect(second[0].quit).toHaveBeenCalledOnce();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   beforeEach(() => { vi.clearAllMocks(); });
 
   it('should warm up all configured Redis instances', async () => {

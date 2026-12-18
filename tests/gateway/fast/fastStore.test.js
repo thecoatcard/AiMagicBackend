@@ -1,6 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const redisMock = vi.hoisted(() => ({ eval: vi.fn() }));
+const redisMock = vi.hoisted(() => ({ eval: vi.fn(), get: vi.fn(), hmget: vi.fn(), hgetall: vi.fn() }));
+const admissions = vi.hoisted(() => ({
+  find: vi.fn(), create: vi.fn(), claim: vi.fn(), discard: vi.fn(), adopt: vi.fn(),
+}));
+vi.mock('../../../src/gateway/executionIndexes.js', () => ({ ensureGatewayExecutionIndexes: vi.fn(async () => {}) }));
+vi.mock('../../../src/db/admissions.js', async original => ({
+  ...await original(), findGatewayAdmissionReplay: admissions.find, createOrGetAdmission: admissions.create,
+  claimAdmissionReservationAndDispatch: admissions.claim, discardUnclaimedAdmission: admissions.discard,
+  adoptGatewayFastReceipt: admissions.adopt,
+}));
 const readiness = vi.hoisted(() => ({ ensure: vi.fn(), enabled: vi.fn() }));
 const pipeline = {
   eval: vi.fn(),
@@ -10,7 +19,7 @@ const pipeline = {
 };
 
 vi.mock('../../../src/redis/client.js', () => ({
-  getRedis: () => ({ multi: () => pipeline, eval: redisMock.eval }),
+  getRedis: () => ({ multi: () => pipeline, ...redisMock }),
 }));
 vi.mock('../../../src/redis/gatewayReservation.js', async importOriginal => ({
   ...(await importOriginal()),
@@ -18,7 +27,7 @@ vi.mock('../../../src/redis/gatewayReservation.js', async importOriginal => ({
   isGatewayQuotaRecoveryEnabled: readiness.enabled,
 }));
 
-const { ADMIT_LUA, PERSIST_STREAM, fastAdmit, fastFinish } = await import('../../../src/gateway/fast/fastStore.js');
+const { ADMIT_LUA, PERSIST_STREAM, fastAdmit, fastFinish, findFastAdmissionReplay } = await import('../../../src/gateway/fast/fastStore.js');
 
 const lease = { accountEmail: 'user@test.com', installationId: 'inst-1', product: 'dictation', reservationId: 'res-1', leaseToken: 'tok' };
 
@@ -29,6 +38,27 @@ describe('fastFinish', () => {
     pipeline.xadd.mockClear();
     pipeline.exec.mockReset();
     pipeline.exec.mockResolvedValue([]);
+  });
+
+  it('counts fast enqueues only from a confirmed stream receipt, without changing the original return', async () => {
+    const freshness = { observe: vi.fn() };
+    const job = { request_id: 'r1', attempts: [{}] };
+    const args = { lease, requestId: 'r1', state: 'SUCCEEDED', usage: null, job, releaseLease: false };
+    pipeline.exec.mockResolvedValueOnce(null).mockResolvedValueOnce([[null, 1], [null, '42-0']]);
+    await fastFinish(args, { freshness });
+    expect(freshness.observe).not.toHaveBeenCalled();
+    await fastFinish(args, { freshness });
+    expect(freshness.observe).toHaveBeenCalledExactlyOnceWith('queued', 'r1');
+  });
+
+  it('updates status only through the guarded Lua command and still queues persistence', async () => {
+    const job = { request_id: 'r1', state: 'SUCCEEDED' };
+    pipeline.exec.mockResolvedValueOnce([[null, 0], [null, '42-0']]);
+    await fastFinish({ lease, requestId: 'r1', state: 'SUCCEEDED', usage: null, job, releaseLease: false });
+    expect(pipeline.eval).toHaveBeenCalledWith(expect.stringContaining("'request_id'"), 1,
+      'gateway:fast:req:r1', 'r1', 'SUCCEEDED', 'null', expect.any(Number), 86400);
+    expect(pipeline.hset).not.toHaveBeenCalled();
+    expect(pipeline.xadd).toHaveBeenCalledOnce();
   });
 
   it('adds the persist job without a MAXLEN cap', async () => {
@@ -42,6 +72,18 @@ describe('fastFinish', () => {
   });
 });
 
+beforeEach(() => {
+  redisMock.get.mockReset().mockResolvedValue(null);
+  redisMock.hgetall.mockReset().mockResolvedValue({});
+  admissions.find.mockReset().mockResolvedValue(null);
+  admissions.create.mockReset().mockResolvedValue({ status: 'created', admission: { request_id: 'fixture-id' } });
+  admissions.claim.mockReset().mockResolvedValue({ status: 'transitioned' });
+  admissions.discard.mockReset().mockResolvedValue(undefined);
+  admissions.adopt.mockReset().mockImplementation(async (_, receipt) => ({
+    request_id: receipt.requestId, payload_hash: receipt.payloadHash, state: receipt.state, created_at: new Date(receipt.createdMs),
+  }));
+});
+
 const admitInput = {
   request: { accountEmail: 'user@test.com', installationId: 'inst-1', product: 'dictation', operation: 'chat',
     idempotencyKey: 'idem-1', payload: { a: 1 } },
@@ -49,6 +91,24 @@ const admitInput = {
     quotaTtlSeconds: 86400, leaseTtlSeconds: 120 },
   maxProviderMs: 60_000,
 };
+it('reads matching fast receipts without triggering quota admission and rejects mismatched pointer scope', async () => {
+  const { canonicalPayloadHash } = await import('../../../src/db/admissions.js');
+  const { request } = admitInput;
+  const meta = { account_email: request.accountEmail, installation_id: request.installationId,
+    product: request.product, operation: request.operation, idempotency_key: request.idempotencyKey };
+  const tuple = ['id-1', canonicalPayloadHash(request.payload), 'SUCCEEDED', String(Date.now()), JSON.stringify(meta)];
+  redisMock.eval.mockClear();
+  readiness.ensure.mockClear();
+  redisMock.get.mockResolvedValue('id-1');
+  redisMock.hmget.mockResolvedValue(tuple);
+  await expect(findFastAdmissionReplay(request)).resolves.toEqual({ status: 'replayed', requestId: 'id-1', state: 'SUCCEEDED' });
+  await expect(findFastAdmissionReplay({ ...request, payload: { a: 2 } })).resolves.toEqual({ status: 'conflict', requestId: 'id-1' });
+  await expect(findFastAdmissionReplay({ ...request, installationId: 'other' })).rejects.toThrow('could not be verified');
+  expect(redisMock.get).toHaveBeenCalledWith(expect.stringMatching(/^gateway:fast:idem:[a-f0-9]{64}$/));
+  expect(readiness.ensure).not.toHaveBeenCalled();
+  expect(redisMock.eval).not.toHaveBeenCalled();
+});
+
 // eval(script, numKeys, ...keys, ...argv): ARGV[15] sits at 2 + 6 keys + 14 values.
 const FLAG_INDEX = 2 + 6 + 14;
 

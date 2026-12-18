@@ -1,5 +1,6 @@
 import { getActiveCredentialMaterial } from '../db/credentials.js';
 import { batchEmbedContents, embedContent } from '../services/gemini.js';
+import { classifyProviderError, isConnectPhaseError, rateLimitScope } from './providerErrors.js';
 
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -8,6 +9,7 @@ const MAX_TOTAL_TEXT_BYTES = 64 * 1024;
 const MAX_DIMENSIONS = 3072;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_OBSERVED_TOKEN_COUNT = 2_147_483_647;
+const RETRY_STATUSES = new Set([401, 403, 429, 500, 502, 503, 504]);
 
 function observedUsage(metadata) {
   if (metadata === null || typeof metadata !== 'object' || Array.isArray(metadata)) return null;
@@ -61,13 +63,17 @@ export function createGeminiEmbedDispatch({
   }
 
   return async context => {
+    let validated = false;
+    let sent = false;
     try {
       const { credentialId, credentialLease, signal } = context;
       if (typeof credentialId !== 'string' || !UUID.test(credentialId) || !(signal instanceof AbortSignal)) {
         throw new Error('Invalid dispatch context');
       }
+      validated = true;
+      context.beginProviderPreparation?.();
       signal.throwIfAborted();
-      const key = useCachedCredential
+      const key = useCachedCredential || context.credentialKey !== undefined
         ? context.credentialKey ?? null
         : credentialLease
           ? await getActiveCredentialMaterial(credentialId, { lease: credentialLease })
@@ -75,7 +81,7 @@ export function createGeminiEmbedDispatch({
       signal.throwIfAborted();
       if (key === null) {
         log.warn('[gateway] embed failed: credential_not_active', { requestId: context.requestId, model: providerModel });
-        return { status: 'FAILED', usage: null };
+        return { status: 'FAILED', usage: null, retryable: true };
       }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
@@ -83,6 +89,8 @@ export function createGeminiEmbedDispatch({
         signal, maxResponseBytes, outputDimensionality: dimensions,
         ...(useCachedCredential && { keyIsMaterial: true }),
       };
+      context.markProviderDispatched?.();
+      sent = true;
       const result = inputs.length === 1
         ? await embedContent(key, providerModel, inputs[0], undefined, transport)
         : await batchEmbedContents(key, providerModel, inputs, undefined, transport);
@@ -93,12 +101,23 @@ export function createGeminiEmbedDispatch({
       if (status < 200 || status >= 300) {
         // Status and model only. The provider body is never logged.
         log.warn(`[gateway] embed failed: provider_status:${status}`, { requestId: context.requestId, model: providerModel });
-        return { status: 'FAILED', usage };
+        return { status: 'FAILED', usage, retryable: RETRY_STATUSES.has(status), providerStatus: status,
+          providerErrorClass: classifyProviderError(status, parseError ? null : data),
+          ...(status === 429 && { providerRateScope: rateLimitScope(parseError ? null : data) }) };
       }
+      if (status === 204) return { status: 'FAILED', usage };
       if (parseError) throw new Error('Incomplete Gemini embedding response');
 
-      return { status: 'SUCCEEDED', value: { embeddings: readVectors(data, inputs.length, dimensions) }, usage };
-    } catch {
+      try {
+        return { status: 'SUCCEEDED', value: { embeddings: readVectors(data, inputs.length, dimensions) }, usage };
+      } catch {
+        // A complete, parsed reply with unusable vectors is a known failure, not an unknown transport outcome.
+        return { status: 'FAILED', usage };
+      }
+    } catch (error) {
+      if (!context?.signal?.aborted && ((validated && !sent) || isConnectPhaseError(error))) {
+        return { status: 'FAILED', usage: null, retryable: true };
+      }
       // Keep provider bodies, credentials and abort reasons inside the adapter.
       throw new Error('Gemini embedding dispatch did not confirm an outcome');
     }

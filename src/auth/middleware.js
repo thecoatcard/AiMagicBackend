@@ -4,7 +4,7 @@ import { mobileStaffRole } from './roles.js';
 import { getPublicUser, getUser } from '../db/users.js';
 import { config } from '../config.js';
 import jwt from 'jsonwebtoken';
-import { isAccountSessionActive, isSupportSessionActive } from './supportImpersonation.js';
+import { isSupportActorBindingActive, isSupportSessionActive } from './supportImpersonation.js';
 import { validateInstallationAccessToken } from './v2Session.js';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -14,9 +14,8 @@ const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
  * Attaches { email, sessionId, role, impersonated? } to request.user on success.
  * Also checks that the user's account is not blocked.
  *
- * Impersonation: legacy impersonation tokens remain self-contained for
- * compatibility. New support sessions also require the active owner session
- * and Redis support-session marker. Both are read-only.
+ * Both owner support flows require an active owner binding and support-session
+ * marker. Older unbound tokens cannot be renewed or used to read records.
  */
 export async function authenticate(request, reply) {
   const path = request.routeOptions?.url ?? request.url;
@@ -82,24 +81,30 @@ export async function authenticate(request, reply) {
   }
 
   if (rawPayload.impersonated) {
-    if (rawPayload.supportSession && tokenFromQuery) {
+    if (tokenFromQuery) {
       return reply.status(403).send({ error: 'Support tokens cannot be used in URLs', code: 'FORBIDDEN' });
     }
     // Block mutating actions for impersonated sessions
     if (MUTATING_METHODS.has(request.method)) {
       return reply.status(403).send({ error: 'Impersonated sessions are read-only', code: 'IMPERSONATION_READ_ONLY' });
     }
-    let effectiveRole = rawPayload.role ?? 'user';
-    if (rawPayload.supportSession) {
-      // New support-tab tokens remain bound to the owner's live session and
-      // both accounts' current state. Legacy impersonation tokens stay on the
-      // compatibility path until the web UI has migrated.
-      const [actor, target, active, supportActive] = await Promise.all([
-        getUser(rawPayload.impersonator),
-        getUser(rawPayload.email),
-        isAccountSessionActive(rawPayload.impersonator, rawPayload.impersonatorSessionId),
-        isSupportSessionActive(rawPayload.jti),
-      ]);
+    if (rawPayload.supportSession !== true) {
+      return reply.status(401).send({ error: 'Support session must be reissued', code: 'UNAUTHORIZED' });
+    }
+    let effectiveRole;
+    {
+      // Each read rechecks both accounts, the owner's binding, and the tab marker.
+      let actor, target, active, supportActive;
+      try {
+        [actor, target, active, supportActive] = await Promise.all([
+          getUser(rawPayload.impersonator),
+          getUser(rawPayload.email),
+          isSupportActorBindingActive(rawPayload.impersonator, rawPayload.impersonatorSessionId, rawPayload.impersonatorBinding),
+          isSupportSessionActive(rawPayload.jti),
+        ]);
+      } catch {
+        return reply.status(503).send({ error: 'Support authorization service is unavailable', code: 'UNAVAILABLE' });
+      }
       const owner = actor?.role === 'owner' || rawPayload.impersonator === config.ownerEmail;
       if (!actor || actor.status !== 'active' || !owner || !target || target.status !== 'active' || !active || !supportActive) {
         return reply.status(401).send({ error: 'Support session revoked', code: 'UNAUTHORIZED' });
@@ -111,6 +116,7 @@ export async function authenticate(request, reply) {
       role:         effectiveRole,
       impersonated: true,
       impersonator: rawPayload.impersonator,
+      supportSession: true,
     };
     return;
   }

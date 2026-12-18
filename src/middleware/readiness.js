@@ -1,10 +1,14 @@
 // Startup gate: the HTTP server listens first, bootstrap runs in the background.
-// Until it finishes, /v1/* answers 503 with a stable code. /health stays 200.
+// Until it finishes, /v1/* and /health/ready answer 503. /health stays live.
 
 let ready = false;
 
 export function markReady() {
   ready = true;
+}
+
+export function markNotReady() {
+  ready = false;
 }
 
 export function isReady() {

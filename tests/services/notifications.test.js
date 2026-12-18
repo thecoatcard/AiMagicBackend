@@ -2,10 +2,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('../../src/services/email.js', () => ({ sendEmail: vi.fn().mockResolvedValue({}) }));
 vi.mock('../../src/services/alertThrottle.js', () => ({
-  shouldSendAlert: vi.fn().mockResolvedValue(true),
+  deliverThrottledAlert: vi.fn(async (_key, _time, deliver) => deliver()),
 }));
 vi.mock('../../src/config.js', () => ({
-  config: { ownerEmail: 'owner@test.com' },
+  config: { ownerEmail: 'owner@test.com', emailApiSecret: 'fixture-secret' },
 }));
 vi.mock('../../src/redis/systemConfig.js', () => ({
   getSystemConfig: vi.fn().mockResolvedValue('1'),
@@ -57,6 +57,30 @@ describe('notifications', () => {
     await notifyQuotaWarning('user@test.com', { used: 3, limit: 10, resetInSeconds: 3600 });
     await new Promise(r => setTimeout(r, 10));
     expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it('records eligible admin alert types without changing throttle or suppressing notification attempts', async () => {
+    const { config } = await import('../../src/config.js');
+    const { incidentCorrelationShadow } = await import('../../src/gateway/incidentCorrelationShadow.js');
+    const { deliverThrottledAlert } = await import('../../src/services/alertThrottle.js');
+    const observe = vi.spyOn(incidentCorrelationShadow, 'observe').mockImplementationOnce(() => { throw new Error('offline'); });
+    const prior = config.gatewayDecisionShadowEnabled;
+    config.gatewayDecisionShadowEnabled = true;
+    try {
+      await notifyAdminNoKeys();
+      expect(observe).toHaveBeenCalledExactlyOnceWith('adminNoKeys');
+      expect(sendEmail).toHaveBeenCalledExactlyOnceWith('owner@test.com', 'adminNoKeys', {});
+      deliverThrottledAlert.mockResolvedValueOnce({ status: 'suppressed' });
+      await notifyAdminNoKeys();
+      expect(observe).toHaveBeenCalledTimes(1);
+      expect(sendEmail).toHaveBeenCalledTimes(1);
+      await notifyNewDeviceLogin('user@test.com');
+      expect(observe).toHaveBeenCalledTimes(1);
+      expect(sendEmail).toHaveBeenCalledTimes(2);
+    } finally {
+      config.gatewayDecisionShadowEnabled = prior;
+      observe.mockRestore();
+    }
   });
 
   it('notifyAdminNoKeys should send to owner', async () => {

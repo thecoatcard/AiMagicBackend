@@ -2,51 +2,26 @@ import { randomUUID } from 'node:crypto';
 import { ADMISSION_STATES as STATE } from '../../db/admissions.js';
 import { gatewayUsageScope, normalizeGatewayUsage } from '../../db/gatewayUsageEvents.js';
 import { dispatchWithSignal } from '../executeGatewayRequest.js';
+import { planGatewayRetry } from '../retryPlanning.js';
 import { fastAdmit, fastFinish } from './fastStore.js';
 import { keyRing } from './keyRing.js';
 import { sharedProviderPool } from '../sharedProviderPool.js';
+import { createFastFinishPublisher, waitForFinishWork } from './fastFinishPublisher.js';
 
 const MAX_ATTEMPTS = 9;
-const RETRY_BUFFER_MAX = 1_000;
-const RETRY_EVERY_MS = 5_000;
+const finishPublisher = createFastFinishPublisher();
 
-// Finish work runs after the response is ready. The set lets shutdown wait for it.
+// Provider lease release can also finish after the response.
 const pending = new Set();
-// Jobs whose Redis write failed. They are retried here until Redis answers.
-const retryBuffer = [];
-let retryTimer = null;
 
 function runInBackground(task) {
   const tracked = task.finally(() => pending.delete(tracked)).catch(() => {});
   pending.add(tracked);
 }
 
-function scheduleRetry() {
-  if (retryTimer || retryBuffer.length === 0) return;
-  retryTimer = setTimeout(async () => {
-    retryTimer = null;
-    const batch = retryBuffer.splice(0);
-    for (const args of batch) {
-      try { await fastFinish(args); } catch { if (retryBuffer.length < RETRY_BUFFER_MAX) retryBuffer.push(args); }
-    }
-    scheduleRetry();
-  }, RETRY_EVERY_MS);
-  retryTimer.unref?.();
-}
-
-function finishInBackground(deps, args) {
-  runInBackground(Promise.resolve().then(() => deps.finish(args)).catch(() => {
-    if (retryBuffer.length < RETRY_BUFFER_MAX) retryBuffer.push(args);
-    scheduleRetry();
-  }));
-}
-
-/** Waits for finish writes that are still running. Used at shutdown and in tests. */
+/** One bounded flush of finish/release work, used at shutdown and in tests. */
 export async function flushFastFinishes() {
-  await Promise.allSettled([...pending]);
-  if (retryBuffer.length === 0) return;
-  const batch = retryBuffer.splice(0);
-  await Promise.allSettled(batch.map(args => fastFinish(args)));
+  await Promise.all([waitForFinishWork([...pending]), finishPublisher.flush()]);
 }
 
 function safeUsage(usage) {
@@ -60,7 +35,7 @@ function safeUsage(usage) {
  * output moves to another key or model.
  */
 export async function executeFastRequest({
-  request, reservation, credentialId, maxProviderMs, signal, dispatch, retry,
+  request, reservation, credentialId, maxProviderMs, signal, dispatch, retry, credentialExcludeIds = [],
   releaseConcurrencyOnDisconnect = request.product === 'api' && request.operation === 'api_chat',
 }, deps = { admit: fastAdmit, finish: fastFinish, ring: keyRing }) {
   const { credential_id: firstCredential } = gatewayUsageScope({ ...request, credentialId });
@@ -91,20 +66,22 @@ export async function executeFastRequest({
     const { requestId, lease, createdMs } = admitted;
     const leaseMs = reservation.leaseTtlSeconds * 1000;
 
-    let candidate = { credentialId: firstCredential, dispatch };
+    let candidate = { credentialId: firstCredential, dispatch, credentialExcludeIds };
     let result = null;
     for (let attemptNumber = 1; attemptNumber <= MAX_ATTEMPTS && !result; attemptNumber++) {
       timing.attempts = attemptNumber;
       let id = gatewayUsageScope({ ...request, credentialId: candidate.credentialId }).credential_id;
       const leaseStarted = performance.now();
-      const durable = pool && await pool.acquire({ credentialId: id, product: request.product, ttlMs: maxProviderMs });
+      const excludeIds = candidate.credentialExcludeIds ?? [];
+      const durable = pool && await pool.acquire({ credentialId: id, product: request.product, ttlMs: maxProviderMs,
+        ...(excludeIds.length && { excludeIds }) });
       if (durable) id = durable.credentialId;
-      let token = pool ? durable?.leaseToken : deps.ring.lease(id, maxProviderMs);
+      let token = pool ? durable?.leaseToken : excludeIds.includes(id) ? null : deps.ring.lease(id, maxProviderMs);
       if (!pool && !token) {
-        // The picked key was taken since it was chosen. Take any other free key.
-        const selection = { product: request.product, excludeIds: [id] };
+        // A lease race must respect the same model-specific exclusions as the selection.
+        const selection = { product: request.product, excludeIds: [...new Set([id, ...excludeIds])] };
         const other = api ? deps.ring.selectCached(selection) : await deps.ring.select(selection);
-        if (other) { id = other; token = deps.ring.lease(id, maxProviderMs); }
+        if (other && !selection.excludeIds.includes(other)) { id = other; token = deps.ring.lease(id, maxProviderMs); }
       }
       if (!token) {
         finalState = attemptNumber === 1 ? STATE.CANCELLED : STATE.FAILED;
@@ -121,14 +98,15 @@ export async function executeFastRequest({
 
       let outcome = { status: STATE.CANCELLED };
       let latencyMs = null;
+      const attemptDeadlineAtMs = performance.now() + Math.max(remaining, 0);
       if (key !== null && remaining > 0 && !signal?.aborted) {
+        const started = performance.now();
         const timeout = AbortSignal.timeout(remaining);
         const dispatchSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
-        const started = performance.now();
-        outcome = await dispatchWithSignal(context => {
-          providerMayHaveRun = true;
-          return candidate.dispatch(context);
-        }, { requestId, attemptId: attempt.attempt_id, credentialId: id, credentialKey: key, signal: dispatchSignal });
+        outcome = await dispatchWithSignal(candidate.dispatch,
+          { requestId, attemptId: attempt.attempt_id, credentialId: id, credentialKey: key,
+            signal: dispatchSignal, deadlineAtMs: started + remaining },
+          () => { providerMayHaveRun = true; });
         latencyMs = Math.ceil(performance.now() - started);
         timing.provider = (timing.provider ?? 0) + latencyMs;
       } else if (key === null) {
@@ -138,13 +116,13 @@ export async function executeFastRequest({
 
       let next = null;
       if (outcome.status === STATE.FAILED && outcome.retryable === true && retry && attemptNumber < MAX_ATTEMPTS && !signal?.aborted) {
-        try {
-          next = await retry({
-            attemptNumber, providerStatus: outcome.providerStatus, providerErrorClass: outcome.providerErrorClass,
-            providerRateScope: outcome.providerRateScope, credentialId: id,
-          });
-        } catch { next = null; }
-        if (next && typeof next.dispatch !== 'function') next = null;
+        next = await planGatewayRetry(retry, {
+          attemptNumber, providerStatus: outcome.providerStatus, providerErrorClass: outcome.providerErrorClass,
+          providerRateScope: outcome.providerRateScope, credentialId: id,
+          ...(!durable && { canReacquireLocalCredential: () =>
+            deps.ring.canReacquireForModel?.({ product: request.product, id, token }) === true }),
+          ...(outcome.retryReason && { retryReason: outcome.retryReason }),
+        }, { deadlineAtMs: attemptDeadlineAtMs, signal });
       }
       attempts.push({ ...attempt, status: outcome.status, latency_ms: latencyMs, retries: attemptNumber - 1,
         ...(next && { retry_planned: true }), usage: safeUsage(outcome.usage) });
@@ -156,8 +134,9 @@ export async function executeFastRequest({
       finalState = outcome.status;
       result = outcome.status === STATE.SUCCEEDED
         ? { status: 'succeeded', requestId, value: outcome.value,
-            ...(safeUsage(outcome.usage) && { usage: safeUsage(outcome.usage) }) }
-        : { status: outcome.status.toLowerCase(), requestId };
+            ...(safeUsage(outcome.usage) && { usage: safeUsage(outcome.usage) }),
+            ...(outcome.finishReason === 'MAX_TOKENS' && { finishReason: 'MAX_TOKENS' }) }
+        : { status: outcome.preparationDeadline ? 'unavailable' : outcome.status.toLowerCase(), requestId };
     }
     return result ?? { status: 'failed', requestId };
   } catch {
@@ -177,7 +156,7 @@ export async function executeFastRequest({
       const usage = [...attempts].reverse().find(item => item.status === STATE.SUCCEEDED)?.usage ?? last?.usage ?? null;
       console.info('[gateway] fast timing', { requestId: admitted.requestId, totalMs: Math.round(performance.now() - begun), ...timing });
       // Everything below runs after the result is returned, so the response never waits for it.
-      finishInBackground(deps, {
+      finishPublisher.publish(args => deps.finish(args), {
         lease: admitted.lease,
         requestId: admitted.requestId,
         state,

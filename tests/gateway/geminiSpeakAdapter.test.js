@@ -39,6 +39,61 @@ describe('createGeminiSpeakDispatch()', () => {
     expect(wav.readUInt32LE(24)).toBe(24000);
   });
 
+  it('assembles all compatible audio chunks in order', async () => {
+    stores.generate.mockResolvedValue({ status: 200, data: { candidates: [{ finishReason: 'STOP',
+      content: { parts: [
+        { inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AQI=' } },
+        { inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: 'AwQ=' } },
+      ] },
+    }] } });
+    const result = await run();
+    expect(Buffer.from(result.value.audio, 'base64').subarray(44)).toEqual(Buffer.from([1, 2, 3, 4]));
+  });
+
+  it('does not return only the start of a clip with incompatible chunk rates', async () => {
+    stores.generate.mockResolvedValue({ status: 200, data: { candidates: [{ content: { parts: [
+      { inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AQI=' } },
+      { inlineData: { mimeType: 'audio/pcm;rate=16000', data: 'AwQ=' } },
+    ] } }] } });
+    await expect(run()).rejects.toThrow('did not confirm an outcome');
+  });
+
+  it('rejects MIME prefixes that are not the supported PCM codec', async () => {
+    stores.generate.mockResolvedValue({ status: 200, data: { candidates: [{ content: { parts: [
+      { inlineData: { mimeType: 'audio/pcm-extra;rate=24000', data: 'AQI=' } },
+    ] } }] } });
+    await expect(run()).rejects.toThrow('did not confirm an outcome');
+  });
+
+  it.each(['audio/pcm;rate=unknown', 'audio/pcm;rate=24000hz', 'audio/pcm;rate=24000;rate=16000'])
+    ('rejects a malformed explicit sample rate (%s)', async mimeType => {
+      stores.generate.mockResolvedValue({ status: 200, data: { candidates: [{ content: { parts: [
+        { inlineData: { mimeType, data: 'AQI=' } },
+      ] } }] } });
+      await expect(run()).rejects.toThrow('did not confirm an outcome');
+    });
+
+  it('does not play the decodable prefix of corrupted PCM text', async () => {
+    stores.generate.mockResolvedValue({ status: 200, data: { candidates: [{ content: { parts: [
+      { inlineData: { mimeType: 'audio/pcm', data: 'AQI=invalid' } },
+    ] } }] } });
+    await expect(run()).rejects.toThrow('did not confirm an outcome');
+  });
+
+  it('rejects an incomplete 16-bit sample instead of producing a malformed WAV', async () => {
+    stores.generate.mockResolvedValue({ status: 200, data: { candidates: [{ content: { parts: [
+      { inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AQID' } },
+    ] } }] } });
+    await expect(run()).rejects.toThrow('did not confirm an outcome');
+  });
+
+  it.each(['MAX_TOKENS', 'SAFETY'])('does not return partial audio after %s', async finishReason => {
+    stores.generate.mockResolvedValue({ status: 200, data: { candidates: [{ finishReason, content: { parts: [
+      { inlineData: { mimeType: 'audio/pcm', data: 'AQI=' } },
+    ] } }], usageMetadata: { totalTokenCount: 2 } } });
+    await expect(run()).resolves.toEqual({ status: 'FAILED', usage: { source: 'observed', totalTokens: 2 } });
+  });
+
   it('fails retryably on a provider quota error', async () => {
     stores.generate.mockResolvedValue({ status: 429, data: { error: { status: 'RESOURCE_EXHAUSTED' } } });
     await expect(run()).resolves.toMatchObject({ status: 'FAILED', retryable: true, providerStatus: 429 });

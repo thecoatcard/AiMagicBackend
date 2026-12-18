@@ -4,9 +4,11 @@ import { config } from '../../config.js';
 import { getSystemConfig } from '../../redis/systemConfig.js';
 
 const REFRESH_MS = 5_000;
+let currentUpdate = Symbol();
 
 /** '1' turns the fast path on, '0' off, anything else follows the environment default. */
 export function applyFastPathSetting(value) {
+  currentUpdate = Symbol();
   config.fastPathOverride = value === '1' ? true : value === '0' ? false : null;
 }
 
@@ -15,9 +17,28 @@ export function applyFastPathSetting(value) {
  * is picked up. A failed read keeps the last known value. Returns a function that stops it.
  */
 export function startFastPathRefresh({ read = () => getSystemConfig('gateway_fast_path') } = {}) {
-  const refresh = () => read().then(applyFastPathSetting).catch(() => {});
-  refresh();
+  let stopped = false;
+  let inFlight = false;
+  async function refresh() {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    const update = Symbol();
+    currentUpdate = update;
+    try {
+      const value = await read();
+      // An owner update or a newer watcher superseded this Redis read.
+      if (!stopped && currentUpdate === update) applyFastPathSetting(value);
+    } catch {
+      // A transient Redis fault leaves the last known value intact.
+    } finally {
+      inFlight = false;
+    }
+  }
+  void refresh();
   const timer = setInterval(refresh, REFRESH_MS);
   timer.unref?.();
-  return () => clearInterval(timer);
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
 }

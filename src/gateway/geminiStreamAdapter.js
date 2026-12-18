@@ -1,12 +1,15 @@
 import { getActiveCredentialMaterial } from '../db/credentials.js';
 import { streamGenerateContent } from '../services/gemini.js';
-import { buildProviderOptions } from './geminiRequestOptions.js';
+import { buildProviderOptions, emptyTextRecovery } from './geminiRequestOptions.js';
+import { createStructuredStreamObserver } from './structuredOutputShadow.js';
+import { isObservedProviderTimeout } from './largeDocumentShadow.js';
 import { classifyProviderError, isConnectPhaseError, rateLimitScope, readErrorBody } from './providerErrors.js';
 
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_OBSERVED_TOKEN_COUNT = 2_147_483_647;
-const OWN_STOPS = new Set(['STREAM_LIMIT', 'STREAM_DRAIN_TIMEOUT']);
+const TRAILING_USAGE_GRACE_MS = 250;
+const OWN_STOPS = new Set(['STREAM_LIMIT', 'STREAM_DRAIN_TIMEOUT', 'PROVIDER_STREAM_ERROR']);
 // Fixed reasons this adapter raises itself. Anything else is logged by error name only, never by message.
 const KNOWN_REASONS = new Set([
   'Unexpected stream part', 'Invalid Gemini stream', 'Unexpected finish', 'Stream ended without a finish reason',
@@ -71,6 +74,7 @@ export function createGeminiStreamDispatch({
         throw new Error('Invalid dispatch context');
       }
       validContext = true;
+      context.beginProviderPreparation?.();
       signal.throwIfAborted();
       // The fast path passes a cached key, so no database read happens here.
       const key = useCachedCredential || context.credentialKey !== undefined
@@ -85,7 +89,9 @@ export function createGeminiStreamDispatch({
       }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
+      context.markProviderDispatched?.();
       providerRequestSent = true;
+      const providerStarted = performance.now();
       const result = await streamGenerateContent(key, providerModel, text, providerOptions, undefined, {
         signal,
         ...(useCachedCredential && { keyIsMaterial: true }),
@@ -115,59 +121,154 @@ export function createGeminiStreamDispatch({
         };
       }
 
-      // Headers are sent only now, so earlier failures stay plain JSON.
-      await sink.start(context.requestId, providerModel);
-
+      // Commit the downstream stream only when there is deliverable output.
+      // A confirmed empty attempt can otherwise never fall back.
       const decoder = new TextDecoder('utf-8', { fatal: true });
       let usage = null;
       let finished = false;
       let refused = false;
+      let trailingTimer;
+      const trailingDeadline = new Error('Trailing provider usage deadline');
+      let hasVisibleText = false;
+      let leadingWhitespace = '';
+      const structured = request?.responseFormat === 'json' && typeof context.observeStructuredOutput === 'function'
+        ? createStructuredStreamObserver({ objectOnly: context.shadowJsonObject === true }) : null;
       let pending = '';
+      let skipLeadingLf = false;
+      let dataLines = [];
+      let eventBytes = 0;
       let received = 0;
 
-      async function handleLine(line) {
-        if (!line.startsWith('data:')) return;
-        const chunk = JSON.parse(line.slice(5));
-        usage = observedUsage(chunk?.usageMetadata) ?? usage;
+      function assertLineLimit(line) {
+        if (Buffer.byteLength(line, 'utf8') > maxLineBytes) {
+          throw Object.assign(new Error('Line limit'), { code: 'STREAM_LIMIT' });
+        }
+      }
+
+      function beginTrailingGrace() {
+        // Never extend the grace period on later frames. Destruction unblocks a
+        // held read; the exact local error is separate from a provider failure.
+        const budget = Number.isFinite(context.deadlineAtMs)
+          ? Math.max(0, context.deadlineAtMs - performance.now() - 20) : TRAILING_USAGE_GRACE_MS;
+        trailingTimer ??= setTimeout(() => body.destroy(trailingDeadline), Math.min(TRAILING_USAGE_GRACE_MS, budget));
+      }
+
+      async function finishEvent() {
+        if (!dataLines.length) return;
+        const data = dataLines.join('\n').trim();
+        dataLines = [];
+        eventBytes = 0;
+        if (!data || data === '[DONE]') return; // A marker is not evidence of a Gemini finish reason by itself.
+        const chunk = JSON.parse(data);
+        const newUsage = observedUsage(chunk?.usageMetadata);
+        if (newUsage) {
+          usage = { ...usage, ...newUsage };
+          context.observeUsage?.(usage);
+        }
+        if (chunk?.error != null) throw Object.assign(new Error('Provider ended the stream with an error'), { code: 'PROVIDER_STREAM_ERROR' });
         const candidate = Array.isArray(chunk?.candidates) ? chunk.candidates[0] : null;
+        const block = chunk?.promptFeedback?.blockReason;
+        if (typeof block === 'string' && block && block !== 'BLOCK_REASON_UNSPECIFIED') {
+          refused = true;
+          beginTrailingGrace();
+          return;
+        }
+        if (refused) return;
+        const terminal = candidate?.finishReason;
+        if (terminal && terminal !== 'FINISH_REASON_UNSPECIFIED' && terminal !== 'STOP' && terminal !== 'MAX_TOKENS') {
+          // Classify the whole event before exposing any of its content.
+          refused = true;
+          finished = true;
+          finishReason = 'PROVIDER_REFUSAL';
+          beginTrailingGrace();
+          return;
+        }
+        // After semantic completion, only usage/error metadata can matter.
+        if (finished) return;
         for (const part of candidate?.content?.parts ?? []) {
           if (part?.thought === true) continue;
           if (typeof part?.text !== 'string') throw new Error('Unexpected stream part');
           if (part.text.length === 0) continue;
           if (part.text.includes(key)) throw new Error('Invalid Gemini stream');
+          structured?.append(part.text);
+          if (!hasVisibleText) {
+            if (!part.text.trim()) {
+              leadingWhitespace += part.text;
+              if (Buffer.byteLength(leadingWhitespace) > Math.min(maxLineBytes, 4096)) {
+                throw Object.assign(new Error('Whitespace prefix limit'), { code: 'STREAM_LIMIT' });
+              }
+              continue;
+            }
+            try { context.observeFirstText?.(performance.now() - providerStarted); } catch { /* Advisory instrumentation only. */ }
+            await sink.start(context.requestId, providerModel);
+            hasVisibleText = true;
+            if (leadingWhitespace) {
+              await sink.delta(leadingWhitespace);
+              leadingWhitespace = '';
+            }
+          }
           await sink.delta(part.text);
         }
-        if (candidate?.finishReason) {
-          finishReason = candidate.finishReason;
-          // SAFETY, RECITATION and the like are an answer from the provider, not a lost outcome.
-          if (!['STOP', 'MAX_TOKENS'].includes(candidate.finishReason)) refused = true;
+        if (terminal === 'STOP' || terminal === 'MAX_TOKENS') {
+          finishReason = terminal;
           finished = true;
+          beginTrailingGrace();
         }
+      }
+
+      async function handleLine(line) {
+        assertLineLimit(line);
+        if (line === '') return finishEvent();
+        if (line !== 'data' && !line.startsWith('data:')) return;
+        const value = line.slice(5).replace(/^ /, '');
+        eventBytes += Buffer.byteLength(value, 'utf8') + (dataLines.length ? 1 : 0);
+        if (eventBytes > maxLineBytes || dataLines.length >= 4096) {
+          throw Object.assign(new Error('Provider event limit'), { code: 'STREAM_LIMIT' });
+        }
+        dataLines.push(value);
+      }
+
+      async function consume(text) {
+        if (!text) return;
+        if (skipLeadingLf && text[0] === '\n') text = text.slice(1);
+        skipLeadingLf = false;
+        const combined = pending + text;
+        const endings = /[\r\n]/g;
+        let offset = 0;
+        for (let match; (match = endings.exec(combined)) !== null;) {
+          await handleLine(combined.slice(offset, match.index));
+          if (match[0] === '\r') {
+            if (combined[endings.lastIndex] === '\n') endings.lastIndex++;
+            else if (endings.lastIndex === combined.length) skipLeadingLf = true;
+          }
+          offset = endings.lastIndex;
+        }
+        pending = combined.slice(offset);
+        assertLineLimit(pending);
       }
 
       try {
         for await (const piece of body) {
           received += piece.byteLength;
           if (received > maxUpstreamBytes) throw Object.assign(new Error('Upstream limit'), { code: 'STREAM_LIMIT' });
-          pending += decoder.decode(piece, { stream: true });
-          let newline = pending.indexOf('\n');
-          while (newline !== -1) {
-            await handleLine(pending.slice(0, newline).replace(/\r$/, ''));
-            pending = pending.slice(newline + 1);
-            newline = pending.indexOf('\n');
-          }
-          if (pending.length > maxLineBytes) throw Object.assign(new Error('Line limit'), { code: 'STREAM_LIMIT' });
+          await consume(decoder.decode(piece, { stream: true }));
         }
-        pending += decoder.decode();
-        if (pending.length > 0) await handleLine(pending.replace(/\r$/, ''));
+        await consume(decoder.decode());
+        if (pending.length > 0) await handleLine(pending);
+        await finishEvent(); // Preserve compatibility with a complete final JSON event at clean EOF.
       } catch (error) {
-        // Our own bounds stop the upstream request and are a known failure.
-        if (OWN_STOPS.has(error?.code)) {
-          log.warn(`[gateway] stream failed: ${error.code.toLowerCase()}`, { requestId: context.requestId, model: providerModel });
-          return { status: 'FAILED', usage };
+        if (error !== trailingDeadline || (!finished && !refused) || signal.aborted) {
+          // Our own bounds stop the upstream request and are a known failure.
+          if (OWN_STOPS.has(error?.code)) {
+            log.warn(`[gateway] stream failed: ${error.code.toLowerCase()}`, { requestId: context.requestId, model: providerModel });
+            return { status: 'FAILED', usage };
+          }
+          throw error;
         }
-        throw error;
+      } finally {
+        clearTimeout(trailingTimer);
       }
+      signal.throwIfAborted();
       // A known refusal is a known failure. Output may already be sent, so it is not retried.
       if (refused) {
         log.warn('[gateway] stream failed: finish_reason', { requestId: context.requestId, model: providerModel, finishReason });
@@ -175,8 +276,14 @@ export function createGeminiStreamDispatch({
       }
       // An early end without a finish reason is ambiguous, never a success.
       if (!finished) throw new Error('Stream ended without a finish reason');
-      return { status: 'SUCCEEDED', value: null, usage };
+      if (!hasVisibleText) return { status: 'FAILED', usage, ...(finishReason === 'STOP' && emptyTextRecovery(request)) };
+      try { if (structured) context.observeStructuredOutput(structured.finish(finishReason)); }
+      catch { /* Advisory validation never changes a stream result. */ }
+      return { status: 'SUCCEEDED', value: null, usage,
+        ...(finishReason === 'MAX_TOKENS' && { finishReason }) };
     } catch (error) {
+      try { if (providerRequestSent && isObservedProviderTimeout(error, context.signal)) context.observeDocumentTimeout?.(); }
+      catch { /* Advisory instrumentation only. */ }
       // Never sent, or failed while connecting (no response yet): a retry is safe.
       if ((validContext && !providerRequestSent) || (!body && isConnectPhaseError(error))) {
         log.warn('[gateway] stream failed: before_provider_response', { requestId: context?.requestId, model: providerModel });

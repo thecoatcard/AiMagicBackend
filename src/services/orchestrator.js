@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from 'crypto';
 import { config } from '../config.js';
+import { observeRetrievalEfficiency } from '../gateway/retrievalEfficiencyShadow.js';
 import { getKey, returnKey, cooldownKey, disableKey, recordKeySuccess, recordKeyFailure, isPoolExhausted, classifyKeyFailure } from '../redis/keyPool.js';
 import { isCredentialError, settleCredentialError, CREDENTIALS_UNAVAILABLE_CODE, CREDENTIALS_UNAVAILABLE_MESSAGE } from '../credentials/credentialFailure.js';
 import { generateContent, embedContent, batchEmbedContents, generateImage } from './gemini.js';
@@ -7,6 +8,7 @@ import { recordSuccess, recordFailure, getBestModel } from '../redis/modelHealth
 import { ALL_SUPPORTED_MODELS, getActiveFallbackModels, getImageModels } from '../redis/modelConfig.js';
 import { logRequest, logError } from '../db/logger.js';
 import { requestedLegacyModality } from '../db/legacyRequestModality.js';
+import { hasNativeSignedHistory, legacyGenerationFamily, legacyModelCandidates } from '../gateway/textModelSelection.js';
 import { notifyAdminNoKeys } from './notifications.js';
 import { recordFailureRateTick, isHivemindRuntimeEnabled } from '../redis/systemConfig.js';
 import { isHivemindEnabled, retrieveContext, storeContext, buildContextPrefix } from './hivemind.js';
@@ -34,7 +36,7 @@ export function maskKey(key) {
 
 const GENERATE_FINISH_REASONS = new Set([
   'STOP', 'MAX_TOKENS', 'SAFETY', 'RECITATION', 'LANGUAGE', 'OTHER',
-  'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'MALFORMED_FUNCTION_CALL',
+  'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'MALFORMED_FUNCTION_CALL', 'MALFORMED_RESPONSE',
   'IMAGE_SAFETY', 'UNEXPECTED_TOOL_CALL', 'TOO_MANY_TOOL_CALLS',
   'MISSING_THOUGHT_SIGNATURE', 'NO_IMAGE', 'IMAGE_PROHIBITED_CONTENT',
   'IMAGE_OTHER', 'IMAGE_RECITATION',
@@ -82,6 +84,28 @@ function publicGenerateParts(parts, { includeCalls, signatureAllowed }) {
     }
     return typeof part.text === 'string' && part.text ? [{ text: part.text, ...signature }] : [];
   });
+}
+
+const OUTPUT_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const MAX_OUTPUT_IMAGES = 16;
+const MAX_OUTPUT_IMAGE_CHARS = 16 * 1024 * 1024;
+
+function collectImages(parts) {
+  const images = [];
+  let encodedChars = 0;
+  for (const part of parts) {
+    if (part?.thought) continue;
+    const { mimeType, data } = part?.inlineData ?? {};
+    if (!OUTPUT_IMAGE_MIME_TYPES.has(mimeType)) continue;
+    if (typeof data !== 'string' || data.length === 0 || data.length > MAX_OUTPUT_IMAGE_CHARS - encodedChars ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(data) || images.length === MAX_OUTPUT_IMAGES) return [];
+    const canonical = Buffer.from(data, 'base64').toString('base64');
+    if (!canonical || (data !== canonical && data !== canonical.replace(/=+$/, ''))) return [];
+    encodedChars += canonical.length;
+    if (encodedChars > MAX_OUTPUT_IMAGE_CHARS) return [];
+    images.push({ mimeType, data: canonical });
+  }
+  return images;
 }
 
 // Bound additional multipart representation and decoding work without changing the legacy first-part field.
@@ -145,12 +169,42 @@ function isTypedGenerateInputRejection(result) {
         typeof violation?.field === 'string' && PORTABLE_INPUT_FIELDS.test(violation.field)));
 }
 
-function hasNativeSignedHistory(history) {
-  return Array.isArray(history) && history.some(turn =>
-    turn?.role === 'model' && Array.isArray(turn.parts) && turn.parts.some(part =>
-      typeof part?.thoughtSignature === 'string' && part.thoughtSignature.length > 0 &&
-      part.thoughtSignature !== 'skip_thought_signature_validator' &&
-      (typeof part.text === 'string' || typeof part.functionCall?.name === 'string')));
+function getKeyBefore(deadline, signal) {
+  const remaining = deadline - Date.now();
+  if (signal?.aborted || remaining <= 0) {
+    return Promise.resolve({ cause: signal?.aborted ? 'cancelled' : 'deadline' });
+  }
+  return new Promise((resolve, reject) => {
+    let ended = false;
+    const clear = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+    };
+    const stop = cause => {
+      if (ended) return;
+      ended = true;
+      clear();
+      resolve({ cause });
+    };
+    const cancel = () => stop('cancelled');
+    const timer = setTimeout(() => stop('deadline'), remaining);
+    signal?.addEventListener('abort', cancel, { once: true });
+    Promise.resolve().then(() => ended ? null : getKey()).then(key => {
+      if (ended) {
+        // Redis may have acquired the key even though the caller stopped waiting.
+        if (key) void Promise.resolve().then(() => returnKey(key)).catch(() => {});
+        return;
+      }
+      ended = true;
+      clear();
+      resolve({ key });
+    }, error => {
+      if (ended) return;
+      ended = true;
+      clear();
+      reject(error);
+    });
+  });
 }
 
 /**
@@ -180,7 +234,7 @@ function hasNativeSignedHistory(history) {
  * | Retries exhausted           | Return RETRIES_EXHAUSTED (503)                 |
  * | Other status code           | Return immediately (no retry)                  |
  */
-export async function runGenerate({ prompt, model, options = {}, requestId, userEmail, signal } = {}) {
+export async function runGenerate({ prompt, model, options = {}, requestId, userEmail, signal, observeFirstProviderStatus } = {}) {
   const reqId = requestId ?? randomUUID();
   const wallStart = Date.now();
   const deadline = Date.now() + config.maxRetryWallMs;
@@ -206,7 +260,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
 
   // ── Hivemind: retrieve relevant prior context for this user ────────────
   const hivemindRuntimeOn = Boolean(userEmail && prompt && isHivemindEnabled()) &&
-    await isHivemindRuntimeEnabled().catch(() => true);
+    await isHivemindRuntimeEnabled().catch(() => false);
   if (signal?.aborted) return finishCancelled();
   if (hivemindRuntimeOn) {
     try {
@@ -231,7 +285,9 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
 
   // No other model may see this signed history. Existing same-model key retries
   // are independent of this fallback sequence.
-  const fallbackModels = nativeSigned ? [model] : [...new Set(await getActiveFallbackModels())];
+  const family = legacyGenerationFamily(options.responseModalities);
+  const fallbackModels = nativeSigned ? [model] : legacyModelCandidates(
+    family === 'image' ? await getImageModels() : await getActiveFallbackModels(), family, options);
   const triedModels = new Set();
   async function nextFallback(prioritizeConfiguredOrder = false) {
     const remaining = fallbackModels.filter(candidate => !triedModels.has(candidate));
@@ -260,6 +316,11 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
   let deadlineExceeded = false;
   let providerAttempts = 0;
   let typedInputRejections = 0;
+  let recoveredEmpty = false;
+  const plainTextOnly = !nativeSigned && typeof prompt === 'string' && Boolean(prompt.trim()) &&
+    !options.parts?.length && !options.tools?.length && !options.toolConfig && !options.files?.length && !options.images?.length &&
+    !options.history?.some(turn => turn?.role === 'function' || turn?.parts?.length) &&
+    (!options.responseModalities || options.responseModalities.every(type => type === 'TEXT'));
 
   for (let attempt = 0; attempt < config.maxRetries; attempt++) {
     if (signal?.aborted) return finishCancelled(currentModel, lastKeyMasked, retries);
@@ -271,9 +332,6 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       deadlineExceeded = true;
       break;
     }
-    // Respect both the per-attempt config timeout and the remaining wall-clock budget
-    const effectiveTimeoutMs = Math.min(config.requestTimeoutMs, Math.max(1000, remaining));
-
     // Circuit breaker: fast-fail if pool is completely exhausted
     const exhausted = attempt > 0 && await isPoolExhausted();
     if (signal?.aborted) return finishCancelled(currentModel, lastKeyMasked, retries);
@@ -284,11 +342,18 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       return { error: 'Key pool exhausted — all keys in cooldown', code: 'POOL_EXHAUSTED', request_id: reqId, httpStatus: 503 };
     }
 
-    const key = await getKey();
-    if (signal?.aborted) {
+    const { key, cause } = await getKeyBefore(deadline, signal);
+    if (cause === 'cancelled' || signal?.aborted) {
       if (key) await returnKey(key);
       return finishCancelled(currentModel, key ? maskKey(key) : lastKeyMasked, retries);
     }
+    const providerBudget = deadline - Date.now();
+    if (cause === 'deadline' || providerBudget <= 0) {
+      if (key) await returnKey(key);
+      deadlineExceeded = true;
+      break;
+    }
+    const effectiveTimeoutMs = Math.min(config.requestTimeoutMs, providerBudget);
     if (!key) {
       logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
       requestsTotal.inc({ model: currentModel ?? 'unknown', status: 'no_keys' });
@@ -345,6 +410,9 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       return finishCancelled(currentModel, lastKeyMasked, retries);
     }
 
+    try { if (providerAttempts === 1) observeFirstProviderStatus?.(result?.status); }
+    catch { /* Shadow observations never change generation or retries. */ }
+
     // Non-JSON upstream response: treat as a transient model-level error and switch model
     if (result.parseError) {
       await returnKey(key);
@@ -361,26 +429,26 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     }
 
     if (result.status === 200) {
-      await Promise.all([returnKey(key), recordSuccess(currentModel, result.latencyMs)]);
-      recordKeySuccess(lastKeyMasked).catch(() => {});
-      model429Count = 0; // Success -> reset counter
-      logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'success', retries, prompt_length: prompt?.length ?? 0, usage_metadata: result.data?.usageMetadata, user_email: userEmail });
-      requestsTotal.inc({ model: currentModel, status: 'success' });
-      requestDuration.observe({ model: currentModel }, Date.now() - wallStart);
-      if (retries > 0) retriesTotal.inc({ model: currentModel }, retries);
+      await returnKey(key);
+      const measureResult = () => {
+        requestDuration.observe({ model: currentModel }, Date.now() - wallStart);
+        if (retries > 0) retriesTotal.inc({ model: currentModel }, retries);
+      };
       const candidate = result.data?.candidates?.[0];
       const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
       const finishReason = generateFinishReason(result.data, candidate);
+      const malformed = finishReason === 'MALFORMED_FUNCTION_CALL' || finishReason === 'MALFORMED_RESPONSE';
       const includeCalls = finishReason === undefined || finishReason === 'STOP';
       const gemma = currentModel.startsWith('gemma-4');
-      let visibleParts = publicGenerateParts(parts, {
+      let visibleParts = publicGenerateParts(malformed ? [] : parts, {
         includeCalls,
         signatureAllowed: !gemma && (finishReason === undefined || finishReason === 'STOP'),
       });
       let responseText = visibleParts.map(p => p.text ?? '').join('');
 
-      const audioResponse = collectAudio(parts);
+      const audioResponse = collectAudio(malformed ? [] : parts);
       const audioData = audioResponse.audio;
+      const images = includeCalls && options.responseModalities?.includes('IMAGE') ? collectImages(parts) : [];
 
       const functionCalls = visibleParts.flatMap(p => p.functionCall ? [p.functionCall] : []);
 
@@ -394,22 +462,45 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       }
 
       // Detect empty response: provider returned 200 but no usable content
-      if (!responseText && !audioData && functionCalls.length === 0) {
-        logError({ type: 'empty_response', model: currentModel, key_masked: lastKeyMasked, message: 'Provider returned 200 with no usable content' });
-        logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'empty', retries, prompt_length: prompt?.length ?? 0, user_email: userEmail });
-        requestsTotal.inc({ model: currentModel, status: 'empty' });
-        const failedUsage = finishReason === 'MALFORMED_FUNCTION_CALL' ? publicGenerateUsage(result.data) : undefined;
+      if (!responseText.trim() && !audioData && images.length === 0 && functionCalls.length === 0) {
+        const failedUsage = publicGenerateUsage(result.data);
+        const confirmedEmptyText = finishReason === 'STOP' && !result.data?.promptFeedback?.blockReason &&
+          (candidate?.content?.parts == null || Array.isArray(candidate.content.parts)) && parts.every(part => part?.thought === true || (typeof part?.text === 'string' && !part.text.trim() && !part.inlineData && !part.functionCall));
+        if (plainTextOnly && confirmedEmptyText && !recoveredEmpty && attempt + 1 < config.maxRetries &&
+            Date.now() < deadline && !signal?.aborted) {
+          const nextModel = await nextFallback(true);
+          if (nextModel && Date.now() < deadline && !signal?.aborted) {
+            recoveredEmpty = true;
+            logError({ type: 'empty_response_retry', request_id: reqId, model: currentModel, key_masked: lastKeyMasked,
+              ...(failedUsage && { usage_metadata: failedUsage }) });
+            currentModel = nextModel;
+            model429Count = 0;
+            continue;
+          }
+        }
+        measureResult();
+        const status = malformed ? 'error' : 'empty';
+        logError({ type: malformed ? 'malformed_response' : 'empty_response', model: currentModel, key_masked: lastKeyMasked, message: 'Provider returned 200 with no usable content' });
+        logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status, retries, prompt_length: prompt?.length ?? 0, user_email: userEmail, ...(failedUsage && { usage_metadata: failedUsage }) });
+        requestsTotal.inc({ model: currentModel, status });
         return {
           error: 'Provider returned no content',
-          code: finishReason === 'MALFORMED_FUNCTION_CALL' ? finishReason : 'EMPTY_RESPONSE',
+          code: malformed ? finishReason : 'EMPTY_RESPONSE',
           ...(finishReason ? { finishReason } : {}),
-          ...(failedUsage ? { usageMetadata: failedUsage } : {}),
+          ...(malformed && failedUsage ? { usageMetadata: failedUsage } : {}),
           request_id: reqId,
           httpStatus: 502,
         };
       }
 
       // ── Hivemind: store prompt+response for future context retrieval ────
+      measureResult();
+      await recordSuccess(currentModel, result.latencyMs);
+      recordKeySuccess(lastKeyMasked).catch(() => {});
+      model429Count = 0; // Success -> reset counter
+      logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'success', retries, prompt_length: prompt?.length ?? 0, usage_metadata: result.data?.usageMetadata, user_email: userEmail });
+      requestsTotal.inc({ model: currentModel, status: 'success' });
+
       if (hivemindRuntimeOn && isHivemindEnabled() && userEmail && prompt && (responseText || audioData || functionCalls.length > 0)) {
         const snippet = prompt.slice(0, 200) + '\n---\n' + (responseText || (functionCalls.length > 0 ? '[Function Call]' : '[Audio response]')).slice(0, 300);
         // Idempotency guard: BullMQ retries can dispatch the same logical
@@ -430,6 +521,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       return {
         text: responseText,
         ...audioResponse,
+        ...(images.length > 0 && { images }),
         functionCalls: functionCalls.length > 0 ? functionCalls : null,
         ...(visibleParts.length ? { parts: visibleParts } : {}),
         ...(finishReason ? { finishReason } : {}),
@@ -517,10 +609,25 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
 /**
  * Core embedding logic with retry and key rotation.
  */
-export async function runEmbed({ text, model, requestId, userEmail } = {}) {
+function usableEmbedding(data, input) {
+  const valid = vector => Array.isArray(vector) && vector.length > 0 && Array.from(vector).every(Number.isFinite);
+  if (!Array.isArray(input)) return valid(data?.embedding?.values);
+  const items = data?.embeddings;
+  if (!Array.isArray(items) || items.length !== input.length || !valid(items[0]?.values)) return false;
+  const dimensions = items[0].values.length;
+  return Array.from(items).every(item => valid(item?.values) && item.values.length === dimensions);
+}
+
+export async function runEmbed({ text, model, requestId, userEmail, signal } = {}) {
   const reqId = requestId ?? randomUUID();
   const currentModel = model ?? 'gemini-embedding-2-preview';
-  const deadline = Date.now() + config.maxRetryWallMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + config.maxRetryWallMs;
+  const finishCancelled = (masked, retries) => {
+    logRequest({ request_id: reqId, model: currentModel, api_key_masked: masked, latency_ms: Date.now() - startedAt,
+      status: 'cancelled', retries, user_email: userEmail });
+    return { error: 'The request was cancelled', code: 'REQUEST_CANCELLED', request_id: reqId, httpStatus: 499 };
+  };
 
   let lastError = null;
   let retries = 0;
@@ -529,6 +636,7 @@ export async function runEmbed({ text, model, requestId, userEmail } = {}) {
   let deadlineExceeded = false;
 
   for (let attempt = 0; attempt < config.maxRetries; attempt++) {
+    if (signal?.aborted) return finishCancelled(lastKeyMasked, retries);
     if (attempt > 0) retries++;
 
     const remaining = deadline - Date.now();
@@ -536,16 +644,28 @@ export async function runEmbed({ text, model, requestId, userEmail } = {}) {
       deadlineExceeded = true;
       break;
     }
-    const effectiveTimeoutMs = Math.min(config.requestTimeoutMs, Math.max(1000, remaining));
 
     // Circuit breaker: fast-fail if pool is completely exhausted
-    if (attempt > 0 && await isPoolExhausted()) {
+    const exhausted = attempt > 0 && await isPoolExhausted();
+    if (signal?.aborted) return finishCancelled(lastKeyMasked, retries);
+    if (exhausted) {
       logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, user_email: userEmail });
       notifyAdminNoKeys();
-      return { error: 'Key pool exhausted — all keys in cooldown', code: 'POOL_EXHAUSTED', request_id: reqId, httpStatus: 503 };
+      return { error: 'Key pool exhausted - all keys in cooldown', code: 'POOL_EXHAUSTED', request_id: reqId, httpStatus: 503 };
     }
 
-    const key = await getKey();
+    const { key, cause } = await getKeyBefore(deadline, signal);
+    if (cause === 'cancelled' || signal?.aborted) {
+      if (key) await returnKey(key);
+      return finishCancelled(key ? maskKey(key) : lastKeyMasked, retries);
+    }
+    const providerBudget = deadline - Date.now();
+    if (cause === 'deadline' || providerBudget <= 0) {
+      if (key) await returnKey(key);
+      deadlineExceeded = true;
+      break;
+    }
+    const effectiveTimeoutMs = Math.min(config.requestTimeoutMs, providerBudget);
     if (!key) {
       logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, user_email: userEmail });
       notifyAdminNoKeys();
@@ -555,12 +675,14 @@ export async function runEmbed({ text, model, requestId, userEmail } = {}) {
 
     let result;
     try {
-      if (Array.isArray(text)) {
-        result = await batchEmbedContents(key, currentModel, text, effectiveTimeoutMs);
-      } else {
-        result = await embedContent(key, currentModel, text, effectiveTimeoutMs);
-      }
+      const embed = Array.isArray(text) ? batchEmbedContents : embedContent;
+      result = signal ? await embed(key, currentModel, text, effectiveTimeoutMs, { signal })
+        : await embed(key, currentModel, text, effectiveTimeoutMs);
     } catch (err) {
+      if (signal?.aborted) {
+        await returnKey(key);
+        return finishCancelled(lastKeyMasked, retries);
+      }
       if (isCredentialError(err)) {
         if (await settleCredentialError(key, err) === 'skip') continue;
         logError({ type: 'credential', model: currentModel, key_masked: lastKeyMasked, message: err.code });
@@ -581,6 +703,10 @@ export async function runEmbed({ text, model, requestId, userEmail } = {}) {
       return { error: err.message, code: 'UPSTREAM_ERROR', request_id: reqId, httpStatus: 502 };
     }
 
+    if (signal?.aborted) {
+      await returnKey(key);
+      return finishCancelled(lastKeyMasked, retries);
+    }
     if (result.parseError) {
       await returnKey(key);
       await recordFailure(currentModel, 'other');
@@ -591,7 +717,15 @@ export async function runEmbed({ text, model, requestId, userEmail } = {}) {
     }
 
     if (result.status === 200) {
-      await Promise.all([returnKey(key), recordSuccess(currentModel, result.latencyMs)]);
+      await returnKey(key);
+      if (!usableEmbedding(result.data, text)) {
+        const usage = publicGenerateUsage(result.data);
+        logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs,
+          status: 'empty', retries, user_email: userEmail, ...(usage && { usage_metadata: usage }) });
+        requestsTotal.inc({ model: currentModel, status: 'empty' });
+        return { error: 'Provider returned no usable embedding', code: 'EMPTY_RESPONSE', request_id: reqId, httpStatus: 502 };
+      }
+      await recordSuccess(currentModel, result.latencyMs);
       logRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'success', retries, user_email: userEmail });
       requestsTotal.inc({ model: currentModel, status: 'success' });
       return {
@@ -799,6 +933,7 @@ export async function runImageGeneration({ prompt, options = {}, requestId, user
  * @returns {Promise<number[]|null>} - Embedding vector or null on failure
  */
 async function _embedForHivemind(text) {
+  observeRetrievalEfficiency(config.gatewayDecisionShadowEnabled, 'embedding_requested');
   const result = await runEmbed({ text, model: config.hivemindEmbeddingModel });
   if (result.error) {
     try { hivemindEmbeddingsTotal.inc({ operation: 'retrieve', status: 'failure' }); } catch { /* metrics outage */ }
@@ -818,9 +953,9 @@ async function _embedAndStore(userEmail, snippet) {
       try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: 'failure' }); } catch { /* metrics outage */ }
       return;
     }
-    try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: 'success' }); } catch { /* metrics outage */ }
-    const vector = result.embedding?.values ?? null;
-    if (vector) await storeContext(userEmail, snippet, vector);
+    const stored = await storeContext(userEmail, snippet, result.embedding?.values);
+    try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: stored ? 'success' : 'failure' }); }
+    catch { /* metrics outage */ }
   } catch (err) {
     try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: 'failure' }); } catch { /* metrics outage */ }
     console.warn('[Hivemind] embedAndStore error:', err.message);

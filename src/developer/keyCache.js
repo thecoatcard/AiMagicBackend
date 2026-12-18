@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { credentialMatchesAccount } from '../auth/credentialIdentity.js';
 import Redis from 'ioredis';
 import { config } from '../config.js';
 import { findDeveloperKeyByHash } from '../db/developerApiKeys.js';
@@ -82,13 +83,12 @@ async function withInvalidationDeadline(publish) {
   }
 }
 
-async function lookupInMongo(hash) {
-  const record = await findDeveloperKeyByHash(hash);
+async function materializeGrant(record) {
   if (!record) return { accountEmail: null, value: null };
 
   const accountEmail = record.account_email;
-  const user = await getUser(accountEmail);
-  if (!user) return { accountEmail, value: null };
+  const user = await getUser(accountEmail, { authOnly: true });
+  if (!credentialMatchesAccount(record.account_id, user)) return { accountEmail, value: null };
   const expiresAt = user.premium_expires_at;
 
   return {
@@ -110,6 +110,10 @@ async function lookupInMongo(hash) {
   };
 }
 
+async function lookupInMongo(hash) {
+  return materializeGrant(await findDeveloperKeyByHash(hash));
+}
+
 /** Creates an isolated L1 and subscriber, with injectable Redis and clock. */
 export function createKeyCache({
   getRedis = getActiveRedis,
@@ -117,6 +121,7 @@ export function createKeyCache({
   createStandbyRedis = openStandbyRedis,
   redisEvents,
   now = Date.now,
+  requireFreshPositive = false,
 } = {}) {
   const memory = new Map();
   let cacheRedis = null;
@@ -143,6 +148,14 @@ export function createKeyCache({
     return entry.value;
   }
 
+  async function confirmCachedGrant(hash, value) {
+    if (!requireFreshPositive || !value || value.revoked === true) return value;
+    // A subscriber gap on another process cannot keep a revoked key usable.
+    const current = await findDeveloperKeyByHash(hash);
+    if (!current || current.key_id !== value.keyId || current.account_email !== value.accountEmail) return null;
+    return (await materializeGrant(current)).value;
+  }
+
   async function lookupKey(hash) {
     if (typeof hash !== 'string' || !hash) return null;
     const key = KEY_PREFIX + hash;
@@ -151,7 +164,7 @@ export function createKeyCache({
       const redis = cacheRedis;
       const atRevision = localRevision;
       const hit = memory.get(hash);
-      if (hit && hit.expiresAt > now()) return hit.value;
+      if (hit && hit.expiresAt > now()) return confirmCachedGrant(hash, hit.value);
       memory.delete(hash);
 
       let epoch, revision, raw;
@@ -164,7 +177,8 @@ export function createKeyCache({
       if (!epoch || !revision) break;
       const cached = parseJson(raw);
       if (cached?.epoch === epoch && cached.revision === revision && cached.value?.account) {
-        return remember(hash, { accountEmail: cached.value.accountEmail, value: cached.value });
+        const cachedGrant = remember(hash, { accountEmail: cached.value.accountEmail, value: cached.value });
+        return confirmCachedGrant(hash, cachedGrant);
       }
 
       const entry = await lookupInMongo(hash);
@@ -312,6 +326,7 @@ export function createKeyCache({
 
 // Wiring is lazy so importing authentication or mutation code doesn't start Redis.
 const keyCache = createKeyCache({
+  requireFreshPositive: true,
   getStandbyRedisUrls() {
     const urls = config.redisUrls ?? [];
     if (urls.length < 2) return [];

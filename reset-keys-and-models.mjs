@@ -37,6 +37,7 @@ if (!process.env.MONGODB_URI) {
 console.log(values.apply ? 'MODE: APPLY (deleting)' : 'MODE: dry run (nothing is deleted, pass --apply)');
 
 const mongo = new MongoClient(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 8000 });
+let mongoSucceeded = false;
 try {
   await mongo.connect();
   const db = mongo.db(process.env.MONGODB_NAME || 'keymanagement');
@@ -53,7 +54,7 @@ try {
     if (values.backup) {
       // Ciphertext only. It cannot be read without the CREDENTIAL_KMS_* keys.
       const rows = await db.collection('credentials').find(credentialFilter, { projection: { _id: 0 } }).toArray();
-      writeFileSync(values.backup, JSON.stringify(rows), { mode: 0o600 });
+      writeFileSync(values.backup, JSON.stringify(rows), { flag: 'wx', mode: 0o600 });
       console.log(`Backup written: ${values.backup} (${rows.length} encrypted records)`);
     }
     const w = { writeConcern: { w: 'majority' } };
@@ -64,6 +65,7 @@ try {
     };
     console.log('MongoDB removed:', JSON.stringify(removed));
   }
+  mongoSucceeded = true;
 } catch (err) {
   console.error('MongoDB failed:', err?.message || err);
   process.exitCode = 1;
@@ -71,7 +73,10 @@ try {
   await mongo.close();
 }
 
-for (const [index, url] of redisUrls.entries()) {
+// An apply can be partially complete in MongoDB. Never widen the reset to Redis
+// if that phase (including a requested backup) did not finish successfully.
+if (values.apply && !mongoSucceeded) console.error('Redis reset skipped because the MongoDB phase failed.');
+for (const [index, url] of (values.apply && !mongoSucceeded ? [] : redisUrls).entries()) {
   const redis = new Redis(url, { lazyConnect: true, connectTimeout: 8000, maxRetriesPerRequest: 1, retryStrategy: () => null });
   redis.on('error', () => {});
   try {

@@ -5,13 +5,16 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 let redis;
 vi.mock('../../../src/redis/client.js', () => ({ getRedis: () => redis }));
 const mockAdmissions = vi.hoisted(() => ({
-  create: vi.fn(), claim: vi.fn(), discard: vi.fn(),
+  create: vi.fn(), claim: vi.fn(), discard: vi.fn(), find: vi.fn(), adopt: vi.fn(),
 }));
+vi.mock('../../../src/gateway/executionIndexes.js', () => ({ ensureGatewayExecutionIndexes: vi.fn(async () => {}) }));
 vi.mock('../../../src/db/admissions.js', async original => ({
   ...await original(),
   createOrGetAdmission: mockAdmissions.create,
   claimAdmissionReservationAndDispatch: mockAdmissions.claim,
   discardUnclaimedAdmission: mockAdmissions.discard,
+  findGatewayAdmissionReplay: mockAdmissions.find,
+  adoptGatewayFastReceipt: mockAdmissions.adopt,
 }));
 
 const { ADMIT_LUA, fastAdmit } = await import('../../../src/gateway/fast/fastStore.js');
@@ -38,7 +41,18 @@ describe.skipIf(!testRedisUrl)('ADMIT_LUA recovery guard', () => {
     await redis.ping();
   });
 
-  beforeEach(() => redis.flushdb());
+  beforeEach(async () => {
+    await redis.flushdb();
+    mockAdmissions.create.mockReset().mockImplementation(async () => ({
+      status: 'created', admission: { request_id: randomUUID(), state: 'ADMITTED', created_at: new Date() },
+    }));
+    mockAdmissions.find.mockReset().mockResolvedValue(null);
+    mockAdmissions.claim.mockReset().mockResolvedValue({ status: 'transitioned' });
+    mockAdmissions.discard.mockReset().mockResolvedValue(undefined);
+    mockAdmissions.adopt.mockReset().mockImplementation(async (_, receipt) => ({
+      request_id: receipt.requestId, payload_hash: receipt.payloadHash, state: receipt.state, created_at: new Date(receipt.createdMs),
+    }));
+  });
   afterAll(() => redis?.disconnect());
 
   it('refuses without the ready key and writes nothing', async () => {

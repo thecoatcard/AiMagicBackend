@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 
 const counts = vi.hoisted(() => vi.fn());
-vi.mock('../../src/db/credentials.js', () => ({ getGatewayKeyHealthCounts: counts }));
+vi.mock('../../src/db/credentials.js', async importOriginal => ({
+  ...await importOriginal(), getGatewayKeyHealthCounts: counts,
+}));
 
 import { adminGatewayKeyRoutes } from '../../src/routes/admin/gatewayKeys.js';
 
@@ -23,7 +25,9 @@ describe('GET /v1/admin/ai/keys/health', () => {
     const res = await app.inject({ method: 'GET', url: '/v1/admin/ai/keys/health' });
     expect(res.statusCode).toBe(200);
     expect(res.headers['cache-control']).toBe('no-store');
-    expect(res.json()).toEqual({ keys: value });
+    expect(res.json()).toEqual({
+      keys: value, replicaHealthWrites: { pending: 0, unconfirmed: 0, settling: 0 },
+    });
     await app.close();
   });
 

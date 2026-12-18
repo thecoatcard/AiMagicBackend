@@ -47,7 +47,12 @@ describe('credential envelope', () => {
 
   it('does not leak malformed short material through display metadata', async () => {
     const record = await createCredentialRecord({ material: 'abc', keyProvider: provider() });
-    expect(JSON.stringify(record)).not.toContain('abc');
+    // Random UUID and ciphertext can coincidentally contain the three letters.
+    // Verify the exact public display metadata rather than searching unrelated fields.
+    expect(record.metadata).toEqual({
+      fingerprint: 'sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+      display_hint: 'credential:ba7816bf8f01',
+    });
   });
 
   it('rejects a truncated authentication tag', async () => {

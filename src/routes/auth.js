@@ -8,6 +8,7 @@ import { notifyNewDeviceLogin, notifySessionInvalidated } from '../services/noti
 import { authenticate } from '../auth/middleware.js';
 import { getOrCreateUser, getUserForLogin, updatePreviousOtp } from '../db/users.js';
 import { config } from '../config.js';
+import { liveStageShadow } from '../gateway/liveStageShadow.js';
 import { isEmailAllowed } from '../db/whitelist.js';
 import { isRegistrationEnabled } from '../redis/systemConfig.js';
 import { getRedis } from '../redis/client.js';
@@ -85,7 +86,8 @@ function signInFailure(error, reply) {
   return reply.code(503).send({ error: 'Sign-in temporarily unavailable', code: 'UNAVAILABLE' });
 }
 
-export async function authRoutes(fastify, { checkCoatcardLive = async () => false } = {}) {
+export async function authRoutes(fastify, { checkCoatcardLive = async () => false,
+  stageShadow = config.gatewayDecisionShadowEnabled ? liveStageShadow : null } = {}) {
   const canCheckCoatcardLive = user => Boolean(user?.email && !user.impersonated &&
     !user.supportSession && user.sessionClient !== ADMIN_MOBILE_CLIENT && user.sessionVersion !== 'v2');
 
@@ -189,7 +191,12 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     if (request.user?.impersonated || request.user?.supportSession) {
       return reply.status(403).send({ error: 'Support sessions cannot register installations', code: 'FORBIDDEN' });
     }
-    if (request.body.purpose === 'coatcard_live') {
+    const enrollForLive = request.body.purpose === 'coatcard_live';
+    const observeEnrollment = successful => {
+      try { if (enrollForLive) stageShadow?.observe(successful ? 'enrollment_ok' : 'enrollment_failed'); }
+      catch { /* Never change enrollment based on telemetry. */ }
+    };
+    if (enrollForLive) {
       reply.header('Cache-Control', 'no-store');
       if (request.body.product !== 'coatcard') {
         return reply.code(400).send({ error: 'Invalid installation purpose', code: 'INVALID_REQUEST' });
@@ -198,6 +205,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
         return reply.code(403).send({ error: 'Installation sign-in unavailable', code: 'FORBIDDEN' });
       }
       if (!await checkCoatcardLive(request.user)) {
+        observeEnrollment(false);
         return reply.code(503).send({ error: 'Live voice temporarily unavailable', code: 'GATEWAY_UNAVAILABLE' });
       }
     }
@@ -214,8 +222,9 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       await recordAuditLog({
         actorEmail: request.user.email,
         action: 'installation_login',
-        details: { product: request.body.product, platform: request.body.platform, installation_id: session.installation.installation_id },
+        meta: { product: request.body.product, platform: request.body.platform, installation_id: session.installation.installation_id },
       }).catch(() => {});
+      observeEnrollment(true);
       return {
         installation_id: session.installation.installation_id,
         product: session.installation.product,
@@ -227,6 +236,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
         user: { email: request.user.email, role: request.user.role, plan: request.user.plan },
       };
     } catch (error) {
+      observeEnrollment(false);
       return signInFailure(error, reply);
     }
   });
@@ -374,7 +384,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     const isNewUser = !existingUser;
 
     let otp = null;
-    let isPrevious = false;
+    let previousExpiryMs = 0;
 
     // If opted-in, check if there's a valid previous OTP to reuse
     if (!otpScope && existingUser?.allow_previous_otp && existingUser.previous_otp) {
@@ -382,7 +392,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       const expiry = existingUser.previous_otp_expires_at ? new Date(existingUser.previous_otp_expires_at) : null;
       if (expiry && expiry > now) {
         otp = existingUser.previous_otp;
-        isPrevious = true;
+        previousExpiryMs = expiry.getTime();
       }
     }
 
@@ -392,9 +402,9 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     }
 
     // Store a usable code before asking the mail service to accept delivery.
+    let receipt;
     try {
-      if (otpScope) await persistOtp(email, otp, otpScope);
-      else await persistOtp(email, otp);
+      receipt = otpScope ? await persistOtp(email, otp, otpScope) : await persistOtp(email, otp);
     } catch {
       fastify.log.error('[auth] OTP persistence unavailable; email not attempted');
       return reply.code(503).send({
@@ -416,10 +426,11 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       };
     }
 
-    return { 
-      message: isPrevious 
-        ? 'Your previous OTP email was accepted for delivery. It remains valid for the 3-day window.'
-        : 'OTP email accepted for delivery. It expires in 10 minutes.',
+    const expiresAtMs = Math.max(receipt.expiresAtMs, previousExpiryMs);
+    return {
+      message: 'OTP email accepted for delivery.',
+      expires_at: new Date(expiresAtMs).toISOString(),
+      expires_in: Math.max(0, Math.floor((expiresAtMs - Date.now()) / 1000)),
       delivery_status: 'accepted',
       isNewUser,
       ...(client && { session_client: client }),
@@ -449,7 +460,12 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     const coatcard = client === COATCARD_DESKTOP_CLIENT;
     const otpScope = mobile || coatcard ? client : undefined;
     const email = mobile ? request.body.email.toLowerCase() : request.body.email;
-    const result = otpScope ? await verifyOtp(email, otp, otpScope) : await verifyOtp(email, otp);
+    let result;
+    try {
+      result = otpScope ? await verifyOtp(email, otp, otpScope) : await verifyOtp(email, otp);
+    } catch {
+      return reply.code(503).send({ error: 'Sign-in verification is temporarily unavailable', code: 'UNAVAILABLE' });
+    }
     let authResult = result;
 
     // If OTP is invalid, check if user has previous OTP enabled and it matches

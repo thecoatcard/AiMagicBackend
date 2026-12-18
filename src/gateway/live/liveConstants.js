@@ -40,7 +40,8 @@ export const LIVE_ERRORS = Object.freeze({
 
 // Audio formats the relay accounts for: 16-bit mono PCM.
 export const AUDIO_IN_BYTES_PER_MS = 32; // 16 kHz
-export const AUDIO_OUT_BYTES_PER_MS = 48; // 24 kHz
+export const LIVE_AUDIO_OUT_SAMPLE_RATE = 24_000;
+export const AUDIO_OUT_BYTES_PER_MS = LIVE_AUDIO_OUT_SAMPLE_RATE * 2 / 1000;
 
 const POSITIVE_LIMITS = [
   'maxSessionMs', 'ticketTtlMs', 'maxAudioFrameBytes', 'maxMessageBytes', 'maxFramesPerSecond',

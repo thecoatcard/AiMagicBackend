@@ -127,6 +127,53 @@ export async function createOrGetAdmission(input) {
   return { status: 'replayed', admission: existing };
 }
 
+/** Read a scoped replay receipt without reserving capacity or changing admission state. */
+export async function findGatewayAdmissionReplay(input) {
+  const scope = identity(input);
+  const collection = (await getDb()).collection(COLLECTION);
+  const existing = await collection.findOne(scope, {
+    projection: { _id: 0, request_id: 1, payload_hash: 1, state: 1, created_at: 1 },
+    readConcern: { level: 'majority' }, readPreference: 'primary', timeoutMS: 2000,
+  });
+  if (!existing) return null;
+  const requestId = existing.request_id;
+  return existing.payload_hash === canonicalPayloadHash(input.payload)
+    ? { status: 'replayed', requestId, state: existing.state, createdAt: existing.created_at }
+    : { status: 'conflict', requestId };
+}
+
+/** Import a verified, already accepted old fast-path receipt without authorizing dispatch. */
+export async function adoptGatewayFastReceipt(input, receipt) {
+  const scope = identity(input);
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(receipt?.requestId ?? '') ||
+      !/^[a-f0-9]{64}$/.test(receipt?.payloadHash ?? '') ||
+      !Object.values(ADMISSION_STATES).includes(receipt?.state) ||
+      !Number.isSafeInteger(receipt?.createdMs) || receipt.createdMs <= 0 || receipt.createdMs > Date.now() + 60_000) {
+    throw new Error('Existing fast admission lacks durable identity evidence');
+  }
+  const admission = {
+    ...scope,
+    ...(input.apiKeyId && { api_key_id: requireString(input.apiKeyId, 'apiKeyId', 100) }),
+    request_id: receipt.requestId, payload_hash: receipt.payloadHash, state: receipt.state,
+    created_at: new Date(receipt.createdMs), updated_at: new Date(), imported_fast_receipt: true,
+  };
+  const collection = (await getDb()).collection(COLLECTION);
+  try {
+    const result = await collection.insertOne(admission, { writeConcern: { w: 'majority' }, timeoutMS: 3000 });
+    if (!result.acknowledged) throw new Error('Fast admission import was not acknowledged');
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) throw error;
+    const original = await collection.findOne(scope, {
+      readConcern: { level: 'majority' }, readPreference: 'primary', timeoutMS: 3000,
+    });
+    if (!original || original.request_id !== admission.request_id || original.payload_hash !== admission.payload_hash) {
+      throw new Error('Admission stores disagree');
+    }
+    return original;
+  }
+  return admission;
+}
+
 /** Only discard an admission that never obtained permission to dispatch. */
 export async function discardUnclaimedAdmission(requestId) {
   const collection = (await getDb()).collection(COLLECTION);
@@ -191,6 +238,50 @@ export async function claimAdmissionReservationAndDispatch({ requestId, leaseTok
       dispatch_claimed_at: now,
     },
   );
+}
+
+const RETRY_HANDOFF_MS = 15_000;
+
+async function changeRetryFence(filter, fields) {
+  const collection = (await getDb()).collection(COLLECTION);
+  const result = await collection.findOneAndUpdate(filter,
+    [{ $set: { ...fields, updated_at: '$$NOW' } }], {
+      returnDocument: 'after', includeResultMetadata: true,
+      writeConcern: { w: 'majority' }, timeoutMS: 3000,
+    });
+  if (result?.ok !== 1) throw new Error('Gateway retry fence not acknowledged');
+  return result.value ? { status: 'transitioned', admission: result.value } : { status: 'not_found_or_state_changed' };
+}
+
+export async function stageGatewayRetryPlan({ requestId, token, priorAttemptId, attemptNumber }) {
+  if (!Number.isSafeInteger(attemptNumber) || attemptNumber < 2) throw new TypeError('Invalid retry attempt');
+  return changeRetryFence({
+    request_id: requireString(requestId, 'requestId', 100), state: ADMISSION_STATES.DISPATCHING,
+    'retry_plan.state': { $ne: 'pending' },
+  }, { retry_plan: {
+    token: { $literal: requireString(token, 'token', 36) },
+    prior_attempt_id: { $literal: requireString(priorAttemptId, 'priorAttemptId', 36) },
+    attempt_number: attemptNumber, state: 'pending',
+    expires_at: { $dateAdd: { startDate: '$$NOW', unit: 'millisecond', amount: RETRY_HANDOFF_MS } },
+  } });
+}
+
+export async function claimGatewayRetryPlan({ requestId, token, attemptNumber }) {
+  return changeRetryFence({
+    request_id: requireString(requestId, 'requestId', 100), state: ADMISSION_STATES.DISPATCHING,
+    'retry_plan.token': requireString(token, 'token', 36), 'retry_plan.state': 'pending',
+    'retry_plan.attempt_number': attemptNumber, $expr: { $gt: ['$retry_plan.expires_at', '$$NOW'] },
+  }, { 'retry_plan.state': 'claimed', 'retry_plan.claimed_at': '$$NOW' });
+}
+
+export async function expireGatewayRetryPlan({ requestId, token }) {
+  return changeRetryFence({
+    request_id: requireString(requestId, 'requestId', 100), state: ADMISSION_STATES.DISPATCHING,
+    'retry_plan.token': requireString(token, 'token', 36), 'retry_plan.state': 'pending',
+    $expr: { $lte: ['$retry_plan.expires_at', '$$NOW'] },
+  }, { state: ADMISSION_STATES.UNRESOLVED,
+    'retry_plan.state': 'expired', 'retry_plan.expired_at': '$$NOW', unresolved_reason: 'retry_plan_expired',
+  });
 }
 
 /** Cancels a pending admission or records a terminal outcome after a claim. */

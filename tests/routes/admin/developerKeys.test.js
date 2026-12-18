@@ -128,8 +128,9 @@ describe('admin Developer API routes', () => {
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({
       keys: [{ ...key, created_at: key.created_at.toISOString(), plan: 'premium', developer_api_access: false }],
+      next_cursor: null,
     });
-    expect(listAdminDeveloperKeys).toHaveBeenCalledExactlyOnceWith({ email: accountEmail, limit: 5, skip: 2 });
+    expect(listAdminDeveloperKeys).toHaveBeenCalledExactlyOnceWith({ email: accountEmail, limit: 6, skip: 2, cursor: undefined });
     expect(auditInsert).toHaveBeenCalledExactlyOnceWith({
       actor_email: ownerEmail,
       created_at: expect.any(Date),
@@ -141,8 +142,8 @@ describe('admin Developer API routes', () => {
   });
 
   it('defaults listing to a bounded page across accounts', async () => {
-    expect((await send('GET', keysUrl)).json()).toEqual({ keys: [] });
-    expect(listAdminDeveloperKeys).toHaveBeenCalledExactlyOnceWith({ email: undefined, limit: 50, skip: 0 });
+    expect((await send('GET', keysUrl)).json()).toEqual({ keys: [], next_cursor: null });
+    expect(listAdminDeveloperKeys).toHaveBeenCalledExactlyOnceWith({ email: undefined, limit: 51, skip: 0, cursor: undefined });
     expect(auditInsert).toHaveBeenCalledWith(expect.objectContaining({ target_email: null }));
   });
 
@@ -328,14 +329,15 @@ describe('admin Developer API routes', () => {
     expect(JSON.stringify(logRows)).not.toContain(hash);
   });
   it.each([
-    [invalidateKey, 'DELETE', revokeUrl, undefined],
-    [invalidateAccount, 'PUT', accessUrl, { enabled: true }],
-  ])('reports success and writes a static warning when cache invalidation fails', async (invalidate, method, url, payload) => {
+    [invalidateKey, 'DELETE', revokeUrl, undefined, 202],
+    [invalidateAccount, 'PUT', accessUrl, { enabled: true }, 204],
+  ])('writes a static warning and reports unconfirmed revocation propagation when needed', async (invalidate, method, url, payload, expected) => {
     invalidate.mockRejectedValueOnce(new Error('cache error: ' + hash));
 
     const response = await send(method, url, payload);
 
-    expect(response.statusCode).toBe(204);
+    expect(response.statusCode).toBe(expected);
+    if (expected === 202) expect(response.json()).toEqual({ revoked: true, cache_invalidation: 'unconfirmed' });
     expect(auditInsert).toHaveBeenCalledOnce();
     expect(logRows).toContainEqual(expect.objectContaining({ level: 40, msg: expect.stringContaining('cache invalidation failed') }));
     expect(JSON.stringify(logRows)).not.toContain(hash);

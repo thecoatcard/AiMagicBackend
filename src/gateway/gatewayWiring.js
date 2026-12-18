@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { config } from '../config.js';
-import { cooldownCredential, quarantineCredential, selectGatewayCredentialId } from '../db/credentials.js';
-import { keyRing } from './fast/keyRing.js';
+import { confirmCredentialHealth, cooldownCredential, quarantineCredential, selectGatewayCredentialId } from '../db/credentials.js';
+import { boundKeyHealth, keyRing } from './fast/keyRing.js';
 import { createGeminiEmbedDispatch } from './geminiEmbedAdapter.js';
 import { createGeminiSpeakDispatch } from './geminiSpeakAdapter.js';
 import { createGeminiStreamDispatch } from './geminiStreamAdapter.js';
@@ -8,11 +9,21 @@ import { createGeminiTextDispatch } from './geminiTextAdapter.js';
 import { isMappedTool } from './geminiRequestOptions.js';
 import { PROVIDER_ERROR_CLASS as ERROR_CLASS } from './providerErrors.js';
 import {
-  coolingKeyIds, coolingModelCount, isKeyCooling, markModelFailed, markRateLimited, orderModels,
+  coolingKeyIds, coolingModelCount, isKeyCooling, isModelDemoted, markEmptyModelReply, markModelFailed, markRateLimited, orderModels,
 } from './providerHealth.js';
-import { rememberRejectedModel, selectTextModels } from './textModelSelection.js';
+import { providerModelFamily, rememberRejectedModel, selectTextModels } from './textModelSelection.js';
 import { decodedBase64Bytes } from './requestContract.js';
 import { credentialProductForPool } from './sharedPoolProducts.js';
+import { modelDecisionRanker } from './modelDecisionRouting.js';
+import { routingShadow } from './routingShadow.js';
+import { classifyShadowProviderOutcome, shadowRetryReason } from './routingShadowStats.js';
+import { inspectStructuredReply } from './structuredOutputShadow.js';
+import { documentSizeClass } from './largeDocumentShadow.js';
+import { captureRecoveryPair, recoveryPairCurrent } from './modelRecoveryShadow.js';
+import { sharedPoolShadow } from './sharedPoolShadow.js';
+import { classifyKeyShadowVerdict, keyCapacityShadow } from './keyCapacityShadow.js';
+import { fallbackHeadroomShadow } from './fallbackHeadroomShadow.js';
+import { dependencyIsolationShadow } from './dependencyIsolationShadow.js';
 
 // Per model: up to 5 keys, because keys the provider rejects leave rotation.
 const MAX_KEYS_PER_MODEL = 5;
@@ -81,32 +92,44 @@ export function createGatewayWiring({
   // Called on every prepare to read live system config. Returns null/{} for no overrides.
   getTokenLimitOverrides = async () => ({}),
   providerLog,
+  decisionRanker = config.gatewayDecisionRoutingEnabled ? modelDecisionRanker : null,
+  shadow = config.gatewayDecisionShadowEnabled ? routingShadow : null,
+  poolShadow = sharedPoolShadow,
+  keyShadow = keyCapacityShadow,
+  headroom = fallbackHeadroomShadow,
+  dependencyShadow = dependencyIsolationShadow,
 } = {}) {
   function pick(user, args, fastPathEnabled = fastPathFor(user.email)) {
+    if (args.excludeIds?.length > 100) return null;
     if (config.gatewaySharedPoolMode === 'enforce') {
       return selectCredential({ ...args, product: credentialProductForPool(args.product, config.gatewaySharedPoolMode) });
     }
     if (user.product === 'api') return ring.selectCached(args);
     return fastPathEnabled ? ring.select(args) : selectCredential(args);
   }
-  function persistKeyHealth(product, credentialId, write) {
-    if (product !== 'api' || config.gatewaySharedPoolMode === 'enforce') return write();
-    ring.blockApi(credentialId, Promise.resolve().then(write));
+  function persistKeyHealth(product, credentialId, write, quarantine = false) {
+    const operationId = randomUUID();
+    const pending = Promise.resolve().then(() => write(operationId));
+    ring.blockApi?.(credentialId, pending, { quarantine, confirm: () => confirmCredentialHealth(credentialId, operationId) });
+    if (product !== 'api' || config.gatewaySharedPoolMode === 'enforce') return boundKeyHealth(pending);
+    void pending.catch(() => {});
   }
   // Acts on the provider error label. Never throws: health upkeep must not fail a request.
   // A 429 cools only the (key, model) pair. The key itself is cooled in the database
   // once it is limited on two or more models, which means the key is out, not the model.
-  async function recordKeyHealth(product, credentialId, errorClass, model, { scope, status, serverRetried } = {}) {
+  async function recordKeyHealth(product, credentialId, errorClass, model, { scope, status, serverRetried, rejectionScope } = {}) {
     try {
-      if (errorClass === ERROR_CLASS.MODEL_UNSUPPORTED) rememberRejectedModel(model);
+      if (errorClass === ERROR_CLASS.MODEL_UNSUPPORTED) {
+        if (rejectionScope) rememberRejectedModel(model, Date.now(), rejectionScope);
+      }
       else if (typeof credentialId !== 'string') return;
       else if (BAD_KEY_CLASSES.has(errorClass)) {
         ring.drop(credentialId);
-        await persistKeyHealth(product, credentialId, () => quarantineKey(credentialId, errorClass));
+        await persistKeyHealth(product, credentialId, operationId => quarantineKey(credentialId, errorClass, { operationId }), true);
       } else if (errorClass === ERROR_CLASS.RATE_LIMITED) {
         markRateLimited(credentialId, model, { scope });
         if (coolingModelCount(credentialId) >= KEY_EXHAUSTED_MODELS) {
-          await persistKeyHealth(product, credentialId, () => cooldownKey(credentialId));
+          await persistKeyHealth(product, credentialId, operationId => cooldownKey(credentialId, undefined, { operationId }));
         }
       } else if (SERVER_FAILURES.has(status) && serverRetried) markModelFailed(model);
     } catch {
@@ -134,56 +157,203 @@ export function createGatewayWiring({
     };
   }
 
-  async function textCandidates({ user, profile, input, credentialId, build, fastPathEnabled }) {
+  async function textCandidates({ user, profile, input, credentialId, build, fastPathEnabled, signal }) {
     const [assigned, fallbacks] = await Promise.all([
       getAssignedModel(user.product, input.operation), resolveTextModels(profile.providerModels[input.model]),
     ]);
-    const configured = assigned ? [assigned, ...fallbacks] : fallbacks;
-    const needsInstructionOrTools = Boolean(input.input.systemInstruction) || (input.tools?.length ?? 0) > 0;
-    // Keep the configured order. A model moves back only while it is failing (see providerHealth.js).
-    const models = orderModels(selectTextModels([...new Set(configured)], { needsInstructionOrTools }).slice(0, 5));
+    const configured = (assigned ? [assigned, ...fallbacks] : fallbacks).filter(model => providerModelFamily(model) === 'text');
+    const context = input.input;
+    const tools = (input.tools?.length ?? 0) > 0;
+    const needsInstructionOrTools = Boolean(context.systemInstruction) || tools;
+    const rejectionScope = [profile.kind, Boolean(context.systemInstruction), tools, context.responseFormat === 'json',
+      Boolean(context.images?.length), Boolean(context.files?.length), context.thinkingBudget !== undefined].join('/');
+    const weakScope = [user.product, input.operation, rejectionScope].join('/');
+    const cohort = { product: user.product, operation: input.operation, kind: profile.kind };
+    const shape = [Boolean(context.systemInstruction), tools, context.responseFormat === 'json',
+      Boolean(context.images?.length), Boolean(context.files?.length), context.thinkingBudget !== undefined]
+      .reduce((mask, flag, index) => mask | (Number(flag) << index), 0);
+    const now = Date.now();
+    let models = orderModels(selectTextModels([...new Set(configured)], { needsInstructionOrTools, rejectionScope }).slice(0, 5), now, weakScope);
     if (!models.length) return null;
-    // The key picked before the model was known may be cooling for this model. Pick another then.
-    let firstId = credentialId;
-    if (isKeyCooling(firstId, models[0])) {
-      const other = await pick(user, { product: user.product, excludeIds: [firstId, ...coolingKeyIds(models[0])] }, fastPathEnabled);
-      if (other) firstId = other;
+    if (decisionRanker && models.length > 1) {
+      const advisory = models.filter(model => model !== assigned && !isModelDemoted(model, now, weakScope));
+      if (advisory.length > 1) {
+        const ranked = decisionRanker.rank({ product: user.product, operation: input.operation, kind: profile.kind }, advisory, credentialId);
+        // Only reorder the healthy, unpinned slots. The model cannot add or bypass a candidate.
+        if (ranked.length === advisory.length && new Set(ranked).size === advisory.length &&
+            ranked.every(model => advisory.includes(model))) {
+          let index = 0;
+          models = models.map(model => advisory.includes(model) ? ranked[index++] : model);
+        }
+      }
     }
+
     let modelIndex = 0;
-    let tried = new Set([firstId]);
+    let tried = new Set();
     let serverRetried = false;
+    let emptyRecovered = false;
+    const avoid = (model, extra = []) => [...new Set([...extra, ...coolingKeyIds(model)])];
+    const approvedPick = async (exclusions) => {
+      const id = await pick(user, { product: user.product, ...(exclusions.length && { excludeIds: exclusions }) }, fastPathEnabled);
+      return id && !exclusions.includes(id) ? id : null;
+    };
+    function candidate(model, id, exclusions, attemptKind = 'primary', observedCooling) {
+      const result = { ...build(model, id), ...(exclusions.length && { credentialExcludeIds: exclusions }) };
+      if (!shadow) return result;
+      const wantsStructured = context.responseFormat === 'json';
+      const documentClass = documentSizeClass(context);
+      const jsonOptions = { objectOnly: user.product === 'api' };
+      const compare = recovery => {
+        const eligible = models.filter(model => model !== assigned && !isModelDemoted(model, Date.now(), weakScope));
+        return shadow.compare(cohort, { candidates: eligible, actualModel: model, attemptKind, shape, observedCooling, documentClass, recovery });
+      };
+      const observe = dispatch => async context => {
+        const start = performance.now();
+        const recovery = attemptKind === 'primary' ? captureRecoveryPair(models, { scope: weakScope, documentClass }) : null;
+        let firstTextMs, structuredOutcome, documentTimedOut = false;
+        const snapshot = { model, attemptKind, shape };
+        let reply;
+        try {
+          reply = await dispatch({ ...context, observeFirstText(ms) { firstTextMs ??= ms; },
+            ...(wantsStructured && profile.kind === 'stream' && { shadowJsonObject: jsonOptions.objectOnly, observeStructuredOutput(value) { structuredOutcome = value; } }),
+            ...(documentClass && { observeDocumentTimeout() { documentTimedOut = true; } }),
+          });
+        } catch (error) {
+          try {
+            if (documentTimedOut) {
+              shadow.observe(cohort, { ...snapshot, documentOutcome: 'timed_out' });
+              if (documentClass === 'large_pdf') compare();
+            }
+          } catch { /* Advisory analytics cannot change an ambiguous dispatch. */ }
+          throw error;
+        }
+        try {
+          const outcome = classifyShadowProviderOutcome(reply);
+          if (!context.signal?.aborted) {
+            if (attemptKind === 'primary') {
+              dependencyShadow.provider(reply);
+              const verdict = classifyKeyShadowVerdict(reply);
+              if (verdict) keyShadow.observe(credentialProductForPool(user.product, config.gatewaySharedPoolMode), verdict);
+            }
+            if (config.gatewaySharedPoolMode === 'enforce' && attemptKind === 'primary' && outcome === 'ok') {
+              poolShadow.dispatch(user.product, performance.now() - start);
+            }
+            if (wantsStructured && reply?.status === 'SUCCEEDED') {
+              if (reply.finishReason === 'MAX_TOKENS') structuredOutcome = 'unverified';
+              else if (profile.kind === 'generate') structuredOutcome = inspectStructuredReply(reply.value, jsonOptions);
+              else structuredOutcome ??= 'unverified';
+            }
+            const documentOutcome = documentClass && (documentTimedOut || reply?.providerStatus === 504 ? 'timed_out'
+              : outcome === 'ok' ? 'completed' : undefined);
+            if (outcome || documentOutcome) shadow.observe(cohort, { ...snapshot, outcome,
+              elapsedMs: performance.now() - start, firstTextMs, structuredOutcome, documentOutcome });
+            const recoveryOutcome = !wantsStructured ? outcome : structuredOutcome === 'invalid' ? 'other'
+              : structuredOutcome === 'valid' ? outcome : undefined;
+            if (recoveryPairCurrent(recovery) && (model === recovery.candidate || model === recovery.incumbent) && recoveryOutcome) {
+              shadow.observe(cohort, { ...snapshot, session: recovery.session, outcome: recoveryOutcome,
+                elapsedMs: performance.now() - start });
+            }
+            if (wantsStructured || documentClass === 'large_pdf' || recovery) compare(recovery);
+          } else if (documentTimedOut) {
+            shadow.observe(cohort, { ...snapshot, documentOutcome: 'timed_out' });
+            if (documentClass === 'large_pdf') compare();
+          }
+        } catch { /* Advisory analytics cannot break a real reply. */ }
+        return reply;
+      };
+      if (result.dispatch) result.dispatch = observe(result.dispatch);
+      if (result.createDispatch) {
+        const factory = result.createDispatch;
+        result.createDispatch = sink => observe(factory(sink));
+      }
+      try { if (!wantsStructured && documentClass !== 'large_pdf' && !captureRecoveryPair(models, { scope: weakScope, documentClass })) compare(); } catch { /* Advisory analytics cannot block preparation. */ }
+      return result;
+    }
+    let initial = null;
+    for (; modelIndex < models.length; modelIndex++) {
+      const model = models[modelIndex];
+      const exclusions = avoid(model);
+      const firstId = !exclusions.includes(credentialId) ? credentialId : await approvedPick(exclusions);
+      if (firstId) {
+        initial = candidate(model, firstId, exclusions);
+        tried.add(firstId);
+        break;
+      }
+    }
+    if (!initial) return null;
+    const retryFinished = result => {
+      try { if (shadow && !signal?.aborted) headroom.record(user.product, !result); }
+      catch { /* Headroom observations cannot alter the retry decision. */ }
+      return result;
+    };
     return {
-      credentialId: firstId,
-      first: build(models[0], firstId),
-      retry: async ({ providerStatus, providerErrorClass, providerRateScope, credentialId: failedId }) => {
+      credentialId: initial.credentialId,
+      first: initial,
+      retry: async ({ providerStatus, providerErrorClass, providerRateScope, credentialId: failedId, retryReason,
+        canReacquireLocalCredential, retrySignal }) => {
+        if (retrySignal?.aborted) return null;
+        const emptyText = retryReason === 'empty_text';
+        if (emptyText && models[modelIndex] !== assigned) markEmptyModelReply(models[modelIndex], weakScope);
+        if (emptyText && emptyRecovered) return null;
+        if (failedId) tried.add(failedId);
         await recordKeyHealth(user.product, failedId, providerErrorClass, models[modelIndex],
-          { scope: providerRateScope, status: providerStatus, serverRetried });
-        let nextId = null;
-        // Invalid or unavailable models are not repaired by rotating keys. For a 5xx,
-        // try the remaining available credentials in the shared pool before failing
-        // over to another model. A bad request (400, 404) goes straight to that model.
-        let rotateKey = providerStatus === undefined || KEY_FAILURES.has(providerStatus);
+          { scope: providerRateScope, status: providerStatus, serverRetried, rejectionScope });
+        if (retrySignal?.aborted) return null;
+        const attemptKind = shadowRetryReason(providerStatus, retryReason);
+        const observedCooling = shadow && providerStatus === 429 && failedId ? {
+          modelCoolingKeyCount: coolingKeyIds(models[modelIndex]).length,
+          keyCoolingModelCount: coolingModelCount(failedId),
+        } : undefined;
+        let rotate = !emptyText && (providerStatus === undefined || KEY_FAILURES.has(providerStatus));
         if (SERVER_FAILURES.has(providerStatus)) {
           serverRetried = true;
-          rotateKey = true;
+          rotate = true;
         }
-        if (rotateKey && tried.size < MAX_KEYS_PER_MODEL) {
-          nextId = await pick(user, { product: user.product, excludeIds: [...new Set([...tried, ...coolingKeyIds(models[modelIndex])])] }, fastPathEnabled);
-          if (tried.has(nextId)) nextId = null;
+        if (rotate && tried.size < MAX_KEYS_PER_MODEL) {
+          const exclusions = avoid(models[modelIndex], [...tried]);
+          const nextId = await approvedPick(exclusions);
+          if (retrySignal?.aborted) return null;
+          if (nextId) {
+            tried.add(nextId);
+            return retryFinished(candidate(models[modelIndex], nextId, exclusions, attemptKind, observedCooling));
+          }
         }
-        if (!nextId) {
-          modelIndex++;
-          if (modelIndex >= models.length) return null;
-          tried = new Set();
+        for (modelIndex++; modelIndex < models.length; modelIndex++) {
+          const model = models[modelIndex];
+          const exclusions = avoid(model);
+          const alternateId = await approvedPick(exclusions);
+          if (retrySignal?.aborted) return null;
+          // The ring hides this request's own leased key from normal selection.
+          // Only a known model-level failure may reuse it on a different model.
+          // The executor releases and takes a fresh lease before sending anything.
+          const modelOnly = (emptyText && providerStatus === undefined && providerErrorClass === undefined) ||
+            (providerStatus === 400 && providerErrorClass === ERROR_CLASS.MODEL_UNSUPPORTED);
+          const nextId = alternateId || (modelOnly && failedId && !exclusions.includes(failedId) &&
+            canReacquireLocalCredential?.() === true ? failedId : null);
+          if (!nextId) continue;
+          tried = new Set([nextId]);
           serverRetried = false;
-          const cooling = coolingKeyIds(models[modelIndex]);
-          nextId = await pick(user, { product: user.product, ...(cooling.length && { excludeIds: cooling }) }, fastPathEnabled);
-          nextId ??= cooling.length ? await pick(user, { product: user.product }, fastPathEnabled) : null;
-          if (!nextId) return null;
+          if (emptyText) emptyRecovered = true;
+          return retryFinished(candidate(model, nextId, exclusions, attemptKind, observedCooling));
         }
-        tried.add(nextId);
-        return build(models[modelIndex], nextId);
+        return retryFinished(null);
       },
+    };
+  }
+
+  function oneCredentialRetry({ user, signal, fastPathEnabled }, firstId, providerModel, dispatch) {
+    let attempted = false;
+    return async ({ credentialId: failedId, providerStatus, providerErrorClass, providerRateScope, retrySignal }) => {
+      if (attempted || signal?.aborted || retrySignal?.aborted) return null;
+      if (providerStatus !== undefined && !KEY_FAILURES.has(providerStatus) && !SERVER_FAILURES.has(providerStatus)) return null;
+      attempted = true;
+      await recordKeyHealth(user.product, failedId, providerErrorClass, providerModel,
+        { scope: providerRateScope, status: providerStatus });
+      if (retrySignal?.aborted) return null;
+      const excludeIds = [...new Set([firstId, failedId, ...coolingKeyIds(providerModel)].filter(Boolean))];
+      const nextId = await pick(user, { product: user.product, excludeIds }, fastPathEnabled);
+      return nextId && !excludeIds.includes(nextId) && !signal?.aborted && !retrySignal?.aborted
+        ? { credentialId: nextId, dispatch, credentialExcludeIds: excludeIds } : null;
     };
   }
 
@@ -191,9 +361,9 @@ export function createGatewayWiring({
     async prepare(context) {
       const base = await common(context);
       if (!base) return null;
-      const { profile, input, user, fastPathEnabled } = context;
+      const { profile, input, user, fastPathEnabled, signal } = context;
       const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
-        fastPathEnabled,
+        fastPathEnabled, signal,
         build: (providerModel, credentialId) => ({ credentialId, dispatch: createGeminiTextDispatch({
           providerModel,
           text: input.input.text,
@@ -209,6 +379,7 @@ export function createGatewayWiring({
         ...base,
         credentialId: candidates.credentialId,
         dispatch: candidates.first.dispatch,
+        ...(candidates.first.credentialExcludeIds && { credentialExcludeIds: candidates.first.credentialExcludeIds }),
         retry: candidates.retry,
       };
     },
@@ -217,40 +388,31 @@ export function createGatewayWiring({
       const base = await common(context);
       if (!base) return null;
       const { profile, input } = context;
-      return {
-        ...base,
-        dispatch: createGeminiEmbedDispatch({
-          providerModel: await getAssignedModel(context.user.product, input.operation) ?? profile.providerModels[input.model],
-          texts: input.input.texts,
-          dimensions: profile.embed.dimensions,
-          maxResponseBytes: profile.maxResponseBytes,
-          useCachedCredential: context.user.product === 'api',
-          log: providerLog,
-        }),
-      };
+      const assigned = await getAssignedModel(context.user.product, input.operation);
+      const providerModel = providerModelFamily(assigned) === 'embed' ? assigned : profile.providerModels[input.model];
+      const dispatch = createGeminiEmbedDispatch({ providerModel, texts: input.input.texts,
+        dimensions: profile.embed.dimensions, maxResponseBytes: profile.maxResponseBytes,
+        useCachedCredential: context.user.product === 'api', log: providerLog });
+      return { ...base, dispatch, retry: oneCredentialRetry(context, base.credentialId, providerModel, dispatch) };
     },
 
     async prepareSpeak(context) {
       const base = await common(context);
       if (!base) return null;
       const { profile, input } = context;
-      return {
-        ...base,
-        dispatch: createGeminiSpeakDispatch({
-          providerModel: profile.providerModels[input.model],
-          text: input.input.text,
-          maxResponseBytes: profile.maxResponseBytes,
-        }),
-      };
+      const assigned = await getAssignedModel(context.user.product, input.operation);
+      const providerModel = providerModelFamily(assigned) === 'speak' ? assigned : profile.providerModels[input.model];
+      const dispatch = createGeminiSpeakDispatch({ providerModel, text: input.input.text, maxResponseBytes: profile.maxResponseBytes });
+      return { ...base, dispatch, retry: oneCredentialRetry(context, base.credentialId, providerModel, dispatch) };
     },
 
     async prepareStream(context) {
       const base = await common(context);
       if (!base) return null;
-      const { profile, input, user, fastPathEnabled } = context;
+      const { profile, input, user, fastPathEnabled, signal } = context;
       const { maxEvents, maxEventBytes, maxStreamBytes, drainTimeoutMs, maxUpstreamBytes, maxLineBytes } = profile.stream;
       const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
-        fastPathEnabled,
+        fastPathEnabled, signal,
         build: (providerModel, credentialId) => ({ credentialId, createDispatch: createGeminiStreamDispatch({
           providerModel,
           text: input.input.text,
@@ -268,6 +430,7 @@ export function createGatewayWiring({
         credentialId: candidates.credentialId,
         limits: { maxEvents, maxEventBytes, maxStreamBytes, drainTimeoutMs },
         createDispatch: candidates.first.createDispatch,
+        ...(candidates.first.credentialExcludeIds && { credentialExcludeIds: candidates.first.credentialExcludeIds }),
         retry: candidates.retry,
       };
     },

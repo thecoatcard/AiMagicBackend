@@ -66,6 +66,23 @@ describe('executeFastRequest', () => {
     expect(args.job.attempts[0]).toMatchObject({ credential_id: credentialA, status: 'SUCCEEDED', attempt_number: 1 });
   });
 
+  it('publishes a terminal failure when retry planning outlasts its remaining budget', async () => {
+    dispatch.mockResolvedValueOnce({ status: 'FAILED', retryable: true, providerStatus: 503 });
+    let finishPlan, providedSignal;
+    const retry = vi.fn(({ retrySignal }) => {
+      providedSignal = retrySignal;
+      return new Promise(resolve => { finishPlan = resolve; });
+    });
+    await expect(execute({ retry, maxProviderMs: 230 })).resolves.toEqual({ status: 'failed', requestId });
+    expect(providedSignal.aborted).toBe(true);
+    const lateDispatch = vi.fn();
+    finishPlan({ credentialId: credentialA, dispatch: lateDispatch });
+    await flushFastFinishes();
+    expect(lateDispatch).not.toHaveBeenCalled();
+    expect(deps.finish.mock.calls[0][0]).toMatchObject({ state: 'FAILED', releaseLease: true });
+    expect(deps.finish.mock.calls[0][0].job.attempts[0]).not.toHaveProperty('retry_planned');
+  });
+
   it('carries the developer API key ID on the persist job', async () => {
     const apiKeyId = '0f58fea4-8b51-41ad-861b-5b4ffa62ec7d';
     await expect(execute({ request: { ...request, product: 'api', operation: 'api_chat', apiKeyId } }))
@@ -166,6 +183,15 @@ describe('executeFastRequest', () => {
     expect(dispatch).not.toHaveBeenCalled();
     await flushFastFinishes();
     expect(deps.finish.mock.calls.at(-1)[0]).toMatchObject({ state: 'CANCELLED' });
+  });
+
+  it('does not use a cooled credential if the selected key loses a fast ring lease race', async () => {
+    deps.ring.lease.mockReturnValueOnce(null);
+    deps.ring.select.mockResolvedValueOnce(credentialB);
+    await expect(execute({ credentialExcludeIds: [credentialB] })).resolves.toMatchObject({ status: 'unavailable' });
+    expect(deps.ring.select).toHaveBeenCalledWith({ product: request.product, excludeIds: [credentialA, credentialB] });
+    expect(deps.ring.lease).toHaveBeenCalledOnce();
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it('tries another key when the credential cannot be read', async () => {

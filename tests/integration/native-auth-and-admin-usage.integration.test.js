@@ -47,6 +47,59 @@ beforeEach(() => {
 });
 
 describe('Native installation auth & admin gateway usage analytics', () => {
+  it('does not advertise Coatcard Live before API readiness or after readiness is lost mid-check', async () => {
+    const { buildServer } = await import('../../src/server.js');
+    let ready = false;
+    const prepareLive = vi.fn().mockResolvedValue({ credentialId: 'fixture-credential' });
+    const createUpstream = vi.fn();
+    const instance = buildServer({ isReady: () => ready, gateway: {
+      profiles: { coatcard: { coatcard_live: { kind: 'live', models: ['live_voice'], tools: [] } } },
+      prepareLive, createUpstream, ticketStore: {}, durability: {},
+    } });
+    const token = makeToken({ email: 'user@test.com', role: 'user', plan: 'pro' });
+    const read = () => instance.inject({
+      method: 'GET', url: '/auth/v2/coatcard/live/availability', headers: { authorization: 'Bearer ' + token },
+    });
+    try {
+      expect((await read()).json()).toEqual({ available: false });
+      expect(prepareLive).not.toHaveBeenCalled();
+      ready = true;
+      expect((await read()).json()).toEqual({ available: true });
+      prepareLive.mockImplementationOnce(async () => {
+        ready = false;
+        return { credentialId: 'fixture-credential' };
+      });
+      expect((await read()).json()).toEqual({ available: false });
+      expect(createUpstream).not.toHaveBeenCalled();
+    } finally {
+      await instance.close();
+    }
+  });
+
+  it('measures explicit eligible Coatcard Live enrollments without changing authentication', async () => {
+    const { default: Fastify } = await import('fastify');
+    const { authRoutes } = await import('../../src/routes/auth.js');
+    const stageShadow = { observe: vi.fn() };
+    const checkCoatcardLive = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    const isolated = Fastify();
+    isolated.register(authRoutes, { checkCoatcardLive, stageShadow });
+    const token = makeToken({ email: 'user@test.com', role: 'user', plan: 'pro' });
+    const payload = { product: 'coatcard', purpose: 'coatcard_live', platform: 'windows', version: '1.0.0' };
+    const send = changes => isolated.inject({ method: 'POST', url: '/auth/v2/installations/session',
+      headers: { authorization: 'Bearer ' + token }, payload: { ...payload, ...changes } });
+    mocks.createInstallationSession.mockResolvedValue({ accessToken: 'fixture token', accessExpiresIn: 900,
+      installation: { installation_id: 'fixture-id', product: 'coatcard' } });
+    try {
+      expect((await send({ product: 'flow' })).statusCode).toBe(400);
+      expect(stageShadow.observe).not.toHaveBeenCalled();
+      expect((await send()).statusCode).toBe(503);
+      expect((await send()).statusCode).toBe(200);
+      expect((await send({ purpose: undefined })).statusCode).toBe(200);
+      expect(stageShadow.observe.mock.calls).toEqual([['enrollment_failed'], ['enrollment_ok']]);
+    } finally { await isolated.close(); }
+  });
+
+
   it('registers, refreshes, and logs out a native installation session (rejecting product=web)', async () => {
     const token = makeToken({ email: 'user@test.com', role: 'user', plan: 'pro' });
     mocks.createInstallationSession.mockResolvedValue({
@@ -66,6 +119,14 @@ describe('Native installation auth & admin gateway usage analytics', () => {
     });
     expect(bad.statusCode).toBe(400);
 
+    // Exercise the real audit repository with its local collection fixture.
+    const auditLog = await import('../../src/db/auditLog.js');
+    const productionAudit = await vi.importActual('../../src/db/auditLog.js');
+    vi.mocked(auditLog.recordAuditLog).mockImplementationOnce(productionAudit.recordAuditLog);
+    const db = await getDb();
+    const auditCollection = db.collection('audit_log');
+    auditCollection.insertOne.mockClear();
+
     // Register flow installation
     const created = await app.inject({
       method: 'POST',
@@ -79,6 +140,12 @@ describe('Native installation auth & admin gateway usage analytics', () => {
       product: 'flow',
       access_token: 'v2-access-1',
       access_expires_in: 900,
+    });
+
+    expect(auditCollection.insertOne).toHaveBeenCalledWith({
+      actor_email: 'user@test.com', action: 'installation_login', target_email: null,
+      meta: { product: 'flow', platform: 'windows', installation_id: 'inst-flow-1' },
+      created_at: expect.any(Date),
     });
 
     // Refresh

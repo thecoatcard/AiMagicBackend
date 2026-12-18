@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createLiveDurability } from '../../../src/gateway/live/liveDurability.js';
 import { PLACEHOLDER_LIVE_LIMITS } from '../../../src/gateway/live/liveConstants.js';
 import { createFakeLiveDeps } from '../../helpers/fakeLive.js';
@@ -27,6 +27,21 @@ describe('live durability', () => {
     expect(state.sessions.get(result.handle.sessionId)).toBeTruthy();
     expect(result.handle.accountEmail).toBe('user@test.com');
     expect(result.handle.providerModel).toBe('chosen-live');
+  });
+
+  it('uses the selected provider pool on the lease race and retains original product quota', async () => {
+    const { durability, deps } = setup();
+    const alternate = 'd21990fc-adcf-4e24-a31f-95bae36969df';
+    deps.acquireGatewayCredential.mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ credentialId: alternate, product: 'shared', leaseToken: 'fixture-token' });
+    const result = await durability.admit({ ...request, prepared: { ...prepared, credentialPoolProduct: 'shared' } });
+    expect(result.handle.credentialLease).toMatchObject({ credentialId: alternate, product: 'shared' });
+    expect(deps.acquireGatewayCredential).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      product: 'shared', excludeIds: [credentialId],
+    }));
+    expect(deps.reserveGatewayQuota).toHaveBeenCalledWith(expect.objectContaining({ product: 'web' }));
+    await durability.finalize(result.handle, { status: 'SUCCEEDED', reason: 'fixture', usage: null });
+    expect(deps.releaseGatewayCredential).toHaveBeenCalledWith(result.handle.credentialLease);
   });
 
   it('replays a repeated key without a second reservation and flags a changed payload', async () => {
@@ -73,6 +88,27 @@ describe('live durability', () => {
     expect(state.events[0]).toMatchObject({ status: 'SUCCEEDED', attemptId: handle.attemptId, usage: null });
     expect(state.releases).toEqual({ reservation: 1, credential: 1 });
     expect(state.states.get(handle.requestId)).toBe('SUCCEEDED');
+  });
+
+  it('bounds the initial durable wait without retrying or releasing leases before acknowledgment', async () => {
+    const { durability, deps, state } = setup();
+    const { handle } = await durability.admit(request);
+    const write = Promise.withResolvers();
+    deps.appendGatewayUsageEvent.mockReturnValueOnce(write.promise);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const result = durability.finalize(handle, { status: 'SUCCEEDED', reason: 'fixture', usage: null });
+      const checked = expect(result).rejects.toMatchObject({ code: 'LIVE_FINALIZE_TIMEOUT' });
+      expect(durability.finalize(handle, { status: 'CANCELLED', reason: 'retry' })).toBe(result);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await checked;
+      expect(deps.appendGatewayUsageEvent).toHaveBeenCalledOnce();
+      expect(state.releases).toEqual({ reservation: 0, credential: 0 });
+      write.resolve({ status: 'created' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(state.releases).toEqual({ reservation: 1, credential: 1 });
+      expect(deps.appendGatewayUsageEvent).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
   });
 
   it('records UNRESOLVED and keeps the leases fenced until they expire', async () => {

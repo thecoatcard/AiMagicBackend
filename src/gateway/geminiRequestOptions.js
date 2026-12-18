@@ -4,6 +4,12 @@
 // Shape from the @google/genai Tool type: { googleSearch: {} }.
 const PROVIDER_TOOLS = Object.freeze({ google_search: Object.freeze({ googleSearch: Object.freeze({}) }) });
 
+export function emptyTextRecovery(request) {
+  // Only an explicitly completed text-only turn is eligible. Never replay a turn with tools or media.
+  if (request?.tools?.length || request?.images?.length || request?.files?.length) return {};
+  return { retryable: true, retryReason: 'empty_text' };
+}
+
 export function isMappedTool(name) {
   return Object.hasOwn(PROVIDER_TOOLS, name);
 }

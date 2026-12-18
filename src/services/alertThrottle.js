@@ -1,32 +1,35 @@
-import { getRedis } from '../redis/client.js';
+import { createHash, randomUUID } from 'node:crypto';
+import * as receipts from '../db/alertDeliveryReceipts.js';
 
-/**
- * Returns true the first time this key is checked within the TTL window,
- * false if the alert was already sent recently (debounced).
- *
- * Uses SET key 1 EX ttl NX — atomic, no race conditions.
- *
- * @param {string} key   - unique alert identifier, e.g. 'alert:no_keys'
- * @param {number} ttlS  - debounce window in seconds
- */
-export async function shouldSendAlert(key, ttlS) {
-  try {
-    const redis = getRedis();
-    const result = await redis.set(key, '1', 'EX', ttlS, 'NX');
-    return result === 'OK'; // OK = first time in window; null = already throttled
-  } catch {
-    return true; // redis error → allow send so we don't silently lose alerts
-  }
-}
+const MAX_WINDOW_SECONDS = 86_400;
+const ACKNOWLEDGMENT_LEASE_MS = 120_000;
+const SAFE_RETRY_DELAY_MS = 30_000;
+const RETAIN_MS = 86_400_000;
 
-/**
- * Clears the throttle for a key, allowing the next alert to fire immediately.
- * Use this when the condition is resolved (e.g. keys came back online).
- */
-export async function clearAlertThrottle(key) {
+/** Never reserve or send from an uncoordinated local throttle. */
+export async function deliverThrottledAlert(key, ttlSeconds, deliver, {
+  store = receipts, now = () => new Date(),
+} = {}) {
+  const seconds = Math.min(MAX_WINDOW_SECONDS, Math.ceil(ttlSeconds));
+  if (!Number.isSafeInteger(seconds) || seconds < 1) return { status: 'disabled' };
+  const id = 'alert:' + createHash('sha256').update(key).digest('hex');
+  const token = randomUUID();
+  const start = now();
+  const windowUntil = new Date(start.getTime() + seconds * 1000);
+  const lease = new Date(start.getTime() + ACKNOWLEDGMENT_LEASE_MS);
+  const retain = new Date(Math.max(windowUntil.getTime(), lease.getTime()) + RETAIN_MS);
+  const claim = await store.claimAlertDelivery(id, token, start, windowUntil, lease, retain);
+  if (!claim || claim.token !== token) return { status: 'suppressed' };
+  let phase;
   try {
-    await getRedis().del(key);
-  } catch {
-    // ignore
+    const reply = await deliver();
+    phase = reply?.success === true ? 'accepted' : 'unconfirmed';
+  } catch (error) {
+    phase = error?.deliveryOutcome === 'rejected_before_send' ? 'rejected' : 'unconfirmed';
   }
+
+  const finished = now();
+  const retryAt = phase === 'rejected' ? new Date(finished.getTime() + SAFE_RETRY_DELAY_MS) : null;
+  const recorded = await store.finishAlertDelivery(id, token, phase, finished, retryAt).catch(() => false);
+  return { status: recorded ? phase : 'unconfirmed' };
 }

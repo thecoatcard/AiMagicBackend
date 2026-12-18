@@ -4,6 +4,10 @@ import { isDeveloperApiEnabled } from '../developer/runtimeFlags.js';
 export function configureDeveloperRouteScope(fastify, surface, { skipPaths = [] } = {}) {
   fastify.setErrorHandler((error, request, reply) => {
     const { code, statusCode } = error;
+    if (code === 'SYSTEM_CONFIG_UNAVAILABLE' && statusCode === 503) {
+      return reply.header('Retry-After', '5').header('Cache-Control', 'no-store')
+        .code(503).send({ error: 'Runtime configuration is temporarily unavailable.', code });
+    }
     const invalidRequest = code === 'FST_ERR_VALIDATION' || /^FST_ERR_CTP_/.test(code);
     if (invalidRequest && statusCode >= 400 && statusCode < 500) {
       return reply.code(statusCode).send({

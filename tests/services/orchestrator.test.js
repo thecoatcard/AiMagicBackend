@@ -82,14 +82,33 @@ vi.mock('../../src/metrics/index.js', () => ({
 }));
 
 import { runGenerate, maskKey } from '../../src/services/orchestrator.js';
-import { generateContent, embedContent, generateImage } from '../../src/services/gemini.js';
+import { generateContent, embedContent, batchEmbedContents, generateImage } from '../../src/services/gemini.js';
 import { getKey, returnKey, cooldownKey, evictUnavailableKey, classifyKeyFailure, disableKey, recordKeyFailure } from '../../src/redis/keyPool.js';
 import { requestsTotal } from '../../src/metrics/index.js';
 import { getBestModel, recordFailure } from '../../src/redis/modelHealth.js';
 import { getActiveFallbackModels } from '../../src/redis/modelConfig.js';
 import { logRequest } from '../../src/db/logger.js';
-import { recordFailureRateTick } from '../../src/redis/systemConfig.js';
+import { recordFailureRateTick, isHivemindRuntimeEnabled } from '../../src/redis/systemConfig.js';
+import { isHivemindEnabled, storeContext, retrieveContext } from '../../src/services/hivemind.js';
 import { runEmbed, runImageGeneration } from '../../src/services/orchestrator.js';
+
+describe('optional Hivemind runtime control', () => {
+  it('serves generation without private context when the control cannot be read', async () => {
+    vi.clearAllMocks();
+    isHivemindEnabled.mockReturnValueOnce(true);
+    isHivemindRuntimeEnabled.mockRejectedValueOnce(new Error('fixture configuration unavailable'));
+    getKey.mockResolvedValueOnce('fixture-key');
+    generateContent.mockResolvedValueOnce({ status: 200, data: successPayload, latencyMs: 15 });
+    const result = await runGenerate({
+      prompt: 'fixture', model: 'gemini-2.5-flash', userEmail: 'fixture@example.invalid',
+    });
+    expect(result.text).toBe('Hello world');
+    expect(isHivemindRuntimeEnabled).toHaveBeenCalledOnce();
+    expect(embedContent).not.toHaveBeenCalled();
+    expect(retrieveContext).not.toHaveBeenCalled();
+    expect(storeContext).not.toHaveBeenCalled();
+  });
+});
 
 describe('native signed history model affinity', () => {
   const first = 'gemini-2.5-flash';
@@ -167,7 +186,7 @@ describe('direct generation cancellation', () => {
       return 'test-key-1234';
     });
     expect(await runGenerate({ prompt: 'fixture', signal: controller.signal })).toMatchObject({ code: 'REQUEST_CANCELLED' });
-    expect(returnKey).toHaveBeenCalledExactlyOnceWith('test-key-1234');
+    await vi.waitFor(() => expect(returnKey).toHaveBeenCalledExactlyOnceWith('test-key-1234'));
     expect(generateContent).not.toHaveBeenCalled();
   });
 
@@ -251,8 +270,10 @@ describe('legacy terminal provider rejection and quota counters', () => {
     mockConfig.maxRetries = 4;
     for (let i = 0; i < 3; i++) generateContent.mockResolvedValueOnce({ status: 429 });
     generateContent.mockResolvedValueOnce({ status: 200, data: successPayload, latencyMs: 1 });
-    expect(await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash' }))
+    const observeFirstProviderStatus = vi.fn(() => { throw new Error('shadow stats unavailable'); });
+    expect(await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash', observeFirstProviderStatus }))
       .toMatchObject({ model: 'gemini-2.5-flash-lite', retries: 3 });
+    expect(observeFirstProviderStatus).toHaveBeenCalledExactlyOnceWith(429);
     expect(cooldownKey.mock.calls.map(args => args[2])).toEqual(['429_rate_limit', '429_rate_limit', '429_exhausted']);
     expect(recordKeyFailure).toHaveBeenCalledTimes(3);
     expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'success' }));
@@ -406,6 +427,52 @@ describe('runGenerate() — success', () => {
       .toMatchObject({ finishReason: 'OTHER', functionCalls: null, parts: [{ text: 'partial' }] });
   });
 
+  it('keeps automatic text, speech, and image requests in their own model families', async () => {
+    getActiveFallbackModels.mockResolvedValueOnce(['gemini-3.8-live', 'gemini-3.1-flash-tts-preview', 'gemini-2.5-flash']);
+    generateContent.mockResolvedValueOnce({ status: 200, data: successPayload, latencyMs: 1 });
+    await runGenerate({ prompt: 'ordinary text' });
+    expect(generateContent.mock.lastCall[1]).toBe('gemini-2.5-flash');
+
+    getActiveFallbackModels.mockResolvedValueOnce(['gemini-2.5-flash', 'gemini-3.1-flash-tts-preview']);
+    generateContent.mockResolvedValueOnce({ status: 200, data: { candidates: [{ finishReason: 'STOP', content: {
+      parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQI=' } }],
+    } }] }, latencyMs: 1 });
+    await runGenerate({ prompt: 'read aloud', options: { responseModalities: ['AUDIO'] } });
+    expect(generateContent.mock.lastCall[1]).toBe('gemini-3.1-flash-tts-preview');
+
+    generateContent.mockResolvedValueOnce({ status: 200, data: { candidates: [{ finishReason: 'STOP', content: {
+      parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }],
+    } }] }, latencyMs: 1 });
+    await runGenerate({ prompt: 'picture', options: { responseModalities: ['IMAGE', 'TEXT'] } });
+    expect(generateContent.mock.lastCall[1]).toBe('gemini-2.5-flash-image');
+  });
+
+  it('delivers image-only generation with typed image parts', async () => {
+    const images = [
+      { mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+      { mimeType: 'image/jpeg', data: '/9j/2Q==' },
+    ];
+    generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 30, data: {
+      candidates: [{ finishReason: 'STOP', content: { parts: images.map(inlineData => ({ inlineData })) } }],
+    } });
+    const result = await runGenerate({ prompt: 'test image', options: { responseModalities: ['IMAGE', 'TEXT'] } });
+    expect(result).toMatchObject({ images, text: '', audio: null, functionCalls: null });
+    expect(result).not.toHaveProperty('error');
+  });
+
+  it.each([
+    ['STOP', ['TEXT'], 'iVBORw0KGgo='],
+    ['IMAGE_SAFETY', ['IMAGE'], 'iVBORw0KGgo='],
+    ['STOP', ['IMAGE'], 'invalid base64'],
+  ])('does not return unrequested, refused or malformed images (%s, %j)', async (finishReason, responseModalities, data) => {
+    generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 30, data: {
+      candidates: [{ finishReason, content: { parts: [{ inlineData: { mimeType: 'image/png', data } }] } }],
+    } });
+    const result = await runGenerate({ prompt: 'fixture', options: { responseModalities } });
+    expect(result).toMatchObject({ code: 'EMPTY_RESPONSE', httpStatus: 502 });
+    expect(result).not.toHaveProperty('images');
+  });
+
   it('keeps known prompt block reason on empty rejection and never emits provider details', async () => {
     generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 50, data: {
       promptFeedback: { blockReason: 'PROHIBITED_CONTENT', blockReasonMessage: 'private detail' },
@@ -428,6 +495,27 @@ describe('runGenerate() — success', () => {
       finishReason: 'MALFORMED_FUNCTION_CALL', usageMetadata, httpStatus: 502, request_id: expect.any(String),
     });
     expect(generateContent).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['MALFORMED_FUNCTION_CALL', 'MALFORMED_RESPONSE'])('rejects %s even with partial text and a proposed call', async finishReason => {
+    generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 50, data: {
+      usageMetadata: { promptTokenCount: 6, privateData: 'internal' },
+      candidates: [{
+        finishReason, finishMessage: 'private detail',
+        content: { parts: [{ text: 'fragment' }, { functionCall: { name: 'fixture', args: {} } }] },
+      }],
+    } });
+    const result = await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash' });
+    expect(result).toEqual({
+      error: 'Provider returned no content', code: finishReason,
+      finishReason, usageMetadata: { promptTokenCount: 6 },
+      httpStatus: 502, request_id: expect.any(String),
+    });
+    expect(generateContent).toHaveBeenCalledTimes(1);
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: 'error', usage_metadata: { promptTokenCount: 6 },
+    }));
+    expect(requestsTotal.inc).toHaveBeenCalledExactlyOnceWith({ model: 'gemini-2.5-flash', status: 'error' });
   });
 
   it('uses scrubbed Gemma text for both response representations', async () => {
@@ -453,6 +541,25 @@ describe('runGenerate() — wall-clock deadline', () => {
     mockConfig.maxRetryWallMs = -1;
   });
 
+  it('does not wait past the deadline for a key and releases a late checkout', async () => {
+    mockConfig.maxRetryWallMs = 25;
+    let giveKey;
+    getKey.mockImplementationOnce(() => new Promise(resolve => { giveKey = resolve; }));
+    const result = await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash' });
+    expect(result).toMatchObject({ code: 'DEADLINE_EXCEEDED' });
+    expect(generateContent).not.toHaveBeenCalled();
+    giveKey('late-fixture-key');
+    await vi.waitFor(() => expect(returnKey).toHaveBeenCalledExactlyOnceWith('late-fixture-key'));
+  });
+
+  it('does not pad a nearly exhausted provider budget to a full second', async () => {
+    mockConfig.maxRetryWallMs = 150;
+    generateContent.mockResolvedValueOnce({ status: 200, data: successPayload, latencyMs: 1 });
+    await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash' });
+    expect(generateContent.mock.calls[0][4]).toBeGreaterThan(0);
+    expect(generateContent.mock.calls[0][4]).toBeLessThanOrEqual(150);
+  });
+
   it('returns DEADLINE_EXCEEDED code and 503 status', async () => {
     const result = await runGenerate({ prompt: 'hi', model: 'gemini-2.5-flash' });
     expect(result.code).toBe('DEADLINE_EXCEEDED');
@@ -466,6 +573,74 @@ describe('runGenerate() — empty 200 response (EMPTY_RESPONSE)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockConfig.maxRetryWallMs = 60_000;
+  });
+
+  it.each([
+    ['hi', { embedding: { values: [] } }],
+    [['a', 'b'], { embeddings: [{ values: [0, 1] }] }],
+    [['a', 'b'], { embeddings: [{ values: [0, 1] }, { values: [0] }] }],
+  ])('returns failure when the provider does not give usable embeddings (%j)', async (text, data) => {
+    getKey.mockResolvedValue('test-key-1234');
+    const provider = Array.isArray(text) ? batchEmbedContents : embedContent;
+    provider.mockResolvedValueOnce({ status: 200, latencyMs: 20, data: { ...data, usageMetadata: { totalTokenCount: 6 } } });
+    expect(await runEmbed({ text })).toMatchObject({ code: 'EMPTY_RESPONSE', httpStatus: 502 });
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: 'empty', usage_metadata: { totalTokenCount: 6 },
+    }));
+  });
+
+  it('aborts the embedding transport and returns its key once', async () => {
+    getKey.mockResolvedValueOnce('fixture-key');
+    const client = new AbortController();
+    embedContent.mockImplementationOnce(async (_key, _model, _text, _timeout, { signal }) => {
+      client.abort();
+      expect(signal.aborted).toBe(true);
+      throw signal.reason;
+    });
+    expect(await runEmbed({ text: 'fixture', signal: client.signal })).toMatchObject({ code: 'REQUEST_CANCELLED', httpStatus: 499 });
+    expect(returnKey).toHaveBeenCalledExactlyOnceWith('fixture-key');
+    expect(embedContent).toHaveBeenCalledOnce();
+  });
+
+  it('records known provider usage for an empty result without counting success', async () => {
+    getActiveFallbackModels.mockResolvedValueOnce(['gemini-2.5-flash']);
+    generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 40, data: {
+      candidates: [{ finishReason: 'STOP', content: { parts: [] } }],
+      usageMetadata: { totalTokenCount: 12, privateExtra: 'fixture' },
+    } });
+    const result = await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash' });
+    expect(result).toMatchObject({ code: 'EMPTY_RESPONSE', httpStatus: 502 });
+    expect(result).not.toHaveProperty('usageMetadata');
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: 'empty', usage_metadata: { totalTokenCount: 12 },
+    }));
+  });
+
+  it('recovers a confirmed empty plain-text reply on one alternate model', async () => {
+    getActiveFallbackModels.mockResolvedValueOnce(['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-pro']);
+    generateContent.mockResolvedValueOnce({ status: 200, latencyMs: 25, data: {
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '  ' }] } }],
+    } }).mockResolvedValueOnce({ status: 200, latencyMs: 20, data: successPayload });
+    const result = await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash' });
+    expect(result).toMatchObject({ model: 'gemini-2.5-flash-lite', retries: 1 });
+    expect(result.text.trim()).not.toBe('');
+    expect(generateContent.mock.calls.map(call => call[1])).toEqual(['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'success' }));
+  });
+
+  it.each([
+    ['STOP', { tools: [{ functionDeclarations: [{ name: 'fixture' }] }] }, 1],
+    ['SAFETY', {}, 1],
+    ['MALFORMED_FUNCTION_CALL', {}, 1],
+    ['STOP', {}, 2],
+  ])('does not blindly replay repeated empty, refused, or tool-capable requests (%s, %j)', async (finishReason, options, calls) => {
+    getActiveFallbackModels.mockResolvedValueOnce(['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-pro']);
+    generateContent.mockResolvedValue({ status: 200, latencyMs: 20, data: {
+      candidates: [{ finishReason, content: { parts: [] } }],
+    } });
+    expect((await runGenerate({ prompt: 'fixture', model: 'gemini-2.5-flash', options })).httpStatus).toBe(502);
+    expect(generateContent).toHaveBeenCalledTimes(calls);
+    expect(logRequest).toHaveBeenCalledTimes(1);
   });
 
   it('returns EMPTY_RESPONSE when candidates have no text, audio, or functionCalls', async () => {

@@ -9,6 +9,8 @@ const literal = value => ({ type: 'string', enum: [value] });
 const error = object({ error: object({ message: string, type: string, code: nullableString, param: nullableString }) });
 const tokenUsage = { prompt_tokens: integer, total_tokens: integer };
 const chatUsage = object({ ...tokenUsage, completion_tokens: integer });
+const usageStatus = { type: 'string', enum: ['unavailable', 'partial', 'estimated'],
+  description: 'When present, numeric usage fields include compatibility defaults or estimates and are not complete measurements.' };
 const modelName = { type: 'string', description: 'A public model ID from GET /api/v1/models.' };
 
 function schema(summary, success, body) {
@@ -42,10 +44,11 @@ const completion = object({
   ...chunkBase,
   object: literal('chat.completion'),
   choices: array(object({
-    index: integer, message: object({ role: literal('assistant'), content: string }), finish_reason: literal('stop'),
+    index: integer, message: object({ role: literal('assistant'), content: string }), finish_reason: { type: 'string', enum: ['stop', 'length'] },
   })),
   usage: chatUsage,
-});
+  aimagic_usage_status: usageStatus,
+}, ['id', 'created', 'model', 'object', 'choices', 'usage']);
 export const chatSchema = schema('Create a chat completion', {
   description: 'A completion, or an SSE stream of chat.completion.chunk objects terminated by [DONE].',
   content: {
@@ -71,7 +74,8 @@ export const embeddingsSchema = schema('Create embeddings for text', object({
   model: modelName,
   data: array(object({ object: literal('embedding'), index: integer, embedding: array({ type: 'number' }) })),
   usage: object(tokenUsage),
-}), object({
+  aimagic_usage_status: usageStatus,
+}, ['object', 'model', 'data', 'usage']), object({
   model: modelName,
   input: { anyOf: [string, { ...array(string), minItems: 1, maxItems: 32 }] },
 }, ['model', 'input']));

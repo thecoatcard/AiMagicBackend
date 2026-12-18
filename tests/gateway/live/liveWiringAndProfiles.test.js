@@ -31,6 +31,18 @@ describe('live profiles and gatewayLiveWiring', () => {
     expect(authorizeGatewayCapability({ product: 'dictation', operation: 'dictation_live', model: 'live_stt', tools: ['report_question'] }, merged).allowed).toBe(false);
   });
 
+  it('uses the shared pool for enrolled Live products without silently enrolling Coatcard', async () => {
+    const selectCredential = vi.fn().mockResolvedValue(credentialId);
+    const wiring = createGatewayLiveWiring({ selectCredential, poolMode: () => 'enforce' });
+    const flow = await wiring.prepareLive({ user: { product: 'flow' }, profile: wiring.profiles.flow.flow_live,
+      input: { operation: 'flow_live', model: 'live_stt' } });
+    const coatcard = await wiring.prepareLive({ user: { product: 'coatcard' }, profile: wiring.profiles.coatcard.coatcard_live,
+      input: { operation: 'coatcard_live', model: 'live_voice' } });
+    expect(flow.credentialPoolProduct).toBe('shared');
+    expect(coatcard).not.toHaveProperty('credentialPoolProduct');
+    expect(selectCredential.mock.calls).toEqual([[{ product: 'shared' }], [{ product: 'coatcard' }]]);
+  });
+
   it('wires Coatcard voice without tools, cross-product access, or relaxed admission', async () => {
     const selectCredential = vi.fn().mockResolvedValue(credentialId);
     const wiring = createGatewayLiveWiring({ selectCredential });
@@ -109,6 +121,7 @@ describe('live profiles and gatewayLiveWiring', () => {
         product: 'interview',
         operation: 'interview_live',
         model: 'live_voice',
+        tools: ['report_question'],
         credentialId,
         credentialLease,
         limits: profile.live.limits,
@@ -122,5 +135,9 @@ describe('live profiles and gatewayLiveWiring', () => {
       config: profile.live.config,
       closeTimeoutMs: profile.live.limits.upstreamCloseTimeoutMs,
     });
+    wiring.createUpstream({ handle: { product: 'interview', operation: 'interview_live', model: 'live_voice',
+      credentialId, credentialLease, limits: profile.live.limits, tools: [] } });
+    expect(createUpstreamImpl.mock.lastCall[0].config.toolDeclarations).toEqual([]);
+    expect(profile.live.config.toolDeclarations.map(tool => tool.name)).toEqual(['report_question']);
   });
 });

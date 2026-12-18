@@ -60,10 +60,47 @@ describe('live ticket store', () => {
     expect(await store.consume(ticket)).toBeNull();
   });
 
+  it('issues and consumes tickets through the active store without retrying a ticket on a retired store', async () => {
+    const make = () => {
+      const entries = new Map();
+      return {
+        calls: [],
+        store(key, value) { entries.set(key, value); return 'OK'; },
+        remove(key) { const value = entries.get(key) ?? null; entries.delete(key); return value; },
+        async set(...args) { this.calls.push('set'); return this.store(...args); },
+        async getdel(key) { this.calls.push('take'); return this.remove(key); },
+      };
+    };
+    const old = make();
+    const current = make();
+    let active = old;
+    const store = createLiveTicketStore({ backend: createRedisTicketBackend(() => active) });
+    const first = await store.issue(binding, 1000);
+    active = current;
+    expect(await store.consume(first.ticket)).toBeNull();
+    const second = await store.issue(binding, 1000);
+    expect(await store.consume(second.ticket)).toEqual(binding);
+    expect(await store.consume(second.ticket)).toBeNull();
+    expect(old.calls).toEqual(['set']);
+    expect(current.calls).toEqual(['take', 'set', 'take', 'take']);
+  });
+
+  it('does not confirm issuance when the active generation changes before acknowledgment', async () => {
+    const receipt = Promise.withResolvers();
+    const old = { set: async () => receipt.promise };
+    let active = old;
+    const store = createLiveTicketStore({ backend: createRedisTicketBackend(() => active) });
+    const result = store.issue(binding, 1000);
+    const rejected = expect(result).rejects.toMatchObject({ code: 'LIVE_TICKET_STORE_CHANGED' });
+    active = {};
+    receipt.resolve('OK');
+    await rejected;
+  });
+
   it('the redis backend uses SET PX and an atomic GETDEL under a prefixed key', async () => {
     const calls = [];
     const redis = {
-      set: async (...args) => { calls.push(['set', ...args]); },
+      set: async (...args) => { calls.push(['set', ...args]); return 'OK'; },
       getdel: async key => { calls.push(['getdel', key]); return JSON.stringify(binding); },
     };
     const store = createLiveTicketStore({ backend: createRedisTicketBackend(redis) });

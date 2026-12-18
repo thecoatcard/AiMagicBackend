@@ -1,5 +1,6 @@
 import { WebSocket } from 'ws';
 import { getActiveCredentialMaterial, quarantineCredential } from '../../db/credentials.js';
+import { LIVE_AUDIO_OUT_SAMPLE_RATE } from './liveConstants.js';
 
 /**
  * UpstreamLive for the Gemini Live (BidiGenerateContent) WebSocket.
@@ -41,6 +42,28 @@ function buildSetup({ providerModel, config }) {
   return { setup };
 }
 
+function readProviderAudio({ mimeType, data }) {
+  const [mediaType, ...fields] = mimeType.toLowerCase().split(';').map(value => value.trim());
+  const metadata = new Map();
+  for (const field of fields) {
+    const entry = /^(rate|channels|codec)\s*=\s*([a-z0-9]+)$/.exec(field);
+    if (!entry || metadata.has(entry[1])) throw new Error('Unsupported provider audio format');
+    metadata.set(entry[1], entry[2]);
+  }
+  if (mediaType !== 'audio/pcm' || metadata.get('rate') !== String(LIVE_AUDIO_OUT_SAMPLE_RATE) ||
+      (metadata.has('channels') && metadata.get('channels') !== '1') ||
+      (metadata.has('codec') && metadata.get('codec') !== 'pcm') ||
+      typeof data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+    throw new Error('Unsupported provider audio format');
+  }
+  const pcm = Buffer.from(data, 'base64');
+  const encoded = pcm.toString('base64');
+  if (!pcm.length || pcm.length % 2 || (data !== encoded && data !== encoded.replace(/=+$/, ''))) {
+    throw new Error('Unsupported provider audio format');
+  }
+  return pcm;
+}
+
 /** Provider message to normalized frames. Unknown shapes produce nothing. */
 export function mapProviderMessage(message) {
   const frames = [];
@@ -49,12 +72,11 @@ export function mapProviderMessage(message) {
   if (isPlain(content)) {
     const parts = Array.isArray(content.modelTurn?.parts) ? content.modelTurn.parts : [];
     for (const part of parts) {
-      if (!isPlain(part)) continue;
-      if (isPlain(part.inlineData) && typeof part.inlineData.data === 'string' &&
-          typeof part.inlineData.mimeType === 'string' && part.inlineData.mimeType.startsWith('audio/pcm')) {
-        const data = Buffer.from(part.inlineData.data, 'base64');
-        if (data.length > 0) frames.push({ type: 'audio', data });
-      } else if (typeof part.text === 'string' && part.text.length > 0 && part.thought !== true) {
+      if (!isPlain(part) || part.thought === true) continue;
+      if (isPlain(part.inlineData) && typeof part.inlineData.mimeType === 'string' &&
+          /^audio\//i.test(part.inlineData.mimeType.trim())) {
+        frames.push({ type: 'audio', data: readProviderAudio(part.inlineData) });
+      } else if (typeof part.text === 'string' && part.text.length > 0) {
         frames.push({ type: 'text', text: part.text });
       }
     }
@@ -81,17 +103,20 @@ export function mapProviderMessage(message) {
   if (Array.isArray(message.toolCallCancellation?.ids)) {
     frames.push({ type: 'tool_cancel', call_ids: message.toolCallCancellation.ids.filter(id => typeof id === 'string') });
   }
-  if (isPlain(message.usageMetadata)) {
-    const usage = message.usageMetadata;
-    const counters = {
-      inputTokens: counter(usage.promptTokenCount),
-      outputTokens: counter(usage.responseTokenCount),
-      totalTokens: counter(usage.totalTokenCount),
-    };
-    for (const name of Object.keys(counters)) if (counters[name] === undefined) delete counters[name];
-    if (Object.keys(counters).length > 0) frames.push({ type: 'usage', counters });
-  }
+  const counters = usageCounters(message.usageMetadata);
+  if (counters) frames.push({ type: 'usage', counters });
   return frames;
+}
+
+function usageCounters(usage) {
+  if (!isPlain(usage)) return null;
+  const counters = {
+    inputTokens: counter(usage.promptTokenCount),
+    outputTokens: counter(usage.responseTokenCount),
+    totalTokens: counter(usage.totalTokenCount),
+  };
+  for (const name of Object.keys(counters)) if (counters[name] === undefined) delete counters[name];
+  return Object.keys(counters).length ? counters : null;
 }
 
 /**
@@ -133,9 +158,18 @@ export function createGeminiLiveUpstream({
     emit({ type: 'end', clean });
   }
 
+  function emitUsage(counters) {
+    for (const name of Object.keys(counters)) tokens[name] = Math.max(tokens[name] ?? 0, counters[name]);
+    emit({ type: 'usage', counters: { ...tokens } });
+  }
+
   function onProviderMessage(raw) {
     let message;
     try { message = JSON.parse(raw.toString('utf8')); } catch { message = null; }
+    handleProviderMessage(message);
+  }
+
+  function handleProviderMessage(message) {
     if (!isPlain(message)) {
       drops += 1;
       if (drops > MAX_PROVIDER_DROPS) fail();
@@ -146,11 +180,12 @@ export function createGeminiLiveUpstream({
       goAway = true;
       emit({ type: 'provider_going_away' });
     }
-    for (const frame of mapProviderMessage(message)) {
+    let frames;
+    try { frames = mapProviderMessage(message); } catch { return fail(); }
+    for (const frame of frames) {
       if (frame.type === 'usage') {
         // Counters never go down, so a late smaller value cannot shrink the total.
-        for (const name of Object.keys(frame.counters)) tokens[name] = Math.max(tokens[name] ?? 0, frame.counters[name]);
-        emit({ type: 'usage', counters: { ...tokens } });
+        emitUsage(frame.counters);
       } else {
         emit(frame);
       }
@@ -199,6 +234,9 @@ export function createGeminiLiveUpstream({
             if (isPlain(message) && message.setupComplete !== undefined) {
               state = 'open';
               settle(resolve);
+              // Setup acknowledgement can carry actual output as well as usage.
+              // The relay queues those frames behind its own ready message.
+              handleProviderMessage(message);
             }
             return;
           }

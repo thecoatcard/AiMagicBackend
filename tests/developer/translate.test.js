@@ -181,13 +181,23 @@ describe('OpenAI response translation', () => {
     expect(JSON.stringify(result)).not.toContain(providerModel);
   });
 
-  it('gives numeric usage fields when gateway accounting is partial or absent', () => {
+  it('labels partial or unavailable accounting while preserving compatible numeric fields', () => {
     expect(gatewayResultToChatCompletion({ requestId, value: 'Reply', usage: { output_tokens: 3 } }, {
       model: chatModel, created,
-    }).usage).toEqual({ prompt_tokens: 0, completion_tokens: 3, total_tokens: 3 });
+    })).toMatchObject({ usage: { prompt_tokens: 0, completion_tokens: 3, total_tokens: 3 }, aimagic_usage_status: 'partial' });
     expect(gatewayResultToEmbeddings({ value: { embeddings: [[1]] } }, {
       model: embedModel,
-    }).usage).toEqual({ prompt_tokens: 0, total_tokens: 0 });
+    })).toMatchObject({ usage: { prompt_tokens: 0, total_tokens: 0 }, aimagic_usage_status: 'unavailable' });
+  });
+
+  it('distinguishes an observed zero from an estimated or invalid count', () => {
+    const base = { requestId, value: 'Reply' };
+    const format = u => gatewayResultToChatCompletion({ ...base, usage: u }, { model: chatModel, created });
+    const measured = format({ input_tokens: 0, output_tokens: 0, source: 'observed' });
+    expect(measured.usage).toEqual({ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
+    expect(measured).not.toHaveProperty('aimagic_usage_status');
+    expect(format({ input_tokens: 0, output_tokens: 0, source: 'estimated' }).aimagic_usage_status).toBe('estimated');
+    expect(format({ input_tokens: -1, output_tokens: '0' }).aimagic_usage_status).toBe('unavailable');
   });
 
   it('builds start, content, and final chunks with the public id and alias', () => {

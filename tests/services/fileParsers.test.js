@@ -1,73 +1,51 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-
-vi.mock('xlsx', () => {
-  const mockSheet = {};
-  return {
-    read: vi.fn(() => ({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: mockSheet },
-    })),
-    utils: {
-      sheet_to_csv: vi.fn(() => 'col1,col2\nval1,val2'),
-    },
-  };
-});
-
-import { parseFileToContent } from '../../src/services/fileParsers.js';
+import { describe, expect, it } from 'vitest';
 import * as XLSX from 'xlsx';
+import { parseFileToContent, parseFilesToContent } from '../../src/services/fileParsers.js';
 
-describe('parseFileToContent()', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+const csv = (text, name) => ({ mimeType: 'text/csv', data: Buffer.from(text).toString('base64'), name });
+const mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const workbookFile = (rows, name) => {
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), 'Results');
+  return { mimeType, data: XLSX.write(book, { type: 'buffer', bookType: 'xlsx', compression: true }).toString('base64'), name };
+};
+
+describe('bounded file parsing', () => {
+  it.each(['application/pdf', 'video/mp4', 'audio/wav'])('keeps %s native and unchanged', async mimeType => {
+    const data = 'base64-media';
+    await expect(parseFileToContent({ mimeType, data })).resolves.toEqual({ type: 'inlineData', mimeType, data });
   });
 
-  it('should return inlineData for PDF files', () => {
-    const result = parseFileToContent({
-      mimeType: 'application/pdf',
-      data: 'base64pdfdata',
-      name: 'test.pdf',
+  it('preserves filename labels and CSV content', async () => {
+    await expect(parseFileToContent(csv('name,score\nAda,42', 'results.csv'))).resolves.toMatchObject({
+      type: 'text', text: expect.stringMatching(/^\[File: results\.csv\].*name,score\nAda,42/s),
     });
-    expect(result.type).toBe('inlineData');
-    expect(result.mimeType).toBe('application/pdf');
-    expect(result.data).toBe('base64pdfdata');
-  });
-
-  it('should parse Excel files to text', () => {
-    const result = parseFileToContent({
-      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      data: Buffer.from('fake-excel').toString('base64'),
-      name: 'test.xlsx',
+    await expect(parseFileToContent(csv('name,score\nAda,42'))).resolves.toMatchObject({
+      text: expect.stringContaining('[Attached spreadsheet]'),
     });
-    expect(result.type).toBe('text');
-    expect(result.text).toContain('Sheet1');
-    expect(result.text).toContain('col1,col2');
   });
 
-  it('should include filename in label when provided', () => {
-    const result = parseFileToContent({
-      mimeType: 'text/csv',
-      data: Buffer.from('fake-csv').toString('base64'),
-      name: 'data.csv',
-    });
-    expect(result.text).toContain('[File: data.csv]');
+  it('rejects empty spreadsheets rather than sending a misleading empty attachment', async () => {
+    await expect(parseFileToContent(csv(''))).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining('no readable data') });
   });
 
-  it('should use default label when no name provided', () => {
-    const result = parseFileToContent({
-      mimeType: 'text/csv',
-      data: Buffer.from('fake-csv').toString('base64'),
-    });
-    expect(result.text).toContain('[Attached spreadsheet]');
+  it('rejects a regular but overly wide table before rendering it as text', async () => {
+    const file = workbookFile([Array.from({ length: 257 }, (_, idx) => 'Column ' + idx)], 'wide.xlsx');
+    await expect(parseFileToContent(file)).rejects.toMatchObject({ statusCode: 413, code: 'SPREADSHEET_LIMIT' });
   });
 
-  it('should throw when file contains no readable data', () => {
-    XLSX.utils.sheet_to_csv.mockReturnValue('   ');
-    expect(() =>
-      parseFileToContent({
-        mimeType: 'text/csv',
-        data: Buffer.from('empty').toString('base64'),
-        name: 'empty.csv',
-      })
-    ).toThrow('no readable data');
-  });
+  it('rejects compressed workbooks that exceed the expanded entry budget', async () => {
+    const data = Array.from({ length: 450 }, (_, idx) => [idx, 'a'.repeat(30000)]);
+    const file = workbookFile(data, 'large.xlsx');
+    expect(Buffer.from(file.data, 'base64').length).toBeLessThan(4 * 1024 * 1024);
+    await expect(parseFileToContent(file)).rejects.toMatchObject({ statusCode: 413, code: 'SPREADSHEET_LIMIT' });
+  }, 10000);
+
+  it('counts extracted UTF-8 bytes across multiple ordinary attachments', async () => {
+    const lines = Array.from({ length: 200 }, (_, idx) => idx + ',' + 'é'.repeat(750)).join('\n');
+    const first = csv(lines, 'first.csv');
+    const second = csv(lines, 'second.csv');
+    await expect(parseFileToContent(first)).resolves.toMatchObject({ type: 'text', text: expect.stringContaining('éé') });
+    await expect(parseFilesToContent([first, second])).rejects.toMatchObject({ statusCode: 413, code: 'SPREADSHEET_LIMIT' });
+  }, 10000);
 });

@@ -21,6 +21,7 @@ export function createLiveCleanup({ prepare, profiles = GATEWAY_CAPABILITY_PROFI
   return {
     supports: handle => Object.hasOwn(CLEANUP_OPERATION, handle.operation) &&
       Boolean(profiles[handle.product]?.[CLEANUP_OPERATION[handle.operation]]),
+    maxSystemBytes: handle => profiles[handle.product]?.[CLEANUP_OPERATION[handle.operation]]?.context?.maxSystemBytes,
 
     /** Returns { text, usage } or null when it could not be produced (the client then cleans it itself). */
     async run({ handle, system, transcript, signal }) {

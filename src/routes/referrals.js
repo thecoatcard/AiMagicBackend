@@ -1,4 +1,10 @@
-import { getUser, getReferrals, giftPremium } from '../db/users.js';
+import { getUser, getReferrals, giftPremium, provisionReferralCode, getReferralOverviewCounts, parseReferralCursor } from '../db/users.js';
+import { GiftEligibilityError } from '../db/giftEligibilityError.js';
+
+const UNCONFIRMED_GIFT = Object.freeze({
+  statusCode: 503, error: 'Service Unavailable', code: 'GIFT_OUTCOME_UNCONFIRMED',
+  message: 'Could not confirm the gift. Check your gift balance and the recipient before trying again.',
+});
 
 export async function referralRoutes(fastify) {
   // Get current user's referral info
@@ -10,18 +16,15 @@ export async function referralRoutes(fastify) {
 
     // Ensure referral code exists for legacy users
     if (!user.referral_code) {
-      // We need getOrCreateUser to handle the heavy lifting or just do it here
-      const { getOrCreateUser } = await import('../db/users.js');
-      user = await getOrCreateUser(request.user.email);
+      user = await provisionReferralCode(user.email);
+      if (!user) throw fastify.httpErrors.notFound('User not found');
     }
 
-    const referrals = await getReferrals(request.user.email);
-    const premiumReferralsCount = referrals.filter(r => r.plan === 'premium').length;
+    const counts = await getReferralOverviewCounts(user.email);
 
     return {
       referral_code: user.referral_code,
-      referral_count: user.referral_count || 0,
-      premium_referrals_count: premiumReferralsCount,
+      ...counts,
       gift_count: user.gift_count || 0,
     };
   });
@@ -37,20 +40,33 @@ export async function referralRoutes(fastify) {
         },
       },
     },
-  }, async (request) => {
+  }, async (request, reply) => {
     try {
-      await giftPremium(request.user.email, request.body.email.toLowerCase());
+      const confirmed = await giftPremium(request.user.email, request.body.email.toLowerCase());
+      if (confirmed !== true) return reply.code(503).send(UNCONFIRMED_GIFT);
       return { message: `Successfully gifted 1 month of Premium to ${request.body.email}` };
     } catch (err) {
-      throw fastify.httpErrors.badRequest(err.message);
+      if (err instanceof GiftEligibilityError) {
+        return reply.code(400).send({ statusCode: 400, error: 'Bad Request', code: err.code, message: err.message });
+      }
+      return reply.code(503).send(UNCONFIRMED_GIFT);
     }
   });
 
-  // List all users referred by current user
-  fastify.get('/referrals/list', async (request) => {
-    const referrals = await getReferrals(request.user.email);
+  // List only one bounded page for the current referrer.
+  fastify.get('/referrals/list', { schema: {
+    querystring: { type: 'object', properties: {
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+      cursor: { type: 'string', maxLength: 49 },
+    } },
+  } }, async (request, reply) => {
+    const { cursor, limit } = request.query;
+    const after = cursor === undefined ? null : parseReferralCursor(cursor);
+    if (cursor !== undefined && !after) return reply.code(400).send({ code: 'INVALID_CURSOR', error: 'Invalid referral cursor' });
+    const { items, nextCursor } = await getReferrals(request.user.email, { limit, after });
     return {
-      referrals: referrals.map(r => {
+      ...(nextCursor && { next_cursor: nextCursor }),
+      referrals: items.map(r => {
         const parts = r.email.split('@');
         const name = parts[0] || '';
         const domain = parts[1] || '';

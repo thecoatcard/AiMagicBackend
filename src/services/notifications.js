@@ -6,9 +6,11 @@
  */
 
 import { sendEmail } from './email.js';
-import { shouldSendAlert } from './alertThrottle.js';
+import { deliverThrottledAlert } from './alertThrottle.js';
 import { config } from '../config.js';
 import { getSystemConfig } from '../redis/systemConfig.js';
+import { incidentCorrelationShadow } from '../gateway/incidentCorrelationShadow.js';
+import { deliverScheduledSummary } from './scheduledDailySummary.js';
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -23,8 +25,21 @@ function send(to, template, data = {}) {
 }
 
 function sendAdmin(template, data = {}) {
+  try { if (config.ownerEmail && config.gatewayDecisionShadowEnabled) incidentCorrelationShadow.observe(template); }
+  catch { /* Shadow clustering never suppresses an alert. */ }
   if (!config.ownerEmail) return; // no owner configured — skip silently
   send(config.ownerEmail, template, data);
+}
+
+function sendThrottled(to, key, ttlSeconds, template, data, admin = false) {
+  if (!to || !config.emailApiSecret) return;
+  void deliverThrottledAlert(key, ttlSeconds, () => {
+    try { if (admin && config.gatewayDecisionShadowEnabled) incidentCorrelationShadow.observe(template); }
+    catch { /* Advisory observations do not decide whether an alert sends. */ }
+    return sendEmail(to, template, data);
+  }).catch(() => {
+    console.warn('[notifications] Alert delivery not started because its receipt could not be confirmed');
+  });
 }
 
 async function notificationEnabled(key) {
@@ -109,10 +124,7 @@ export async function notifyQuotaWarning(email, { used, limit, resetInSeconds })
   const throttleKey = `alert:quota:${email}:${level}`;
   const ttlS = Math.min(resetInSeconds > 0 ? resetInSeconds : 86400, 86400);
 
-  shouldSendAlert(throttleKey, ttlS).then(ok => {
-    if (!ok) return;
-    send(email, 'quotaWarning', { used, limit, percent, resetInSeconds });
-  }).catch(() => {});
+  sendThrottled(email, throttleKey, ttlS, 'quotaWarning', { used, limit, percent, resetInSeconds });
 }
 
 // ─── ADMIN NOTIFICATIONS ──────────────────────────────────────────────────────
@@ -130,10 +142,7 @@ export async function notifyAdminNewTicket(opts) {
  */
 export async function notifyAdminNoKeys() {
   if (!await notificationEnabled('email_admin_alerts_enabled')) return;
-  shouldSendAlert('alert:no_keys', 600).then(ok => {
-    if (!ok) return;
-    sendAdmin('adminNoKeys', {});
-  }).catch(() => {});
+  sendThrottled(config.ownerEmail, 'alert:no_keys', 600, 'adminNoKeys', {}, true);
 }
 
 /**
@@ -141,10 +150,7 @@ export async function notifyAdminNoKeys() {
  */
 export async function notifyAdminHighFailureRate(opts) {
   if (!await notificationEnabled('email_admin_alerts_enabled')) return;
-  shouldSendAlert('alert:high_failure_rate', 900).then(ok => {
-    if (!ok) return;
-    sendAdmin('adminHighFailureRate', opts);
-  }).catch(() => {});
+  sendThrottled(config.ownerEmail, 'alert:high_failure_rate', 900, 'adminHighFailureRate', opts, true);
 }
 
 /**
@@ -152,10 +158,7 @@ export async function notifyAdminHighFailureRate(opts) {
  */
 export async function notifyAdminQueueBacklog(opts) {
   if (!await notificationEnabled('email_admin_alerts_enabled')) return;
-  shouldSendAlert('alert:queue_backlog', 900).then(ok => {
-    if (!ok) return;
-    sendAdmin('adminQueueBacklog', opts);
-  }).catch(() => {});
+  sendThrottled(config.ownerEmail, 'alert:queue_backlog', 900, 'adminQueueBacklog', opts, true);
 }
 
 /**
@@ -172,10 +175,7 @@ export async function notifyAdminWorkerFailure(opts) {
 export async function notifyAdminKeyDisabled(opts) {
   if (!await notificationEnabled('email_admin_alerts_enabled')) return;
   const { maskedKey } = opts;
-  shouldSendAlert(`alert:key_disabled:${maskedKey}`, 3600).then(ok => {
-    if (!ok) return;
-    sendAdmin('adminKeyDisabled', opts);
-  }).catch(() => {});
+  sendThrottled(config.ownerEmail, `alert:key_disabled:${maskedKey}`, 3600, 'adminKeyDisabled', opts, true);
 }
 
 /**
@@ -184,10 +184,7 @@ export async function notifyAdminKeyDisabled(opts) {
 export async function notifyAdminKeyHighRateLimit(opts) {
   if (!await notificationEnabled('email_admin_alerts_enabled')) return;
   const { maskedKey } = opts;
-  shouldSendAlert(`alert:key_429:${maskedKey}`, 1800).then(ok => {
-    if (!ok) return;
-    sendAdmin('adminKeyHighRateLimit', opts);
-  }).catch(() => {});
+  sendThrottled(config.ownerEmail, `alert:key_429:${maskedKey}`, 1800, 'adminKeyHighRateLimit', opts, true);
 }
 
 /**
@@ -195,15 +192,25 @@ export async function notifyAdminKeyHighRateLimit(opts) {
  */
 export async function notifyAdminKeyPoolLow(opts) {
   if (!await notificationEnabled('email_admin_alerts_enabled')) return;
-  shouldSendAlert('alert:key_pool_low', 1800).then(ok => {
-    if (!ok) return;
-    sendAdmin('adminKeyPoolLow', opts);
-  }).catch(() => {});
+  sendThrottled(config.ownerEmail, 'alert:key_pool_low', 1800, 'adminKeyPoolLow', opts, true);
 }
 
-/**
- * Daily summary.
- */
+/** Periodic summaries share a durable day receipt across application replicas. */
+export async function notifyAdminScheduledDailySummary(day, collect) {
+  if (!config.ownerEmail || !config.emailApiSecret || !await notificationEnabled('email_admin_alerts_enabled')) {
+    return { status: 'disabled' };
+  }
+  return deliverScheduledSummary({
+    day, collect,
+    deliver: async data => {
+      try { if (config.gatewayDecisionShadowEnabled) incidentCorrelationShadow.observe('adminDailySummary'); }
+      catch { /* Advisory observations cannot change delivery. */ }
+      return sendEmail(config.ownerEmail, 'adminDailySummary', data);
+    },
+  });
+}
+
+/** Explicit manual resend remains an owner action distinct from the schedule. */
 export async function notifyAdminDailySummary(opts) {
   if (!await notificationEnabled('email_admin_alerts_enabled')) return;
   sendAdmin('adminDailySummary', opts);

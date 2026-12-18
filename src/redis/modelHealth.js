@@ -28,8 +28,8 @@ export async function recordSuccess(model, latencyMs) {
   const key = hashKey(model);
   const bucket = currentBucketTs();
   const bkey = bucketKey(model, bucket);
-  // Bucket expires after 2 bucket periods (30 min) so old data auto-clears
-  const bucketExpireAt = Math.round(((bucket + 2) * BUCKET_MS) / 1000);
+  // Preserve the same four time buckets that the selection query reads.
+  const bucketExpireAt = Math.round(((bucket + BUCKET_WINDOW) * BUCKET_MS) / 1000);
 
   await Promise.all([
     redis.multi()
@@ -59,7 +59,7 @@ export async function recordFailure(model, type) {
 
   const bucket = currentBucketTs();
   const bkey = bucketKey(model, bucket);
-  const bucketExpireAt = Math.round(((bucket + 2) * BUCKET_MS) / 1000);
+  const bucketExpireAt = Math.round(((bucket + BUCKET_WINDOW) * BUCKET_MS) / 1000);
 
   await Promise.all([
     redis.multi()
@@ -92,8 +92,7 @@ export async function getModelStats(model) {
  * List stats for all known models.
  * Uses SCAN instead of KEYS to avoid blocking Redis on large keyspaces.
  */
-export async function listAllModels() {
-  const redis = getRedis();
+export async function listAllModels(redis = getRedis()) {
   const keys = [];
 
   let cursor = '0';
@@ -156,19 +155,22 @@ export async function getBestModel(candidates) {
       pipeline.hgetall(bucketKey(model, currentBucket - i)); // offsets 1..BUCKET_WINDOW
     }
   }
-  const results = await pipeline.exec();
+  let results;
+  try { results = await pipeline.exec(); } catch { return candidates[0]; }
+  if (!Array.isArray(results) || results.length !== candidates.length * (BUCKET_WINDOW + 1)) return candidates[0];
 
   let best = candidates[0];
   let bestScore = -Infinity;
 
   for (let i = 0; i < candidates.length; i++) {
     const offset = i * (BUCKET_WINDOW + 1);
-    const lifetimeRaw = results[offset][1];
+    const lifetimeRaw = results[offset]?.[0] == null ? results[offset]?.[1] : null;
 
     // Aggregate recent bucket data
     let rSuccess = 0, rFail503 = 0, rFailTimeout = 0, rFailOther = 0;
     for (let j = 1; j <= BUCKET_WINDOW; j++) {
-      const raw = results[offset + j][1];
+      const row = results[offset + j];
+      const raw = row?.[0] == null ? row?.[1] : null;
       if (!raw) continue;
       rSuccess += parseInt(raw.success || '0', 10);
       rFail503 += parseInt(raw.fail_503 || '0', 10);

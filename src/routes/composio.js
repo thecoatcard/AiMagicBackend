@@ -1,14 +1,27 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { config } from '../config.js';
 import { Composio } from '@composio/core';
 import { getDb } from '../db/client.js';
 import { watchStreamDisconnect } from './streamCancellation.js';
 import { compactComposioSearch, exactComposioSchema, isDiscoverableTool } from './composioDiscovery.js';
+import { classifyComposioSchemaSignal, composioReliabilityShadow, recognizedComposioToolkit } from '../gateway/composioReliabilityShadow.js';
+import { composioConnectShadow } from '../gateway/composioConnectShadow.js';
 
 let client;
 function composio() {
   if (!process.env.COMPOSIO_API_KEY) return null;
   return client ??= new Composio({ apiKey: process.env.COMPOSIO_API_KEY });
+}
+
+const SETUP_TIMEOUT_MS = 10_000;
+const SESSION_WRITE = { writeConcern: { w: 'majority' }, timeoutMS: 5000 };
+const SESSION_READ = { readPreference: 'primary', readConcern: { level: 'majority' }, timeoutMS: 5000 };
+
+function sessionSetupPending(claim) {
+  const active = claim?.startedAt instanceof Date && Date.now() - claim.startedAt.getTime() <= 2 * SETUP_TIMEOUT_MS;
+  return Object.assign(new Error('Composio session setup is not confirmed'), {
+    code: active ? 'COMPOSIO_SESSION_PENDING' : 'COMPOSIO_SESSION_UNCONFIRMED',
+  });
 }
 
 async function sessionFor(email, sdk) {
@@ -17,18 +30,63 @@ async function sessionFor(email, sdk) {
   if (!user) return null;
   const userId = `aimagic_${user._id.toString()}`;
   const sessions = db.collection('composio_sessions');
-  const saved = await sessions.findOne({ _id: userId });
-  if (saved?.sessionId) {
-    try { return { session: await sdk.use(saved.sessionId), owner: userId }; }
-    catch (err) { if (err?.status !== 404 && err?.statusCode !== 404) throw err; }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const saved = await sessions.findOne({ _id: userId }, SESSION_READ);
+    if (saved?.setupClaim) throw sessionSetupPending(saved.setupClaim);
+    if (saved?.sessionId) {
+      try { return { session: await sdk.use(saved.sessionId), owner: userId }; }
+      catch (err) { if (err?.status !== 404 && err?.statusCode !== 404) throw err; }
+    }
+    const setupClaim = { id: randomUUID(), startedAt: new Date() };
+    const scoped = {
+      _id: userId, setupClaim: { $exists: false },
+      sessionId: saved?.sessionId ?? null,
+    };
+    let claim;
+    try {
+      claim = await sessions.updateOne(scoped, { $set: { setupClaim } }, { ...SESSION_WRITE, upsert: !saved });
+    } catch (err) {
+      if (err?.code === 11000) continue;
+      throw sessionSetupPending(null);
+    }
+    if (!claim.acknowledged) throw sessionSetupPending(null);
+    if (claim.matchedCount !== 1 && claim.upsertedCount !== 1) continue;
+
+    const owned = { _id: userId, 'setupClaim.id': setupClaim.id };
+    let created;
+    try {
+      created = await sdk.create(userId, undefined, { signal: AbortSignal.timeout(SETUP_TIMEOUT_MS), maxRetries: 0 });
+    } catch (err) {
+      // An explicit rejection can be retried by the next request. Transport
+      // errors and upstream 5xx do not prove no session was created.
+      const status = err?.status ?? err?.statusCode;
+      if ([400, 401, 403, 422, 429].includes(status)) {
+        await sessions.updateOne(owned, { $unset: { setupClaim: '' } }, SESSION_WRITE).catch(() => {});
+        throw err;
+      }
+      throw sessionSetupPending(null);
+    }
+    if (typeof created?.id !== 'string' || !created.id.trim()) throw sessionSetupPending(null);
+
+    const update = { $set: { sessionId: created.id, updatedAt: new Date() }, $unset: { setupClaim: '' } };
+    for (let save = 0; save < 2; save++) {
+      const write = await sessions.updateOne(owned, update, SESSION_WRITE).catch(() => null);
+      if (write?.acknowledged && write.matchedCount === 1) return { session: created, owner: userId };
+      const current = await sessions.findOne({ _id: userId }, SESSION_READ).catch(() => null);
+      if (current?.sessionId === created.id && !current.setupClaim) return { session: created, owner: userId };
+      if (current?.setupClaim?.id !== setupClaim.id) break;
+    }
+    throw sessionSetupPending(null);
   }
-  const created = await sdk.create(userId);
-  await sessions.updateOne({ _id: userId }, { $set: { sessionId: created.id, updatedAt: new Date() } }, { upsert: true });
-  return { session: created, owner: userId };
+  throw sessionSetupPending(null);
 }
 
 const slug = /^[a-z][a-z0-9_-]{0,79}$/i;
 const toolSlug = /^[A-Z][A-Z0-9_]{1,119}$/;
+const GITHUB_REPO_LIST = 'GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER';
+const GITHUB_REPO_READ = 'github_repository_summary_v1';
+const REPO_LIMIT = 30;
+const REPO_FULL_NAME = /^[A-Za-z0-9][A-Za-z0-9-]{0,99}\/[A-Za-z0-9_.-]{1,100}$/;
 
 function toolkitConnectionState(isNoAuth, connection) {
   if (isNoAuth === true) return 'no-auth';
@@ -44,6 +102,12 @@ function toolkitConnectionState(isNoAuth, connection) {
 }
 const exactSlug = /^[a-z][a-z0-9_-]{0,79}$/;
 const markerPattern = /^[a-f0-9]{64}$/;
+const MAX_TOOLKIT_CURSOR_LENGTH = 1024;
+
+function validToolkitCursor(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_TOOLKIT_CURSOR_LENGTH;
+}
+
 async function exactToolkit(session, toolkit) {
   const signal = AbortSignal.timeout(5_000);
   const seen = new Set();
@@ -67,7 +131,7 @@ async function exactToolkit(session, toolkit) {
       if (!match || (Number.isInteger(page.totalPages) && page.totalPages > index + 1)) return null;
       return match;
     }
-    if (typeof cursor !== 'string' || !cursor || cursor.length > 1024 || seen.has(cursor)) return null;
+    if (!validToolkitCursor(cursor) || seen.has(cursor)) return null;
     seen.add(cursor);
   }
   return null;
@@ -98,7 +162,9 @@ function readOnlyMetadata(metadata, tool) {
     && !/(?:^|_)(?:CREATE|UPDATE|DELETE|REMOVE|SEND|POST|PUT|PATCH|WRITE|PUBLISH|ARCHIVE|REVOKE)(?:_|$)/.test(tool);
 }
 
-export async function composioRoutes(fastify, { client: injectedClient } = {}) {
+export async function composioRoutes(fastify, { client: injectedClient,
+  reliabilityShadow = config.gatewayDecisionShadowEnabled ? composioReliabilityShadow : null,
+  connectShadow = config.gatewayDecisionShadowEnabled ? composioConnectShadow : null } = {}) {
   fastify.addHook('preHandler', async (request, reply) => {
     if (request.user?.impersonated || request.user?.sessionClient === 'admin-mobile')
       return reply.code(403).send({ error: 'This session cannot use Composio', code: 'FORBIDDEN' });
@@ -109,6 +175,16 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
   async function withBrokerErrors(request, reply, operation) {
     try { return await operation(); }
     catch (err) {
+      if (err?.code === 'COMPOSIO_SESSION_PENDING') {
+        return reply.header('Retry-After', '2').code(503).send({
+          error: 'The connected-app session is still being prepared. Try again shortly.', code: err.code,
+        });
+      }
+      if (err?.code === 'COMPOSIO_SESSION_UNCONFIRMED') {
+        return reply.code(503).send({
+          error: 'Connected-app setup could not be confirmed. Contact support before reconnecting.', code: err.code,
+        });
+      }
       const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status);
       request.log.error({ status: Number.isFinite(status) ? status : undefined, name: err?.name }, 'Composio request failed');
       if (status === 429 || /quota|limit exceeded/i.test(err?.message ?? ''))
@@ -128,9 +204,15 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
   fastify.get('/v1/composio/toolkits', async (request, reply) => {
     reply.header('Cache-Control', 'private, no-store');
     const search = String(request.query?.search ?? '').slice(0, 100);
-    const cursor = String(request.query?.cursor ?? '').slice(0, 300);
+    const cursor = request.query?.cursor;
+    if (cursor !== undefined && cursor !== '' && !validToolkitCursor(cursor)) {
+      return reply.code(400).send({ error: 'Invalid toolkit catalogue cursor', code: 'INVALID_CURSOR' });
+    }
     return withSession(request, reply, async (session, owner) => {
       const page = await session.toolkits({ limit: 50, ...(search && { search }), ...(cursor && { cursor }) });
+      if (page.cursor != null && page.cursor !== '' && !validToolkitCursor(page.cursor)) {
+        return reply.code(502).send({ error: 'Composio returned an invalid catalogue page', code: 'COMPOSIO_ERROR' });
+      }
       return { items: page.items.map(({ slug, name, logo, isNoAuth, connection }) => {
         const accountId = connection?.connectedAccount?.id ?? null;
         const connectionState = toolkitConnectionState(isNoAuth, connection);
@@ -138,7 +220,7 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
           ...(connectionState === 'connected' && exactSlug.test(slug) && {
             disconnectMarker: disconnectMarker(owner, slug, accountId),
           }) };
-      }), cursor: page.cursor ?? null, totalPages: page.totalPages };
+      }), cursor: page.cursor || null, totalPages: page.totalPages };
     });
   });
 
@@ -146,10 +228,14 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
     const toolkit = request.query?.toolkit;
     if (typeof toolkit !== 'string' || !exactSlug.test(toolkit)) return reply.code(400).send({ error: 'Invalid toolkit' });
     reply.header('Cache-Control', 'private, no-store');
-    return withSession(request, reply, async (session) => {
+    return withSession(request, reply, async (session, owner) => {
       const unknown = { toolkit, connectionState: 'unknown' };
       const match = await exactToolkit(session, toolkit);
-      return match ? { toolkit, connectionState: toolkitConnectionState(match.isNoAuth, match.connection) } : unknown;
+      if (!match) return unknown;
+      const connectionState = toolkitConnectionState(match.isNoAuth, match.connection);
+      try { connectShadow?.status({ owner, toolkit, state: connectionState, accountId: match.connection?.connectedAccount?.id }); }
+      catch { /* A status read must not depend on shadow reporting. */ }
+      return { toolkit, connectionState };
     });
   });
 
@@ -188,11 +274,25 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
       const discoveryRequired = () => reply.code(428).send({ error: 'Search for this action again before requesting its schema.', code: 'COMPOSIO_SCHEMA_DISCOVERY_REQUIRED' });
       if (!validSchemaProof(discovery, owner, tool)) return discoveryRequired();
       // This SDK endpoint retrieves catalogue metadata only: no connected account, user data or router session.
+      const observe = status => {
+        try {
+          if (!status || !reliabilityShadow) return;
+          const toolkit = recognizedComposioToolkit(tool);
+          if (toolkit) reliabilityShadow.observe(toolkit, status);
+        } catch { /* No effect on Composio discovery. */ }
+      };
       try {
         const metadata = await (injectedClient ?? composio()).tools.getRawComposioToolBySlug(tool, undefined, { signal, maxRetries: 0 });
-        if (!signal.aborted) return validSchemaProof(discovery, owner, tool) ? exactComposioSchema(tool, metadata) : discoveryRequired();
+        if (!signal.aborted) {
+          if (!validSchemaProof(discovery, owner, tool)) return discoveryRequired();
+          observe('observed');
+          const schema = exactComposioSchema(tool, metadata);
+          return tool === GITHUB_REPO_LIST && schema.schemaStatus === 'available'
+            ? { ...schema, fixedRead: GITHUB_REPO_READ } : schema;
+        }
       } catch (error) {
         if (signal.aborted) return;
+        observe(classifyComposioSchemaSignal(error));
         if (error?.name === 'ComposioToolNotFoundError' || error?.name === 'ComposioToolSchemaInvalidError') {
           return { tool, schemaStatus: 'unsupported' };
         }
@@ -214,8 +314,18 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
   fastify.post('/v1/composio/connect', async (request, reply) => {
     const toolkit = request.body?.toolkit;
     if (typeof toolkit !== 'string' || !slug.test(toolkit)) return reply.code(400).send({ error: 'Invalid toolkit' });
-    return withSession(request, reply, async (session) => {
-      const link = await session.authorize(toolkit);
+    return withSession(request, reply, async (session, owner) => {
+      let link;
+      try { link = await session.authorize(toolkit); }
+      catch (error) {
+        try {
+          const status = Number(error?.status ?? error?.statusCode ?? error?.response?.status);
+          if (Number.isInteger(status) && status >= 400 && status < 600) connectShadow?.requested({ owner, toolkit, verdict: 'rejected' });
+        } catch { /* Leave the original broker error unchanged. */ }
+        throw error;
+      }
+      try { connectShadow?.requested({ owner, toolkit, receipt: link, verdict: 'issued' }); }
+      catch { /* Never retry or change an authorization flow to obtain telemetry. */ }
       return { id: link.id, redirectUrl: link.redirectUrl, status: link.status };
     });
   });
@@ -242,6 +352,59 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
     });
   });
 
+  // This is a fixed HTTP read, not an automatically approved version of a
+  // remotely mutable catalogue action. Never accept a caller's URL or options.
+  fastify.get('/v1/composio/github-repository-summary', async (request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    if (Object.keys(request.query ?? {}).length || request.body !== undefined) {
+      return reply.code(400).send({ error: 'Repository summary accepts no parameters' });
+    }
+    const disconnected = watchStreamDisconnect(reply.raw, () => {});
+    const signal = AbortSignal.any([disconnected, AbortSignal.timeout(15_000)]);
+    return withSession(request, reply, async (session, owner) => {
+      if (disconnected.aborted) return;
+      const proof = request.headers['x-composio-schema-proof'];
+      if (!validSchemaProof(proof, owner, GITHUB_REPO_LIST)) {
+        return reply.code(428).send({ error: 'Discover the GitHub repository list first.', code: 'COMPOSIO_SCHEMA_DISCOVERY_REQUIRED' });
+      }
+      const connected = await exactToolkit(session, 'github');
+      if (disconnected.aborted) return;
+      if (!connected || toolkitConnectionState(connected.isNoAuth, connected.connection) !== 'connected') {
+        return reply.code(409).send({ error: 'Could not verify an active GitHub connection.', code: 'COMPOSIO_CONNECTION_REQUIRED' });
+      }
+      signal.throwIfAborted();
+      if (!validSchemaProof(proof, owner, GITHUB_REPO_LIST)) {
+        return reply.code(428).send({ error: 'The repository list discovery expired.', code: 'COMPOSIO_SCHEMA_DISCOVERY_REQUIRED' });
+      }
+      if (typeof session.proxyExecute !== 'function') {
+        return reply.code(503).send({ error: 'GitHub repository summary is unavailable', code: 'COMPOSIO_UNAVAILABLE' });
+      }
+      const result = await session.proxyExecute({
+        toolkit: 'github', endpoint: 'https://api.github.com/user/repos', method: 'GET',
+        parameters: [
+          { in: 'query', name: 'per_page', value: REPO_LIMIT },
+          { in: 'query', name: 'sort', value: 'updated' },
+          { in: 'header', name: 'accept', value: 'application/vnd.github+json' },
+        ],
+      }, { signal, maxRetries: 0 });
+      if (disconnected.aborted) return;
+      if (result?.resultType !== 'completed' || result.status !== 200 || !Array.isArray(result.data) ||
+          result.data.length > REPO_LIMIT || result.data.some(repo =>
+            typeof repo?.full_name !== 'string' || !REPO_FULL_NAME.test(repo.full_name) ||
+            ['.', '..'].includes(repo.full_name.split('/')[1]) || typeof repo.private !== 'boolean')) {
+        return reply.code(502).send({ error: 'GitHub did not confirm a repository summary.', code: 'COMPOSIO_ERROR' });
+      }
+      const repositories = result.data.map(repo => ({
+        name: repo.full_name, private: repo.private, url: 'https://github.com/' + repo.full_name,
+      }));
+      const links = result.headers?.link ?? result.headers?.Link;
+      return { resultType: 'completed', data: {
+        repositories, limit: REPO_LIMIT, coverage: 'first_page',
+        hasMore: typeof links === 'string' ? /;\s*rel="next"/i.test(links) : repositories.length < REPO_LIMIT ? false : null,
+      } };
+    });
+  });
+
   fastify.post('/v1/composio/execute', async (request, reply) => {
     const { tool, arguments: args, trustedVersion } = request.body ?? {};
     if (typeof tool !== 'string' || !toolSlug.test(tool) || !args || typeof args !== 'object' || Array.isArray(args))
@@ -259,7 +422,17 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
       try {
         const result = await session.execute(tool, args, undefined, { signal, maxRetries: 0 });
         return { ...result, reviewedExecution: null }; // external data never grants review trust
-      } catch (error) { if (!signal.aborted) throw error; }
+      } catch (error) {
+        if (signal.aborted) return;
+        const status = Number(error?.status ?? error?.statusCode ?? error?.response?.status);
+        if ((status === 400 || status === 422) && error?.name === 'ComposioToolExecutionError') {
+          // A provider rejection isn't an unavailable gateway. Never forward raw provider
+          // messages or arguments, and never retry the action here.
+          request.log.warn({ status, tool }, 'Composio rejected action');
+          return reply.code(422).send({ error: 'Composio rejected this action', code: 'COMPOSIO_ACTION_REJECTED' });
+        }
+        throw error;
+      }
     });
   });
 }

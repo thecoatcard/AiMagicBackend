@@ -59,7 +59,8 @@ function fakeExecute({ dispatch, signal }) {
   const interrupted = new Promise(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }));
   const run = dispatch({ requestId, credentialId, signal }).catch(() => ({ status: 'UNRESOLVED' }));
   return Promise.race([run, interrupted]).then(outcome => {
-    if (outcome?.status === 'SUCCEEDED') return { status: 'succeeded', requestId, usage: outcome.usage ?? undefined };
+    if (outcome?.status === 'SUCCEEDED') return { status: 'succeeded', requestId, usage: outcome.usage ?? undefined,
+      ...(outcome.finishReason && { finishReason: outcome.finishReason }) };
     if (outcome?.status === 'FAILED') return { status: 'failed', requestId };
     return { status: 'unresolved', requestId };
   });
@@ -210,6 +211,37 @@ describe('POST /v1/ai/stream events', () => {
     expect(mocks.execute.mock.calls[0][0].request).toMatchObject({
       operation, idempotencyKey: 'stream-1', product: 'web',
     });
+  });
+
+  it('recovers a confirmed empty stream before headers and emits only the alternate reply', async () => {
+    const defaultPrepare = prepareStream.getMockImplementation();
+    const retry = vi.fn(async () => ({
+      credentialId,
+      createDispatch: createGeminiStreamDispatch({
+        providerModel: 'gemini-2.5-flash-lite', text: 'Fixture prompt', maxOutputTokens: 64,
+        maxUpstreamBytes: 8 * 1024 * 1024, maxLineBytes: 128 * 1024,
+      }),
+    }));
+    prepareStream.mockImplementationOnce(async () => ({ ...await defaultPrepare(), retry }));
+    vi.mocked(streamGenerateContent)
+      .mockResolvedValueOnce({ status: 200, bodyStream: endedBody(line('', { finishReason: 'STOP' })) })
+      .mockResolvedValueOnce({ status: 200, bodyStream: endedBody(line('recovered', { finishReason: 'MAX_TOKENS' })) });
+    mocks.execute.mockImplementationOnce(async ({ dispatch, retry, signal }) => {
+      const result = await dispatch({ requestId, credentialId, signal });
+      expect(result).toMatchObject({ status: 'FAILED', retryable: true, retryReason: 'empty_text' });
+      const replacement = await retry({ credentialId, retryReason: result.retryReason });
+      return fakeExecute({ dispatch: replacement.dispatch, signal });
+    });
+
+    const { response, text } = await collect();
+    const frames = parseEvents(text);
+    expect(response.statusCode).toBe(200);
+    expect(retry).toHaveBeenCalledOnce();
+    expect(frames.map(frame => frame.type)).toEqual(['started', 'delta', 'completed']);
+    expect(frames[0].data).toMatchObject({ model_used: 'gemini-2.5-flash-lite', provider_model: 'gemini-2.5-flash-lite', model_alias: payload.model });
+    expect(frames[2].data).toMatchObject({ model_used: payload.model, provider_model: 'gemini-2.5-flash-lite', model_alias: payload.model });
+    expect(frames[1].data.text).toBe('recovered');
+    expect(frames[2].data.truncated).toBe(true);
   });
 
   it('reports usage as null, not zero, when the provider sent none', async () => {

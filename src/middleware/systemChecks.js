@@ -21,12 +21,17 @@ export async function checkMaintenanceMode(request, reply) {
  * Fastify preHandler — returns 503 for ALL users (including admins) when generation is off.
  * Used specifically on generate/stream/batch routes.
  */
-export async function checkGenerationEnabled(request, reply) {
-  const enabled = await isGenerationEnabled();
-  if (!enabled) {
-    return reply.status(503).send({
-      error: 'Content generation is temporarily disabled by the administrator.',
-      code:  'GENERATION_DISABLED',
-    });
+export async function generationAdmissionProblem() {
+  try {
+    return await isGenerationEnabled() === true ? null : {
+      code: 'GENERATION_DISABLED', error: 'Content generation is temporarily disabled by the administrator.',
+    };
+  } catch {
+    return { code: 'SYSTEM_CONFIG_UNAVAILABLE', error: 'Content generation settings are temporarily unavailable.' };
   }
+}
+
+export async function checkGenerationEnabled(request, reply) {
+  const problem = await generationAdmissionProblem();
+  if (problem) return reply.status(503).send(problem);
 }

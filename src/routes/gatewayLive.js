@@ -1,5 +1,5 @@
 import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
-import { getLiveSessionRecord } from '../db/gatewayLiveSessions.js';
+import { getLiveSessionRecord, requestLiveCancellation, findRequestedLiveCancellations } from '../db/gatewayLiveSessions.js';
 import { reportedCoatcardAppVersion } from '../gateway/reportedAppVersion.js';
 import { LIVE_CONNECT_PATH, LIVE_SUBPROTOCOL, normalizeLiveLimits } from '../gateway/live/liveConstants.js';
 import { createLiveDurability } from '../gateway/live/liveDurability.js';
@@ -15,6 +15,31 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 // is still found and its session finalized instead of silently vanishing.
 const TICKET_STORE_GRACE_MS = 5000;
 const CREATOR_SWEEP_MS = 1000;
+const ADMISSION_TIMEOUT_MS = 10_000;
+const CANCELLATION_POLL_MS = 1000;
+const CANCELLATION_PAGE = 100;
+
+async function withinAdmission(signal, task, onLate) {
+  signal.throwIfAborted();
+  let onAbort;
+  let abandoned = false;
+  const interrupted = new Promise((_, reject) => {
+    onAbort = () => { abandoned = true; reject(signal.reason); };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  const work = Promise.resolve().then(() => {
+    signal.throwIfAborted();
+    return task();
+  }).then(value => {
+    if (abandoned && onLate) void Promise.resolve().then(() => onLate(value)).catch(() => {});
+    return value;
+  });
+  try {
+    return await Promise.race([interrupted, work]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
 
 function problem(reply, status, code, error, sessionId, limitReason) {
   return reply.code(status).send({ code, error, ...(sessionId && { session_id: sessionId }), ...(limitReason && { limit_reason: limitReason }) });
@@ -47,13 +72,22 @@ export async function gatewayLiveRoutes(fastify, {
   profiles = GATEWAY_CAPABILITY_PROFILES, prepareLive, createUpstream,
   ticketStore, durability, getLiveSession = getLiveSessionRecord,
   checkAuthorization, validateAccessToken, authExpiryMs, now = Date.now, log,
-  drainGraceMs = 0, onRelay, cleanup,
+  drainGraceMs = 0, onRelay, cleanup, generationAdmissionProblem, admissionTimeoutMs = ADMISSION_TIMEOUT_MS,
+  upgradeTimeoutMs, cancellationPollMs = CANCELLATION_POLL_MS,
+  requestCancellation = requestLiveCancellation, readCancellations = findRequestedLiveCancellations,
 } = {}) {
+  if (!Number.isInteger(admissionTimeoutMs) || admissionTimeoutMs < 1 || admissionTimeoutMs > ADMISSION_TIMEOUT_MS) {
+    throw new TypeError('Invalid Live admission timeout');
+  }
   const enabled = typeof prepareLive === 'function' && typeof createUpstream === 'function';
   let relay = null;
+  const admissionDrain = new AbortController();
   // The relay sees only upgraded connections. A cancelled handshake can also
   // release an unclaimed ticket on the creating instance, before its TTL.
   const pendingTickets = new Map();
+  const applyingCancellations = new Set();
+  let scanningCancellations = false;
+  let scanOffset = 0;
 
   function forgetTicket(sessionId) {
     clearTimeout(pendingTickets.get(sessionId)?.sweep);
@@ -70,21 +104,54 @@ export async function gatewayLiveRoutes(fastify, {
     return true;
   }
 
+  async function scanCancellations() {
+    if (scanningCancellations || admissionDrain.signal.aborted) return;
+    const ids = [...new Set([...relay.activeIds(), ...pendingTickets.keys()])];
+    if (!ids.length) return;
+    scanningCancellations = true;
+    try {
+      scanOffset %= ids.length;
+      const page = Array.from({ length: Math.min(CANCELLATION_PAGE, ids.length) }, (_, i) => ids[(scanOffset + i) % ids.length]);
+      scanOffset = (scanOffset + page.length) % ids.length;
+      const requested = new Set(await readCancellations(page));
+      if (admissionDrain.signal.aborted) return;
+      for (const id of page) {
+        if (!requested.has(id) || applyingCancellations.has(id)) continue;
+        applyingCancellations.add(id);
+        void (async () => {
+          if (!await relay.cancelFromReceipt(id)) await cancelPending(id, 'client_cancelled');
+        })().catch(() => {}).finally(() => applyingCancellations.delete(id));
+      }
+    } catch {
+      // The next pass can still observe the durable request after MongoDB recovers.
+    } finally {
+      scanningCancellations = false;
+    }
+  }
+
   if (enabled) {
     const auth = await import('../gateway/live/liveAuth.js');
     const { getRedis } = await import('../redis/client.js');
-    ticketStore ??= createLiveTicketStore({ backend: createRedisTicketBackend(getRedis()), now });
+    ticketStore ??= createLiveTicketStore({ backend: createRedisTicketBackend(getRedis), now });
     durability ??= createLiveDurability();
     checkAuthorization ??= auth.isInstallationAuthorized;
     validateAccessToken ??= auth.validateLiveAccessToken;
     authExpiryMs ??= request => auth.accessTokenExpiryMs(request.headers.authorization);
     log ??= (event, fields) => fastify.log.warn({ event, ...fields }, 'live gateway');
     relay = attachLiveRelay({
-      server: fastify.server, ticketStore, durability, createUpstream, log, drainGraceMs,
-      deps: { now, checkAuthorization, validateAccessToken, onConsumed: forgetTicket, ...(cleanup && { cleanup }) },
+      server: fastify.server, ticketStore, durability, createUpstream, log, drainGraceMs, upgradeTimeoutMs,
+      deps: { now, checkAuthorization, validateAccessToken, onConsumed: forgetTicket,
+        isCancelledBeforeConnect: async ({ sessionId, accountEmail, installationId, product }) => {
+          const record = await getLiveSession({ sessionId, accountEmail, installationId, product });
+          return !record || record.state !== 'OPEN' || Boolean(record.cancel_requested_at);
+        }, ...(cleanup && { cleanup }) },
     });
+    const cancellationPoll = setInterval(() => { void scanCancellations(); }, cancellationPollMs);
+    cancellationPoll.unref();
     // Node's server.close waits for upgraded sockets. Drain them before that wait.
     fastify.addHook('preClose', async () => {
+      admissionDrain.abort();
+      clearInterval(cancellationPoll);
       await relay.close();
       await Promise.allSettled([...pendingTickets.keys()].map(id => cancelPending(id, 'drained')));
     });
@@ -110,7 +177,9 @@ export async function gatewayLiveRoutes(fastify, {
     let handle;
     let stored;
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+    const signal = AbortSignal.any([controller.signal, admissionDrain.signal, AbortSignal.timeout(admissionTimeoutMs)]);
+    const finalizeUnused = (unused, reason) =>
+      durability.finalize(unused, { status: 'CANCELLED', reason, usage: null });
     const disconnected = () => {
       if (reply.raw.writableFinished) return;
       controller.abort();
@@ -118,20 +187,25 @@ export async function gatewayLiveRoutes(fastify, {
     };
     reply.raw.once('close', disconnected);
     try {
-      const expiresAt = await authExpiryMs(request);
+      const generationProblem = await withinAdmission(signal, () => generationAdmissionProblem?.());
+      if (generationProblem) return problem(reply, 503, generationProblem.code, generationProblem.error);
+      const expiresAt = await withinAdmission(signal, () => authExpiryMs(request));
       if (!Number.isFinite(expiresAt) || expiresAt <= now()) return problem(reply, 401, 'UNAUTHORIZED', 'Installation session required');
       if (reply.raw.destroyed) return;
-      const prepared = await prepareLive({ user, profile: policy.profile, input: { operation: input.operation, model: input.model }, signal });
+      const prepared = await withinAdmission(signal, () =>
+        prepareLive({ user, profile: policy.profile, input: { operation: input.operation, model: input.model }, signal }));
       signal.throwIfAborted();
       if (!prepared) return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
       const limits = normalizeLiveLimits(prepared.limits);
 
       const reportedAppVersion = reportedCoatcardAppVersion(user.product, request.headers['x-coatcard-app-version']);
-      const result = await durability.admit({
+      const result = await withinAdmission(signal, () => durability.admit({
         user, operation: input.operation, model: input.model, tools: input.tools, idempotencyKey,
-        prepared: { ...prepared, limits },
+        prepared: { ...prepared, limits }, signal,
         ...(reportedAppVersion && { reportedAppVersion }),
-      });
+      }), result => result?.status === 'admitted' && finalizeUnused(result.handle, 'admission_aborted'));
+      if (result.status === 'admitted') handle = result.handle;
+      signal.throwIfAborted();
       switch (result.status) {
         case 'admitted': break;
         case 'replayed':
@@ -147,18 +221,18 @@ export async function gatewayLiveRoutes(fastify, {
         default:
           return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', result.requestId);
       }
-      handle = result.handle;
-      if (signal.aborted || reply.raw.destroyed || relay.isDraining()) {
-        await durability.finalize(handle, { status: 'CANCELLED', reason: 'admission_aborted', usage: null });
-        if (reply.raw.destroyed) return;
-        return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', handle.sessionId);
+      if (relay.isDraining()) throw new Error('Live relay draining');
+      if (expiresAt <= now()) {
+        void Promise.resolve().then(() => finalizeUnused(handle, 'admission_aborted')).catch(() => {});
+        if (!reply.raw.destroyed) return problem(reply, 401, 'UNAUTHORIZED', 'Installation session required');
+        return;
       }
 
       const ticketExpiresAt = now() + limits.ticketTtlMs;
-      stored = await ticketStore.issue(
+      stored = await withinAdmission(signal, () => ticketStore.issue(
         { handle, authExpiresAt: expiresAt, ticketExpiresAt },
         limits.ticketTtlMs + TICKET_STORE_GRACE_MS,
-      );
+      ), late => ticketStore.discard(late.ticketId));
       // Keep only the hash. DELETE, upgrade and the expiry sweep compete
       // for the same atomic take, so exactly one path owns finalization.
       const { ticketId } = stored;
@@ -168,9 +242,15 @@ export async function gatewayLiveRoutes(fastify, {
       sweep.unref();
       pendingTickets.set(handle.sessionId, { ticketId, sweep });
       if (signal.aborted || reply.raw.destroyed || relay.isDraining()) {
-        await cancelPending(handle.sessionId, 'admission_aborted');
+        void cancelPending(handle.sessionId, 'admission_aborted').catch(() => {});
         if (reply.raw.destroyed) return;
         return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', handle.sessionId);
+      }
+
+      if (expiresAt <= now() || ticketExpiresAt <= now()) {
+        void cancelPending(handle.sessionId, 'admission_aborted').catch(() => {});
+        return expiresAt <= now() ? problem(reply, 401, 'UNAUTHORIZED', 'Installation session required')
+          : problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', handle.sessionId);
       }
 
       reply.header('Cache-Control', 'no-store');
@@ -192,7 +272,8 @@ export async function gatewayLiveRoutes(fastify, {
     } catch {
       // An admitted session whose ticket could not be issued never ran upstream.
       if (handle && !stored) {
-        await durability.finalize(handle, { status: 'CANCELLED', reason: 'ticket_issue_failed', usage: null }).catch(() => {});
+        const reason = signal.aborted || relay.isDraining() ? 'admission_aborted' : 'ticket_issue_failed';
+        void Promise.resolve().then(() => finalizeUnused(handle, reason)).catch(() => {});
       }
       if (!reply.raw.destroyed) return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', handle?.sessionId);
     }
@@ -223,7 +304,16 @@ export async function gatewayLiveRoutes(fastify, {
       }
       // getLiveSession above verified the account, product and installation.
       if (await cancelPending(id, 'client_cancelled')) return reply.code(200).send({ session_id: id, state: 'CANCELLED' });
-      return reply.code(202).send({ session_id: id, state: 'OPEN' });
+      const requested = await requestCancellation({ sessionId: id, ...owner });
+      if (requested?.cancel_requested_at) {
+        // Other replicas will observe this receipt before connecting or on the
+        // next owning relay poll. Do not report terminal state before that.
+        return reply.code(202).send({ session_id: id, state: 'OPEN', cancel_requested: true });
+      }
+      const refreshed = await getLiveSession({ sessionId: id, ...owner });
+      if (!refreshed) return problem(reply, 404, 'NOT_FOUND', 'Session not found');
+      if (refreshed.state !== 'OPEN') return reply.code(200).send({ session_id: id, state: refreshed.state });
+      return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Live cancellation could not be confirmed', id);
     } catch {
       return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', id);
     }

@@ -6,6 +6,8 @@ import {
 } from '../../src/gateway/providerHealth.js';
 import { clearRejectedModels } from '../../src/gateway/textModelSelection.js';
 import { createGatewayWiring, estimateTokens } from '../../src/gateway/gatewayWiring.js';
+import { createKeyRing } from '../../src/gateway/fast/keyRing.js';
+import { executeFastRequest, flushFastFinishes } from '../../src/gateway/fast/executeFastRequest.js';
 import { getActiveCredentialMaterial } from '../../src/db/credentials.js';
 import { generateContent } from '../../src/services/gemini.js';
 
@@ -52,6 +54,49 @@ describe('gateway wiring', () => {
     }
   });
 
+  it.each([
+    ['explicit model incompatibility', { status: 400, data: { error: { message: 'System instruction not supported' } } }, true],
+    ['confirmed empty completion', { status: 200, data: { candidates: [{ finishReason: 'STOP' }] } }, true],
+    ['invalid key', { status: 401, data: { error: { message: 'Credential expired' } } }, false],
+    ['uncategorized provider failure', { status: 503, data: {} }, false],
+    ['rate limit without known model scope', { status: 429, data: {} }, false],
+  ])('only reuses a leased key when safe: %s', async (_label, first, succeeds) => {
+    const previousMode = config.gatewaySharedPoolMode;
+    config.gatewaySharedPoolMode = 'off';
+    clearRejectedModels();
+    try {
+      const fixtureKey = 'test-key-material';
+      const ring = createKeyRing({ listIds: async () => [credentialId], loadMaterial: async () => fixtureKey });
+      const wiring = createGatewayWiring({ ring, fastPathFor: () => true, quarantineKey: async () => {},
+        resolveTextModels: async () => ['fixture-primary', 'fixture-alternate'] });
+      const generate = vi.mocked(generateContent);
+      generate.mockClear().mockResolvedValueOnce(first).mockResolvedValue({
+        status: 200, data: { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'Recovered' }] } }] },
+      });
+      const requestContext = context('flow', 'flow_cleanup', { text: 'fixture', systemInstruction: 'fixture instruction' });
+      const prepared = await wiring.prepare({ ...requestContext, fastPathEnabled: true });
+      expect(prepared.credentialId).toBe(credentialId);
+      const request = { product: 'flow', operation: 'flow_cleanup', accountEmail: 'user@test.com',
+        installationId: 'i-1', idempotencyKey: 'fixture', payload: requestContext.input };
+      const requestId = '8ab3fcb8-6dfa-4b5e-abe0-2c9b358dba9b';
+      const finish = vi.fn().mockResolvedValue(undefined);
+      const admit = async () => ({ status: 'created', createdMs: Date.now(), requestId, payloadHash: 'fixture',
+        lease: { ...request, leaseToken: 'fixture-lease' } });
+      const result = await executeFastRequest({
+        request, ...prepared, maxProviderMs: 5000, signal: requestContext.signal,
+      }, { admit, finish, ring });
+      await flushFastFinishes();
+      expect(result.status).toBe(succeeds ? 'succeeded' : 'failed');
+      if (succeeds) expect(result.value).toBe('Recovered');
+      expect(generate.mock.calls.map(([key, model]) => [key, model])).toEqual(succeeds
+        ? [[fixtureKey, 'fixture-primary'], [fixtureKey, 'fixture-alternate']] : [[fixtureKey, 'fixture-primary']]);
+    } finally {
+      config.gatewaySharedPoolMode = previousMode;
+      vi.mocked(generateContent).mockReset();
+      clearRejectedModels();
+    }
+  });
+
   it('applies a task override only to its operation and keeps the text fallback chain', async () => {
     vi.mocked(getActiveCredentialMaterial).mockResolvedValue('fixture');
     vi.mocked(generateContent).mockResolvedValue({ status: 200, data: {
@@ -69,6 +114,110 @@ describe('gateway wiring', () => {
     await other.dispatch({ credentialId, signal });
     expect(vi.mocked(generateContent).mock.calls.map(call => call[1])).toEqual(['chosen-model', 'fallback-model', 'fallback-model']);
   });
+  it('uses Decision ranking for eligible fallback slots and never promotes a demoted model', async () => {
+    vi.mocked(generateContent).mockClear();
+    vi.mocked(getActiveCredentialMaterial).mockResolvedValue('fixture');
+    vi.mocked(generateContent).mockResolvedValue({ status: 200, data: {
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'ok' }] } }],
+    } });
+    markRateLimited('rate-one', 'demoted-model');
+    markRateLimited('rate-two', 'demoted-model');
+    const rank = vi.fn((meta, ids) => [...ids].reverse());
+    const wiring = createGatewayWiring({ selectCredential: async () => credentialId,
+      getAssignedModel: async () => 'owner-model',
+      resolveTextModels: async () => ['demoted-model', 'fast-model', 'accurate-model', 'gemini-decision-2'],
+      decisionRanker: { rank },
+    });
+    const prepare = () => wiring.prepare(context('flow', 'flow_cleanup', { text: 'private prompt' }));
+    const run = await prepare();
+    await run.dispatch({ credentialId, signal });
+    for (const expected of ['accurate-model', 'fast-model', 'demoted-model']) {
+      const next = await run.retry({ providerStatus: 404, credentialId });
+      await next.dispatch({ credentialId, signal });
+      expect(vi.mocked(generateContent).mock.lastCall[1]).toBe(expected);
+    }
+    expect(vi.mocked(generateContent).mock.calls[0][1]).toBe('owner-model');
+    expect(rank).toHaveBeenCalledExactlyOnceWith(
+      { product: 'flow', operation: 'flow_cleanup', kind: 'generate' }, ['fast-model', 'accurate-model'], credentialId);
+    rank.mockReturnValueOnce(['outside-model', 'fast-model']);
+    const badRecommendation = await prepare();
+    const next = await badRecommendation.retry({ providerStatus: 404, credentialId });
+    await next.dispatch({ credentialId, signal });
+    expect(vi.mocked(generateContent).mock.lastCall[1]).toBe('fast-model');
+    vi.mocked(generateContent).mockClear();
+  });
+
+  it('uses the alternate first after repeated empty successes, only for that operation', async () => {
+    vi.mocked(generateContent).mockClear();
+    vi.mocked(getActiveCredentialMaterial).mockResolvedValue('fixture');
+    vi.mocked(generateContent).mockResolvedValue({ status: 200, data: {
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'ok' }] } }],
+    } });
+    const wiring = createGatewayWiring({ selectCredential: async () => credentialId,
+      resolveTextModels: async () => ['preferred-model', 'alternate-model'],
+    });
+    const prepare = operation => wiring.prepare(context('flow', operation, { text: 'hello' }));
+    for (let n = 0; n < 2; n++) {
+      const run = await prepare('flow_cleanup');
+      const recovery = await run.retry({ retryReason: 'empty_text', credentialId });
+      await recovery.dispatch({ credentialId, signal });
+      expect(vi.mocked(generateContent).mock.lastCall[1]).toBe('alternate-model');
+    }
+    const cleanup = await prepare('flow_cleanup');
+    await cleanup.dispatch({ credentialId, signal });
+    expect(vi.mocked(generateContent).mock.lastCall[1]).toBe('alternate-model');
+    const command = await prepare('flow_command');
+    await command.dispatch({ credentialId, signal });
+    expect(vi.mocked(generateContent).mock.lastCall[1]).toBe('preferred-model');
+    vi.mocked(generateContent).mockClear();
+  });
+
+  it('case 11 counts each primary provider verdict but not rotated fallback attempts', async () => {
+    const observe = vi.fn();
+    const keyShadow = { observe };
+    const wiring = createGatewayWiring({ shadow: { observe: () => {}, compare: () => {} }, keyShadow,
+      decisionRanker: null, selectCredential: async () => credentialId,
+      resolveTextModels: async () => ['gemini-case11-a', 'gemini-case11-b'],
+    });
+    vi.mocked(getActiveCredentialMaterial).mockResolvedValue('fixture');
+    vi.mocked(generateContent)
+      .mockResolvedValueOnce({ status: 429, data: { error: { message: 'per-day fixture' } } })
+      .mockResolvedValueOnce({ status: 200, data: { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'ok' }] } }] } })
+      .mockResolvedValueOnce({ status: 400, data: { error: { message: 'Invalid API key' } } });
+    const prepare = () => wiring.prepare(context('flow', 'flow_cleanup', { text: 'hi' }));
+    const first = await prepare();
+    const limited = await first.dispatch({ credentialId, signal });
+    expect(limited).toMatchObject({ providerStatus: 429 });
+    const retry = await first.retry({ providerStatus: 429, providerErrorClass: 'RATE_LIMITED', credentialId });
+    await expect(retry.dispatch({ credentialId, signal })).resolves.toMatchObject({ status: 'SUCCEEDED' });
+    const next = await prepare();
+    await expect(next.dispatch({ credentialId, signal })).resolves.toMatchObject({ providerStatus: 400 });
+    expect(observe.mock.calls).toEqual([['flow', 'throttled'], ['flow', 'invalid']]);
+  });
+
+  it('case 12 counts retry availability, not cancellation or the intentional second-empty cutoff', async () => {
+    const record = vi.fn();
+    const selectCredential = vi.fn(async () => credentialId);
+    const wiring = createGatewayWiring({ selectCredential, headroom: { record },
+      shadow: { compare() {}, observe() {} }, decisionRanker: null,
+      resolveTextModels: async () => ['gemini-first', 'gemini-second'],
+    });
+    const enter = () => wiring.prepare(context('flow', 'flow_cleanup', { text: 'hi' }));
+    const recovered = await enter();
+    expect(await recovered.retry({ retryReason: 'empty_text', credentialId })).toBeTruthy();
+    expect(await recovered.retry({ retryReason: 'empty_text', credentialId })).toBeNull();
+    expect(record.mock.calls).toEqual([['flow', false]]);
+    const exhausted = await enter();
+    selectCredential.mockResolvedValueOnce(null);
+    expect(await exhausted.retry({ providerStatus: 404, credentialId })).toBeNull();
+    expect(record.mock.calls).toEqual([['flow', false], ['flow', true]]);
+    const controller = new AbortController();
+    const going = await wiring.prepare({ ...context('flow', 'flow_cleanup', { text: 'hi' }), signal: controller.signal });
+    controller.abort();
+    await going.retry({ providerStatus: 404, credentialId });
+    expect(record).toHaveBeenCalledTimes(2);
+  });
+
   it('prepares generate with the approved limits and a credential for the product', async () => {
     const selectCredential = vi.fn().mockResolvedValue(credentialId);
     const { prepare } = createGatewayWiring({ selectCredential });
@@ -98,6 +247,79 @@ describe('gateway wiring', () => {
     expect(prepared.reservation.units.tokens).toBe(2);
     expect(prepared.dispatch).toBeTypeOf('function');
     expect(prepared.maxProviderMs).toBe(30_000);
+  });
+
+  it('does not shorten a daily cooldown after another minute-limit signal', () => {
+    markRateLimited(credentialId, 'fixture-model', { scope: 'day', now: 1000 });
+    markRateLimited(credentialId, 'fixture-model', { scope: 'minute', now: 2000 });
+    expect(isKeyCooling(credentialId, 'fixture-model', 70_000)).toBe(true);
+    expect(isKeyCooling(credentialId, 'fixture-model', 601_001)).toBe(false);
+  });
+
+  it('gives a confirmed speech service failure one alternate key, not a replay of the old key', async () => {
+    const second = '00000000-0000-4000-8000-000000000001';
+    const wiring = createGatewayWiring({ selectCredential: async ({ excludeIds }) => excludeIds ? second : credentialId });
+    const prepared = await wiring.prepareSpeak({
+      user: { product: 'flow', email: 'user@test.com' }, profile: profiles.flow.flow_speak,
+      input: { operation: 'flow_speak', model: 'tts_default', input: { text: 'one' } }, signal,
+    });
+    expect(await prepared.retry({ credentialId, providerStatus: 503 })).toMatchObject({ credentialId: second });
+    expect(await prepared.retry({ credentialId: second, providerStatus: 503 })).toBeNull();
+  });
+
+  it('skips a model if all its credentials are cooling and keeps their other model usable', async () => {
+    vi.mocked(getActiveCredentialMaterial).mockResolvedValue('fixture');
+    vi.mocked(generateContent).mockResolvedValue({ status: 200, data: {
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'ok' }] } }],
+    } });
+    markRateLimited(credentialId, 'model-one');
+    const selectCredential = vi.fn(async ({ excludeIds }) => excludeIds?.includes(credentialId) ? null : credentialId);
+    const wiring = createGatewayWiring({ selectCredential, resolveTextModels: async () => ['model-one', 'model-two'] });
+    const prepared = await wiring.prepare(context('flow', 'flow_cleanup', { text: 'hi' }));
+    await prepared.dispatch({ credentialId, signal });
+    expect(generateContent.mock.lastCall[1]).toBe('model-two');
+    expect(await wiring.prepare(context('flow', 'flow_cleanup', { text: 'hi' }))).not.toBeNull();
+  });
+
+  it('does not let a corrupt text assignment route to a speech provider model', async () => {
+    vi.mocked(getActiveCredentialMaterial).mockResolvedValue('fixture');
+    vi.mocked(generateContent).mockResolvedValue({ status: 200, data: {
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'ok' }] } }],
+    } });
+    const wiring = createGatewayWiring({ selectCredential: async () => credentialId,
+      getAssignedModel: async () => 'gemini-3.1-flash-tts-preview', resolveTextModels: async () => ['fixture-text'] });
+    const prepared = await wiring.prepare(context('flow', 'flow_cleanup', { text: 'hi' }));
+    await prepared.dispatch({ credentialId, signal });
+    expect(generateContent.mock.lastCall[1]).toBe('fixture-text');
+  });
+
+  it('uses a compatible owner voice model but not a text assignment on the speech route', async () => {
+    vi.mocked(getActiveCredentialMaterial).mockResolvedValue('fixture');
+    vi.mocked(generateContent).mockResolvedValue({ status: 200, data: {
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQI=' } }] } }],
+    } });
+    const assigned = vi.fn().mockResolvedValueOnce('gemini-fixture-tts').mockResolvedValueOnce('gemini-fixture-text');
+    const wiring = createGatewayWiring({ selectCredential: async () => credentialId, getAssignedModel: assigned });
+    const profile = profiles.flow.flow_speak;
+    const req = { user: { product: 'flow', email: 'fixture@example.test' }, profile, signal,
+      input: { operation: 'flow_speak', model: 'tts_default', input: { text: 'hi' } } };
+    await (await wiring.prepareSpeak(req)).dispatch({ credentialId, signal });
+    expect(generateContent.mock.lastCall[1]).toBe('gemini-fixture-tts');
+    await (await wiring.prepareSpeak(req)).dispatch({ credentialId, signal });
+    expect(generateContent.mock.lastCall[1]).toBe(profile.providerModels.tts_default);
+  });
+
+  it('allows one alternate credential for a known embedding throttle', async () => {
+    const second = '00000000-0000-4000-8000-000000000001';
+    const selectCredential = vi.fn(async ({ excludeIds }) => excludeIds ? second : credentialId);
+    const wiring = createGatewayWiring({ selectCredential });
+    const prepared = await wiring.prepareEmbed({
+      user: { product: 'web', email: 'user@test.com' }, profile: profiles.web.web_embed,
+      input: { operation: 'web_embed', model: 'embed_default', input: { texts: ['one'] } }, signal,
+    });
+    const info = { credentialId, providerStatus: 429, providerErrorClass: 'RATE_LIMITED' };
+    expect(await prepared.retry(info)).toMatchObject({ credentialId: second, dispatch: prepared.dispatch });
+    expect(await prepared.retry({ ...info, credentialId: second })).toBeNull();
   });
 
   it('prepares stream with the profile stream caps', async () => {
@@ -144,6 +366,17 @@ describe('gateway wiring', () => {
     expect(await prepared.retry({ providerStatus: 400 })).toBeNull();
   });
 
+  it('limits confirmed empty output to one alternate model without rotating keys on the same model', async () => {
+    const selectCredential = vi.fn(async () => credentialId);
+    const wiring = createGatewayWiring({ selectCredential,
+      resolveTextModels: async () => ['model-one', 'model-two', 'model-three'] });
+    const prepared = await wiring.prepareStream(context('web', 'web_chat', { text: 'hello' }));
+    const retry = await prepared.retry({ credentialId, retryReason: 'empty_text' });
+    expect(retry?.createDispatch).toBeTypeOf('function');
+    expect(selectCredential.mock.calls).toEqual([[{ product: 'web' }], [{ product: 'web' }]]);
+    expect(await prepared.retry({ credentialId, retryReason: 'empty_text' })).toBeNull();
+  });
+
   it('allows up to five keys per model for credential failures', async () => {
     const ids = Array.from({ length: 6 }, (_, i) => `00000000-0000-4000-8000-00000000000${i}`);
     let next = 1;
@@ -167,7 +400,7 @@ describe('gateway wiring', () => {
       resolveTextModels: async () => ['model-one', 'model-two'] });
     const prepared = await wiring.prepare(context('web', 'web_chat', { text: 'hello' }));
     await prepared.retry({ providerStatus: 403, providerErrorClass: 'KEY_LEAKED', credentialId });
-    expect(quarantineKey).toHaveBeenCalledWith(credentialId, 'KEY_LEAKED');
+    expect(quarantineKey).toHaveBeenCalledWith(credentialId, 'KEY_LEAKED', { operationId: expect.any(String) });
     // First 429 cools only the pair (key, model). The key stays usable for other models.
     const limited = await wiring.prepare(context('web', 'web_chat', { text: 'hello' }));
     await limited.retry({ providerStatus: 429, providerErrorClass: 'RATE_LIMITED', credentialId });
@@ -176,7 +409,7 @@ describe('gateway wiring', () => {
     expect(isKeyCooling(credentialId, 'model-two')).toBe(false);
     // The retry moved to model-two. A 429 there too means the key itself is out.
     await limited.retry({ providerStatus: 429, providerErrorClass: 'RATE_LIMITED', credentialId }).catch(() => {});
-    expect(cooldownKey).toHaveBeenCalledWith(credentialId);
+    expect(cooldownKey).toHaveBeenCalledWith(credentialId, undefined, { operationId: expect.any(String) });
     await prepared.retry({ providerStatus: 503, providerErrorClass: 'OTHER', credentialId }).catch(() => {});
     await prepared.retry({ providerStatus: 500, credentialId }).catch(() => {});
     expect(quarantineKey).toHaveBeenCalledTimes(1);

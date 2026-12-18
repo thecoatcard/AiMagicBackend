@@ -37,8 +37,8 @@ export async function warmupRedis(url) {
 }
 
 /**
- * Iterates through all configured Redis URLs (except maybe the current active one)
- * and ensures they are in sync with MongoDB.
+ * Refresh every configured store sequentially to avoid fan-out on MongoDB.
+ * Report failed stores only after the remaining ones have been attempted.
  */
 export async function syncAllBackups() {
   const urls = config.redisUrls;
@@ -46,8 +46,16 @@ export async function syncAllBackups() {
 
   console.info(`[Sync] Starting background sync for ${urls.length} instances...`);
   
-  for (const url of urls) {
-    // We warm up all of them to be safe, including active one (it's fast)
-    await warmupRedis(url);
+  const failures = [];
+  for (const [index, url] of urls.entries()) {
+    try {
+      await warmupRedis(url);
+    } catch {
+      // Retain only the position here; the URL can contain credentials.
+      failures.push(new Error(`Redis target #${index + 1} did not synchronize`));
+    }
+  }
+  if (failures.length) {
+    throw new AggregateError(failures, `Redis synchronization failed for ${failures.length} of ${urls.length} targets`);
   }
 }

@@ -1,4 +1,5 @@
 import { ObjectId } from 'mongodb';
+import { MAX_PAYMENT_QR_BYTES } from '../../services/paymentQr.js';
 import { config } from '../../config.js';
 import { applyFastPathSetting } from '../../gateway/fast/fastPathFlag.js';
 import { hourlyLimitSettings } from '../../developer/hourlyLimits.js';
@@ -262,7 +263,7 @@ export async function adminSystemRoutes(fastify) {
       return { error: 'Multipart request required', code: 'NOT_MULTIPART' };
     }
 
-    const part = await request.file();
+    const part = await request.file({ limits: { fileSize: MAX_PAYMENT_QR_BYTES } });
     if (!part) {
       reply.status(400);
       return { error: 'No file uploaded', code: 'NO_FILE' };
@@ -279,10 +280,16 @@ export async function adminSystemRoutes(fastify) {
     const cfg = await getAllSystemConfig();
     const bucket = await getToolsBucket();
 
-    const uploadStream = await uploadGridFSPart(bucket, part, {
-      contentType: part.mimetype,
-      metadata: { type: 'payment_qr', originalName: part.filename }
-    });
+    let uploadStream;
+    try {
+      uploadStream = await uploadGridFSPart(bucket, part, {
+        contentType: part.mimetype,
+        metadata: { type: 'payment_qr', originalName: part.filename },
+      });
+    } catch (err) {
+      if (!['FILE_TOO_LARGE', 'FST_REQ_FILE_TOO_LARGE'].includes(err?.code)) throw err;
+      return reply.code(413).send({ error: 'Payment QR image must be 8 MiB or smaller', code: 'FILE_TOO_LARGE' });
+    }
 
     const fileId = uploadStream.id.toString();
 

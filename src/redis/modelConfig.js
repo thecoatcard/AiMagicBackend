@@ -1,7 +1,28 @@
 import { getRedis } from './client.js';
-import { savePersistentConfig, getPersistentConfig } from '../db/config.js';
+import { compareAndSetFallbackModels, getPersistentConfig } from '../db/config.js';
+import { runScript } from './scripts.js';
 
 const CONFIG_KEY = 'model:config';
+const MAX_WRITE_ATTEMPTS = 8;
+const CANONICAL_READ = { readConcern: { level: 'majority' }, readPreference: 'primary', timeoutMS: 5000 };
+const PUBLISH_FALLBACK_MODELS = `
+local current = tonumber(redis.call('HGET', KEYS[1], 'fallback_revision'))
+local incoming = tonumber(ARGV[1])
+if current and incoming <= current then return 0 end
+redis.call('HSET', KEYS[1], 'fallback_revision', ARGV[1], 'fallback_models', ARGV[2], 'disabled_models', ARGV[3])
+return 1
+`;
+const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+
+function parseModelList(raw, defaults = []) {
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.every(model => typeof model === 'string' && MODEL_ID.test(model))) {
+      return [...new Set(parsed)];
+    }
+  } catch { /* Bad config is not a valid empty pool. */ }
+  return [...defaults];
+}
 
 // Default fallback chain — most capable to lightest.
 // Used when no admin override is stored in Redis.
@@ -36,8 +57,7 @@ export const DEFAULT_IMAGE_MODELS = [
 export async function getFallbackModels() {
   const redis = getRedis();
   const raw = await redis.hget(CONFIG_KEY, 'fallback_models');
-  if (!raw) return [...DEFAULT_FALLBACK_MODELS];
-  try { return JSON.parse(raw); } catch { return [...DEFAULT_FALLBACK_MODELS]; }
+  return parseModelList(raw, DEFAULT_FALLBACK_MODELS);
 }
 
 /**
@@ -46,31 +66,31 @@ export async function getFallbackModels() {
 export async function getDisabledModels() {
   const redis = getRedis();
   const raw = await redis.hget(CONFIG_KEY, 'disabled_models');
-  if (!raw) return [];
-  try { return JSON.parse(raw); } catch { return []; }
+  return parseModelList(raw);
 }
 
-// In-process cache for the active fallback model list (60s TTL).
-// Admin changes call invalidateFallbackModelCache() to force a refresh.
-let _fallbackModelCache = { models: null, expiresAt: 0 };
+async function readModelConfigSnapshot() {
+  const [fallback, disabled] = await getRedis().hmget(CONFIG_KEY, 'fallback_models', 'disabled_models');
+  return [parseModelList(fallback, DEFAULT_FALLBACK_MODELS), parseModelList(disabled)];
+}
 
-/**
- * Get only the fallback models that are not disabled.
- * Caches result for 60s in-process to avoid two Redis round-trips per request.
- */
+// The shared Redis hash is read once per lookup, not copied into a
+// process-local TTL cache that cannot observe writes made on peer replicas.
+let modelCacheEpoch = 0;
+
+/** Get a single consistent snapshot of the configured and disabled fallback models. */
 export async function getActiveFallbackModels() {
-  if (_fallbackModelCache.models && Date.now() < _fallbackModelCache.expiresAt) {
-    return _fallbackModelCache.models;
+  for (let reads = 0; reads < 3; reads++) {
+    const epoch = modelCacheEpoch;
+    const [all, disabled] = await readModelConfigSnapshot();
+    if (epoch === modelCacheEpoch) return all.filter(model => !disabled.includes(model));
   }
-  const [all, disabled] = await Promise.all([getFallbackModels(), getDisabledModels()]);
-  const active = all.filter(m => !disabled.includes(m));
-  _fallbackModelCache = { models: active, expiresAt: Date.now() + 60_000 };
-  return active;
+  throw new Error('Model configuration changed during the routing lookup');
 }
 
-/** Invalidate the in-process fallback model cache (call after any admin model change). */
+/** Fence outstanding local reads after any admin model change. */
 export function invalidateFallbackModelCache() {
-  _fallbackModelCache = { models: null, expiresAt: 0 };
+  modelCacheEpoch++;
 }
 
 /**
@@ -80,46 +100,74 @@ export function invalidateFallbackModelCache() {
 export async function getImageModels() {
   const redis = getRedis();
   const raw = await redis.hget(CONFIG_KEY, 'image_models');
-  if (!raw) return [...DEFAULT_IMAGE_MODELS];
-  try { return JSON.parse(raw); } catch { return [...DEFAULT_IMAGE_MODELS]; }
+  return parseModelList(raw, DEFAULT_IMAGE_MODELS);
 }
 
 /**
  * Get the full model config: primary_model (first in list) and fallback_models.
  */
 export async function getModelConfig() {
-  const fallback_models = await getFallbackModels();
-  const disabled_models = await getDisabledModels();
+  const [fallback_models, disabled_models] = await readModelConfigSnapshot();
   return {
-    primary_model: fallback_models.find(m => !disabled_models.includes(m)) ?? fallback_models[0] ?? null,
+    primary_model: fallback_models.find(m => !disabled_models.includes(m)) ?? null,
     fallback_models,
     disabled_models,
   };
 }
 
-/**
- * Update model config.
- * - fallbackModels: replaces the entire fallback chain
- * - primaryModel:   moves this model to position 0 (adds if not present)
- * If both provided, fallbackModels is applied first, then primaryModel reorders.
- */
-export async function updateModelConfig({ primaryModel, fallbackModels, disabledModels } = {}) {
-  let models = fallbackModels ? [...fallbackModels] : await getFallbackModels();
-  let disabled = disabledModels ? [...disabledModels] : await getDisabledModels();
+async function publishFallbackModels(redis, snapshot) {
+  const revision = snapshot.revision ?? 0;
+  if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('Invalid saved model revision');
+  const result = await runScript(redis, PUBLISH_FALLBACK_MODELS, 1, CONFIG_KEY, String(revision),
+    JSON.stringify(snapshot.fallback_models), JSON.stringify(snapshot.disabled_models ?? []));
+  if (result !== 0 && result !== 1) throw new Error('Fallback configuration publication not acknowledged');
+  if (result === 1) invalidateFallbackModelCache();
+}
 
-  if (primaryModel !== undefined) {
-    const idx = models.indexOf(primaryModel);
-    if (idx > 0) models.splice(idx, 1);        // remove from current position
-    if (!models.includes(primaryModel)) models.unshift(primaryModel); // add at front
-    // idx === 0: already primary, no change needed
-    disabled = disabled.filter(m => m !== primaryModel); // Ensure primary is never disabled
+function modelWriteError(code, message, cause) {
+  return Object.assign(new Error(message, { cause }), { code, statusCode: code === 'MODEL_CONFIG_CONFLICT' ? 409 : 503 });
+}
+
+async function mutateFallbackModels(edit) {
+  for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
+    let saved, configured, change, committed;
+    try {
+      saved = await getPersistentConfig('models', CANONICAL_READ);
+      // Preserve a legacy Redis-only selection on the first canonical write if
+      // no durable model document has ever been written.
+      configured = saved
+        ? [parseModelList(JSON.stringify(saved.fallback_models), DEFAULT_FALLBACK_MODELS),
+          parseModelList(JSON.stringify(saved.disabled_models))]
+        : await readModelConfigSnapshot();
+      change = edit(...configured);
+      if (change.snapshot) committed = await compareAndSetFallbackModels(saved?.revision, change.snapshot);
+    } catch (cause) {
+      throw modelWriteError('MODEL_CONFIG_SAVE_UNCONFIRMED', 'Could not confirm the model change. Refresh before retrying.', cause);
+    }
+    if (change.snapshot && !committed) continue;
+    const projection = committed ?? (saved && Array.isArray(saved.fallback_models) ? saved : null);
+    if (projection) {
+      try { await publishFallbackModels(getRedis(), projection); }
+      catch (cause) {
+        throw modelWriteError('MODEL_CONFIG_PUBLISH_PENDING',
+          'Saved model configuration is not yet confirmed live. Refresh before retrying.', cause);
+      }
+    }
+    return change.result;
   }
+  throw modelWriteError('MODEL_CONFIG_CONFLICT', 'Model configuration was edited concurrently. Refresh and try again.');
+}
 
-  await getRedis().hset(CONFIG_KEY, 'fallback_models', JSON.stringify(models));
-  await getRedis().hset(CONFIG_KEY, 'disabled_models', JSON.stringify(disabled));
-  invalidateFallbackModelCache();
-  // Persist to MongoDB
-  await savePersistentConfig('models', { fallback_models: models, disabled_models: disabled });
+export async function updateModelConfig({ primaryModel, fallbackModels, disabledModels } = {}) {
+  return mutateFallbackModels((current, currentlyDisabled) => {
+    let models = fallbackModels ? [...new Set(fallbackModels)] : current;
+    let disabled = disabledModels ? [...new Set(disabledModels)] : currentlyDisabled;
+    if (primaryModel !== undefined) {
+      models = [primaryModel, ...models.filter(model => model !== primaryModel)];
+      disabled = disabled.filter(model => model !== primaryModel);
+    }
+    return { snapshot: { fallback_models: models, disabled_models: disabled }, result: undefined };
+  });
 }
 
 /**
@@ -128,15 +176,18 @@ export async function updateModelConfig({ primaryModel, fallbackModels, disabled
  */
 export async function loadModelConfigFromDb(client) {
   const redis = client || getRedis();
-  const doc = await getPersistentConfig('models');
-  if (doc && doc.fallback_models) {
-    await redis.hset(CONFIG_KEY, 'fallback_models', JSON.stringify(doc.fallback_models));
-    if (doc.disabled_models) {
-      await redis.hset(CONFIG_KEY, 'disabled_models', JSON.stringify(doc.disabled_models));
-    }
-    return true;
-  }
-  return false;
+  const [doc, image] = await Promise.all([
+    getPersistentConfig('models', CANONICAL_READ),
+    getPersistentConfig('image_models'),
+  ]);
+  const hasFallback = Array.isArray(doc?.fallback_models);
+  const hasImage = Array.isArray(image?.image_models) && image.image_models.every(model =>
+    typeof model === 'string' && MODEL_ID.test(model));
+  await Promise.all([
+    hasFallback && publishFallbackModels(redis, doc),
+    hasImage && redis.hset(CONFIG_KEY, 'image_models', JSON.stringify([...new Set(image.image_models)])),
+  ]);
+  return hasFallback || hasImage;
 }
 
 /**
@@ -145,32 +196,24 @@ export async function loadModelConfigFromDb(client) {
  * @param {'start'|'end'} position  Default: 'end'
  */
 export async function addFallbackModel(model, position = 'end') {
-  const models = await getFallbackModels();
-  if (models.includes(model)) return { added: false, reason: 'already_exists' };
-  if (position === 'start') models.unshift(model);
-  else models.push(model);
-  await getRedis().hset(CONFIG_KEY, 'fallback_models', JSON.stringify(models));
-  invalidateFallbackModelCache();
-  await savePersistentConfig('models', { fallback_models: models });
-  return { added: true };
+  return mutateFallbackModels((models, disabled) => {
+    if (models.includes(model)) return { result: { added: false, reason: 'already_exists' } };
+    const next = position === 'start' ? [model, ...models] : [...models, model];
+    return { snapshot: { fallback_models: next, disabled_models: disabled }, result: { added: true } };
+  });
 }
 
 /**
  * Remove a model from the fallback chain.
  */
 export async function removeFallbackModel(model) {
-  const models = await getFallbackModels();
-  let disabled = await getDisabledModels();
-  const idx = models.indexOf(model);
-  if (idx === -1) return { removed: false, reason: 'not_found' };
-  models.splice(idx, 1);
-  disabled = disabled.filter(m => m !== model);
-  
-  await getRedis().hset(CONFIG_KEY, 'fallback_models', JSON.stringify(models));
-  await getRedis().hset(CONFIG_KEY, 'disabled_models', JSON.stringify(disabled));
-  invalidateFallbackModelCache();
-  await savePersistentConfig('models', { fallback_models: models, disabled_models: disabled });
-  return { removed: true };
+  return mutateFallbackModels((models, disabled) => {
+    if (!models.includes(model)) return { result: { removed: false, reason: 'not_found' } };
+    return {
+      snapshot: { fallback_models: models.filter(item => item !== model), disabled_models: disabled.filter(item => item !== model) },
+      result: { removed: true },
+    };
+  });
 }
 
 /**
@@ -179,18 +222,9 @@ export async function removeFallbackModel(model) {
  * @param {boolean} disabled 
  */
 export async function toggleFallbackModelStatus(model, disabled) {
-  const models = await getFallbackModels();
-  if (!models.includes(model)) return { updated: false, reason: 'not_found' };
-  
-  let disabledList = await getDisabledModels();
-  if (disabled) {
-    if (!disabledList.includes(model)) disabledList.push(model);
-  } else {
-    disabledList = disabledList.filter(m => m !== model);
-  }
-  
-  await getRedis().hset(CONFIG_KEY, 'disabled_models', JSON.stringify(disabledList));
-  invalidateFallbackModelCache();
-  await savePersistentConfig('models', { fallback_models: models, disabled_models: disabledList });
-  return { updated: true };
+  return mutateFallbackModels((models, currentDisabled) => {
+    if (!models.includes(model)) return { result: { updated: false, reason: 'not_found' } };
+    const next = disabled ? [...new Set([...currentDisabled, model])] : currentDisabled.filter(item => item !== model);
+    return { snapshot: { fallback_models: models, disabled_models: next }, result: { updated: true } };
+  });
 }

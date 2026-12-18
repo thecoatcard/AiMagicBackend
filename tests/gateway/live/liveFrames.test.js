@@ -12,7 +12,16 @@ describe('audio_end cleanup request', () => {
       .toEqual({ ok: true, frame: { type: 'audio_end', cleanup: { system: 'Fix punctuation.' } } });
   });
 
-  it('rejects an empty, oversized, extra-field or non-object cleanup', () => {
+  it('uses the same UTF-8 limit for localized prompts while preserving end of speech', () => {
+    const maxCleanupSystemBytes = 8_192;
+    const options = { maxCleanupSystemBytes, maxMessageBytes: 20_000 };
+    const system = '\u00e9'.repeat(4_096);
+    const parseEnd = text => parseClientControlFrame(JSON.stringify({ type: 'audio_end', cleanup: { system: text } }), options);
+    expect(parseEnd(system)).toEqual({ ok: true, frame: { type: 'audio_end', cleanup: { system } } });
+    expect(parseEnd(system + 'x')).toEqual({ ok: true, frame: { type: 'audio_end', cleanup: { tooLarge: true } } });
+  });
+
+  it('rejects malformed cleanup or a frame exceeding the transport size limit', () => {
     for (const cleanup of [{ system: '  ' }, { system: 'x'.repeat(16_385) }, { system: 'ok', extra: 1 }, 'text', null, { system: 7 }]) {
       expect(parse(JSON.stringify({ type: 'audio_end', cleanup })).ok).toBe(false);
     }
@@ -73,7 +82,7 @@ describe('upstream to client frames', () => {
 
   it('enforces the named tool allowlist', () => {
     expect(toClientFrame({ type: 'tool_call', call_id: 'c1', name: 'report_question', args: { q: 1 } }, ctx).json.name).toBe('report_question');
-    expect(toClientFrame({ type: 'tool_call', call_id: 'c1', name: 'delete_all', args: {} }, ctx)).toEqual({ denied: 'TOOL_NOT_ALLOWED' });
+    expect(toClientFrame({ type: 'tool_call', call_id: 'c1', name: 'delete_all', args: {} }, ctx)).toEqual({ denied: 'TOOL_NOT_ALLOWED', callId: 'c1', name: 'delete_all' });
   });
 
   it('forwards audio as binary and ignores empty audio', () => {

@@ -4,6 +4,13 @@ import { buildTestServer, makeAdminToken, makeOwnerToken, mockRedis, JWT_SECRET 
 import { getUser } from '../../src/db/users.js';
 import { authenticate } from '../../src/auth/middleware.js';
 
+const installations = vi.hoisted(() => ({ getActive: vi.fn(), supportActive: vi.fn() }));
+vi.mock('../../src/db/installations.js', async importOriginal => ({
+  ...await importOriginal(),
+  getActiveInstallation: installations.getActive,
+  isActiveWebSupportInstallation: installations.supportActive,
+}));
+
 const ORIGIN = 'http://localhost:3001';
 const NONCE = 'support-tab-nonce-12345';
 const GRANT_PATH = '/v1/users/user%40test.com/impersonation-grant';
@@ -18,6 +25,8 @@ afterAll(async () => { await app.close(); });
 beforeEach(() => {
   grants = new Map();
   sessions = new Set();
+  installations.getActive.mockReset();
+  installations.supportActive.mockReset();
   vi.mocked(getUser).mockImplementation(initialGetUser);
   mockRedis.zscore.mockResolvedValue('active');
   mockRedis.set.mockImplementation(async (key, value) => {
@@ -117,6 +126,43 @@ describe('browser support impersonation', () => {
     const replay = await exchange(issued.json().grant);
     expect(replay.statusCode).toBe(401);
     expect(replay.json().code).toBe('UNAUTHORIZED');
+  });
+
+  it('uses the active owner Web installation as the v2 grant binding and checks it again for each read', async () => {
+    const installationId = '0e68d229-d055-44b0-b22a-15a13e25d808';
+    const owner = 'owner@test.com';
+    installations.getActive.mockResolvedValue({ installation_id: installationId, account_email: owner, product: 'web' });
+    installations.supportActive.mockResolvedValue(true);
+    const web = jwt.sign({
+      typ: 'gateway_access_v2', email: owner, product: 'web', installation_id: installationId, role: 'owner',
+    }, JWT_SECRET, { audience: 'gateway', expiresIn: 900 });
+    const grant = await issueGrant({ token: web });
+    expect(grant.statusCode).toBe(200);
+    const exchanged = await exchange(grant.json().grant);
+    expect(exchanged.statusCode).toBe(200);
+    const token = exchanged.json().token;
+    expect(jwt.verify(token, JWT_SECRET)).toMatchObject({
+      email: 'user@test.com', impersonator: owner, impersonatorSessionId: installationId,
+      impersonatorBinding: 'web_installation', supportSession: true,
+    });
+    const read = () => app.inject({ method: 'GET', url: '/v1/users/me', headers: { authorization: 'Bearer ' + token } });
+    expect((await read()).statusCode).toBe(200);
+    installations.supportActive.mockResolvedValue(false);
+    expect((await read()).statusCode).toBe(401);
+    expect(installations.supportActive.mock.calls).toEqual(Array.from({ length: 4 }, () => [{
+      accountEmail: owner, installationId,
+    }]));
+  });
+
+  it('does not accept a native installation as a browser support binding', async () => {
+    const installationId = 'bbfc00ed-9bdf-41b9-8dbe-0e40946affda';
+    const owner = 'owner@test.com';
+    installations.getActive.mockResolvedValue({ installation_id: installationId, account_email: owner, product: 'coatcard' });
+    const native = jwt.sign({
+      typ: 'gateway_access_v2', email: owner, product: 'coatcard', installation_id: installationId, role: 'owner',
+    }, JWT_SECRET, { audience: 'gateway', expiresIn: 900 });
+    expect((await issueGrant({ token: native })).statusCode).toBe(403);
+    expect(installations.supportActive).not.toHaveBeenCalled();
   });
 
   it('rejects wrong origin and nonce, consuming a grant after a wrong nonce', async () => {

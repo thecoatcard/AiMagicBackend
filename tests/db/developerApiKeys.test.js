@@ -6,6 +6,7 @@ const { getDb, mockCollection } = vi.hoisted(() => ({
   getDb: vi.fn(),
   mockCollection: {
     createIndex: vi.fn(),
+    aggregate: vi.fn(),
     distinct: vi.fn(),
     find: vi.fn(),
     findOne: vi.fn(),
@@ -23,6 +24,9 @@ import { hashApiKey } from '../../src/developer/apiKeys.js';
 import { MAX_ACTIVE_KEYS } from '../../src/developer/limits.js';
 import {
   createDeveloperKey,
+  archiveLegacyDeveloperKeyPage,
+  encodeDeveloperKeyCursor,
+  parseDeveloperKeyCursor,
   ensureDeveloperApiKeyIndexes,
   findDeveloperKeyByHash,
   listAdminDeveloperKeys,
@@ -49,7 +53,9 @@ const existingKey = {
 describe('developer API key store', () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    getDb.mockResolvedValue({ collection: vi.fn().mockReturnValue(mockCollection) });
+    getDb.mockResolvedValue({ collection: vi.fn().mockReturnValue(mockCollection),
+      client: { withSession: callback => callback({ withTransaction: apply => apply() }) },
+    });
     mockCollection.distinct.mockResolvedValue([]);
     mockCollection.insertOne.mockResolvedValue({ acknowledged: true });
   });
@@ -106,24 +112,24 @@ describe('developer API key store', () => {
     await expect(createDeveloperKey({ accountEmail, name: 'Unrelated failure' })).rejects.toBe(hashConflict);
   });
 
-  it('lists current and rotated keys newest first without projecting hashes', async () => {
+  it('bounds current, archived and legacy branches before merging and projects away hashes', async () => {
     const { hash, ...current } = existingKey;
-    const revoked = {
-      key_id: 'previous-key-id',
-      prefix: 'aim_live_xyz',
-      created_at: new Date('2025-01-01'),
-      last_used_at: null,
-      revoked_at: current.created_at,
-    };
-    mockCollection.find.mockReturnValue({
-      toArray: vi.fn().mockResolvedValue([{ ...current, history: [revoked] }]),
-    });
+    mockCollection.aggregate.mockReturnValue({ toArray: async () => [current] });
+    expect(await listDeveloperKeys(accountEmail.toUpperCase(), { limit: 3 })).toEqual([current]);
+    const [pipeline, opts] = mockCollection.aggregate.mock.calls[0];
+    expect(pipeline[0]).toEqual({ $match: { account_email: accountEmail } });
+    expect(pipeline[2]).toEqual({ $limit: 3 });
+    expect(pipeline[3].$project).not.toHaveProperty('hash');
+    expect(pipeline[4].$unionWith.coll).toBe('developer_api_key_history');
+    expect(pipeline.at(-1)).toEqual({ $limit: 3 });
+    expect(opts.readConcern).toEqual({ level: 'majority' });
+  });
 
-    expect(await listDeveloperKeys(accountEmail.toUpperCase())).toEqual([
-      current, { ...current, ...revoked },
-    ]);
-    expect(mockCollection.find).toHaveBeenCalledWith({ account_email: accountEmail }, {
-      projection: expect.objectContaining({ hash: 0, 'history.hash': 0 }),
+  it('selects only active owner metadata for entitlement recovery', async () => {
+    mockCollection.find.mockReturnValue({ toArray: async () => [] });
+    await expect(listDeveloperKeys(accountEmail, { activeOnly: true })).resolves.toEqual([]);
+    expect(mockCollection.find).toHaveBeenCalledWith({ account_email: accountEmail, revoked_at: null }, {
+      projection: { _id: 0, key_id: 1, name: 1, prefix: 1, scopes: 1, created_at: 1, last_used_at: 1, revoked_at: 1 },
     });
   });
 
@@ -148,7 +154,7 @@ describe('developer API key store', () => {
     );
   });
 
-  it('rotates the active key in a single Mongo mutation and returns the previous hash internally', async () => {
+  it('rotates and archives in one Mongo transaction without growing the inline document', async () => {
     mockCollection.findOneAndUpdate.mockResolvedValue(existingKey);
     const { key, record, previousHash } = await rotateDeveloperKey({ accountEmail, keyId });
     expect(record).toMatchObject({
@@ -159,10 +165,13 @@ describe('developer API key store', () => {
     expect(mockCollection.findOneAndUpdate).toHaveBeenCalledOnce();
     expect(mockCollection.findOneAndUpdate).toHaveBeenCalledWith(
       expect.objectContaining({ account_email: accountEmail, key_id: keyId, revoked_at: null }),
-      [expect.objectContaining({ $set: expect.objectContaining({ hash: record.hash, history: expect.any(Object) }) })],
-      expect.objectContaining({ returnDocument: 'before' }),
+      { $set: expect.objectContaining({ hash: record.hash }) },
+      expect.objectContaining({ returnDocument: 'before', session: expect.any(Object) }),
     );
-    expect(mockCollection.insertOne).not.toHaveBeenCalled();
+    expect(mockCollection.findOneAndUpdate.mock.calls[0][1].$set).not.toHaveProperty('history');
+    expect(mockCollection.insertOne).toHaveBeenCalledExactlyOnceWith({
+      ...existingKey, _id: existingKey.key_id, revoked_at: expect.any(Date),
+    }, expect.objectContaining({ session: expect.any(Object) }));
     expect(JSON.stringify(mockCollection.findOneAndUpdate.mock.calls)).not.toContain(key);
   });
 
@@ -170,7 +179,7 @@ describe('developer API key store', () => {
     await ensureDeveloperApiKeyIndexes();
     expect(mockCollection.createIndex).toHaveBeenCalledWith({ hash: 1 }, { unique: true });
     expect(mockCollection.createIndex).toHaveBeenCalledWith({ key_id: 1 }, { unique: true });
-    expect(mockCollection.createIndex).toHaveBeenCalledWith({ account_email: 1, created_at: -1 });
+    expect(mockCollection.createIndex).toHaveBeenCalledWith({ account_email: 1, created_at: -1, key_id: 1 });
     expect(mockCollection.createIndex).toHaveBeenCalledWith({ 'history.hash': 1 });
     expect(mockCollection.createIndex).toHaveBeenCalledWith({ account_email: 1, active_slot: 1 }, {
       unique: true, partialFilterExpression: { active_slot: { $exists: true } },
@@ -179,7 +188,7 @@ describe('developer API key store', () => {
 });
 
 const uri = process.env.GATEWAY_TEST_MONGO_URL;
-describe.skipIf(!uri)('developer API key concurrency with standalone MongoDB', () => {
+describe.skipIf(!uri)('developer API key concurrency with disposable MongoDB replica set', () => {
   let client;
   let db;
   const issue = (email, name = 'Production') => createDeveloperKey({ accountEmail: email, name });
@@ -222,8 +231,10 @@ describe.skipIf(!uri)('developer API key concurrency with standalone MongoDB', (
     const at = day => new Date('2026-01-0' + day + 'T00:00:00Z');
     await Promise.all([
       col.updateOne({ key_id: replacement.key_id }, {
-        $set: { created_at: at(4), 'history.0.created_at': at(2), 'history.0.revoked_at': at(4) },
+        $set: { created_at: at(4) },
       }),
+      db.collection('developer_api_key_history').updateOne({ _id: original.key_id },
+        { $set: { created_at: at(2), revoked_at: at(4) } }),
       col.updateOne({ key_id: revoked.key_id }, { $set: { created_at: at(3), revoked_at: at(5) } }),
       col.updateOne({ key_id: orphan.key_id }, { $set: { created_at: at(1) } }),
       col.updateOne({ key_id: legacy.key_id }, { $set: { created_at: at(1) } }),
@@ -256,6 +267,32 @@ describe.skipIf(!uri)('developer API key concurrency with standalone MongoDB', (
     }
   });
 
+
+  it('moves legacy versions in bounded transactions and keeps cursors stable during migration', async () => {
+    const email = 'archive-migration@example.invalid';
+    const { record } = await issue(email);
+    const created_at = new Date('2025-01-01T00:00:00Z');
+    const revoked_at = new Date('2025-02-01T00:00:00Z');
+    const history = Array.from({ length: 60 }, (_, i) => ({
+      key_id: 'legacy-fixture-' + String(i).padStart(2, '0'), hash: 'synthetic-legacy-hash-' + i,
+      prefix: 'fixture', created_at, revoked_at, last_used_at: null,
+    }));
+    const current = db.collection(collectionName);
+    await current.updateOne({ key_id: record.key_id }, { $set: { history } });
+    const first = await listDeveloperKeys(email, { historyOnly: true, limit: 7 });
+    expect(first.map(key => key.key_id)).toEqual(history.slice(0, 7).map(row => row.key_id));
+    const cursor = parseDeveloperKeyCursor(encodeDeveloperKeyCursor(first.at(-1)));
+    expect(await archiveLegacyDeveloperKeyPage()).toEqual({ moved: 25, retry: 0 });
+    expect((await current.findOne({ key_id: record.key_id })).history).toHaveLength(35);
+    const next = await listDeveloperKeys(email, { historyOnly: true, cursor, limit: 7 });
+    expect(next.map(key => key.key_id)).toEqual(history.slice(7, 14).map(row => row.key_id));
+    expect((await findDeveloperKeyByHash(history[0].hash)).revoked_at).toEqual(revoked_at);
+    expect(await archiveLegacyDeveloperKeyPage()).toEqual({ moved: 25, retry: 0 });
+    expect(await archiveLegacyDeveloperKeyPage()).toEqual({ moved: 10, retry: 0 });
+    expect(await archiveLegacyDeveloperKeyPage()).toEqual({ moved: 0, retry: 0 });
+    expect((await current.findOne({ key_id: record.key_id })).history).toHaveLength(0);
+    expect(await db.collection('developer_api_key_history').countDocuments({ account_email: email })).toBe(60);
+  });
 
   it('allows only ten concurrent creates, even for the same email in different cases', async () => {
     const results = await Promise.allSettled(Array.from({ length: 20 }, (_, i) =>

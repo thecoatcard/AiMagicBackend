@@ -1,17 +1,18 @@
 import Fastify from 'fastify';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { config, invalidateAccount, users } = vi.hoisted(() => ({
+const { config, invalidateAccount, users, withTransaction } = vi.hoisted(() => ({
   config: { developerApiEnabled: true },
   invalidateAccount: vi.fn(),
+  withTransaction: vi.fn(),
   users: {
-    find: vi.fn(), findOne: vi.fn(), updateOne: vi.fn(), updateMany: vi.fn(), deleteOne: vi.fn(), countDocuments: vi.fn(),
+    find: vi.fn(), findOne: vi.fn(), updateOne: vi.fn(), updateMany: vi.fn(), deleteOne: vi.fn(), findOneAndDelete: vi.fn(), countDocuments: vi.fn(),
   },
 }));
 
 vi.mock('../../src/config.js', () => ({ config }));
 vi.mock('../../src/developer/keyCache.js', () => ({ invalidateAccount }));
-vi.mock('../../src/db/client.js', () => ({ getDb: async () => ({ collection: () => users }) }));
+vi.mock('../../src/db/client.js', () => ({ getDb: async () => ({ collection: () => users, client: { withSession: callback => callback({ withTransaction }) } }) }));
 vi.mock('../../src/auth/roles.js', () => ({ requireAdmin: async () => {}, requireOwner: async () => {} }));
 vi.mock('../../src/auth/session.js', () => ({ invalidateSession: async () => {} }));
 vi.mock('../../src/auth/supportImpersonation.js', () => ({ createSupportGrant: vi.fn() }));
@@ -40,10 +41,11 @@ describe('developer key cache invalidation on user routes', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     config.developerApiEnabled = true;
+    withTransaction.mockImplementation(async callback => callback());
     users.findOne.mockResolvedValue({ email, plan: 'free' });
-    users.updateOne.mockResolvedValue({ matchedCount: 1, modifiedCount: 1 });
-    users.updateMany.mockResolvedValue({ matchedCount: 1, modifiedCount: 1 });
-    users.deleteOne.mockResolvedValue({ deletedCount: 1 });
+    users.updateOne.mockResolvedValue({ acknowledged: true, matchedCount: 1, modifiedCount: 1 });
+    users.updateMany.mockResolvedValue({ acknowledged: true, matchedCount: 1, modifiedCount: 1 });
+    users.findOneAndDelete.mockResolvedValue({ _id: 'fixture-old-account', email });
   });
 
   it.each([
@@ -56,7 +58,7 @@ describe('developer key cache invalidation on user routes', () => {
     const response = await app.inject({ method, url: userUrl + suffix, payload });
     expect(response.statusCode).toBe(status);
     expect(invalidateAccount).toHaveBeenCalledExactlyOnceWith(email);
-    const write = method === 'DELETE' ? users.deleteOne : users.updateOne;
+    const write = method === 'DELETE' ? users.findOneAndDelete : users.updateOne;
     expect(invalidateAccount.mock.invocationCallOrder[0]).toBeGreaterThan(write.mock.invocationCallOrder[0]);
   });
 
@@ -100,27 +102,42 @@ describe('developer key cache invalidation on user routes', () => {
     expect(invalidateAccount.mock.calls).toEqual([[email], ['other@example.test']]);
   });
 
-  it('evicts confirmed and possibly reverted accounts if an expiry write is interrupted', async () => {
+  it('evicts the uncertain account and returns earlier confirmed expiry writes for cleanup', async () => {
     const emails = [email, 'renewed@example.test', 'interrupted@example.test', 'unattempted@example.test'];
     const mongoError = new Error('expiry write interrupted');
-    users.find.mockReturnValue({ toArray: async () => emails.map(email => ({ email })) });
+    users.find.mockReturnValueOnce({
+      sort: () => ({ limit: () => ({ toArray: async () => emails.map(email => ({ email })) }) }),
+    });
     users.updateOne.mockResolvedValueOnce({ modifiedCount: 1 })
       .mockResolvedValueOnce({ modifiedCount: 0 })
       .mockRejectedValueOnce(mongoError);
 
-    await expect(revertExpiredPremiums()).rejects.toBe(mongoError);
+    await expect(revertExpiredPremiums()).resolves.toEqual({ reverted: 1, emails: [email], partial: true });
 
     expect(users.updateOne).toHaveBeenCalledTimes(3);
-    expect(invalidateAccount.mock.calls).toEqual([[email], ['interrupted@example.test']]);
+    expect(invalidateAccount.mock.calls).toEqual([['interrupted@example.test']]);
   });
 
   it('invalidates the receiver after a successful premium gift', async () => {
     users.findOne.mockResolvedValueOnce({ plan: 'premium', gift_count: 1 });
-    users.updateOne.mockResolvedValueOnce({ matchedCount: 1, modifiedCount: 1 });
-    users.updateOne.mockResolvedValueOnce({ matchedCount: 0, modifiedCount: 0, upsertedCount: 1 });
+    users.updateOne.mockResolvedValueOnce({ acknowledged: true, matchedCount: 1, modifiedCount: 1 });
+    users.updateOne.mockResolvedValueOnce({ acknowledged: true, matchedCount: 1, modifiedCount: 1 });
     const response = await app.inject({ method: 'POST', url: '/referrals/gift', payload: { email: email.toUpperCase() } });
     expect(response.statusCode).toBe(200);
     expect(invalidateAccount).toHaveBeenCalledExactlyOnceWith(email);
+  });
+
+  it('returns an unconfirmed gift and leaves caches alone when commit is uncertain', async () => {
+    users.findOne.mockResolvedValueOnce({ plan: 'premium', gift_count: 1 });
+    users.updateOne.mockResolvedValue({ acknowledged: true, matchedCount: 1, modifiedCount: 1 });
+    withTransaction.mockImplementationOnce(async callback => {
+      await callback();
+      throw new Error('Fixture commit unconfirmed');
+    });
+    const response = await app.inject({ method: 'POST', url: '/referrals/gift', payload: { email } });
+    expect(response.statusCode).toBe(503);
+    expect(invalidateAccount).not.toHaveBeenCalled();
+    expect(users.updateOne).toHaveBeenCalledTimes(2);
   });
 
   it('invalidates a referrer who earned a premium upgrade', async () => {
@@ -130,6 +147,9 @@ describe('developer key cache invalidation on user routes', () => {
       .mockResolvedValueOnce({ email, plan: 'premium', referred_by: referrer })
       .mockResolvedValueOnce({ email: referrer, plan: 'free' });
     users.countDocuments.mockResolvedValueOnce(5);
+    // Both the initial plan change and the referrer's majority write succeed.
+    users.updateOne.mockResolvedValueOnce({ acknowledged: true, matchedCount: 1, modifiedCount: 1 })
+      .mockResolvedValueOnce({ acknowledged: true, matchedCount: 1, modifiedCount: 1 });
     const response = await app.inject({ method: 'PATCH', url: userUrl + '/plan', payload: { plan: 'premium' } });
     expect(response.statusCode).toBe(200);
     expect(invalidateAccount.mock.calls).toEqual([[email], [referrer]]);

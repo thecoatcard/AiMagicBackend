@@ -62,6 +62,7 @@ describe('createGeminiTextDispatch()', () => {
     await expect(dispatch(signal)).resolves.toEqual({
       status: 'SUCCEEDED',
       value: 'Visible text',
+      finishReason: 'MAX_TOKENS',
       usage: { source: 'observed', inputTokens: 10, outputTokens: 0, totalTokens: 20 },
     });
     expect(stores.getCredential).toHaveBeenCalledExactlyOnceWith(credentialId);
@@ -113,11 +114,8 @@ describe('createGeminiTextDispatch()', () => {
 
   it.each([
     { status: 200, parseError: true, data: null },
-    { status: 204, data: null },
     { status: 200, data: { candidates: [] } },
     { status: 200, data: { candidates: [{ content: { parts: [{ text: 'Partial' }] } }] } },
-    resultWithText('Blocked', 'SAFETY'),
-    resultWithText('   '),
     resultWithText(secret),
     {
       status: 200,
@@ -126,6 +124,25 @@ describe('createGeminiTextDispatch()', () => {
   ])('treats incomplete or unsafe 2xx output as ambiguous', async result => {
     stores.generate.mockResolvedValue(result);
     await expect(dispatch()).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
+  });
+
+  it.each([
+    resultWithText('Blocked', 'SAFETY'),
+    { status: 204, data: null },
+    { status: 200, data: { promptFeedback: { blockReason: 'SAFETY' } } },
+  ])('records a confirmed no-output reply as a non-retryable failure with measured usage', async result => {
+    stores.generate.mockResolvedValueOnce({ ...result, data: { ...result.data, usageMetadata: { totalTokenCount: 4 } } });
+    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: { source: 'observed', totalTokens: 4 } });
+  });
+
+  it('allows a fallback for a confirmed empty plain-text turn, not tool or media turns', async () => {
+    stores.generate.mockResolvedValue(resultWithText('   '));
+    await expect(dispatch()).resolves.toMatchObject({ status: 'FAILED', retryable: true, retryReason: 'empty_text' });
+    for (const request of [{ tools: ['google_search'] }, { images: [{ mimeType: 'image/png', data: 'Zg==' }] }]) {
+      const fn = createGeminiTextDispatch({ ...settings, request });
+      await expect(fn({ credentialId, signal: new AbortController().signal }))
+        .resolves.toEqual({ status: 'FAILED', usage: null });
+    }
   });
 
   it('keeps missing credentials and storage errors from reaching the provider', async () => {
@@ -179,6 +196,8 @@ describe('createGeminiTextDispatch()', () => {
     await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true });
     stores.generate.mockRejectedValueOnce(Object.assign(new Error(secret), { code: 'TIMEOUT', originalCode: 'UND_ERR_CONNECT_TIMEOUT' }));
     await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true });
+    stores.generate.mockRejectedValueOnce(Object.assign(new Error(secret), { code: 'ECONNRESET' }));
+    await expect(dispatch()).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
     stores.generate.mockRejectedValueOnce(Object.assign(new Error(secret), { code: 'UND_ERR_BODY_TIMEOUT' }));
     await expect(dispatch()).rejects.toThrow('Gemini text dispatch did not confirm an outcome');
   });

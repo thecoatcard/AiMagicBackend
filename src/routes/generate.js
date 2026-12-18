@@ -1,8 +1,9 @@
 import { runGenerate, runEmbed } from '../services/orchestrator.js';
 import { checkUserRateLimit, refundQuota } from '../middleware/rateLimiter.js';
 import { checkGenerationEnabled } from '../middleware/systemChecks.js';
-import { parseFileToContent } from '../services/fileParsers.js';
+import { parseFilesToContent } from '../services/fileParsers.js';
 import { ALL_SUPPORTED_MODELS, getActiveFallbackModels } from '../redis/modelConfig.js';
+import { hasNativeSignedHistory } from '../gateway/textModelSelection.js';
 
 // Accepted image MIME types
 const IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
@@ -75,7 +76,7 @@ export { imagesSchema, historySchema, filesSchema };
 
 // Check shape and model eligibility before either route consumes the daily quota.
 export async function validateGenerationInput(request, reply) {
-  const { prompt, images, files, parts, model } = request.body;
+  const { prompt, images, files, parts, model, history } = request.body;
   const badRequest = error => reply.code(400).send({ error, code: 'BAD_REQUEST' });
   if (!prompt && !images?.length && !files?.length && !parts?.length) {
     return badRequest('Either prompt, images, files, or parts must be provided');
@@ -87,6 +88,9 @@ export async function validateGenerationInput(request, reply) {
     } else if (!image.data) {
       return badRequest('Images of type "base64" must include a "data" field');
     }
+  }
+  if (!model && hasNativeSignedHistory(history)) {
+    return reply.code(400).send({ error: 'Native signed history requires an explicit supported model', code: 'SIGNED_HISTORY_MODEL_REQUIRED' });
   }
   if (model && !ALL_SUPPORTED_MODELS.includes(model) && !(await getActiveFallbackModels()).includes(model)) {
     return reply.code(400).send({ error: "Model '" + model + "' is not supported", code: 'INVALID_MODEL' });
@@ -127,11 +131,11 @@ export async function generateRoutes(fastify) {
     let parsedFiles;
     if (files?.length) {
       try {
-        parsedFiles = files.map(f => parseFileToContent(f));
+        parsedFiles = await parseFilesToContent(files);
       } catch (err) {
-        await refundQuota(request.user.email, 1).catch(() => {});
-        reply.status(400);
-        return { error: err.message, code: 'BAD_REQUEST' };
+        await refundQuota(request.user.email, 1, request.legacyQuotaWindow).catch(() => {});
+        const status = [413, 503].includes(err.statusCode) ? err.statusCode : 400;
+        return reply.code(status).send({ error: err.message, code: err.code || 'BAD_REQUEST' });
       }
     }
  
@@ -167,7 +171,7 @@ export async function generateRoutes(fastify) {
       }
       if (result.error) {
         if (request.user?.email) {
-          refundQuota(request.user.email, 1).catch(() => {});
+          refundQuota(request.user.email, 1, request.legacyQuotaWindow).catch(() => {});
         }
         reply.status(result.httpStatus ?? 500);
       }
@@ -179,7 +183,7 @@ export async function generateRoutes(fastify) {
   });
 
   fastify.post('/v1/embeddings', {
-    preHandler: checkUserRateLimit,
+    preHandler: [checkGenerationEnabled, checkUserRateLimit],
     schema: {
       body: {
         type: 'object',
@@ -197,16 +201,25 @@ export async function generateRoutes(fastify) {
     },
   }, async (request, reply) => {
     const { text, model } = request.body;
-    const result = await runEmbed({ text, model, userEmail: request.user?.email });
-
-    if (result.error) {
-      if (request.user?.email) {
-        refundQuota(request.user.email, 1).catch(() => {});
+    const controller = new AbortController();
+    const onClose = () => { if (!reply.raw.writableEnded) controller.abort(); };
+    reply.raw.once('close', onClose);
+    if (reply.raw.destroyed) onClose();
+    try {
+      const result = await runEmbed({ text, model, userEmail: request.user?.email, signal: controller.signal });
+      if (controller.signal.aborted) {
+        reply.hijack();
+        return;
       }
-      reply.status(result.httpStatus ?? 500);
+      if (result.error) {
+        if (request.user?.email) refundQuota(request.user.email, 1, request.legacyQuotaWindow).catch(() => {});
+        reply.status(result.httpStatus ?? 500);
+      }
+      const { httpStatus: _, ...response } = result;
+      return response;
+    } finally {
+      reply.raw.removeListener('close', onClose);
     }
-    const { httpStatus: _, ...response } = result;
-    return response;
   });
 
 }

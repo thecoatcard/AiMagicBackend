@@ -2,8 +2,12 @@
 // quota and concurrency), one pipeline finishes it (state, lease release, persist job).
 // No database is touched here. The persist worker writes the job to MongoDB later.
 import { createHash, randomUUID } from 'node:crypto';
+import { ensureGatewayExecutionIndexes } from '../executionIndexes.js';
+import { config } from '../../config.js';
+import { usageFreshnessShadow } from '../usageFreshnessShadow.js';
+import { projectRequestState } from '../requestStatusPolicy.js';
 import { concurrencyWaitMs, waitForConcurrency } from '../concurrencyWait.js';
-import { canonicalPayloadHash, claimAdmissionReservationAndDispatch, createOrGetAdmission, discardUnclaimedAdmission } from '../../db/admissions.js';
+import { adoptGatewayFastReceipt, canonicalPayloadHash, claimAdmissionReservationAndDispatch, createOrGetAdmission, discardUnclaimedAdmission, findGatewayAdmissionReplay } from '../../db/admissions.js';
 import { getRedis } from '../../redis/client.js';
 import { runScript } from '../../redis/scripts.js';
 import { sharedAccountHour } from '../sharedAccountQuota.js';
@@ -21,9 +25,6 @@ import {
 export const PERSIST_STREAM = 'gateway:persist:v1';
 export const PERSIST_DEAD_STREAM = 'gateway:persist:dead:v1';
 export const REQUEST_TTL_SECONDS = 24 * 60 * 60;
-// A request still DISPATCHING after the longest provider time plus this margin is reported as UNRESOLVED.
-const STALE_MARGIN_MS = 60_000;
-
 const requestKey = requestId => `gateway:fast:req:${requestId}`;
 
 // Idempotency first. A replay returns the stored record. A new request then runs the same quota
@@ -54,10 +55,47 @@ function idempotencyKeyFor({ accountEmail, installationId, product, operation, i
   return `gateway:fast:idem:${createHash('sha256').update(scope).digest('hex')}`;
 }
 
-function effectiveState(state, createdMs, maxProviderMs) {
-  if (state !== 'DISPATCHING') return state;
-  const age = Date.now() - Number(createdMs);
-  return Number.isFinite(age) && age > maxProviderMs + STALE_MARGIN_MS ? 'UNRESOLVED' : state;
+const OPEN_STATES = new Set(['ADMITTED', 'RESERVED', 'DISPATCHING']);
+
+function toReplay(admission, payload, maxProviderMs) {
+  const requestId = admission.request_id;
+  return admission.payload_hash !== canonicalPayloadHash(payload)
+    ? { status: 'conflict', requestId }
+    : { status: 'replayed', requestId, state: projectRequestState(admission.state, admission.created_at, maxProviderMs) };
+}
+
+/** Check for an old fast receipt before allowing the normal path to dispatch. */
+export async function findLegacyFastAdmissionReplay(request, { maxProviderMs } = {}) {
+  const redis = getRedis();
+  const requestId = await redis.get(idempotencyKeyFor(request));
+  if (!requestId) return null;
+  const [id, payloadHash, state, createdMs, metadata] = await redis.hmget(
+    requestKey(requestId), 'request_id', 'payload_hash', 'state', 'created_ms', 'meta',
+  );
+  let scope;
+  try { scope = JSON.parse(metadata); } catch { throw new Error('Fast admission receipt metadata unavailable'); }
+  if (id !== requestId || !state || !payloadHash || !scope ||
+      scope.account_email !== request.accountEmail.toLowerCase() || scope.installation_id !== request.installationId ||
+      scope.product !== request.product || scope.operation !== request.operation || scope.idempotency_key !== request.idempotencyKey) {
+    throw new Error('Fast admission receipt could not be verified');
+  }
+  // A legacy pointer is evidence of acceptance, not a new dispatch claim.
+  await ensureGatewayExecutionIndexes();
+  const imported = await adoptGatewayFastReceipt(request, { requestId, payloadHash, state, createdMs: Number(createdMs) });
+  return toReplay({ ...imported, state: OPEN_STATES.has(imported.state) && !OPEN_STATES.has(state) ? state : imported.state },
+    request.payload, maxProviderMs);
+}
+
+/** Recover an existing receipt from the durable scope or from a verified pre-upgrade pointer. */
+export async function findFastAdmissionReplay(request, { maxProviderMs } = {}) {
+  const existing = await findGatewayAdmissionReplay(request);
+  if (!existing) return findLegacyFastAdmissionReplay(request, { maxProviderMs });
+  if (existing.status !== 'replayed') return existing;
+  const fast = OPEN_STATES.has(existing.state) ? await fastReadStatus({ ...request, requestId: existing.requestId }).catch(() => null) : null;
+  return {
+    status: 'replayed', requestId: existing.requestId,
+    state: projectRequestState(fast && !OPEN_STATES.has(fast.state) ? fast.state : existing.state, existing.createdAt, maxProviderMs),
+  };
 }
 
 /**
@@ -65,17 +103,18 @@ function effectiveState(state, createdMs, maxProviderMs) {
  * Returns created (with the quota lease), denied, replayed or conflict.
  */
 export async function fastAdmit({ request, reservation, maxProviderMs, signal }) {
+  await ensureGatewayExecutionIndexes();
+  const replay = await findFastAdmissionReplay(request, { maxProviderMs });
+  if (replay) return replay;
   await ensureGatewayQuotaReady();
-  // Join the durable app identity before touching the counter. After a Redis
-  // outage a retry still finds its existing admission and cannot run again.
-  const durable = reservation.sharedAccountQuota && isGatewayQuotaRecoveryEnabled();
-  const claim = durable ? await createOrGetAdmission(request) : null;
+  // Both executor modes now use the same unique, scoped admission fence.
+  const claim = await createOrGetAdmission(request);
   if (claim?.status === 'conflict') return { status: 'conflict', requestId: claim.admission.request_id };
   if (claim?.status === 'replayed') return {
     status: 'replayed', requestId: claim.admission.request_id,
-    state: effectiveState(claim.admission.state, claim.admission.created_at.getTime(), maxProviderMs),
+    state: projectRequestState(claim.admission.state, claim.admission.created_at, maxProviderMs),
   };
-  const requestId = claim?.admission.request_id ?? randomUUID();
+  const requestId = claim.admission.request_id;
   const leaseToken = randomUUID();
   const createdMs = Date.now();
   const scope = { ...reservation, accountEmail: request.accountEmail, installationId: request.installationId,
@@ -125,9 +164,11 @@ export async function fastAdmit({ request, reservation, maxProviderMs, signal })
   if (claim && reply[0] !== 1) await discardUnclaimedAdmission(requestId);
   if (reply[1] === 'cancelled') return { status: 'cancelled' };
   if (reply[0] === 2) {
-    const [, existingId, existingHash, state, createdMs] = reply;
-    if (existingHash !== payloadHash) return { status: 'conflict', requestId: existingId };
-    return { status: 'replayed', requestId: existingId, state: effectiveState(state, createdMs, maxProviderMs) };
+    // A rollout-era writer won the Redis race. Record and return only its
+    // verified receipt; never dispatch with the now-discarded Mongo claim.
+    const existing = await findLegacyFastAdmissionReplay(request, { maxProviderMs });
+    if (!existing) throw new Error('Existing fast admission is not confirmed');
+    return existing;
   }
   if (reply[0] !== 1) return { status: 'denied', reason: reply[1] };
   if (claim) {
@@ -137,21 +178,38 @@ export async function fastAdmit({ request, reservation, maxProviderMs, signal })
   return { status: 'created', requestId, lease: { ...scope, leaseToken }, createdMs, payloadHash };
 }
 
+const FINISH_STATUS_LUA = `
+-- An evicted or expired hash has no owner/installation metadata. Do not
+-- recreate a partial status; persist the canonical job independently.
+if redis.call('HGET', KEYS[1], 'request_id') ~= ARGV[1] then return 0 end
+redis.call('HSET', KEYS[1], 'state', ARGV[2], 'usage', ARGV[3], 'finished_ms', ARGV[4])
+if redis.call('TTL', KEYS[1]) == -1 then redis.call('EXPIRE', KEYS[1], ARGV[5]) end
+return 1
+`;
+
 /**
  * Finishes a request in one pipeline: releases the quota lease (unless the outcome is unknown),
  * stores the final state for replays and status reads, and queues the persist job.
  */
-export function fastFinish({ lease, requestId, state, usage, job, releaseLease }) {
+export function fastFinish({ lease, requestId, state, usage, job, releaseLease },
+  { freshness = config.gatewayDecisionShadowEnabled ? usageFreshnessShadow : null } = {}) {
   const keys = keysFor(lease);
   const pipeline = getRedis().multi();
   if (releaseLease) pipeline.eval(FINALIZE_GATEWAY_RESERVATION_LUA, 2, keys.concurrent, keys.reservation, lease.leaseToken);
-  pipeline.hset(requestKey(requestId), 'state', state, 'usage', JSON.stringify(usage ?? null), 'finished_ms', Date.now());
+  pipeline.eval(FINISH_STATUS_LUA, 1, requestKey(requestId), requestId,
+    state, JSON.stringify(usage ?? null), Date.now(), REQUEST_TTL_SECONDS);
   // No MAXLEN: a cap would drop jobs MongoDB has not written yet. The worker XDELs acked entries,
   // so the stream length is the unpersisted backlog (watched by the persist backlog alert).
   pipeline.xadd(PERSIST_STREAM, '*', 'job', JSON.stringify(job));
   return pipeline.exec().then(async results => {
     const failed = results?.find(([error]) => error);
     if (failed) throw failed[0];
+    try {
+      const receipt = results?.at(-1)?.[1];
+      if (freshness && Array.isArray(job?.attempts) && job.attempts.length && typeof receipt === 'string' && /^\d+-\d+$/.test(receipt)) {
+        freshness.observe('queued', requestId);
+      }
+    } catch { /* No changes to the Redis acknowledgement or quota release. */ }
     if (releaseLease) {
       // The Redis finish already committed. A failed journal release can expire
       // naturally, and must not replay the persist job.
@@ -161,9 +219,9 @@ export function fastFinish({ lease, requestId, state, usage, job, releaseLease }
 }
 
 /** Safe status of one request for its owner, or null when Redis does not have it. */
-export async function fastReadStatus({ requestId, accountEmail, installationId, product, maxProviderMs }) {
+export async function fastReadStatus({ requestId, accountEmail, installationId, product }) {
   const record = await getRedis().hgetall(requestKey(requestId));
-  if (!record?.request_id) return null;
+  if (!record || record.request_id !== requestId) return null;
   let meta;
   try { meta = JSON.parse(record.meta); } catch { return null; }
   if (meta.account_email !== accountEmail.toLowerCase() || meta.installation_id !== installationId || meta.product !== product) {
@@ -175,7 +233,7 @@ export async function fastReadStatus({ requestId, accountEmail, installationId, 
   const finished = Number(record.finished_ms);
   return {
     request_id: record.request_id,
-    state: effectiveState(record.state, record.created_ms, maxProviderMs),
+    state: record.state,
     operation: meta.operation,
     created_at: new Date(created),
     updated_at: new Date(Number.isFinite(finished) ? finished : created),

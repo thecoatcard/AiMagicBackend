@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { buildGatewayUsageEvent, normalizeGatewayUsage } from '../../../src/db/gatewayUsageEvents.js';
 import { PERSIST_DEAD_STREAM, PERSIST_STREAM } from '../../../src/gateway/fast/fastStore.js';
-import { PERSIST_BACKLOG_ALERT, isPersistBacklogHigh, persistJob, persistJobs, processEntries, toInputUsage } from '../../../src/gateway/fast/persistWorker.js';
+import { PERSIST_BACKLOG_ALERT, getPersistBacklog, isPersistBacklogHigh, persistJob, persistJobs, processEntries, toInputUsage } from '../../../src/gateway/fast/persistWorker.js';
 
 const requestId = '7eb7fae2-ad22-4106-831a-8a4945814aa2';
 const attemptId = 'a1111111-1111-4111-8111-111111111111';
@@ -67,6 +67,36 @@ describe('persistJobs quota fields', () => {
 });
 
 describe('persistJobs', () => {
+  it('counts reporting only for acknowledged usage writes with attempt events', async () => {
+    const freshness = { observe: vi.fn() };
+    const db = fakeDb();
+    db.collection('gateway_usage_events').insertMany.mockResolvedValueOnce({ acknowledged: false });
+    await persistJobs([job], { db, freshness });
+    expect(freshness.observe).not.toHaveBeenCalled();
+    await persistJobs([{ ...job, attempts: [] }], { db, freshness });
+    expect(freshness.observe).not.toHaveBeenCalled();
+    await persistJobs([job], { db, freshness });
+    expect(freshness.observe).toHaveBeenCalledExactlyOnceWith('durable', requestId);
+  });
+
+
+  it('records timed Mongo outcomes without changing acknowledged writes or storage errors', async () => {
+    const pressure = { write: vi.fn() };
+    const db = fakeDb();
+    await persistJobs([], { pressure, db });
+    expect(pressure.write).not.toHaveBeenCalled();
+    await persistJobs([job], { pressure, db });
+    expect(pressure.write).toHaveBeenCalledExactlyOnceWith(expect.any(Number), true);
+    const failure = new Error('fixture storage failure');
+    db.collection('gateway_requests').bulkWrite.mockRejectedValueOnce(failure);
+    pressure.write.mockImplementationOnce(() => { throw new Error('observer failed'); });
+    await expect(persistJobs([job], { pressure, db })).rejects.toBe(failure);
+    expect(pressure.write).toHaveBeenLastCalledWith(expect.any(Number), false);
+    pressure.write.mockImplementationOnce(() => { throw new Error('observer failed'); });
+    await expect(persistJobs([job], { pressure, db })).resolves.toBeUndefined();
+  });
+
+
   it('stores an explicit release on an unresolved API request for quota recovery', async () => {
     const db = fakeDb();
     await persistJobs([{
@@ -203,13 +233,30 @@ describe('persistJobs', () => {
 
 function fakeRedis() {
   const chain = { xack: vi.fn(() => chain), xdel: vi.fn(() => chain), xadd: vi.fn(() => chain), exec: vi.fn(async () => []) };
-  return { chain, multi: vi.fn(() => chain), xpending: vi.fn(async () => []) };
+  return { chain, multi: vi.fn(() => chain), xpending: vi.fn(async () => []),
+    eval: vi.fn(async (_script, keys, ...args) => keys === 2 ? '9-0' : [args.length - 2, args.length - 2]) };
 }
 
 const entry = (id, value = job) => [id, ['job', typeof value === 'string' ? value : JSON.stringify(value)]];
 
 describe('processEntries', () => {
-  it('acks every entry in one transaction when the batch succeeds', async () => {
+  it('observes only confirmed dead-letter categories without replaying or storing any new fields', async () => {
+    const redis = fakeRedis();
+    const log = { warn: vi.fn(), error: vi.fn() };
+    const deadShadow = { observe: vi.fn() };
+    redis.eval.mockResolvedValueOnce(0).mockRejectedValueOnce(new Error('reply lost')).mockResolvedValueOnce('9-1');
+    await processEntries(redis, [entry('2-0', 'not json'), entry('3-0', 'not json'), entry('4-0', 'not json')], { log, deadShadow });
+    expect(deadShadow.observe.mock.calls).toEqual([['unconfirmed'], ['unreadable']]);
+    redis.xpending.mockResolvedValueOnce([['5-0', 'consumer', 100, 5]]);
+    const validation = Object.assign(new Error('fixture validation failure'), { code: 121 });
+    await processEntries(redis, [entry('5-0')], { log, deadShadow,
+      persistMany: vi.fn(async () => { throw validation; }), persistOne: vi.fn(async () => { throw validation; }),
+    });
+    expect(deadShadow.observe).toHaveBeenLastCalledWith('storage_validation');
+  });
+
+
+  it('acks and removes every entry in one ordered Redis call when the batch succeeds', async () => {
     const redis = fakeRedis();
     const persistMany = vi.fn(async () => {});
     const persistOne = vi.fn();
@@ -217,10 +264,21 @@ describe('processEntries', () => {
     expect(persistMany).toHaveBeenCalledTimes(1);
     expect(persistMany.mock.calls[0][0]).toHaveLength(3);
     expect(persistOne).not.toHaveBeenCalled();
-    expect(redis.multi).toHaveBeenCalledTimes(1);
-    expect(redis.chain.xack).toHaveBeenCalledWith(PERSIST_STREAM, 'gateway-persist', '1-0', '2-0', '3-0');
-    expect(redis.chain.xdel).toHaveBeenCalledWith(PERSIST_STREAM, '1-0', '2-0', '3-0');
-    expect(redis.chain.exec).toHaveBeenCalledTimes(1);
+    expect(redis.multi).not.toHaveBeenCalled();
+    expect(redis.eval).toHaveBeenCalledExactlyOnceWith(expect.any(String), 1, PERSIST_STREAM, 'gateway-persist', '1-0', '2-0', '3-0');
+  });
+
+  it('rejects an unconfirmed cleanup without doing a separate delete or repersisting the job', async () => {
+    const redis = fakeRedis();
+    const persistMany = vi.fn(async () => {});
+    const persistOne = vi.fn();
+    redis.eval.mockRejectedValueOnce(new Error('fixture acknowledgement failed'));
+    await expect(processEntries(redis, [entry('1-0')], { persistMany, persistOne, log: {} }))
+      .rejects.toThrow('fixture acknowledgement failed');
+    expect(redis.multi).not.toHaveBeenCalled();
+    expect(redis.eval).toHaveBeenCalledTimes(1);
+    expect(persistMany).toHaveBeenCalledOnce();
+    expect(persistOne).not.toHaveBeenCalled();
   });
 
   it('falls back to one job at a time when the batch write fails', async () => {
@@ -231,9 +289,30 @@ describe('processEntries', () => {
     await processEntries(redis, [entry('1-0'), entry('2-0', { ...job, idempotency_key: 'bad' }), entry('3-0')],
       { persistMany, persistOne, log });
     expect(persistOne).toHaveBeenCalledTimes(3);
-    const acked = redis.chain.xack.mock.calls.map(call => call[2]);
+    const acked = redis.eval.mock.calls.map(call => call[4]);
     expect(acked).toEqual(['1-0', '3-0']);
     expect(log.warn).toHaveBeenCalledWith('[gateway] persist job failed, will retry', { id: '2-0', deliveries: 1 });
+  });
+
+  it('does not acknowledge or log a successful move when the dead stream cannot be written', async () => {
+    const redis = fakeRedis();
+    const log = { warn: vi.fn(), error: vi.fn() };
+    redis.eval.mockRejectedValueOnce(new Error('fixture dead-stream write failed'));
+    await processEntries(redis, [entry('2-0', 'not json')], { log });
+    expect(redis.multi).not.toHaveBeenCalled();
+    expect(log.error).not.toHaveBeenCalled();
+    expect(log.warn).toHaveBeenCalledExactlyOnceWith('[gateway] persist dead-letter move unconfirmed',
+      { id: '2-0', reason: 'UNREADABLE_JOB' });
+  });
+
+  it('does not report another move when an entry is already out of the pending list', async () => {
+    const redis = fakeRedis();
+    const log = { warn: vi.fn(), error: vi.fn() };
+    redis.eval.mockResolvedValueOnce(0);
+    await processEntries(redis, [entry('2-0', 'not json')], { log });
+    expect(log.error).not.toHaveBeenCalled();
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(redis.multi).not.toHaveBeenCalled();
   });
 
   it('sends an unreadable entry straight to the dead stream', async () => {
@@ -241,10 +320,24 @@ describe('processEntries', () => {
     const persistMany = vi.fn(async () => {});
     await processEntries(redis, [entry('1-0'), entry('2-0', 'not json'), entry('3-0')],
       { persistMany, persistOne: vi.fn(), log: { error: vi.fn() } });
-    expect(redis.chain.xadd).toHaveBeenCalledTimes(1);
-    expect(redis.chain.xadd.mock.calls[0][0]).toBe(PERSIST_DEAD_STREAM);
+    expect(redis.eval).toHaveBeenNthCalledWith(1, expect.any(String), 2, PERSIST_STREAM, PERSIST_DEAD_STREAM,
+      'gateway-persist', '2-0', 'UNREADABLE_JOB', 'not json');
     expect(persistMany.mock.calls[0][0]).toHaveLength(2);
-    expect(redis.chain.xack).toHaveBeenCalledWith(PERSIST_STREAM, 'gateway-persist', '1-0', '3-0');
+    expect(redis.eval).toHaveBeenCalledWith(expect.any(String), 1, PERSIST_STREAM, 'gateway-persist', '1-0', '3-0');
+  });
+});
+
+describe('persistence backlog probes', () => {
+  it('retains the measured stream length when the pending count stalls', async () => {
+    const redis = { xlen: async () => 123, xpending: async () => new Promise(() => {}) };
+    await expect(getPersistBacklog(redis, 15)).resolves.toEqual({ length: 123, pending: null });
+  });
+
+  it('reports genuine zero separately from failed and malformed measurements', async () => {
+    const failed = { xlen: async () => { throw new Error('fixture'); }, xpending: async () => [0] };
+    await expect(getPersistBacklog(failed, 15)).resolves.toEqual({ length: null, pending: 0 });
+    await expect(getPersistBacklog({ xlen: async () => '0', xpending: async () => ['?'] }, 15))
+      .resolves.toEqual({ length: 0, pending: null });
   });
 });
 

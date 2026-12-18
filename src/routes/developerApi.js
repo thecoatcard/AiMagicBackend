@@ -34,6 +34,7 @@ const ERROR_DETAILS = {
   notFound: { message: 'This API route is unavailable.', type: 'invalid_request_error' },
   scopeDenied: { message: 'This API key cannot use the requested capability.', type: 'permission_error', code: 'permission_denied' },
   conflict: { message: 'This idempotency key was already used.', type: 'invalid_request_error', code: 'idempotency_conflict' },
+  outcomeUnknown: { message: 'The provider may have processed this request. Do not submit it again blindly.', type: 'api_error', code: 'outcome_unknown' },
 };
 
 function allowsScope(request, scope) {
@@ -103,7 +104,7 @@ function validationParam(request) {
 function idempotencyKey(request) {
   const supplied = request.headers['idempotency-key'];
   if (typeof supplied === 'string' && IDEMPOTENCY_KEY.test(supplied) && redactDeveloperKey(supplied) === supplied) return supplied;
-  return randomUUID();
+  return supplied === undefined ? randomUUID() : null;
 }
 
 function admitRequest(request, reply, kind) {
@@ -126,7 +127,7 @@ function admitRequest(request, reply, kind) {
   return { ...resolved, alias, streaming, translated };
 }
 
-function authorizeRequest(request, reply, kind, admitted, profiles) {
+function authorizeRequest(request, reply, kind, admitted, profiles, callerKey) {
   const { operation, gatewayModel, translated } = admitted;
   const input = { operation, model: gatewayModel, input: translated.input };
   const policy = authorizeGatewayCapability({ ...input, product: PRODUCT }, profiles);
@@ -155,7 +156,7 @@ function authorizeRequest(request, reply, kind, admitted, profiles) {
     profile,
     admission: {
       accountEmail: email, installationId, product: PRODUCT, operation, apiKeyId,
-      idempotencyKey: idempotencyKey(request),
+      idempotencyKey: callerKey,
       payload: {
         model: gatewayModel, input: translated.input,
         ...(maxOutputTokens !== undefined && { maxOutputTokens: profile.maxOutputTokens }),
@@ -170,6 +171,7 @@ function resultError(result) {
       ? { status: 503, error: ERRORS.serviceUnavailable() }
       : { status: 429, error: ERRORS.rateLimitExceeded() };
     case 'failed': return { status: 502, error: ERRORS.upstreamError() };
+    case 'unresolved': return { status: 409, error: ERROR_DETAILS.outcomeUnknown };
     case 'replayed':
     case 'conflict': return { status: 409, error: ERROR_DETAILS.conflict };
     default: return { status: 503, error: ERRORS.serviceUnavailable() };
@@ -182,6 +184,10 @@ function serializeResult(reply, result, kind, output) {
   }
   const { status, error } = resultError(result);
   if (status === 429) reply.header('Retry-After', '60');
+  if (result.status === 'unresolved') {
+    reply.header('x-should-retry', 'false');
+    if (result.requestId) reply.header('X-Request-Id', result.requestId);
+  }
   if (result.reason === 'hour_changed') reply.header('Retry-After', '1');
   return openaiError(reply, status, error);
 }
@@ -193,12 +199,13 @@ function streamExecution({ createDispatch, limits, retry, ...prepared }, sse) {
     ...(retry && { retry: async details => {
       if (sse.started) return null;
       const next = await retry(details);
-      return next && { credentialId: next.credentialId, dispatch: next.createDispatch(sse) };
+      return next && { credentialId: next.credentialId, dispatch: next.createDispatch(sse),
+        ...(next.credentialExcludeIds?.length && { credentialExcludeIds: next.credentialExcludeIds }) };
     } }),
   };
 }
 
-function registerInference(fastify, kind, { profiles, prepare, prepareStream, prepareEmbed }) {
+function registerInference(fastify, kind, { profiles, prepare, prepareStream, prepareEmbed, generationAdmissionProblem }) {
   const chat = kind === 'chat';
   fastify.post(chat ? '/chat/completions' : '/embeddings', {
     ...(chat && { bodyLimit: CHAT_BODY_LIMIT }),
@@ -207,8 +214,20 @@ function registerInference(fastify, kind, { profiles, prepare, prepareStream, pr
   }, async (request, reply) => {
     if (request.validationError) return openaiError(reply, 400, ERRORS.invalidRequest(undefined, validationParam(request)));
     const admitted = admitRequest(request, reply, kind);
-    if (!admitted || !await applyKeyRate(request, reply)) return reply;
-    const authorized = authorizeRequest(request, reply, kind, admitted, profiles);
+    if (!admitted) return reply;
+    const callerKey = idempotencyKey(request);
+    if (callerKey === null) {
+      return openaiError(reply, 400, { ...ERRORS.invalidRequest('Idempotency-Key is invalid.', 'Idempotency-Key'),
+        code: 'invalid_idempotency_key' });
+    }
+    const generationProblem = await generationAdmissionProblem?.();
+    if (generationProblem) {
+      return openaiError(reply, 503, {
+        ...ERRORS.serviceUnavailable(), message: generationProblem.error, code: generationProblem.code.toLowerCase(),
+      });
+    }
+    if (!await applyKeyRate(request, reply)) return reply;
+    const authorized = authorizeRequest(request, reply, kind, admitted, profiles, callerKey);
     if (!authorized) return reply;
 
     const { alias: model, streaming } = admitted;
@@ -241,7 +260,7 @@ function registerInference(fastify, kind, { profiles, prepare, prepareStream, pr
         } }),
       });
       if (sse?.started) {
-        if (result.status === 'succeeded') return await sse.finish('completed', { usage: result.usage });
+        if (result.status === 'succeeded') return await sse.finish('completed', { usage: result.usage, finishReason: result.finishReason });
         return await sse.finish('error', resultError(result).error);
       }
       sse?.destroy();
@@ -257,7 +276,7 @@ function registerInference(fastify, kind, { profiles, prepare, prepareStream, pr
   });
 }
 
-export async function developerApiRoutes(fastify, { gateway = {}, lookupKey, isReady } = {}) {
+export async function developerApiRoutes(fastify, { gateway = {}, lookupKey, isReady, generationAdmissionProblem } = {}) {
   const { profiles = GATEWAY_CAPABILITY_PROFILES } = gateway;
   const validator = new Ajv();
   // Keep request types intact. Coercion can otherwise admit token arrays as text embeddings.
@@ -308,7 +327,7 @@ export async function developerApiRoutes(fastify, { gateway = {}, lookupKey, isR
       .map(([id]) => ({ id, object: 'model', created: MODEL_CREATED, owned_by: 'aimagic' }));
     return { object: 'list', data };
   });
-  const options = { ...gateway, profiles };
+  const options = { ...gateway, profiles, generationAdmissionProblem };
   registerInference(fastify, 'chat', options);
   registerInference(fastify, 'embeddings', options);
 }

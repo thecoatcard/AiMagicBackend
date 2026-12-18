@@ -3,7 +3,8 @@ import { config } from '../config.js';
 import { getKey, returnKey, cooldownKey, disableKey, recordKeySuccess, recordKeyFailure, isPoolExhausted, classifyKeyFailure } from '../redis/keyPool.js';
 import { isCredentialError, settleCredentialError, CREDENTIALS_UNAVAILABLE_CODE, CREDENTIALS_UNAVAILABLE_MESSAGE } from '../credentials/credentialFailure.js';
 import { recordSuccess, recordFailure, getBestModel } from '../redis/modelHealth.js';
-import { getActiveFallbackModels } from '../redis/modelConfig.js';
+import { getActiveFallbackModels, getImageModels } from '../redis/modelConfig.js';
+import { hasNativeSignedHistory, legacyGenerationFamily, legacyModelCandidates } from '../gateway/textModelSelection.js';
 import { streamGenerateContent } from '../services/gemini.js';
 import { logRequest, logError } from '../db/logger.js';
 import { requestedLegacyModality } from '../db/legacyRequestModality.js';
@@ -12,15 +13,17 @@ import { checkUserRateLimit, refundQuota } from '../middleware/rateLimiter.js';
 import { checkGenerationEnabled } from '../middleware/systemChecks.js';
 import { notifyAdminNoKeys } from '../services/notifications.js';
 import { imagesSchema, historySchema, filesSchema, validateGenerationInput } from './generate.js';
-import { parseFileToContent } from '../services/fileParsers.js';
+import { parseFilesToContent } from '../services/fileParsers.js';
 import { maskKey } from '../services/orchestrator.js';
 import { recordFailureRateTick, isHivemindRuntimeEnabled } from '../redis/systemConfig.js';
 import { isHivemindEnabled, retrieveContext, storeContext, buildContextPrefix } from '../services/hivemind.js';
+import { withHivemindBudget } from '../services/hivemindBudget.js';
 import { runEmbed } from '../services/orchestrator.js';
 import { config as appConfig } from '../config.js';
+import { observeRetrievalEfficiency } from '../gateway/retrievalEfficiencyShadow.js';
 import { getRedis } from '../redis/client.js';
 import { waitForStreamDrain, watchStreamDisconnect } from './streamCancellation.js';
-import { createLegacySseUsageObserver } from './legacySseUsage.js';
+import { createLegacySseUsageObserver, projectHiddenTerminalMetadata } from './legacySseUsage.js';
 import {
   requestsTotal,
   requestDuration,
@@ -51,6 +54,12 @@ async function* completeSseLines(body, onData) {
 }
 
 const streamReceipt = Symbol('streamReceipt');
+const STREAM_STATUS_HEADER = 'x-aimagic-stream-status';
+const STREAM_STATUS_VERSION = 'v1';
+
+function terminalStreamFrame(payload) {
+  return '\n\nevent: aimagic.terminal\ndata: ' + JSON.stringify(payload) + '\n\n';
+}
 
 export async function streamRoutes(fastify) {
   fastify.post('/v1/generate/stream', {
@@ -90,11 +99,11 @@ export async function streamRoutes(fastify) {
     let parsedFiles;
     if (files?.length) {
       try {
-        parsedFiles = files.map(f => parseFileToContent(f));
+        parsedFiles = await parseFilesToContent(files);
       } catch (err) {
-        await refundQuota(request.user.email, 1).catch(() => {});
-        reply.status(400);
-        return { error: err.message, code: 'BAD_REQUEST' };
+        await refundQuota(request.user.email, 1, request.legacyQuotaWindow).catch(() => {});
+        const status = [413, 503].includes(err.statusCode) ? err.statusCode : 400;
+        return reply.code(status).send({ error: err.message, code: err.code || 'BAD_REQUEST' });
       }
     }
  
@@ -113,6 +122,7 @@ export async function streamRoutes(fastify) {
     if (toolConfig) options.toolConfig = toolConfig;
 
     const requestId = request[streamReceipt];
+    const negotiatedStatus = request.headers?.[STREAM_STATUS_HEADER] === STREAM_STATUS_VERSION;
     const user = request.user;
     const userEmail = user?.email;
     // A signed-in session's server-verified client slot is lineage, not binary attestation.
@@ -166,61 +176,63 @@ export async function streamRoutes(fastify) {
     }
 
     // ── Hivemind: retrieve relevant prior context for this user ────────────
-    const hivemindRuntimeOn = Boolean(userEmail && prompt && isHivemindEnabled()) &&
-      await isHivemindRuntimeEnabled().catch(() => true);
-    if (!signal.aborted && hivemindRuntimeOn) {
-      try {
-        // Time-box the embedding call so a slow / retrying embed pipeline
-        // never blocks SSE response start for more than 1.5s. If it doesn't
-        // finish in time, skip hivemind retrieval and proceed to stream.
-        const embedPromise = runEmbed({ text: prompt, model: appConfig.hivemindEmbeddingModel });
-        let timedOut = false;
-        let timer;
-        const timeoutPromise = new Promise(resolve => {
-          timer = setTimeout(() => { timedOut = true; resolve(null); }, 1500);
-        });
-        const embedResult = await Promise.race([embedPromise, timeoutPromise])
-          .catch(() => null).finally(() => clearTimeout(timer));
-        if (timedOut) {
-          try { hivemindEmbeddingsTotal.inc({ operation: 'retrieve', status: 'timeout' }); } catch { /* metrics outage */ }
-        } else if (embedResult && !embedResult.error) {
-          try { hivemindEmbeddingsTotal.inc({ operation: 'retrieve', status: 'success' }); } catch { /* metrics outage */ }
-        } else {
-          try { hivemindEmbeddingsTotal.inc({ operation: 'retrieve', status: 'failure' }); } catch { /* metrics outage */ }
-        }
+    let hivemindRuntimeOn = false;
+    if (userEmail && prompt && isHivemindEnabled() && !signal.aborted) {
+      let embeddingPending = false;
+      const metric = status => {
+        try { hivemindEmbeddingsTotal.inc({ operation: 'retrieve', status }); } catch { /* metrics outage */ }
+      };
+      const lookup = await withHivemindBudget(signal, async contextSignal => {
+        const enabled = await isHivemindRuntimeEnabled();
+        contextSignal.throwIfAborted();
+        if (!enabled) return { enabled: false };
+        observeRetrievalEfficiency(appConfig.gatewayDecisionShadowEnabled, 'embedding_requested');
+        embeddingPending = true;
+        const embedResult = await runEmbed({ text: prompt, model: appConfig.hivemindEmbeddingModel, signal: contextSignal });
+        contextSignal.throwIfAborted();
+        embeddingPending = false;
+        metric(embedResult && !embedResult.error ? 'success' : 'failure');
         const queryVector = embedResult?.embedding?.values;
-        if (queryVector) {
-          const snippets = await retrieveContext(userEmail, queryVector);
-          const prefix = buildContextPrefix(snippets);
-          if (prefix) {
-            options.systemInstruction = options.systemInstruction
-              ? `${prefix}\n\n---\n\n${options.systemInstruction}`
-              : prefix;
-          }
-        }
-      } catch (err) {
-        // Non-critical — proceed without hivemind
-        fastify.log.warn({ err }, '[Hivemind] stream retrieve failed');
+        const snippets = queryVector ? await retrieveContext(userEmail, queryVector, { signal: contextSignal }) : [];
+        contextSignal.throwIfAborted();
+        return { enabled: true, prefix: buildContextPrefix(snippets) };
+      });
+      if (embeddingPending && ['timeout', 'unavailable'].includes(lookup.status)) {
+        metric(lookup.status === 'timeout' ? 'timeout' : 'failure');
+      }
+      hivemindRuntimeOn = lookup.value?.enabled === true;
+      const prefix = lookup.value?.prefix;
+      if (prefix) {
+        options.systemInstruction = options.systemInstruction
+          ? prefix + '\n\n---\n\n' + options.systemInstruction : prefix;
       }
     }
 
     if (signal.aborted) return finishCancelled(model);
     // ── Model selection — mirrors orchestrator.js logic ──────────────────────
-    const fallbackModels = await getActiveFallbackModels();
+    const family = legacyGenerationFamily(responseModalities);
+    const fallbackModels = hasNativeSignedHistory(history) ? [model] : legacyModelCandidates(
+      family === 'image' ? await getImageModels() : await getActiveFallbackModels(), family, options);
     if (signal.aborted) return finishCancelled(model);
 
-    let currentModel = model ?? await getBestModel(fallbackModels);
+    const triedModels = new Set();
+    async function nextFallback(configuredOrder = false) {
+      const remaining = fallbackModels.filter(candidate => !triedModels.has(candidate));
+      if (!remaining.length || configuredOrder) return remaining[0] ?? null;
+      const ranked = await getBestModel(remaining);
+      return remaining.includes(ranked) ? ranked : null;
+    }
+
+    let currentModel = model ?? await nextFallback();
     if (signal.aborted) return finishCancelled(currentModel);
 
     // Short-circuit: if admin removed all fallback models AND caller omitted
     // `model`, send a clean 503 instead of looping with a null model.
     if (!currentModel) {
-      if (userEmail) refundQuota(userEmail, 1).catch(() => {});
+      if (userEmail) refundQuota(userEmail, 1, request.legacyQuotaWindow).catch(() => {});
       reply.status(503);
       return { error: 'No models available', code: 'NO_MODELS', request_id: requestId };
     }
-
-    let fallbackIndex = fallbackModels.indexOf(currentModel); // -1 = custom model
 
     // Wall-clock request deadline — caps total retry time regardless of how
     // many attempts remain.
@@ -254,7 +266,7 @@ export async function streamRoutes(fastify) {
         logStreamRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
         requestsTotal.inc({ model: currentModel ?? 'unknown', status: 'no_keys' });
         notifyAdminNoKeys();
-        if (userEmail) refundQuota(userEmail, 1).catch(() => {});
+        if (userEmail) refundQuota(userEmail, 1, request.legacyQuotaWindow).catch(() => {});
         reply.status(503);
         return { error: 'No API keys available', code: 'NO_KEYS', request_id: requestId };
       }
@@ -267,6 +279,7 @@ export async function streamRoutes(fastify) {
         if (modelRouting.dispatches === 0) modelRouting.first_dispatched_model = safeModelId(currentModel);
         modelRouting.last_dispatched_model = safeModelId(currentModel);
         modelRouting.dispatches++;
+        triedModels.add(currentModel);
         result = await streamGenerateContent(key, currentModel, prompt ?? '', options, effectiveTimeoutMs, { signal });
         // Track for guaranteed teardown next iteration / on success.
         activeBodyStream = result.bodyStream ?? null;
@@ -282,7 +295,7 @@ export async function streamRoutes(fastify) {
           logError({ type: 'credential', model: currentModel, key_masked: lastKeyMasked, message: err.code });
           logStreamRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
           requestsTotal.inc({ model: currentModel, status: 'error' });
-          if (userEmail) refundQuota(userEmail, 1).catch(() => {});
+          if (userEmail) refundQuota(userEmail, 1, request.legacyQuotaWindow).catch(() => {});
           reply.status(503);
           return { error: CREDENTIALS_UNAVAILABLE_MESSAGE, code: CREDENTIALS_UNAVAILABLE_CODE, request_id: requestId };
         }
@@ -295,14 +308,9 @@ export async function streamRoutes(fastify) {
           modelTimeoutsTotal.inc({ model: currentModel });
           recordFailureRateTick().catch(() => {});
 
-          // Fall back to next lighter model — same logic as orchestrator.js
-          if (fallbackIndex === -1) {
-            fallbackIndex = 0;
-            currentModel = fallbackModels[0] ?? null;
-          } else {
-            fallbackIndex++;
-            currentModel = fallbackModels[fallbackIndex] ?? null;
-          }
+          const next = await nextFallback(true);
+          if (!next) break;
+          currentModel = next;
           model429Count = 0; // Reset counter for new model
           if (!currentModel) break;
           continue;
@@ -311,7 +319,7 @@ export async function streamRoutes(fastify) {
         logError({ type: 'other', model: currentModel, key_masked: lastKeyMasked, message: err.message });
         logStreamRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
         requestsTotal.inc({ model: currentModel, status: 'error' });
-        if (userEmail) refundQuota(userEmail, 1).catch(() => {});
+        if (userEmail) refundQuota(userEmail, 1, request.legacyQuotaWindow).catch(() => {});
         reply.status(502);
         return { error: err.message, code: 'UPSTREAM_ERROR', request_id: requestId };
       }
@@ -368,13 +376,9 @@ export async function streamRoutes(fastify) {
         if (result.status === 503) model503Total.inc({ model: currentModel });
         recordFailureRateTick().catch(() => {});
 
-        const remaining = fallbackIndex === -1
-          ? fallbackModels
-          : fallbackModels.slice(fallbackIndex + 1);
-        if (remaining.length === 0) break;
-        currentModel = await getBestModel(remaining);
-        if (!currentModel) break;
-        fallbackIndex = fallbackModels.indexOf(currentModel);
+        const next = await nextFallback();
+        if (!next) break;
+        currentModel = next;
         model429Count = 0; // Reset counter for new model
         continue;
       }
@@ -386,7 +390,7 @@ export async function streamRoutes(fastify) {
         logError({ type: String(result.status), model: currentModel, key_masked: lastKeyMasked, message: `Streaming error status: ${result.status}` });
         logStreamRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: 'error', retries, prompt_length: promptLength, user_email: userEmail });
         requestsTotal.inc({ model: currentModel, status: String(result.status) });
-        if (userEmail) refundQuota(userEmail, 1).catch(() => {});
+        if (userEmail) refundQuota(userEmail, 1, request.legacyQuotaWindow).catch(() => {});
         reply.status(result.status >= 400 && result.status < 600 ? result.status : 502);
         return { error: 'Gemini API error', code: String(result.status), request_id: requestId };
       }
@@ -409,6 +413,7 @@ export async function streamRoutes(fastify) {
         'Connection': 'keep-alive',
         'X-Accel-Buffering': 'no',
         'X-Model-Used': currentModel,
+        ...(negotiatedStatus && { [STREAM_STATUS_HEADER]: STREAM_STATUS_VERSION }),
       };
       res.writeHead(200, headers);
 
@@ -464,7 +469,9 @@ export async function streamRoutes(fastify) {
                     parts = parts.filter(p => !p.thought);
                     
                     if (parts.length === 0) {
-                      // If the chunk was ONLY thoughts, drop it entirely
+                      // Keep safe accounting and finish evidence, never the hidden parts.
+                      const metadata = projectHiddenTerminalMetadata(dataObj);
+                      if (metadata) newLines.push('data: ' + JSON.stringify(metadata));
                       modified = true;
                       continue;
                     }
@@ -562,7 +569,13 @@ export async function streamRoutes(fastify) {
         signal.throwIfAborted();
         usage.finish();
         delivered.finish();
-        if (usage.succeeded && delivered.succeeded) streamStatus = 'success';
+        if (!usage.succeeded || !delivered.succeeded) {
+          throw Object.assign(new Error('Provider stream ended before confirmed completion'), { code: 'STREAM_INCOMPLETE' });
+        }
+        streamStatus = 'success';
+        if (negotiatedStatus && !res.destroyed && !res.writableEnded) {
+          res.write(terminalStreamFrame({ status: 'succeeded', request_id: requestId }));
+        }
       } catch (streamErr) {
         clearTimeout(idleTimer);
         streamStatus = signal.aborted ? 'cancelled' : 'error';
@@ -575,7 +588,13 @@ export async function streamRoutes(fastify) {
           const isIdleTimeout = streamErr.code === 'STREAM_IDLE_TIMEOUT';
           const errMsg = isIdleTimeout ? 'Stream stalled: no data received from provider' : 'Stream interrupted before completion';
           const errCode = isIdleTimeout ? 'STREAM_IDLE_TIMEOUT' : 'STREAM_ERROR';
-          res.write(`data: ${JSON.stringify({ error: errMsg, code: errCode, request_id: requestId })}\n\n`);
+          // Isolate our terminal frame even when the last provider chunk was incomplete.
+          if (negotiatedStatus) {
+            const code = streamErr.code === 'STREAM_INCOMPLETE' ? 'STREAM_INCOMPLETE' : errCode;
+            res.write(terminalStreamFrame({ status: 'failed', error: errMsg, code, request_id: requestId }));
+          } else {
+            res.write(`\n\ndata: ${JSON.stringify({ error: errMsg, code: errCode, request_id: requestId })}\n\n`);
+          }
         }
       } finally {
         clearTimeout(idleTimer);
@@ -609,9 +628,9 @@ export async function streamRoutes(fastify) {
                 try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: 'failure' }); } catch { /* metrics outage */ }
                 return;
               }
-              try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: 'success' }); } catch { /* metrics outage */ }
-              const vector = r?.embedding?.values;
-              if (vector) await storeContext(userEmail, snippet, vector);
+              const stored = await storeContext(userEmail, snippet, r?.embedding?.values);
+              try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: stored ? 'success' : 'failure' }); }
+              catch { /* metrics outage */ }
             } catch {
               try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: 'failure' }); } catch { /* metrics outage */ }
             }
@@ -620,7 +639,7 @@ export async function streamRoutes(fastify) {
 
         // Log to MongoDB so /v1/usage and /v1/logs include stream requests —
         // without this, stream requests are invisible to analytics even though
-        // they count against quota (incrementUserUsage fires in the preHandler).
+        // They count against quota; the prehandler persisted their usage receipt.
         logStreamRequest({
           request_id: requestId,
           model: currentModel,
@@ -645,7 +664,7 @@ export async function streamRoutes(fastify) {
     const exitStatus = deadlineExceeded ? 'deadline_exceeded' : 'exhausted';
     logStreamRequest({ request_id: requestId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: 0, status: exitStatus, retries, prompt_length: promptLength, user_email: userEmail });
     requestsTotal.inc({ model: currentModel ?? 'unknown', status: exitStatus });
-    if (userEmail) refundQuota(userEmail, 1).catch(() => {});
+    if (userEmail) refundQuota(userEmail, 1, request.legacyQuotaWindow).catch(() => {});
     reply.status(503);
     if (deadlineExceeded) {
       return { error: 'Request deadline exceeded', code: 'DEADLINE_EXCEEDED', request_id: requestId };

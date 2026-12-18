@@ -574,7 +574,7 @@ Client to server:
 |---|---|---|---|
 | `{"type":"hello"}` | text | `session_id`, `installation_id` | Send first (within 5 s) |
 | Audio | binary | raw PCM 16 kHz 16-bit mono | Max `max_audio_frame_bytes` per frame |
-| `audio_end` | text | optional `cleanup: { system: string }` (max 16,384 chars) | Marks end of speech. With `cleanup`, the server also returns cleaned text |
+| `audio_end` | text | optional `cleanup: { system: string }` (UTF-8 byte limit from the generation profile; 8 KiB for Flow and Dictation) | Marks end of speech. Oversized cleanup instructions do not close the session: the `cleaned` result keeps the original transcript as `source` and returns `text: null`. |
 | `text` | text | `text` (max 32,768 chars), optional `image: { mime, data }` | Send text in the session |
 | `video` | text | `mime` (`image/jpeg`, `image/png`), `data` (base64) | A screen or camera frame |
 | `tool_result` | text | `call_id`, `name`, `response` (object) | Answer to a `tool_call` |

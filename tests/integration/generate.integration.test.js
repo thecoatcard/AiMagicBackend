@@ -3,6 +3,7 @@ import { buildTestServer, makeToken } from './helpers/setup.js';
 import { getKey, disableKey, cooldownKey, evictUnavailableKey } from '../../src/redis/keyPool.js';
 import { recordFailure } from '../../src/redis/modelHealth.js';
 import { streamGenerateContent } from '../../src/services/gemini.js';
+import { runGenerate } from '../../src/services/orchestrator.js';
 
 let app;
 
@@ -28,6 +29,27 @@ describe('Generate Integration', () => {
   });
 
   describe('POST /v1/generate', () => {
+    it('sends a stable malformed-response code and request ID, with no provider fragments', async () => {
+      vi.mocked(runGenerate).mockResolvedValueOnce({
+        error: 'Provider returned no content', code: 'MALFORMED_RESPONSE', httpStatus: 502,
+        request_id: 'fixture-request-id', usageMetadata: { promptTokenCount: 7 },
+      });
+      const response = await app.inject({ method: 'POST', url: '/v1/generate', headers,
+        payload: { prompt: 'fixture', model: 'test-model' } });
+      expect(response.statusCode).toBe(502);
+      expect(response.json()).toMatchObject({
+        code: 'MALFORMED_RESPONSE', request_id: expect.any(String), usageMetadata: { promptTokenCount: 7 },
+      });
+      expect(response.body).not.toMatch(/fixture-fragment|fixture-private/);
+    });
+    it('passes an exact tool choice through the legacy generate route', async () => {
+      const toolConfig = { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['draft_pdf_chapter'] } };
+      const response = await app.inject({ method: 'POST', url: '/v1/generate', headers,
+        payload: { prompt: 'fixture', model: 'test-model', toolConfig } });
+      expect(response.statusCode).toBe(200);
+      expect(runGenerate).toHaveBeenLastCalledWith(expect.objectContaining({ options: expect.objectContaining({ toolConfig }) }));
+    });
+
     it('should accept { prompt, model } and return { text, model, latency_ms, retries, status }', async () => {
       const res = await app.inject({
         method: 'POST',

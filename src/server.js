@@ -36,7 +36,7 @@ import { developerOpenApiOptions, developerOpenApiRoutes } from './developer/ope
 import { ticketsRoutes } from './routes/tickets.js';
 import { toolsRoutes } from './routes/tools.js';
 import { appsRoutes } from './routes/apps.js';
-import { checkMaintenanceMode } from './middleware/systemChecks.js';
+import { checkMaintenanceMode, generationAdmissionProblem } from './middleware/systemChecks.js';
 import { adminSystemRoutes } from './routes/admin/system.js';
 import { adminAlertsRoutes } from './routes/admin/alerts.js';
 import { adminHealthRoutes } from './routes/admin/health.js';
@@ -108,8 +108,8 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
   const appCors = {
     origin: config.corsOrigins,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
-    exposedHeaders: ['Content-Disposition', 'Content-Length', 'Retry-After', 'X-Request-Id', 'X-Generation-Admission', 'X-Model-Used'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'X-AiMagic-Stream-Status'],
+    exposedHeaders: ['Content-Disposition', 'Content-Length', 'Retry-After', 'X-Request-Id', 'X-Generation-Admission', 'X-Model-Used', 'X-Next-Cursor', 'X-AiMagic-Stream-Status'],
     credentials: true,
   };
   fastify.register(cors, {
@@ -124,20 +124,22 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
   fastify.register(swagger, developerOpenApiOptions);
 
   // Public routes — no auth required
-  fastify.register(healthRoutes);
+  fastify.register(healthRoutes, { isReady });
   const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring({ getAssignedModel }) : {});
   let liveRelay;
+  const acceptsLiveTraffic = () => (!isReady || isReady()) && liveRelay && !liveRelay.isDraining();
   async function checkCoatcardLive(user) {
     const profile = liveGateway.profiles?.coatcard?.coatcard_live;
-    if (!liveRelay || liveRelay.isDraining() || profile?.kind !== 'live' ||
+    if (!acceptsLiveTraffic() || profile?.kind !== 'live' ||
         !profile.models.includes('live_voice') || profile.tools.length !== 0) return false;
     try {
+      if (await generationAdmissionProblem() || !acceptsLiveTraffic()) return false;
       // Preparation checks for an eligible credential without acquiring a lease or calling a provider.
       const prepared = await liveGateway.prepareLive({
         user: { ...user, product: 'coatcard' }, profile,
         input: { operation: 'coatcard_live', model: 'live_voice', tools: [] },
       });
-      return Boolean(prepared?.credentialId) && !liveRelay.isDraining();
+      return Boolean(prepared?.credentialId && acceptsLiveTraffic());
     } catch {
       return false;
     }
@@ -155,7 +157,7 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
     },
   });
   fastify.register(developerApiRoutes, {
-    prefix: '/api/v1', gateway: apiGateway, lookupKey: developerApi?.lookupKey, isReady,
+    prefix: '/api/v1', gateway: apiGateway, lookupKey: developerApi?.lookupKey, isReady, generationAdmissionProblem,
   });
 
   // Internal scrape endpoint uses a dedicated bearer secret; /v1/metrics stays
@@ -176,16 +178,16 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
     // generate, stream, batch — rate-limited per user (via route-level preHandler)
     instance.register(generateRoutes);
     const httpGateway = gateway ?? (config.gatewayHttpEnabled ? createGatewayWiring({ getAssignedModel, resolveTextModels: resolveAdminTextModels, getTokenLimitOverrides: getGatewayTokenLimits }) : {});
-    instance.register(gatewayInferenceRoutes, httpGateway);
+    instance.register(gatewayInferenceRoutes, { ...httpGateway, generationAdmissionProblem });
     instance.register(gatewayCapabilitiesRoutes, {
       ...(liveGateway.profiles && { profiles: liveGateway.profiles }),
       httpEnabled: typeof httpGateway.prepare === 'function' || typeof httpGateway.prepareStream === 'function' || typeof httpGateway.prepareEmbed === 'function' || typeof httpGateway.prepareSpeak === 'function',
       liveEnabled: typeof liveGateway.prepareLive === 'function' && typeof liveGateway.createUpstream === 'function',
     });
-    instance.register(gatewayStatusRoutes);
+    instance.register(gatewayStatusRoutes, { profiles: httpGateway.profiles });
     instance.register(gatewayUsageRoutes);
     // Live stays unavailable until GATEWAY_LIVE_ENABLED=true or the server supplies prepareLive and createUpstream.
-    instance.register(gatewayLiveRoutes, { ...liveGateway, cleanup: liveGateway.cleanup ?? createLiveCleanup({ prepare: httpGateway.prepare }),
+    instance.register(gatewayLiveRoutes, { ...liveGateway, generationAdmissionProblem, cleanup: liveGateway.cleanup ?? createLiveCleanup({ prepare: httpGateway.prepare }),
       onRelay(relay) { liveRelay = relay; liveGateway.onRelay?.(relay); },
     });
     instance.register(streamRoutes);

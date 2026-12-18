@@ -19,7 +19,7 @@ function validateProductAndPlatform(product, platform) {
   if (product !== 'web' && platform === 'web') throw new TypeError('Native products cannot use web platform');
 }
 
-export async function createInstallation({ accountEmail, product, platform, version, publicKey = null }) {
+export async function createInstallation({ accountEmail, accountId, product, platform, version, publicKey = null }) {
   const email = requireValue(accountEmail, 'accountEmail', 320).toLowerCase();
   validateProductAndPlatform(product, platform);
   requireValue(version, 'version', 100);
@@ -28,6 +28,7 @@ export async function createInstallation({ accountEmail, product, platform, vers
   const installation = {
     installation_id: randomUUID(),
     account_email: email,
+    ...(accountId && { account_id: accountId }),
     product,
     platform,
     version,
@@ -50,6 +51,16 @@ export async function getActiveInstallation(installationId) {
   });
 }
 
+/** Support authorization never uses the ordinary installation cache. */
+export async function isActiveWebSupportInstallation({ accountEmail, installationId }) {
+  const id = requireValue(installationId, 'installationId', 100);
+  const email = requireValue(accountEmail, 'accountEmail', 320).toLowerCase();
+  const active = await (await getDb()).collection(COLLECTION).findOne({
+    installation_id: id, account_email: email, product: 'web', platform: 'web', state: 'active', revoked_at: null,
+  }, { projection: { _id: 1 }, readPreference: 'primary', readConcern: { level: 'majority' }, timeoutMS: 2000 });
+  return Boolean(active);
+}
+
 export async function revokeInstallation(installationId, reason = 'operator') {
   const id = requireValue(installationId, 'installationId', 100);
   const result = await (await getDb()).collection(COLLECTION).updateOne(
@@ -70,10 +81,11 @@ export async function hasRevokedInstallation({ installationId, accountEmail, pro
  * Active installations of one product for an account, newest first.
  * The session limit is applied per product (web, flow, dictation, interview).
  */
-export async function listActiveInstallations(accountEmail, product) {
+export async function listActiveInstallations(accountEmail, product, { accountId, includeLegacy = true } = {}) {
   const email = requireValue(accountEmail, 'accountEmail', 320).toLowerCase();
   return (await getDb()).collection(COLLECTION)
-    .find({ account_email: email, product, state: 'active', revoked_at: null })
+    .find({ account_email: email, product, state: 'active', revoked_at: null,
+      ...(accountId && (includeLegacy ? { $or: [{ account_id: accountId }, { account_id: null }] } : { account_id: accountId })) })
     .sort({ created_at: -1, _id: -1 })
     .toArray();
 }

@@ -142,13 +142,13 @@ describe('authenticate()', () => {
     expect(reply.status).not.toHaveBeenCalled();
   });
 
-  it('should handle impersonation tokens (read-only)', async () => {
+  it('requires old unbound support tokens to be reissued before reading', async () => {
     const token = jwt.sign({ email: 'user@test.com', role: 'user', impersonated: true, impersonator: 'admin@test.com' }, SECRET, { expiresIn: '1h' });
     request.headers['authorization'] = `Bearer ${token}`;
     request.method = 'GET';
     await authenticate(request, reply);
-    expect(request.user.impersonated).toBe(true);
-    expect(request.user.impersonator).toBe('admin@test.com');
+    expect(reply.status).toHaveBeenCalledWith(401);
+    expect(reply._body.code).toBe('UNAUTHORIZED');
   });
 
   it('should block mutating methods on impersonated tokens', async () => {

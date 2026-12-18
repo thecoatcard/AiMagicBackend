@@ -112,6 +112,7 @@ vi.mock('../../../src/redis/client.js', () => ({ getRedis: () => mockRedis }));
 vi.mock('../../../src/redis/systemConfig.js', () => ({
   isMaintenanceMode: vi.fn().mockResolvedValue(false),
   isGenerationEnabled: vi.fn().mockResolvedValue(true),
+  isHivemindRuntimeEnabled: vi.fn().mockResolvedValue(false),
   isRegistrationEnabled: vi.fn().mockResolvedValue(true),
   getMaxSessionsUser: vi.fn().mockResolvedValue(1),
   getMaxSessionsAdmin: vi.fn().mockResolvedValue(3),
@@ -237,6 +238,7 @@ vi.mock('../../../src/db/tickets.js', () => ({
   deleteTicket: vi.fn(),
   getTicketStats: vi.fn(async () => ({ total: 5, open: 2, resolved: 3 })),
   bulkCloseTickets: vi.fn(async () => ({ modified: 2 })),
+  appendMessage: vi.fn(),
 }));
 
 vi.mock('../../../src/db/tools.js', () => ({
@@ -300,13 +302,14 @@ vi.mock('../../../src/db/logger.js', () => ({
 
 vi.mock('../../../src/db/batches.js', () => ({
   createBatch: vi.fn(async (data) => ({ id: 'batch-001', ...data, status: 'pending' })),
+  markBatchAdmissionAccepted: vi.fn(async () => {}),
   getBatch: vi.fn(async () => ({ id: 'batch-001', status: 'completed', results: [] })),
 }));
 
 // Auth mocks
 vi.mock('../../../src/auth/otp.js', () => ({
   createOtpValue: vi.fn(() => '123456'),
-  persistOtp: vi.fn().mockResolvedValue(undefined),
+  persistOtp: vi.fn(async () => ({ expiresAtMs: Date.now() + 600_000 })),
   generateOtp: vi.fn().mockResolvedValue('123456'),
   verifyOtp: vi.fn(async (email, otp) => {
     if (otp === '123456') return { valid: true };
@@ -377,7 +380,7 @@ vi.mock('../../../src/services/gemini.js', () => ({
 }));
 
 vi.mock('../../../src/services/fileParsers.js', () => ({
-  parseFileToContent: vi.fn((f) => ({ mimeType: f.mimeType, data: f.data })),
+  parseFilesToContent: vi.fn(async files => files.map(f => ({ mimeType: f.mimeType, data: f.data }))),
 }));
 
 vi.mock('../../../src/services/alertThrottle.js', () => ({}));
@@ -441,6 +444,13 @@ vi.mock('../../../src/middleware/rateLimiter.js', () => ({
   invalidateUserLimitsCache: vi.fn(),
   getDailyUsage: vi.fn(async () => 5),
   refundQuota: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('../../../src/db/batchUsageSettlement.js', () => ({ chargeBatchUsage: vi.fn(async () => true) }));
+
+vi.mock('../../../src/db/ticketAttachments.js', () => ({
+  stageTicketUpload: vi.fn().mockResolvedValue('507f1f77bcf86cd799439011'),
+  discardTicketUpload: vi.fn().mockResolvedValue(undefined),
 }));
 
 // Metrics mock

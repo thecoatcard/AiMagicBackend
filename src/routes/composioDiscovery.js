@@ -6,11 +6,15 @@ export const isDiscoverableTool = value => typeof value === 'string' && slugPatt
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value) &&
   [null, Object.prototype].includes(Object.getPrototypeOf(value));
 
+const unavailableSearch = () => ({ status: 'unavailable', items: [], resultCount: 0, matchCount: null, truncated: false });
+
 export function compactComposioSearch(search) {
-  if (search?.success !== true) return { status: 'unavailable', items: [], resultCount: 0, matchCount: null, truncated: false };
+  if (search?.success !== true) return unavailableSearch();
   const matches = new Set();
   let inspected = 0;
   let partial = false;
+  let failedResults = 0;
+  let healthyResults = 0;
   const add = slug => {
     if (++inspected > MAX_SCAN) { partial = true; return false; }
     if (isDiscoverableTool(slug)) matches.add(slug);
@@ -19,7 +23,8 @@ export function compactComposioSearch(search) {
   if (Array.isArray(search.results)) {
     for (const result of search.results) {
       if (++inspected > MAX_SCAN) { partial = true; break; }
-      if (result?.error) continue;
+      if (!record(result) || result.error) { failedResults++; continue; }
+      healthyResults++;
       for (const group of [result?.primaryToolSlugs, result?.relatedToolSlugs]) {
         if (Array.isArray(group)) for (const slug of group) if (!add(slug)) break;
         if (partial) break;
@@ -27,6 +32,7 @@ export function compactComposioSearch(search) {
       if (partial) break;
     }
   }
+  if (failedResults > 0 && healthyResults === 0) return unavailableSearch();
   if (!partial && record(search.toolSchemas)) {
     for (const slug in search.toolSchemas) {
       if (!Object.hasOwn(search.toolSchemas, slug)) continue;
@@ -38,7 +44,8 @@ export function compactComposioSearch(search) {
     // Catalogue prose may include model or execution guidance; derive labels instead.
     ({ tool, summary: tool.toLowerCase().replaceAll('_', ' ').slice(0, 96) }));
   return { status: 'available', items, resultCount: items.length,
-    matchCount: partial ? null : matches.size, truncated: partial || matches.size > items.length };
+    matchCount: partial || failedResults > 0 ? null : matches.size,
+    truncated: partial || failedResults > 0 || matches.size > items.length };
 }
 
 const annotations = new Set(['title', 'description', 'examples', 'example', 'default', '$comment', 'readOnly', 'writeOnly', 'deprecated']);

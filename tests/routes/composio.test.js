@@ -2,26 +2,151 @@ import { describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import { EventEmitter } from 'node:events';
 
-const state = vi.hoisted(() => ({ saved: new Map(), users: new Map([['a@example.com', { _id: { toString: () => 'user-a' } }], ['b@example.com', { _id: { toString: () => 'user-b' } }]]) }));
+const state = vi.hoisted(() => ({ loseFinishAck: false, saved: new Map(), users: new Map([['a@example.com', { _id: { toString: () => 'user-a' } }], ['b@example.com', { _id: { toString: () => 'user-b' } }]]) }));
 vi.mock('../../src/db/client.js', () => ({ getDb: async () => ({
   collection: (name) => name === 'users' ? {
     findOne: async ({ email }) => state.users.get(email),
   } : {
     findOne: async ({ _id }) => state.saved.get(_id),
-    updateOne: async ({ _id }, { $set }) => state.saved.set(_id, $set),
+    updateOne: async (filter, { $set, $unset }, { upsert } = {}) => {
+      const { _id } = filter;
+      const existing = state.saved.get(_id);
+      const matches = existing && (!Object.hasOwn(filter, 'sessionId') || (existing.sessionId ?? null) === filter.sessionId)
+        && (!filter.setupClaim || !existing.setupClaim)
+        && (!filter['setupClaim.id'] || existing.setupClaim?.id === filter['setupClaim.id']);
+      if (!matches && !upsert) return { acknowledged: true, matchedCount: 0, upsertedCount: 0 };
+      if (!matches && existing) throw Object.assign(new Error('Fixture duplicate'), { code: 11000 });
+      const record = { ...existing, ...$set };
+      if ($unset?.setupClaim !== undefined) delete record.setupClaim;
+      state.saved.set(_id, record);
+      if (state.loseFinishAck && $set?.sessionId) {
+        state.loseFinishAck = false;
+        throw new Error('Fixture lost save acknowledgement');
+      }
+      return { acknowledged: true, matchedCount: matches ? 1 : 0, upsertedCount: matches ? 0 : 1 };
+    },
   },
 }) }));
 
 const { composioRoutes } = await import('../../src/routes/composio.js');
 
-async function appFor(sdk) {
+async function appFor(sdk, options = {}) {
   const app = Fastify();
   app.addHook('preHandler', async (request) => { request.user = { email: request.headers['x-test-user'] ?? 'a@example.com', impersonated: !!request.headers['x-test-impersonated'] }; });
-  await app.register(composioRoutes, { client: sdk });
+  await app.register(composioRoutes, { client: sdk, ...options });
   return app;
 }
 
 describe('Composio routes', () => {
+
+  it('executes only the fixed, account-scoped GitHub repository GET after its discovery', async () => {
+    state.saved.clear();
+    const tool = 'GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER';
+    const proxyExecute = vi.fn(async () => ({ resultType: 'completed', status: 200,
+      data: [{ full_name: 'fixture/notes', private: true, description: 'hidden fixture field' }] }));
+    const execute = vi.fn();
+    const toolbox = vi.fn(async () => ({ items: [{ slug: 'github', isNoAuth: false,
+      connection: { isActive: true, connectedAccount: { id: 'fixture-github', status: 'ACTIVE' } } }] }));
+    const session = { id: 'fixed-github', proxyExecute, execute, toolkits: toolbox,
+      search: async () => ({ success: true, results: [{ primaryToolSlugs: [tool] }] }) };
+    const app = await appFor({ create: async () => session, use: async () => session,
+      tools: { getRawComposioToolBySlug: async () => ({ slug: tool, inputParameters: { type: 'object' } }) } });
+    const url = '/v1/composio/github-repository-summary';
+    try {
+      expect((await app.inject(url)).statusCode).toBe(428);
+      const discovered = await app.inject('/v1/composio/search?q=github&view=compact');
+      const headers = { 'x-composio-schema-proof': discovered.json().items[0].schemaProof };
+      expect((await app.inject({ url: '/v1/composio/tool-schema?tool=' + tool, headers })).json().fixedRead).toBe('github_repository_summary_v1');
+      expect((await app.inject({ url, headers: { ...headers, 'x-test-user': 'b@example.com' } })).statusCode).toBe(428);
+      expect((await app.inject({ url: url + '?method=POST', headers })).statusCode).toBe(400);
+      expect(proxyExecute).not.toHaveBeenCalled();
+      const response = await app.inject({ url, headers });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ resultType: 'completed', data: { repositories: [
+        { name: 'fixture/notes', private: true, url: 'https://github.com/fixture/notes' },
+      ], limit: 30, coverage: 'first_page', hasMore: false } });
+      expect(proxyExecute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        toolkit: 'github', method: 'GET', endpoint: 'https://api.github.com/user/repos',
+        parameters: expect.arrayContaining([{ in: 'query', name: 'per_page', value: 30 }]),
+      }), expect.objectContaining({ maxRetries: 0 }));
+      toolbox.mockResolvedValueOnce({ items: [] });
+      expect((await app.inject({ url, headers })).statusCode).toBe(409);
+      expect(proxyExecute).toHaveBeenCalledOnce();
+      expect(execute).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it('tracks one authorization receipt and observes existing exact status reads without adding broker calls', async () => {
+    state.saved.clear();
+    const account = 'fixture_account';
+    const connectShadow = { requested: vi.fn(), status: vi.fn() };
+    const session = { id: 'fixture-connect', authorize: vi.fn(async () => ({
+      id: account, status: 'INITIATED', redirectUrl: 'https://fixture.invalid/connect',
+    })), toolkits: vi.fn(async () => ({ items: [{ slug: 'notion', isNoAuth: false,
+      connection: { isActive: true, connectedAccount: { id: account, status: 'ACTIVE' } },
+    }] })) };
+    const sdk = { create: async () => session, use: async () => session };
+    const app = await appFor(sdk, { connectShadow });
+    try {
+      const post = { method: 'POST', url: '/v1/composio/connect', payload: { toolkit: 'notion' } };
+      const start = await app.inject(post);
+      expect(start.json()).toMatchObject({ id: account, status: 'INITIATED' });
+      expect(session.authorize).toHaveBeenCalledExactlyOnceWith('notion');
+      expect(session.toolkits).not.toHaveBeenCalled();
+      const status = await app.inject('/v1/composio/toolkit-status?toolkit=notion');
+      expect(status.json()).toEqual({ toolkit: 'notion', connectionState: 'connected' });
+      expect(session.toolkits).toHaveBeenCalledTimes(1);
+      expect(connectShadow.requested).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        toolkit: 'notion', verdict: 'issued', receipt: expect.objectContaining({ id: account }),
+      }));
+      expect(connectShadow.status).toHaveBeenCalledExactlyOnceWith({ owner: 'aimagic_user-a', toolkit: 'notion', accountId: account, state: 'connected' });
+      session.authorize.mockRejectedValueOnce(Object.assign(new Error('fixture provider denial'), { status: 429 }));
+      expect((await app.inject(post)).statusCode).toBe(429);
+      expect(connectShadow.requested).toHaveBeenLastCalledWith(expect.objectContaining({ verdict: 'rejected' }));
+    } finally { await app.close(); }
+  });
+
+  it('observes proven schema lookup outcomes without changing what callers receive', async () => {
+    state.saved.clear();
+    const tool = 'GMAIL_GET_LABEL';
+    const meta = vi.fn()
+      .mockResolvedValueOnce({ slug: tool, inputParameters: { type: 'object' } })
+      .mockRejectedValueOnce(Object.assign(new Error('private provider data'), { status: 504 }))
+      .mockRejectedValueOnce(Object.assign(new Error('private schema'), { name: 'ComposioToolSchemaInvalidError' }))
+      .mockRejectedValueOnce(Object.assign(new Error('ambiguous connection'), { code: 'ECONNRESET' }));
+    const reliabilityShadow = { observe: vi.fn() };
+    const session = { id: 'fixture-schema-signal', search: async () => ({ success: true, results: [{ primaryToolSlugs: [tool] }] }) };
+    const app = await appFor({ create: async () => session, use: async () => session,
+      tools: { getRawComposioToolBySlug: meta } }, { reliabilityShadow });
+    const url = '/v1/composio/tool-schema?tool=' + tool;
+    try {
+      expect((await app.inject(url)).statusCode).toBe(428);
+      expect(reliabilityShadow.observe).not.toHaveBeenCalled();
+      const search = await app.inject('/v1/composio/search?q=label&view=compact');
+      const headers = { 'x-composio-schema-proof': search.json().items[0].schemaProof };
+      const status = async () => app.inject({ url, headers });
+      expect((await status()).json().schemaStatus).toBe('available');
+      expect((await status()).statusCode).toBe(502);
+      expect((await status()).json().schemaStatus).toBe('unsupported');
+      expect((await status()).statusCode).toBe(502);
+      expect(reliabilityShadow.observe.mock.calls).toEqual([['GMAIL', 'observed'], ['GMAIL', 'timeout'], ['GMAIL', 'validation']]);
+    } finally { await app.close(); }
+  });
+
+  it('separates failed discovery from an empty result and keeps valid partial matches', async () => {
+    const { compactComposioSearch } = await import('../../src/routes/composioDiscovery.js');
+    expect(compactComposioSearch({ success: true, results: [{ error: 'private fixture' }] })).toEqual({
+      status: 'unavailable', items: [], resultCount: 0, matchCount: null, truncated: false,
+    });
+    expect(compactComposioSearch({ success: true, results: [] })).toMatchObject({
+      status: 'available', items: [], matchCount: 0, truncated: false,
+    });
+    expect(compactComposioSearch({ success: true, results: [{ error: 'private fixture' },
+      { primaryToolSlugs: ['NOTION_LIST_USERS'] }] })).toMatchObject({
+      status: 'available', items: [{ tool: 'NOTION_LIST_USERS' }], matchCount: null, truncated: true,
+    });
+  });
+
   it('CA20 returns compact opt-in action names and counts while leaving the older search contract unchanged', async () => {
     state.saved.clear();
     const names = Array.from({ length: 16 }, (_, i) => `NOTION_ACTION_${i}`);
@@ -81,7 +206,7 @@ describe('Composio routes', () => {
       finally { expired.mockRestore(); }
       expect(metadata).toHaveBeenCalledTimes(3);
       // Only the original search creates a session. No metadata read creates or attaches to one.
-      expect(create).toHaveBeenCalledExactlyOnceWith('aimagic_user-a');
+      expect(create).toHaveBeenCalledExactlyOnceWith('aimagic_user-a', undefined, expect.objectContaining({ maxRetries: 0 }));
       expect(use).not.toHaveBeenCalled();
     } finally { await app.close(); }
   });
@@ -154,6 +279,39 @@ describe('Composio routes', () => {
     } finally { await app.close(); }
   });
 
+  it('round-trips a long opaque toolkit cursor without changing it', async () => {
+    state.saved.clear();
+    const cursor = '+/='.repeat(341) + 'x';
+    const toolkits = vi.fn().mockResolvedValueOnce({ items: [], cursor, totalPages: 2 })
+      .mockResolvedValueOnce({ items: [], cursor: null, totalPages: 2 });
+    const session = { id: 'fixture-session', toolkits };
+    const app = await appFor({ create: async () => session, use: async () => session });
+    try {
+      const first = await app.inject('/v1/composio/toolkits');
+      expect(first.json().cursor).toBe(cursor);
+      const second = await app.inject('/v1/composio/toolkits?cursor=' + encodeURIComponent(first.json().cursor));
+      expect(second.statusCode).toBe(200);
+      expect(toolkits).toHaveBeenLastCalledWith({ limit: 50, cursor });
+    } finally { await app.close(); }
+  });
+
+  it('rejects oversized input locally and does not return an unusable upstream cursor', async () => {
+    state.saved.clear();
+    const oversized = 'A'.repeat(1025);
+    const toolkits = vi.fn().mockResolvedValue({ items: [], cursor: oversized, totalPages: 2 });
+    const app = await appFor({ create: vi.fn(async () => ({ id: 'fixture-session', toolkits })) });
+    try {
+      const invalid = await app.inject('/v1/composio/toolkits?cursor=' + oversized);
+      expect(invalid.statusCode).toBe(400);
+      expect(invalid.json().code).toBe('INVALID_CURSOR');
+      expect(toolkits).not.toHaveBeenCalled();
+      const upstream = await app.inject('/v1/composio/toolkits');
+      expect(upstream.statusCode).toBe(502);
+      expect(upstream.json().code).toBe('COMPOSIO_ERROR');
+      expect(upstream.body).not.toContain(oversized);
+    } finally { await app.close(); }
+  });
+
   it('CA06 verifies a generic exact toolkit after paging the SDK exact filter, without fuzzy search', async () => {
     state.saved.clear();
     const other = { slug: 'slack-preview', isNoAuth: false, connection: { isActive: false } };
@@ -167,7 +325,7 @@ describe('Composio routes', () => {
       expect(response.statusCode).toBe(200);
       expect(response.json()).toEqual({ toolkit: 'slack', connectionState: 'connected' });
       expect(response.headers['cache-control']).toBe('private, no-store');
-      expect(sdk.create).toHaveBeenCalledExactlyOnceWith('aimagic_user-b');
+      expect(sdk.create).toHaveBeenCalledExactlyOnceWith('aimagic_user-b', undefined, expect.objectContaining({ maxRetries: 0 }));
       expect(toolkits.mock.calls.map(([option]) => option)).toEqual([{ toolkits: ['slack'], limit: 2 }, { toolkits: ['slack'], limit: 2, cursor: 'second' }]);
       expect(toolkits.mock.calls.every(([, options]) => options.signal instanceof AbortSignal && options.maxRetries === 0)).toBe(true);
     } finally { await app.close(); }
@@ -246,6 +404,77 @@ describe('Composio routes', () => {
     } finally { await app.close(); }
   });
 
+  it.each([false, true])('lets only one replica start a session (stale session: %s)', async stale => {
+    state.saved.clear();
+    if (stale) state.saved.set('aimagic_user-a', { sessionId: 'old-session' });
+    const session = { id: 'session-shared', toolkits: async () => ({ items: [] }) };
+    let release;
+    let started;
+    const didStart = new Promise(resolve => { started = resolve; });
+    const create = vi.fn(() => new Promise(resolve => { release = resolve; started(); }));
+    const use = vi.fn(async id => {
+      if (id === 'old-session') throw Object.assign(new Error('Fixture stale'), { status: 404 });
+      return session;
+    });
+    const first = await appFor({ create, use });
+    const second = await appFor({ create, use });
+    const route = '/v1/composio/toolkits';
+    let answer;
+    try {
+      answer = first.inject(route);
+      await didStart;
+      const waiting = await second.inject(route);
+      expect(waiting.statusCode).toBe(503);
+      expect(waiting.json().code).toBe('COMPOSIO_SESSION_PENDING');
+      release(session);
+      expect((await answer).statusCode).toBe(200);
+      expect((await second.inject(route)).statusCode).toBe(200);
+      expect(create).toHaveBeenCalledOnce();
+      expect(use).toHaveBeenLastCalledWith('session-shared');
+    } finally { release?.(session); await answer?.catch(() => {}); await Promise.all([first.close(), second.close()]); }
+  });
+
+  it('does not create a replacement after ambiguous vendor acknowledgement', async () => {
+    state.saved.clear();
+    const create = vi.fn(async () => { throw new Error('Fixture transport closed'); });
+    const first = await appFor({ create });
+    const second = await appFor({ create });
+    try {
+      expect((await first.inject('/v1/composio/toolkits')).json().code).toBe('COMPOSIO_SESSION_UNCONFIRMED');
+      state.saved.get('aimagic_user-a').setupClaim.startedAt = new Date(0);
+      expect((await second.inject('/v1/composio/toolkits')).json().code).toBe('COMPOSIO_SESSION_UNCONFIRMED');
+      expect(create).toHaveBeenCalledOnce();
+    } finally { await Promise.all([first.close(), second.close()]); }
+  });
+
+  it('recovers an acknowledged-by-storage session when the save response disappears', async () => {
+    state.saved.clear();
+    state.loseFinishAck = true;
+    const session = { id: 'session-saved', toolkits: async () => ({ items: [] }) };
+    const create = vi.fn(async () => session);
+    const use = vi.fn(async () => session);
+    const first = await appFor({ create, use });
+    const second = await appFor({ create, use });
+    try {
+      expect((await first.inject('/v1/composio/toolkits')).statusCode).toBe(200);
+      expect((await second.inject('/v1/composio/toolkits')).statusCode).toBe(200);
+      expect(use).toHaveBeenCalledExactlyOnceWith('session-saved');
+      expect(create).toHaveBeenCalledOnce();
+    } finally { state.loseFinishAck = false; await Promise.all([first.close(), second.close()]); }
+  });
+
+  it('lets the next request recover after a definite broker quota rejection', async () => {
+    state.saved.clear();
+    const session = { id: 'session-after-rejection', toolkits: async () => ({ items: [] }) };
+    const create = vi.fn().mockRejectedValueOnce(Object.assign(new Error('Fixture quota'), { status: 429 })).mockResolvedValueOnce(session);
+    const first = await appFor({ create });
+    try {
+      expect((await first.inject('/v1/composio/toolkits')).statusCode).toBe(429);
+      expect((await first.inject('/v1/composio/toolkits')).statusCode).toBe(200);
+      expect(create).toHaveBeenCalledTimes(2);
+    } finally { await first.close(); }
+  });
+
   it('uses verified account ID, reuses session, and keeps accounts isolated', async () => {
     state.saved.clear();
     const session = { id: 'session-a', toolkits: vi.fn(async () => ({ items: [{ slug: 'gmail', name: 'Gmail', connection: { isActive: true, connectedAccount: { id: 'account-a' } } }], cursor: null, totalPages: 1 })), search: vi.fn(async () => ({ results: ['GMAIL_FETCH_EMAILS'] })), authorize: vi.fn(async () => ({ id: 'link-1', redirectUrl: 'https://connect.composio.dev/link/1', status: 'INITIATED' })), execute: vi.fn(async () => ({ resultType: 'completed', data: 'ok' })) };
@@ -255,12 +484,12 @@ describe('Composio routes', () => {
       const first = await app.inject({ url: '/v1/composio/toolkits' });
       expect(first.statusCode).toBe(200);
       expect(first.json().items[0].connected).toBe(true);
-      expect(sdk.create).toHaveBeenCalledWith('aimagic_user-a');
+      expect(sdk.create).toHaveBeenCalledWith('aimagic_user-a', undefined, expect.objectContaining({ maxRetries: 0 }));
       const second = await app.inject({ url: '/v1/composio/toolkits' });
       expect(second.statusCode).toBe(200);
       expect(sdk.use).toHaveBeenCalledWith('session-aimagic_user-a');
       await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'b@example.com' } });
-      expect(sdk.create).toHaveBeenCalledWith('aimagic_user-b');
+      expect(sdk.create).toHaveBeenCalledWith('aimagic_user-b', undefined, expect.objectContaining({ maxRetries: 0 }));
       const search = await app.inject({ url: '/v1/composio/search?q=fetch%20mail' });
       expect(search.statusCode).toBe(200);
       expect(session.search).toHaveBeenCalledWith({ query: 'fetch mail' }, expect.objectContaining({ signal: expect.any(AbortSignal), maxRetries:0 }));
@@ -293,6 +522,17 @@ describe('Composio routes', () => {
       expect(sdk.connectedAccounts.delete).not.toHaveBeenCalled();
       const unrelated = await app.inject({ method: 'POST', url: '/v1/composio/disconnect', payload: { toolkit: 'slack' } });
       expect(unrelated.statusCode).toBe(409);
+      session.execute.mockRejectedValueOnce(Object.assign(new Error('private provider details'), { name: 'ComposioToolExecutionError', status: 400 }));
+      const rejected = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'GMAIL_FETCH_EMAILS', arguments: {} } });
+      expect(rejected.statusCode).toBe(422);
+      expect(rejected.json()).toEqual({ error: 'Composio rejected this action', code: 'COMPOSIO_ACTION_REJECTED' });
+      expect(rejected.body).not.toContain('private');
+      expect(session.execute).toHaveBeenCalledTimes(2);
+      session.execute.mockRejectedValueOnce(Object.assign(new Error('upstream internal failure'), { name: 'ComposioToolExecutionError', status: 500 }));
+      const uncertain = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'GMAIL_FETCH_EMAILS', arguments: {} } });
+      expect(uncertain.statusCode).toBe(502);
+      expect(uncertain.json().code).toBe('COMPOSIO_ERROR');
+      expect(session.execute).toHaveBeenCalledTimes(3);
       session.execute.mockRejectedValueOnce(Object.assign(new Error('limit exceeded'), { status: 429 }));
       const capped = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'GMAIL_FETCH_EMAILS', arguments: {} } });
       expect(capped.statusCode).toBe(429);

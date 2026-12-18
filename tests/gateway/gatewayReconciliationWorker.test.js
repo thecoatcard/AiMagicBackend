@@ -36,7 +36,7 @@ describe('gateway reconciliation worker', () => {
       nextCursor: next, counts: { not_ready: 1, reconciled: 1 },
     });
     expect(operations.list).toHaveBeenCalledWith({ before, after: undefined, limit: 25 });
-    expect(operations.reconcile.mock.calls).toEqual([['first'], ['second']]);
+    expect(operations.reconcile.mock.calls).toEqual([['first', { signal: undefined }], ['second', { signal: undefined }]]);
   });
 
   it('keeps a cycle cutoff while advancing the cursor and resets for the next cycle', async () => {
@@ -73,6 +73,25 @@ describe('gateway reconciliation worker', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(operations.list).toHaveBeenCalledOnce();
     expect(operations.reconcile).not.toHaveBeenCalled();
+  });
+
+  it('bounds shutdown when a dependency does not settle, even with repeated stop calls', async () => {
+    vi.useFakeTimers();
+    let finishIndexes;
+    operations.ready.mockReturnValueOnce(new Promise(resolve => { finishIndexes = resolve; }));
+    const report = vi.fn();
+    const stop = startGatewayReconciliation({ onReport: report });
+    await vi.advanceTimersByTimeAsync(30_000);
+    const stopping = stop();
+    const deadline = expect(stopping).rejects.toThrow('did not drain before shutdown');
+    expect(stop()).toBe(stopping);
+    await vi.advanceTimersByTimeAsync(2_500);
+    await deadline;
+    finishIndexes();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(operations.ready).toHaveBeenCalledOnce();
+    expect(operations.list).not.toHaveBeenCalled();
+    expect(report).not.toHaveBeenCalled();
   });
 
   it('reports a failed scan and retries without moving its cursor', async () => {

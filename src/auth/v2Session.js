@@ -1,4 +1,6 @@
 import jwt from 'jsonwebtoken';
+import { createInstallationVerdictCache } from './installationVerdictCache.js';
+import { credentialAccountId, credentialMatchesAccount } from './credentialIdentity.js';
 import { config } from '../config.js';
 import { getUser, getUserForLogin } from '../db/users.js';
 import { getRedis } from '../redis/client.js';
@@ -17,16 +19,17 @@ function signAccessToken({ accountEmail, role, plan, installation }) {
     plan,
     product: installation.product,
     installation_id: installation.installation_id,
+    ...(installation.account_id && { account_id: installation.account_id }),
   }, config.jwtSecret, { expiresIn: ACCESS_TTL_SECONDS, audience: 'gateway' });
 }
 
-// Only successful checks are kept, so a block or revoke takes effect within this window.
-// Two database reads per request become one per installation every few seconds.
+// These caches accelerate installation binding only. Account authorization is
+// always reconstructed from a fresh primary read.
 const authCacheTtlMs = () => Number(process.env.AUTH_CACHE_TTL_MS ?? 15_000);
 const AUTH_CACHE_MAX = 5_000;
-// Redis copy for fast path accounts. A block or revoke is seen after this many seconds at most.
+// Shared installation-binding receipt for fast-path clients.
 const SHARED_AUTH_TTL_SECONDS = 120;
-const validAuthCache = new Map();
+const validAuthCache = createInstallationVerdictCache({ maxEntries: AUTH_CACHE_MAX, ttlMs: authCacheTtlMs });
 
 export function clearInstallationAuthCache() {
   validAuthCache.clear();
@@ -54,7 +57,8 @@ async function boundInstallation(token, { web, installationId }) {
   if (!record) return { status: 'invalid' };
   if (installationId && installationId !== record.installation_id) return { status: 'mismatch' };
   const installation = await getActiveInstallation(record.installation_id);
-  if (!installation || installation.account_email !== record.account_email) return { status: 'invalid' };
+  if (!installation || installation.account_email !== record.account_email ||
+      (installation.account_id ?? null) !== (record.account_id ?? null)) return { status: 'invalid' };
   if ((installation.product === 'web') !== web) return { status: 'mismatch' };
   return { status: 'bound', installation };
 }
@@ -81,9 +85,9 @@ function isActiveUser(user) {
  * previous device is signed out. Other products are never touched: web, flow, dictation and
  * interview each have their own slot.
  */
-async function enforceInstallationLimit({ accountEmail, role, product, keep }) {
+async function enforceInstallationLimit({ accountEmail, accountId, includeLegacy, role, product, keep }) {
   const limit = Math.max(1, (role === 'admin' || role === 'owner') ? await getMaxSessionsAdmin() : await getMaxSessionsUser());
-  const active = await listActiveInstallations(accountEmail, product);
+  const active = await listActiveInstallations(accountEmail, product, { accountId, includeLegacy });
   // Concurrent sign-ins must agree on the winners (newest, then Mongo _id).
   // Keeping each caller's own installation can revoke both of them.
   const stale = active.slice(limit);
@@ -95,16 +99,22 @@ async function enforceInstallationLimit({ accountEmail, role, product, keep }) {
 }
 
 export async function createInstallationSession({ accountEmail, role, plan = 'free', product, platform, version, publicKey = null }) {
-  const user = await getUser(accountEmail);
+  const user = await getUser(accountEmail, { authOnly: true });
   if (!isActiveUser(user)) throw new Error('ACCOUNT_UNAVAILABLE');
-  const installation = await createInstallation({ accountEmail, product, platform, version, publicKey });
+  const accountId = credentialAccountId(user);
+  const installation = await createInstallation({ accountEmail: user.email, accountId, product, platform, version, publicKey });
   try {
     const refresh = await issueRefreshToken({
-      accountEmail,
+      accountEmail: user.email,
+      accountId,
       installationId: installation.installation_id,
       ttlSeconds: REFRESH_TTL_SECONDS,
     });
-    const superseded = await enforceInstallationLimit({ accountEmail, role: role ?? user.role ?? 'user', product, keep: installation });
+    const superseded = await enforceInstallationLimit({ accountEmail: user.email, accountId,
+      includeLegacy: user.has_retirement !== true, role: role ?? user.role ?? 'user', product, keep: installation });
+    if (accountId && !credentialMatchesAccount(accountId, await getUser(user.email, { authOnly: true }))) {
+      throw new Error('ACCOUNT_UNAVAILABLE');
+    }
     return {
       superseded,
       accessToken: signAccessToken({ accountEmail, role: role ?? user.role ?? 'user', plan, installation }),
@@ -119,6 +129,7 @@ export async function createInstallationSession({ accountEmail, role, plan = 'fr
     // is revoked immediately; the original persistence failure is preserved.
     try {
       await revokeInstallation(installation.installation_id, 'refresh_token_issue_failed');
+      await revokeRefreshTokensForInstallation(installation.installation_id, 'refresh_token_issue_failed');
     } catch {
       // Preserve the primary failure. Validation still fails closed whenever
       // the backing store is unavailable.
@@ -148,9 +159,11 @@ export async function rotateInstallationSession(refreshToken, binding) {
 
   const [installation, user] = await Promise.all([
     getActiveInstallation(rotated.previous.installation_id),
-    getUserForLogin(rotated.previous.account_email),
+    getUser(rotated.previous.account_email, { authOnly: true }),
   ]);
-  if (!installation || !isActiveUser(user) || installation.account_email !== user.email.toLowerCase()) {
+  if (!installation || !isActiveUser(user) || installation.account_email !== user.email.toLowerCase() ||
+      (installation.account_id ?? null) !== (rotated.previous.account_id ?? null) ||
+      !credentialMatchesAccount(installation.account_id, user)) {
     await revokeRefreshFamily(rotated.previous.family_id, 'installation_or_account_inactive');
     return { status: 'revoked' };
   }
@@ -181,51 +194,59 @@ export async function validateInstallationAccessToken(token) {
       typeof payload.email !== 'string' || !payload.email || !payload.product) {
     return { valid: false, reason: 'invalid_token' };
   }
-  const cacheKey = authKey(payload.installation_id, payload.email, payload.product);
-  const cached = validAuthCache.get(cacheKey);
-  if (cached && cached.expires > Date.now()) return cached.result;
-  validAuthCache.delete(cacheKey);
-  // Fast path accounts also keep the verified user in Redis, so a cold process or a second instance
-  // does not read MongoDB on the request path.
+  const accountEmail = payload.email.toLowerCase();
+  const cacheKey = authKey(payload.installation_id, accountEmail, payload.product);
   const sharedKey = `gateway:auth:v1:${cacheKey}`;
-  const shared = config.fastPathFor?.(payload.email);
-  if (shared) {
-    const raw = await getRedis().get(sharedKey).catch(() => null);
-    if (raw) {
+  const shared = config.fastPathFor?.(accountEmail);
+  const bound = value => value?.valid === true && value.installationId === payload.installation_id &&
+    value.product === payload.product && typeof value.email === 'string' && value.email.toLowerCase() === accountEmail &&
+    (value.accountId ?? null) === (payload.account_id ?? null);
+
+  async function installationBinding() {
+    const cached = validAuthCache.get(cacheKey);
+    if (bound(cached)) return { receipt: cached, origin: 'local' };
+    if (shared) {
       try {
-        const result = JSON.parse(raw);
-        validAuthCache.set(cacheKey, { result, expires: Date.now() + authCacheTtlMs() });
-        return result;
-      } catch { /* fall through to the database */ }
+        const raw = await getRedis().get(sharedKey);
+        const receipt = raw ? JSON.parse(raw) : null;
+        if (bound(receipt)) return { receipt, origin: 'redis' };
+      } catch { /* Unavailable or unreadable shared entries do not establish a binding. */ }
     }
+    const installation = await getActiveInstallation(payload.installation_id);
+    if (!installation || installation.account_email !== accountEmail || installation.product !== payload.product ||
+        (payload.account_id != null && payload.account_id !== installation.account_id)) {
+      return { receipt: null, missing: !installation };
+    }
+    return { origin: 'db', receipt: {
+      valid: true, email: accountEmail, product: installation.product, installationId: installation.installation_id,
+      ...(installation.account_id && { accountId: installation.account_id }),
+    } };
   }
+
   try {
-    const [installation, user] = await Promise.all([
-      getActiveInstallation(payload.installation_id),
-      getUser(payload.email),
+    const [{ receipt, origin, missing }, user] = await Promise.all([
+      installationBinding(),
+      getUser(payload.email, { authOnly: true }),
     ]);
-    const accountEmail = payload.email.toLowerCase();
-    if (!installation || installation.account_email !== accountEmail || installation.product !== payload.product) {
-      const revoked = !installation && isActiveUser(user) && await hasRevokedInstallation({
+    if (!receipt) {
+      const revoked = missing && isActiveUser(user) && await hasRevokedInstallation({
         installationId: payload.installation_id, accountEmail, product: payload.product,
       });
       return { valid: false, reason: revoked ? 'installation_revoked' : 'invalid_token' };
     }
-    if (!isActiveUser(user)) return { valid: false, reason: 'account_unavailable' };
-    const result = {
-      valid: true,
-      email: user.email,
-      role: user.role ?? 'user',
-      plan: user.plan ?? 'free',
-      product: installation.product,
-      installationId: installation.installation_id,
-    };
-    if (shared) getRedis().set(sharedKey, JSON.stringify(result), 'EX', SHARED_AUTH_TTL_SECONDS).catch(() => {});
-    if (authCacheTtlMs() > 0) {
-      validAuthCache.set(cacheKey, { result, expires: Date.now() + authCacheTtlMs() });
-      // Maps keep insertion order, so the first key is the oldest entry.
-      while (validAuthCache.size > AUTH_CACHE_MAX) validAuthCache.delete(validAuthCache.keys().next().value);
+    // A cached installation receipt must never restore stale role, plan, or
+    // account status after a legacy administrator mutates the account.
+    if (!isActiveUser(user) || !credentialMatchesAccount(receipt.accountId, user)) {
+      return { valid: false, reason: 'account_unavailable' };
     }
+    const result = {
+      valid: true, email: user.email, role: user.role ?? 'user', plan: user.plan ?? 'free',
+      product: receipt.product, installationId: receipt.installationId,
+    };
+    if (shared && origin === 'db') {
+      void Promise.resolve().then(() => getRedis().set(sharedKey, JSON.stringify(receipt), 'EX', SHARED_AUTH_TTL_SECONDS)).catch(() => {});
+    }
+    if (origin !== 'local') validAuthCache.set(cacheKey, receipt);
     return result;
   } catch {
     return { valid: false, reason: 'auth_store_unavailable' };

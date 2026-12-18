@@ -113,7 +113,9 @@ describe('Developer API console routes', () => {
     getUser.mockResolvedValue({ email, role: 'user', status: 'active', plan: 'premium', developer_api_access: true });
     stored = [{ ...original }];
     createDeveloperKey.mockImplementation(async () => ({ key: initialSecret, record: stored[0] }));
-    listDeveloperKeys.mockImplementation(async () => stored);
+    listDeveloperKeys.mockImplementation(async (accountEmail, { activeOnly, historyOnly, limit } = {}) => stored.filter(row =>
+      row.account_email === accountEmail && (!activeOnly || row.revoked_at === null) &&
+      (!historyOnly || row.revoked_at != null)).slice(0, limit ?? stored.length));
     revokeDeveloperKey.mockImplementation(async ({ accountEmail, keyId }) => {
       const record = stored.find(row => row.account_email === accountEmail && row.key_id === keyId && row.revoked_at === null);
       if (!record) return null;
@@ -128,13 +130,24 @@ describe('Developer API console routes', () => {
     });
   });
 
-  it('shows no keys and an upgrade hint to free users', async () => {
-    getUser.mockResolvedValue({ email, status: 'active', plan: 'free', developer_api_access: true });
+  it('allows an expired Premium user to list and revoke only their own active keys', async () => {
+    getUser.mockResolvedValue({
+      email, status: 'active', plan: 'premium', premium_expires_at: new Date(0), developer_api_access: true,
+    });
+    stored.push(
+      { ...original, key_id: 'revoked-id', revoked_at: new Date() },
+      { ...original, key_id: 'other-id', account_email: 'other@example.test' },
+    );
     const response = await send('GET');
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ keys: [], access: { allowed: false, code: 'premium_required' } });
-    expect(listDeveloperKeys).not.toHaveBeenCalled();
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.json().access).toEqual({ allowed: false, code: 'premium_required' });
+    expect(response.json().keys).toEqual([{
+      key_id: original.key_id, name: original.name, prefix: original.prefix, scopes: original.scopes,
+      created_at: original.created_at.toISOString(), last_used_at: null, revoked_at: null,
+    }]);
+    expect(listDeveloperKeys).toHaveBeenCalledExactlyOnceWith(email, { activeOnly: true });
     for (const [url, payload] of [[keysUrl, { name: 'CI' }], [keysUrl + '/original-id/rotate']]) {
       const denied = await send('POST', url, payload);
       expect(denied.statusCode).toBe(403);
@@ -142,6 +155,9 @@ describe('Developer API console routes', () => {
     }
     expect(createDeveloperKey).not.toHaveBeenCalled();
     expect(rotateDeveloperKey).not.toHaveBeenCalled();
+    expect((await send('DELETE', keysUrl + '/other-id')).statusCode).toBe(404);
+    expect((await send('DELETE', keysUrl + '/original-id')).statusCode).toBe(204);
+    expect((await send('GET')).json().keys).toEqual([]);
   });
 
   it('creates a key for an eligible premium beta user and reveals the secret once', async () => {
@@ -163,6 +179,7 @@ describe('Developer API console routes', () => {
     expect(listed.statusCode).toBe(200);
     expect(listed.json()).toEqual({
       keys: [{ ...metadata, last_used_at: null, revoked_at: null }],
+      next_cursor: null,
       access: { allowed: true },
     });
   });
@@ -190,6 +207,23 @@ describe('Developer API console routes', () => {
     expect(invalidateKey).toHaveBeenCalledExactlyOnceWith(original.hash);
     expect(invalidateKey.mock.invocationCallOrder[0]).toBeGreaterThan(revokeDeveloperKey.mock.invocationCallOrder[0]);
     expect(stored[0].revoked_at).toBeInstanceOf(Date);
+  });
+
+  it('returns durable revocation but does not say cache propagation was confirmed', async () => {
+    invalidateKey.mockRejectedValueOnce(new Error('fixture invalidation failed'));
+    const response = await send('DELETE', keysUrl + '/original-id');
+    expect(response.statusCode).toBe(202);
+    expect(response.json()).toEqual({ revoked: true, cache_invalidation: 'unconfirmed' });
+    expect(stored[0].revoked_at).toBeInstanceOf(Date);
+  });
+
+  it('still reveals the replacement key once when rotation committed but invalidation is unconfirmed', async () => {
+    invalidateKey.mockRejectedValueOnce(new Error('fixture invalidation failed'));
+    const response = await send('POST', keysUrl + '/original-id/rotate');
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.json()).toMatchObject({ key: replacementSecret, cache_invalidation: 'unconfirmed' });
+    expect(stored[1].revoked_at).toBeInstanceOf(Date);
   });
 
   it('rotates to a new key, revokes the old one and invalidates its hash', async () => {

@@ -417,12 +417,13 @@ export async function clearGatewayCooldowns() {
  * bad (leaked, permission denied, invalid). Reversible by an operator. Never call
  * this for 5xx or network errors. The reason is a short enum label, never a body.
  */
-export async function quarantineCredential(credentialId, reason) {
+export async function quarantineCredential(credentialId, reason, { operationId } = {}) {
   const id = requireUuid(credentialId, 'credentialId');
   const result = await (await getDb()).collection(COLLECTION).updateOne(
     { credential_id: id, owner: 'platform', kind: 'provider_api_key', quarantined: { $ne: true } },
-    { $set: { quarantined: true, quarantine_reason: String(reason).slice(0, 64), quarantined_at: new Date(), updated_at: new Date() } },
-    MAJORITY_WRITE,
+    { $set: { quarantined: true, quarantine_reason: String(reason).slice(0, 64), quarantined_at: new Date(), updated_at: new Date(),
+      ...(operationId && { gateway_health_quarantine_operation: requireUuid(operationId, 'operationId') }) } },
+    { ...MAJORITY_WRITE, timeoutMS: 5000 },
   );
   if (result?.acknowledged !== true) throw new Error('Credential quarantine was not acknowledged');
   return result.modifiedCount === 1;
@@ -438,16 +439,27 @@ export async function listActiveGatewayCredentialIds() {
 }
 
 /** Skips a key for a short time (default 60s) after a provider 429. */
-export async function cooldownCredential(credentialId, ttlMs = 60_000) {
+export async function cooldownCredential(credentialId, ttlMs = 60_000, { operationId } = {}) {
   const id = requireUuid(credentialId, 'credentialId');
   if (!Number.isInteger(ttlMs) || ttlMs < 1 || ttlMs > 3_600_000) throw new TypeError('ttlMs must be 1 to 3600000');
   const result = await (await getDb()).collection(COLLECTION).updateOne(
     { credential_id: id, owner: 'platform', kind: 'provider_api_key' },
-    [{ $set: { gateway_cooldown_until: { $dateAdd: { startDate: '$$NOW', unit: 'millisecond', amount: ttlMs } } } }],
-    MAJORITY_WRITE,
+    [{ $set: { gateway_cooldown_until: { $dateAdd: { startDate: '$$NOW', unit: 'millisecond', amount: ttlMs } },
+      ...(operationId && { gateway_health_cooldown_operation: requireUuid(operationId, 'operationId') }) } }],
+    { ...MAJORITY_WRITE, timeoutMS: 5000 },
   );
   if (result?.acknowledged !== true) throw new Error('Credential cooldown was not acknowledged');
   return result.modifiedCount === 1;
+}
+
+/** Verify a specific missed health acknowledgement without retrieving key material. */
+export async function confirmCredentialHealth(credentialId, operationId) {
+  const credential_id = requireUuid(credentialId, 'credentialId');
+  const operation = requireUuid(operationId, 'operationId');
+  const row = await (await getDb()).collection(COLLECTION).findOne({
+    credential_id, owner: 'platform', kind: 'provider_api_key',
+  }, { ...MAJORITY_PRIMARY, timeoutMS: 2000, projection: { _id: 0, quarantined: 1, state: 1, gateway_health_quarantine_operation: 1, gateway_health_cooldown_operation: 1 } });
+  return row == null || row.state === 'disabled' || row.quarantined === true || row.gateway_health_quarantine_operation === operation || row.gateway_health_cooldown_operation === operation;
 }
 
 /**

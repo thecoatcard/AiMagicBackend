@@ -51,6 +51,28 @@ describe('geminiLiveUpstream', () => {
     await upstream.close();
   });
 
+  it('keeps usage and normalized output coalesced with setup acknowledgement for the relay', async () => {
+    const url = await startMockProvider(ws => ws.on('message', () => ws.send(JSON.stringify({
+      setupComplete: {},
+      usageMetadata: { promptTokenCount: 3, totalTokenCount: 3 },
+      serverContent: { modelTurn: { parts: [{ text: 'fixture early output' }] } },
+    }))));
+    const upstream = createGeminiLiveUpstream({
+      url, credentialId: 'fixture', getMaterial: async () => 'fixture-key', providerModel: 'fixture',
+      config: { responseModalities: ['TEXT'] }, connectTimeoutMs: 1000,
+    });
+    try {
+      const frames = [];
+      upstream.onFrame(frame => frames.push(frame));
+      await upstream.connect();
+      expect(frames).toHaveLength(2);
+      expect(frames).toEqual(expect.arrayContaining([
+        { type: 'usage', counters: { inputTokens: 3, totalTokens: 3 } },
+        { type: 'text', text: 'fixture early output' },
+      ]));
+    } finally { await upstream.close(); }
+  });
+
   it('connects with x-goog-api-key header, sends setup, exchanges frames, and closes cleanly', async () => {
     const received = [];
     let authHeader = null;
@@ -138,7 +160,7 @@ describe('geminiLiveUpstream', () => {
         ws.send(JSON.stringify({ goAway: { timeLeft: '17s', note: 'fixture provider-only detail' } }));
         ws.send(JSON.stringify({ goAway: {} }));
         ws.send(JSON.stringify({ serverContent: {
-          modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQI=' } }] },
+          modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AQI=' } }] },
         } }));
         ws.close(code);
       });
@@ -177,6 +199,41 @@ describe('geminiLiveUpstream', () => {
       getMaterial: async () => SECRET,
     });
     await expect(upstream.connect()).rejects.toThrow('Provider connect failed');
+  });
+
+  it.each([
+    ['audio/pcm;rate=16000', 'AQI='],
+    ['audio/pcm', 'AQI='],
+    ['audio/pcm;rate=24000;channels=2', 'AQI='],
+    ['audio/pcm;rate=24000', 'AQ=='],
+  ])('rejects PCM that cannot be sent as the relay format (%s)', (mimeType, data) => {
+    expect(() => mapProviderMessage({
+      serverContent: { modelTurn: { parts: [{ inlineData: { mimeType, data } }] } },
+    })).toThrow('Unsupported provider audio format');
+  });
+
+  it('ends the provider stream without forwarding incompatible binary audio', async () => {
+    const url = await startMockProvider(ws => ws.on('message', raw => {
+      if (JSON.parse(raw.toString()).setup) return ws.send(JSON.stringify({ setupComplete: {} }));
+      ws.send(JSON.stringify({ serverContent: { modelTurn: { parts: [
+        { inlineData: { mimeType: 'audio/pcm;rate=48000', data: 'AQI=' } },
+      ] } } }));
+    }));
+    const upstream = createGeminiLiveUpstream({
+      url, credentialId: 'fixture', getMaterial: async () => 'fixture-key', providerModel: 'fixture',
+      config: { responseModalities: ['AUDIO'] }, connectTimeoutMs: 1000,
+    });
+    try {
+      const frames = [];
+      const ended = new Promise(resolve => upstream.onFrame(frame => {
+        frames.push(frame);
+        if (frame.type === 'end') resolve(frame);
+      }));
+      await upstream.connect();
+      await upstream.sendFrame({ type: 'audio', data: Buffer.from([1, 2]) });
+      expect(await ended).toEqual({ type: 'end', clean: false });
+      expect(frames).toEqual([{ type: 'end', clean: false }]);
+    } finally { await upstream.close(); }
   });
 
   it('drops thought parts and unknown provider payloads cleanly', () => {

@@ -42,14 +42,32 @@ export function pcmToWav(pcm, sampleRate) {
 function readAudio(data) {
   const candidate = Array.isArray(data?.candidates) ? data.candidates[0] : null;
   const parts = candidate?.content?.parts;
-  const inline = Array.isArray(parts) ? parts.find(part => part?.inlineData?.data)?.inlineData : null;
-  if (!inline || typeof inline.data !== 'string') return null;
-  const mime = typeof inline.mimeType === 'string' ? inline.mimeType : '';
-  if (!/^audio\/(l16|pcm)/i.test(mime)) return null;
-  const rate = Number(/rate=(\d{4,6})/i.exec(mime)?.[1] ?? DEFAULT_RATE);
-  const pcm = Buffer.from(inline.data, 'base64');
-  if (pcm.length < 2 || !Number.isInteger(rate) || rate < 8000 || rate > 48000) return null;
-  return { audio: pcmToWav(pcm, rate).toString('base64'), mimeType: 'audio/wav', sampleRate: rate };
+  if (!Array.isArray(parts)) return null;
+  let sampleRate;
+  const samples = [];
+  for (const part of parts) {
+    if (part?.thought === true || part?.inlineData == null) continue;
+    const { mimeType: mime, data: encoded } = part.inlineData;
+    if (typeof mime !== 'string' || !/^audio\/(?:l16|pcm)(?:\s*;|$)/i.test(mime.trim()) ||
+        typeof encoded !== 'string' || samples.length >= 64) return null;
+    const rateParameters = mime.split(';').slice(1).map(parameter => parameter.trim())
+      .filter(parameter => /^rate(?:\s*=|\s*$)/i.test(parameter));
+    if (rateParameters.length > 1) return null;
+    const rateText = /^rate\s*=\s*(\d{4,6})$/i.exec(rateParameters[0] ?? '')?.[1];
+    if (rateParameters.length && rateText === undefined) return null;
+    const rate = rateText === undefined ? DEFAULT_RATE : Number(rateText);
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return null;
+    const pcm = Buffer.from(encoded, 'base64');
+    const canonical = pcm.toString('base64');
+    if (encoded !== canonical && encoded !== canonical.replace(/=+$/, '')) return null;
+    if (pcm.length < 2 || pcm.length % 2 !== 0 || !Number.isInteger(rate) || rate < 8000 || rate > 48000 ||
+        (sampleRate !== undefined && sampleRate !== rate)) return null;
+    sampleRate = rate;
+    samples.push(pcm);
+  }
+  if (samples.length === 0) return null;
+  const pcm = samples.length === 1 ? samples[0] : Buffer.concat(samples);
+  return { audio: pcmToWav(pcm, sampleRate).toString('base64'), mimeType: 'audio/wav', sampleRate };
 }
 
 /** Creates one provider dispatch that turns the text into a WAV clip. */
@@ -75,6 +93,7 @@ export function createGeminiSpeakDispatch({ providerModel, text, maxResponseByte
         throw new Error('Invalid dispatch context');
       }
       validContext = true;
+      context.beginProviderPreparation?.();
       signal.throwIfAborted();
       const key = context.credentialKey !== undefined
         ? context.credentialKey
@@ -88,6 +107,7 @@ export function createGeminiSpeakDispatch({ providerModel, text, maxResponseByte
       }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
+      context.markProviderDispatched?.();
       providerRequestSent = true;
       const result = await generateContent(key, providerModel, STYLE + text, providerOptions, undefined, { signal, maxResponseBytes });
       signal.throwIfAborted();
@@ -102,6 +122,9 @@ export function createGeminiSpeakDispatch({ providerModel, text, maxResponseByte
           ...(status === 429 && { providerRateScope: rateLimitScope(parseError ? null : data) }),
         };
       }
+      const finishReason = data?.candidates?.[0]?.finishReason;
+      if (!parseError && typeof finishReason === 'string' &&
+          !['', 'STOP', 'FINISH_REASON_UNSPECIFIED'].includes(finishReason)) return { status: 'FAILED', usage };
       const value = parseError ? null : readAudio(data);
       if (value === null) throw new Error('Invalid Gemini audio response');
       return { status: 'SUCCEEDED', value, usage };

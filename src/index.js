@@ -1,20 +1,28 @@
 import { config } from './config.js';
 import { buildServer } from './server.js';
-import { getDb, closeDb } from './db/client.js';
-import { ensureUserIndexes, ensureOwner } from './db/users.js';
+import { getDb, closeDb, ensureTelemetryIndexes } from './db/client.js';
+import { ensureUserIndexes, ensureOwner, ensurePremiumExpiryIndex } from './db/users.js';
 import { ensureTicketIndexes, ensureTicketTextIndex } from './db/tickets.js';
+import { ensureTicketAttachmentIndexes, startTicketAttachmentCleanup } from './db/ticketAttachments.js';
 import { ensureToolsIndexes } from './db/tools.js';
+import { ensureBatchIndexes } from './db/batches.js';
+import { ensureBatchQueueIntentIndexes } from './db/batchQueueIntent.js';
+import { startBatchQueueRecovery } from './queue/batchQueueRecovery.js';
+import { ensureLegacyUsageIndexes } from './db/legacyUsageReceipts.js';
+import { startLegacyUsageRefundRecovery } from './queue/legacyUsageRefunds.js';
 import { ensureWhitelistIndexes } from './db/whitelist.js';
 import { ensureAuditLogIndexes } from './db/auditLog.js';
-import { ensureDeveloperApiKeyIndexes } from './db/developerApiKeys.js';
+import { ensureDeveloperApiKeyIndexes, startDeveloperKeyArchival } from './db/developerApiKeys.js';
 import { startKeyInvalidationSubscriber } from './developer/keyCache.js';
 import { seedGatewayCredentials } from './credentials/seedGatewayCredentials.js';
 import { startWorker, stopWorker } from './queue/worker.js';
+import { startBatchRefundSettlement } from './queue/batchRefundSettlement.js';
 import { getQueue, closeQueue } from './queue/index.js';
-import { getRedis, redisEvents } from './redis/client.js';
-import { syncAllBackups, warmupRedis } from './redis/sync.js';
-import { activeKeysGauge, cooldownKeysGauge, gatewayPersistBacklogGauge, queueSizeGauge, workerActiveGauge } from './metrics/index.js';
-import { notifyAdminQueueBacklog, notifyAdminDailySummary, notifyAdminHighFailureRate } from './services/notifications.js';
+import { getRedis, getActiveRedisUrl } from './redis/client.js';
+import { ensureSharedRedisPrimary } from './redis/primaryAuthority.js';
+import { syncAllBackups } from './redis/sync.js';
+import { sampleCredentialPoolCounts, gatewayPersistBacklogGauge, queueSizeGauge, workerActiveGauge } from './metrics/index.js';
+import { notifyAdminQueueBacklog, notifyAdminScheduledDailySummary, notifyAdminHighFailureRate } from './services/notifications.js';
 import { startFastPathRefresh } from './gateway/fast/fastPathFlag.js';
 import { startApiKeyRingRefresh } from './gateway/fast/keyRing.js';
 import { loadSystemConfigFromDb, seedPlanLimitsToRedis, getFailureRateCount, getSystemConfig } from './redis/systemConfig.js';
@@ -22,6 +30,7 @@ import { loadModelConfigFromDb } from './redis/modelConfig.js';
 import { ACTIVE_LIST as KEY_ACTIVE_LIST } from './redis/keyPoolNames.js';
 import { syncApiKeysWithDb, seedKeysFromEnv, restoreExpiredKeys, getPoolStats } from './redis/keyPool.js';
 import { cleanupExpiredSubscriptions } from './services/expiredSubscriptions.js';
+import { createLogCleanup } from './services/logCleanup.js';
 import { runDailyRotation, hydrateFromMongoIfNeeded, getYesterdayBoundsIST } from './services/dailySnapshot.js';
 import { ensureInstallationIndexes } from './db/installations.js';
 import { ensureRefreshTokenIndexes } from './db/refreshTokens.js';
@@ -30,22 +39,27 @@ import { ensureLiveSessionIndexes } from './db/gatewayLiveSessions.js';
 import { enableGatewayQuotaRecovery, ensureGatewayQuotaReady, isGatewayQuotaRecoveryEnabled } from './redis/gatewayReservation.js';
 import { gatewayQuotaJournal } from './db/gatewayQuotaJournal.js';
 import { startGatewayReconciliation } from './gateway/gatewayReconciliationWorker.js';
+import { runLiveTerminalRecoveryPage } from './gateway/live/liveTerminalRecovery.js';
 import { flushFastFinishes } from './gateway/fast/executeFastRequest.js';
-import { startFastPersistWorker, getPersistBacklog, isPersistBacklogHigh } from './gateway/fast/persistWorker.js';
+import { startFastPersistWorker, getPersistBacklog, getPersistBacklogAge, isPersistBacklogHigh } from './gateway/fast/persistWorker.js';
+import { persistPressureShadow } from './gateway/persistPressureShadow.js';
+import { usageFreshnessShadow } from './gateway/usageFreshnessShadow.js';
 import { startGatewayKeyHealthSweep } from './gateway/keyHealthSweep.js';
+import { shutdownHivemind } from './services/hivemind.js';
 import { flushGatewayReleases } from './gateway/executeGatewayRequest.js';
-import { isReady, markReady } from './middleware/readiness.js';
-import { initializePersistence, warmGatewayQuota } from './bootstrap.js';
+import { isReady, markReady, markNotReady } from './middleware/readiness.js';
+import { initializePersistence, warmGatewayQuota, finishBootstrap, runShutdownSteps } from './bootstrap.js';
+import { createMonitoringSweep } from './services/monitoringSweep.js';
+import { startAnnouncementCampaignWorker } from './services/announcementCampaignWorker.js';
 
+const SUMMARY_WINDOW_MS = 5 * 60 * 1000;
 const server = buildServer({ isReady });
-
-// Listen first so the platform sees the port at once. /v1/* answers 503 until bootstrap is done.
-try {
-  await server.listen({ port: config.port, host: '0.0.0.0' });
-} catch (err) {
-  server.log.error(err);
-  process.exit(1);
-}
+let shuttingDown = false;
+let stopMonitoring = () => {};
+let stopAnnouncementDelivery = () => {};
+const cleanupOldLogs = createLogCleanup({
+  getDb, log: server.log, isStopping: () => shuttingDown || !isReady(),
+});
 
 // ── Startup Initialization Sequence ──────────────────────────────────────────
 
@@ -57,6 +71,9 @@ async function bootstrap() {
       ensureIndexes: [
         ensureUserIndexes,
         ensureTicketIndexes,
+        ensureTicketAttachmentIndexes,
+        ensureLegacyUsageIndexes,
+        ensureBatchQueueIntentIndexes,
         ensureTicketTextIndex,
         ensureWhitelistIndexes,
         ensureAuditLogIndexes,
@@ -76,14 +93,18 @@ async function bootstrap() {
     throw err;
   }
 
+  if (shuttingDown) return;
+  await ensureSharedRedisPrimary(getActiveRedisUrl());
+  if (shuttingDown) return;
   await getRedis().ping();
+  if (shuttingDown) return;
 
   // 2. Load System Configuration from MongoDB into Redis
   try {
     const systemLoaded = await loadSystemConfigFromDb();
     if (systemLoaded) {
       server.log.info('[Bootstrap] System config restored from MongoDB');
-    } else {
+    } else if (!shuttingDown) {
       await seedPlanLimitsToRedis();
       server.log.info('[Bootstrap] System config initialized with defaults');
     }
@@ -91,6 +112,7 @@ async function bootstrap() {
     server.log.warn({ err }, '[Bootstrap] Failed to load system config');
   }
 
+  if (shuttingDown) return;
   // 3. Load Model Configuration from MongoDB into Redis
   try {
     const modelsLoaded = await loadModelConfigFromDb();
@@ -101,6 +123,7 @@ async function bootstrap() {
     server.log.warn({ err }, '[Bootstrap] Failed to load model config');
   }
 
+  if (shuttingDown) return;
   // 4. Sycn API Key Pool from MongoDB
   try {
     const keysSynced = await syncApiKeysWithDb();
@@ -108,7 +131,7 @@ async function bootstrap() {
       server.log.info('[Bootstrap] API key pool restored from MongoDB');
     } else if (config.legacyCredentialMode === 'encrypted') {
       server.log.warn('[Bootstrap] Encrypted credential pool is empty; stage and promote credentials before serving legacy traffic');
-    } else if (config.geminiKeys.length > 0) {
+    } else if (!shuttingDown && config.geminiKeys.length > 0) {
       // Empty database — seed from Env for first-run backward compatibility
       await seedKeysFromEnv(config.geminiKeys);
       server.log.info(`[Bootstrap] API key pool seeded from GEMINI_KEYS (${config.geminiKeys.length} keys)`);
@@ -119,6 +142,7 @@ async function bootstrap() {
     server.log.warn({ err }, '[Bootstrap] Failed to sync API keys');
   }
 
+  if (shuttingDown) return;
   // 4b. The AI gateway reads encrypted MongoDB credentials, not GEMINI_KEYS.
   // Seed them once when none exist, otherwise every gateway request returns 503.
   if (config.gatewayHttpEnabled || config.gatewayLiveEnabled) {
@@ -134,6 +158,7 @@ async function bootstrap() {
     }
   }
 
+  if (shuttingDown) return;
   // 5. Start BullMQ worker
   startWorker(config.workerConcurrency);
   server.log.info(`[Worker] Started with concurrency ${config.workerConcurrency}`);
@@ -150,23 +175,43 @@ async function bootstrap() {
 }
 
 let stopKeyHealthSweep = () => {};
+let stopBatchRefundSettlement = async () => {};
+let stopBatchQueueRecovery = async () => {};
+let stopLegacyUsageRefundRecovery = async () => {};
+let stopTicketAttachmentCleanup = async () => {};
+let stopDeveloperKeyArchival = async () => {};
 let stopGatewayReconciliation = async () => {};
+let stopLiveTerminalRecovery = async () => {};
 let stopFastPersistWorker = async () => {};
 let stopFastPathRefresh = () => {};
 let developerKeySubscriber;
 let stopApiKeyRingRefresh = () => {};
 
-bootstrap().then(async () => {
+function warmQuotaForBootstrap() {
   // Journal every quota reservation so a failed-over Redis is rebuilt before it admits traffic.
   enableGatewayQuotaRecovery(gatewayQuotaJournal);
-  // Do the first quota check now rather than on the first fast request. Never blocks startup.
-  await warmGatewayQuota({
+  return warmGatewayQuota({
     isEnabled: isGatewayQuotaRecoveryEnabled,
     ensureReady: ensureGatewayQuotaReady,
     log: server.log,
   });
+}
+
+function startPostBootstrapWorkers() {
+  stopBatchRefundSettlement = startBatchRefundSettlement({ log: server.log });
+  stopBatchQueueRecovery = startBatchQueueRecovery({ log: server.log });
+  stopLegacyUsageRefundRecovery = startLegacyUsageRefundRecovery({ log: server.log });
+  stopTicketAttachmentCleanup = startTicketAttachmentCleanup({ log: server.log });
   stopGatewayReconciliation = startGatewayReconciliation({
     onReport: counts => server.log.info({ counts }, '[Gateway] Reconciliation scan finished'),
+  });
+  stopLiveTerminalRecovery = startGatewayReconciliation({
+    runPage: runLiveTerminalRecoveryPage,
+    onReport: counts => {
+      if (counts.reconciled || counts.unavailable || counts.inconsistent || counts.scan_unavailable) {
+        server.log.info({ counts }, '[Live] Terminal record reconciliation scan finished');
+      }
+    },
   });
   // Queue based fast path: results reach MongoDB through this worker, never from a request.
   // It always runs, so jobs queued before the owner turned the fast path off still reach MongoDB.
@@ -174,58 +219,89 @@ bootstrap().then(async () => {
   stopFastPathRefresh = startFastPathRefresh();
   server.log.info('[Gateway] Fast path persist worker started');
   if (config.developerApiEnabled) {
+    stopDeveloperKeyArchival = startDeveloperKeyArchival({ log: server.log });
     developerKeySubscriber = startKeyInvalidationSubscriber();
-    stopApiKeyRingRefresh = startApiKeyRingRefresh();
   }
-  markReady();
+  stopApiKeyRingRefresh = startApiKeyRingRefresh({ warmApi: config.developerApiEnabled });
   // Dead provider keys are removed from rotation at boot and every 30 minutes.
   stopKeyHealthSweep = startGatewayKeyHealthSweep({ onReport: counts => server.log.info({ counts }, '[Gateway] Key health sweep finished') });
+  markReady();
+  void ensureTelemetryIndexes().then(failed => {
+    if (failed.length && !shuttingDown) server.log.warn({ failed }, '[MongoDB] Optional telemetry indexes unavailable');
+  }).catch(() => {
+    if (!shuttingDown) server.log.warn('[MongoDB] Optional telemetry indexes unavailable');
+  });
+  void ensurePremiumExpiryIndex().catch(() => {
+    if (!shuttingDown) server.log.warn('[MongoDB] Optional subscription-expiry index unavailable');
+  });
+  void ensureBatchIndexes().catch(() => {
+    if (!shuttingDown) server.log.warn('[MongoDB] Optional batch lookup index unavailable');
+  });
   server.log.info({ sharedPoolMode: config.gatewaySharedPoolMode }, '[Bootstrap] Ready, /v1/* is now served');
   // Startup cleanups wait for bootstrap, as they did before.
   cleanupExpiredSubscriptions(server.log);
   cleanupOldLogs();
-}).catch(err => {
-  server.log.error({ err }, '[Fatal] Bootstrap failed');
-  process.exit(1);
-});
+}
 
 // ── Graceful Shutdown ────────────────────────────────────────────────────────
 
-let shuttingDown = false;
 const handleShutdown = async (signal) => {
   if (shuttingDown) return;
   shuttingDown = true;
-  stopKeyHealthSweep();
-  stopApiKeyRingRefresh();
+  markNotReady();
   server.log.info(`[OS] Received ${signal} — starting graceful shutdown...`);
   
-  // 1. Stop taking NEW HTTP requests first
-  await server.close();
-  server.log.info('[Server] HTTP listener closed');
-  await flushGatewayReleases();
-  await flushFastFinishes();
-  stopFastPathRefresh();
-  await stopFastPersistWorker();
+  const clean = await runShutdownSteps([
+    ['metrics monitoring', () => stopMonitoring()],
+    ['announcement delivery scheduling', () => stopAnnouncementDelivery()],
+    ['key health sweep', stopKeyHealthSweep],
+    ['batch refund settlement', stopBatchRefundSettlement],
+    ['batch queue recovery', stopBatchQueueRecovery],
+    ['legacy usage refund recovery', stopLegacyUsageRefundRecovery],
+    ['ticket attachment cleanup', stopTicketAttachmentCleanup],
+    ['developer key archival', stopDeveloperKeyArchival],
+    ['API key ring refresh', stopApiKeyRingRefresh],
+    ['HTTP listener', () => server.close()],
+    ['gateway releases', flushGatewayReleases],
+    ['fast finishes', flushFastFinishes],
+    ['fast path flag refresh', stopFastPathRefresh],
+    ['fast persistence worker', stopFastPersistWorker],
+    ['batch worker', stopWorker],
+    ['batch queue', closeQueue],
+    ['gateway reconciliation', stopGatewayReconciliation],
+    ['live terminal recovery', stopLiveTerminalRecovery],
+    ['developer key subscriber', () => developerKeySubscriber?.stop()],
+    ['Hivemind Redis connection', shutdownHivemind],
+    ['Redis connection', () => getRedis().quit()],
+    ['MongoDB connection', closeDb],
+  ], (step, err) => server.log.error({ step, err }, '[Shutdown] Cleanup failed'));
 
-  // 2. Stop the worker (waits for active jobs to finish)
-  await stopWorker();
-  await closeQueue();
-  await stopGatewayReconciliation();
-
-  // 3. Close Redis and MongoDB connections
-  developerKeySubscriber?.stop();
-  const redis = getRedis();
-  await redis.quit();
-  server.log.info('[Redis] Connection closed');
-
-  await closeDb();
-  server.log.info('[MongoDB] Connection closed');
-
-  process.exit(signal === 'uncaughtException' ? 1 : 0);
+  process.exit(['uncaughtException', 'startupFailure'].includes(signal) || !clean ? 1 : 0);
 };
 
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));
 process.on('SIGINT',  () => handleShutdown('SIGINT'));
+
+try {
+  // Listen first, but install the signal handlers before startup can yield.
+  await server.listen({ port: config.port, host: '0.0.0.0' });
+  if (!shuttingDown) {
+    void finishBootstrap({
+      bootstrap, isDraining: () => shuttingDown,
+      warmQuota: warmQuotaForBootstrap, startWorkers: startPostBootstrapWorkers,
+    }).catch(err => {
+      if (!shuttingDown) {
+        server.log.error({ err }, '[Fatal] Bootstrap failed');
+        void handleShutdown('startupFailure');
+      }
+    });
+  }
+} catch (err) {
+  if (!shuttingDown) {
+    server.log.error(err);
+    await handleShutdown('startupFailure');
+  }
+}
 
 process.on('uncaughtException', (err) => {
   server.log.error(err, '[Fatal] Uncaught Exception thrown');
@@ -238,18 +314,7 @@ process.on('unhandledRejection', (reason, promise) => {
 
 // ── Multi-Redis Failover & Syncing ──────────────────────────────────────────
 
-// 1. Handle Failover Event: When Redis switches, we must re-seed it from MongoDB
-redisEvents.on('failover', async ({ url }) => {
-  server.log.warn(`[Failover] New active Redis detected: ${url.split('@').pop()}`);
-  try {
-    // Sync "as needed" - fresh bootstrap on the new instance
-    await warmupRedis(url);
-    server.log.info('[Failover] System re-bootstrapped on new Redis instance');
-  } catch (err) {
-    server.log.error({ err }, '[Failover] Failed to re-bootstrap after switch');
-  }
-});
-
+// Managed Redis failover stays behind the configured primary endpoint.
 // 2. Scheduled Background Sync: Keep all configured Redis instances updated every 3 hours
 setInterval(async () => {
   try {
@@ -258,6 +323,15 @@ setInterval(async () => {
     server.log.error({ err }, '[Sync] Periodic backup sync failed');
   }
 }, 3 * 60 * 60 * 1000); // 3 hours
+
+// Repair the durable settings projection even on deployments with only one Redis.
+let systemConfigRefresh = null;
+setInterval(() => {
+  if (shuttingDown || !isReady() || systemConfigRefresh) return;
+  systemConfigRefresh = loadSystemConfigFromDb().catch(() => {
+    server.log.warn('[Sync] Runtime settings projection could not be refreshed');
+  }).finally(() => { systemConfigRefresh = null; });
+}, 30_000).unref();
 
 // 3. Key Pool Sync: Restore expired cooldown keys every 60s
 setInterval(async () => {
@@ -269,53 +343,60 @@ setInterval(async () => {
 }, 60_000);
 
 // 2. Metrics & Health: consolidated updates every 5 minutes (300s)
-setInterval(async () => {
-  try {
-    const redis = getRedis();
-    const queue = getQueue();
-
-    // A. Key Pool Stats
+const monitoringSweep = createMonitoringSweep({
+  async keyPool(signal) {
     const pool = await getPoolStats();
-    activeKeysGauge.set(pool.active);
-    cooldownKeysGauge.set(pool.cooldown);
-
-    // B. Queue Stats & Backlog Alerting
+    if (!signal.aborted) sampleCredentialPoolCounts(pool);
+  },
+  async queue(signal) {
     const [counts, thresholdRaw] = await Promise.all([
-      queue.getJobCounts('waiting', 'active', 'completed', 'failed'),
+      getQueue().getJobCounts('waiting', 'active', 'completed', 'failed'),
       getSystemConfig('alert_queue_threshold'),
     ]);
+    if (signal.aborted) return;
     const { waiting = 0, active = 0, completed = 0, failed = 0 } = counts;
-    queueSizeGauge.set({ state: 'waiting' },   waiting);
-    queueSizeGauge.set({ state: 'active' },    active);
-    queueSizeGauge.set({ state: 'completed' }, completed);
-    queueSizeGauge.set({ state: 'failed' },    failed);
+    for (const [state, count] of Object.entries({ waiting, active, completed, failed })) {
+      queueSizeGauge.set({ state }, count);
+    }
     workerActiveGauge.set(active);
-
     const threshold = parseInt(thresholdRaw, 10) || 100;
-    if (waiting > threshold) {
-      notifyAdminQueueBacklog({ queueSize: waiting, threshold });
-    }
-
-    // C. Failure Rate Monitor
-    const failThresholdRaw = await getSystemConfig('alert_failure_threshold');
-    const failThreshold = parseInt(failThresholdRaw, 10) || 10;
-    const failureCount = await getFailureRateCount(5);
-    if (failureCount >= failThreshold) {
-      notifyAdminHighFailureRate({ failureCount, timeWindowMinutes: 5, threshold: failThreshold });
-    }
-
-    // D. Fast path persist backlog (getPersistBacklog never throws; length is null when Redis fails)
+    if (waiting > threshold) notifyAdminQueueBacklog({ queueSize: waiting, threshold });
+  },
+  async failureRate(signal) {
+    const [raw, failureCount] = await Promise.all([getSystemConfig('alert_failure_threshold'), getFailureRateCount(5)]);
+    if (signal.aborted) return;
+    if (failureCount === null) return 'unavailable';
+    const failThreshold = parseInt(raw, 10) || 10;
+    if (failureCount >= failThreshold) notifyAdminHighFailureRate({ failureCount, timeWindowMinutes: 5, threshold: failThreshold });
+  },
+  async persistence(signal) {
     const backlog = await getPersistBacklog();
+    if (signal.aborted) return;
     if (backlog.length !== null) gatewayPersistBacklogGauge.set({ kind: 'length' }, backlog.length);
     if (backlog.pending !== null) gatewayPersistBacklogGauge.set({ kind: 'pending' }, backlog.pending);
-    if (isPersistBacklogHigh(backlog)) {
-      server.log.error({ backlog }, '[gateway] persist backlog is high');
-    }
-
-  } catch (err) {
-    server.log.error({ err }, '[monitoring] consolidated background job failed');
+    if (isPersistBacklogHigh(backlog)) server.log.error({ backlog }, '[gateway] persist backlog is high');
+    try { if (config.gatewayDecisionShadowEnabled) persistPressureShadow.pending(backlog.pending); }
+    catch { /* No impact on monitoring or alerts. */ }
+    return backlog.length === null && backlog.pending === null ? 'unavailable' : undefined;
+  },
+  async persistenceAge(signal) {
+    if (!config.gatewayDecisionShadowEnabled) return 'disabled';
+    const age = await getPersistBacklogAge();
+    if (!signal.aborted) usageFreshnessShadow.lag(age);
+    return age == null ? 'unavailable' : undefined;
+  },
+}, { onStatus: (probe, status) => {
+  if (status !== 'ok' && status !== 'disabled' && status !== 'stopped') {
+    server.log.warn({ probe, status }, '[monitoring] Probe did not produce a fresh sample');
   }
+} });
+const monitoringInterval = setInterval(() => {
+  if (!shuttingDown && isReady()) void monitoringSweep.run();
 }, 300_000);
+stopMonitoring = () => {
+  clearInterval(monitoringInterval);
+  monitoringSweep.stop();
+};
 /* eslint-enable no-inner-declarations */
 
 // Heartbeat: Ping Frontend every 20 minutes to prevent cold starts/hibernation
@@ -339,66 +420,54 @@ setInterval(async () => {
 
 // Daily summary — fires once per day at 08:00 UTC
 scheduleDailySummary();
+stopAnnouncementDelivery = startAnnouncementCampaignWorker({ isReady, stopping: () => shuttingDown, log: server.log });
 
 // Daily Redis rotation — fires at 12:00 AM IST (18:30 UTC)
 scheduleDailyRotation();
 
-// First run happens once bootstrap is ready, then every hour
-setInterval(() => cleanupExpiredSubscriptions(server.log), 60 * 60 * 1000);
+// Drain expired subscriptions in bounded pages after bootstrap.
+setInterval(() => {
+  if (isReady() && !shuttingDown) void cleanupExpiredSubscriptions(server.log);
+}, 5 * 60 * 1000).unref();
 
 // Log Cleanup — delete high-volume request/error logs older than 15 days.
 // FIX-4: `daily_snapshots` is the only long-term historical record and must
 // NOT be purged on the 15-day cycle. Snapshots are tiny; we keep them.
-async function cleanupOldLogs() {
-  try {
-    const db = await getDb();
-    const cutoff = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
-
-    const [reqResult, errResult] = await Promise.all([
-      db.collection('requests').deleteMany({ created_at: { $lt: cutoff } }),
-      db.collection('errors').deleteMany({ timestamp: { $lt: cutoff } }),
-    ]);
-
-    const total = (reqResult.deletedCount || 0) + (errResult.deletedCount || 0);
-    if (total > 0) {
-      server.log.info({
-        requests: reqResult.deletedCount,
-        errors: errResult.deletedCount,
-      }, `[LogCleanup] Deleted ${total} documents older than 15 days`);
-    }
-  } catch (err) {
-    server.log.error({ err }, '[LogCleanup] Failed to clean old logs');
-  }
-}
-
-// First run happens once bootstrap is ready, then every 24 hours
-setInterval(cleanupOldLogs, 24 * 60 * 60 * 1000);
+// First run happens once bootstrap is ready; drive down any backlog in bounded hourly slices.
+setInterval(cleanupOldLogs, 60 * 60 * 1000).unref();
 
 // FIX-3 / FIX-5: Re-anchor each tick to wall-clock so we don't accumulate
 // drift over weeks/months. computeNextFireTime is the single source of truth
 // for both the first fire and every subsequent reschedule.
-function nextDailySummaryFire() {
-  const now = new Date();
-  const next8am = new Date(Date.UTC(
-    now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 8, 0, 0, 0,
-  ));
-  if (now >= next8am) next8am.setUTCDate(next8am.getUTCDate() + 1);
-  return next8am;
+function todaySummaryStart(now) {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 8, 0, 0, 0));
+}
+
+function nextDailySummaryFire(now = new Date()) {
+  const start = todaySummaryStart(now);
+  if (now < start) return start;
+  const recheck = new Date(now.getTime() + 60_000);
+  if (recheck < start.getTime() + SUMMARY_WINDOW_MS) return recheck;
+  start.setUTCDate(start.getUTCDate() + 1);
+  return start;
 }
 
 function scheduleDailySummary() {
-  const msUntilFirst = nextDailySummaryFire() - new Date();
-
-  setTimeout(async function tick() {
+  async function tick() {
+    if (shuttingDown) return;
     try {
-      await sendDailySummary();
-    } catch (err) {
-      server.log.error({ err }, '[daily-summary] tick failed');
+      const now = new Date();
+      const sinceStart = now - todaySummaryStart(now);
+      if (isReady() && sinceStart >= 0 && sinceStart < SUMMARY_WINDOW_MS) await sendDailySummary();
+    } catch {
+      server.log.error('[daily-summary] delivery could not be confirmed');
     }
-    // Recompute next fire from wall-clock to self-correct any drift.
-    const delay = Math.max(1000, nextDailySummaryFire() - Date.now());
-    setTimeout(tick, delay);
-  }, msUntilFirst);
+    if (!shuttingDown) setTimeout(tick, Math.max(1000, nextDailySummaryFire() - Date.now())).unref();
+  }
+  const now = new Date();
+  const sinceStart = now - todaySummaryStart(now);
+  const delay = sinceStart >= 0 && sinceStart < SUMMARY_WINDOW_MS ? 1000 : Math.max(1000, nextDailySummaryFire(now) - now);
+  setTimeout(tick, delay).unref();
 }
 
 // 12:00 AM IST = 18:30 UTC (IST is UTC+5:30)
@@ -431,10 +500,10 @@ function scheduleDailyRotation() {
 }
 
 async function sendDailySummary() {
-  try {
+  const { startUtc, endUtc } = getYesterdayBoundsIST();
+  const summaryDate = startUtc.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const result = await notifyAdminScheduledDailySummary(summaryDate, async () => {
     const db = await getDb();
-    // FIX-3: true IST calendar-day window for "yesterday" — no rolling 24h.
-    const { startUtc, endUtc } = getYesterdayBoundsIST();
 
     const [stats] = await db.collection('requests').aggregate([
       { $match: { created_at: { $gte: startUtc, $lt: endUtc } } },
@@ -463,9 +532,7 @@ async function sendDailySummary() {
       db.collection('users').countDocuments(),
     ]);
 
-    const summaryDate = startUtc.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-    await notifyAdminDailySummary({
-      date:            summaryDate,
+    return {
       totalRequests:   stats?.totalRequests   ?? 0,
       successRequests: stats?.successRequests ?? 0,
       errorRequests:   stats?.errorRequests   ?? 0,
@@ -474,8 +541,9 @@ async function sendDailySummary() {
       activeKeys,
       totalUsers,
       topModel:        topModelDoc?._id ?? null,
-    });
-  } catch (err) {
-    server.log.error({ err }, '[daily-summary] failed to send');
+    };
+  });
+  if (result.status === 'unconfirmed' || result.status === 'collection_failed') {
+    server.log.warn({ status: result.status, day: summaryDate }, '[daily-summary] requires review');
   }
 }

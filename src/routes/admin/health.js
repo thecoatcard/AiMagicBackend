@@ -3,10 +3,11 @@ import { getRedis } from '../../redis/client.js';
 import { getPoolStats } from '../../redis/keyPool.js';
 import { getQueue } from '../../queue/index.js';
 import { getAllSystemConfig, getFailureRateCount } from '../../redis/systemConfig.js';
-import { getMetricSummary, activeKeysGauge, cooldownKeysGauge, queueSizeGauge, workerActiveGauge } from '../../metrics/index.js';
+import { getMetricSummary, queueSizeGauge, workerActiveGauge } from '../../metrics/index.js';
 import { config as nodeConfig } from '../../config.js';
+import { settleHealthProbes } from '../health.js';
 
-export async function adminHealthRoutes(fastify) {
+export async function adminHealthRoutes(fastify, { probeTimeoutMs } = {}) {
   // ── GET /v1/admin/health — full system health snapshot ─────────────────────
   fastify.get('/v1/admin/health', async () => {
     const [
@@ -18,28 +19,26 @@ export async function adminHealthRoutes(fastify) {
       failureResult,
       queueWaitSummary,
       genLatencySummary
-    ] = await Promise.allSettled([
-      checkMongo(),
-      checkRedis(),
-      getPoolStats(),
-      getQueue().getJobCounts('waiting', 'active', 'completed', 'failed', 'delayed', 'paused'),
-      getAllSystemConfig(),
-      getFailureRateCount(5),
-      getMetricSummary('gemini_queue_wait_ms'),
-      getMetricSummary('gemini_request_duration_ms')
-    ]);
+    ] = await settleHealthProbes([
+      checkMongo,
+      checkRedis,
+      getPoolStats,
+      () => getQueue().getJobCounts('waiting', 'active', 'completed', 'failed', 'delayed', 'paused'),
+      getAllSystemConfig,
+      () => getFailureRateCount(5),
+      () => getMetricSummary('gemini_queue_wait_ms'),
+      () => getMetricSummary('gemini_request_duration_ms'),
+    ], probeTimeoutMs);
 
-    const cfg = configResult.status === 'fulfilled' ? configResult.value : {};
+    const configAvailable = configResult.status === 'fulfilled' && configResult.value !== null &&
+      typeof configResult.value === 'object' && !Array.isArray(configResult.value);
+    const cfg = configAvailable ? configResult.value : {};
     const failCount = failureResult.status === 'fulfilled' ? failureResult.value : 0;
-    const threshold = parseInt(cfg.alert_failure_threshold, 10) || 10;
+    const threshold = configAvailable ? (parseInt(cfg.alert_failure_threshold, 10) || 10) : null;
     const activeJobs = queueResult.status === 'fulfilled' ? queueResult.value.active : 0;
     const concurrency = nodeConfig.workerConcurrency || 1;
 
     // --- Sync Gauges for Real-time Monitoring ---
-    if (poolResult.status === 'fulfilled') {
-      activeKeysGauge.set(poolResult.value.active);
-      cooldownKeysGauge.set(poolResult.value.cooldown + poolResult.value.disabled);
-    }
     if (queueResult.status === 'fulfilled') {
       const q = queueResult.value;
       queueSizeGauge.set({ state: 'waiting' }, q.waiting);
@@ -53,8 +52,8 @@ export async function adminHealthRoutes(fastify) {
 
     // Determine System Pulse
     let pulse = 'healthy';
-    if (failCount > threshold * 2) pulse = 'critical';
-    else if (failCount > threshold || (activeJobs / concurrency) > 0.9) pulse = 'degraded';
+    if (threshold !== null && failCount > threshold * 2) pulse = 'critical';
+    else if (!configAvailable || (threshold !== null && failCount > threshold) || (activeJobs / concurrency) > 0.9) pulse = 'degraded';
 
     return {
       timestamp:     new Date().toISOString(),
@@ -73,11 +72,19 @@ export async function adminHealthRoutes(fastify) {
         alert_threshold:      threshold,
       },
       system_config: {
-        maintenance_mode:     cfg.maintenance_mode    === '1',
-        generation_enabled:   cfg.generation_enabled  === '1',
-        registration_enabled: cfg.registration_enabled === '1',
-        default_per_min:      parseInt(cfg.default_per_min, 10) || 60,
-        worker_concurrency:   concurrency,
+        ...(configAvailable ? {
+          maintenance_mode: cfg.maintenance_mode === '1',
+          generation_enabled: cfg.generation_enabled === '1',
+          registration_enabled: cfg.registration_enabled === '1',
+          default_per_min: parseInt(cfg.default_per_min, 10) || 60,
+        } : {
+          status: 'unavailable',
+          maintenance_mode: null,
+          generation_enabled: null,
+          registration_enabled: null,
+          default_per_min: null,
+        }),
+        worker_concurrency: concurrency,
       },
     };
   });

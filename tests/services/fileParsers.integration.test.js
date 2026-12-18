@@ -4,7 +4,7 @@ import * as XLSX from 'xlsx';
 import { parseFileToContent } from '../../src/services/fileParsers.js';
 
 describe('parseFileToContent() with SheetJS', () => {
-  it('parses a real workbook buffer with the installed SheetJS release', () => {
+  it('parses a real workbook buffer with the installed SheetJS release', async () => {
     const workbook = XLSX.utils.book_new();
     const worksheet = XLSX.utils.aoa_to_sheet([
       ['Name', 'Score'],
@@ -13,7 +13,7 @@ describe('parseFileToContent() with SheetJS', () => {
     XLSX.utils.book_append_sheet(workbook, worksheet, 'Results');
 
     const data = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }).toString('base64');
-    const result = parseFileToContent({
+    const result = await parseFileToContent({
       mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       data,
       name: 'results.xlsx',

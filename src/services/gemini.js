@@ -118,8 +118,12 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
 }
 
 /** The Decisions API accepts typed questions and returns a fixed option ID. */
-export function requestGeminiDecision(key, payload) {
-  return requestGeminiJson(key, '/v1beta/decisions', JSON.stringify(payload), 8000, { maxResponseBytes: 64 * 1024 });
+export function requestGeminiDecision(key, payload, { timeoutMs = 8000 } = {}) {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 8000) {
+    throw new TypeError('Decision timeout must be between 1 and 8000 milliseconds');
+  }
+  return requestGeminiJson(key, '/v1beta/decisions', JSON.stringify(payload), timeoutMs,
+    { maxResponseBytes: 64 * 1024, keyIsMaterial: true });
 }
 
 async function readBoundedJson(body, limit) {
@@ -236,50 +240,11 @@ export async function batchEmbedContents(key, model, texts, timeoutMs, transport
  * @param {object} options - { aspectRatio }
  * @returns {{ status: number, data: object, latencyMs: number }}
  */
-export async function generateImage(key, model, prompt, options = {}) {
-  const start = Date.now();
-  const providerKey = isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
-  const body = JSON.stringify({
+export async function generateImage(key, model, prompt, options = {}, timeoutMs = config.requestTimeoutMs) {
+  return requestGeminiJson(key, `/v1beta/models/${model}:generateContent`, JSON.stringify({
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    generationConfig: {
-      responseModalities: ['IMAGE', 'TEXT'],
-    },
-  });
-
-  let statusCode, resBody;
-  try {
-    ({ statusCode, body: resBody } = await pool.request({
-      method: 'POST',
-      path: `/v1beta/models/${model}:generateContent`,
-      headers: {
-        'content-type': 'application/json',
-        'x-goog-api-key': providerKey,
-      },
-      body,
-      signal: AbortSignal.timeout(config.requestTimeoutMs),
-    }));
-  } catch (err) {
-    if (isTimeoutError(err)) {
-      const timeoutErr = new Error('Request timed out');
-      timeoutErr.code = 'TIMEOUT';
-      timeoutErr.originalCode = err.code;
-      throw timeoutErr;
-    }
-    throw err;
-  }
-
-  try {
-    const rawData = await resBody.json();
-    signal?.throwIfAborted();
-    return { status: statusCode, data: rawData, latencyMs: Date.now() - start };
-  } catch {
-    if (signal?.aborted) {
-      resBody.destroy();
-      signal.throwIfAborted();
-    }
-    await resBody.dump().catch(() => {});
-    return { status: statusCode, data: null, parseError: true, latencyMs: Date.now() - start };
-  }
+    generationConfig: { responseModalities: ['IMAGE', 'TEXT'] },
+  }), timeoutMs, { signal: options.signal });
 }
 
 export function buildRequestBody(prompt, options = {}) {

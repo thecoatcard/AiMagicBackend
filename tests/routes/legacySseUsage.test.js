@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createLegacySseUsageObserver } from '../../src/routes/legacySseUsage.js';
+import { createLegacySseUsageObserver, projectHiddenTerminalMetadata } from '../../src/routes/legacySseUsage.js';
 
 const frame = value => 'data: ' + JSON.stringify(value) + '\r\n\r\n';
 const done = 'data: [DONE]\n\n';
@@ -15,6 +15,18 @@ function observe(...chunks) {
 }
 
 describe('legacy SSE sideband observation', () => {
+  it('drops hidden-only frames without public metadata and maps unrecognized terminal reasons to failure', () => {
+    expect(projectHiddenTerminalMetadata(output('fixture'))).toBeNull();
+    expect(projectHiddenTerminalMetadata({
+      candidates: [{ finishReason: 'fixture internal reason' }], usageMetadata: { totalTokenCount: -1 },
+    })).toEqual({ candidates: [{ finishReason: 'OTHER' }] });
+  });
+
+  it.each(['STOP', '[DONE]'])('does not count whitespace as output (%s)', end => {
+    const final = end === 'STOP' ? frame(terminal(end)) : done;
+    expect(observe(frame(output(' \t\n\u00a0')), final).succeeded).toBe(false);
+    expect(observe(frame(output(' \t')), frame(output(' x ')), final).succeeded).toBe(true);
+  });
   it('decodes arbitrarily split UTF-8, CRLF, and multiline data without retaining response text', () => {
     const encoded = Buffer.from('data: {"candidates":\r\ndata: [{"content":{"parts":[{"text":"café"}]}}]}\r\n\r\n' +
       frame(terminal('STOP')) + frame(usage({ candidatesTokenCount: 4 })));

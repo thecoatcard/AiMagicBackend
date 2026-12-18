@@ -13,6 +13,92 @@ describe('Tickets Integration', () => {
   const token = makeToken();
   const headers = { authorization: `Bearer ${token}` };
 
+  it.each([['missing', 404, 'NOT_FOUND'], ['uncertain', 503, 'TICKET_REPLY_UNCONFIRMED']])(
+    'does not confirm or notify a %s ticket reply', async (outcome, status, code) => {
+      const { appendMessage } = await import('../../src/db/tickets.js');
+      const { notifyTicketReply, notifyAdminNewTicket } = await import('../../src/services/notifications.js');
+      notifyTicketReply.mockClear();
+      notifyAdminNewTicket.mockClear();
+      if (outcome === 'missing') appendMessage.mockResolvedValueOnce(null);
+      else appendMessage.mockRejectedValueOnce(new Error('fixture DB write outcome unknown'));
+      const response = await app.inject({
+        method: 'POST', url: '/v1/tickets/ticket-001/messages',
+        headers: { authorization: 'Bearer ' + makeAdminToken() }, payload: { text: 'fixture reply' },
+      });
+      expect(response.statusCode).toBe(status);
+      expect(response.json().code).toBe(code);
+      expect(notifyTicketReply).not.toHaveBeenCalled();
+      expect(notifyAdminNewTicket).not.toHaveBeenCalled();
+    },
+  );
+
+  it('notifies only after an acknowledged reply and uses the updated ticket', async () => {
+    const { appendMessage } = await import('../../src/db/tickets.js');
+    const { notifyTicketReply } = await import('../../src/services/notifications.js');
+    notifyTicketReply.mockClear();
+    appendMessage.mockResolvedValueOnce({
+      id: 'ticket-001', user_email: 'user@test.com', subject: 'Updated subject', status: 'resolved',
+    });
+    const response = await app.inject({
+      method: 'POST', url: '/v1/tickets/ticket-001/messages',
+      headers: { authorization: 'Bearer ' + makeAdminToken() }, payload: { text: 'saved reply' },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(notifyTicketReply).toHaveBeenCalledOnce();
+    expect(notifyTicketReply).toHaveBeenCalledWith('user@test.com', expect.objectContaining({
+      subject: 'Updated subject', status: 'resolved', adminResponse: 'saved reply',
+    }));
+  });
+
+  it.each([
+    { method: 'GET', url: '/v1/tickets/ticket-001' },
+    { method: 'GET', url: '/v1/tickets/ticket-001/screenshot' },
+    { method: 'POST', url: '/v1/tickets/ticket-001/messages', payload: { text: 'fixture' } },
+  ])('reports a database outage without substituting not found for $url', async request => {
+    const { getTicketById } = await import('../../src/db/tickets.js');
+    getTicketById.mockRejectedValueOnce(Object.assign(new Error('Temporary storage failure'), {
+      code: 'TICKET_LOOKUP_UNAVAILABLE', statusCode: 503,
+    }));
+    const response = await app.inject({ ...request, headers });
+    expect(response.statusCode).toBe(503);
+    expect(response.json().code).toBe('TICKET_LOOKUP_UNAVAILABLE');
+  });
+
+  it('notifies once for an acknowledged status transition, not for a repeated patch', async () => {
+    const { updateTicket } = await import('../../src/db/tickets.js');
+    const { notifyTicketClosed } = await import('../../src/services/notifications.js');
+    notifyTicketClosed.mockClear();
+    const ticket = { id: 'ticket-001', user_email: 'user@test.com', subject: 'fixture', status: 'closed' };
+    updateTicket.mockResolvedValueOnce({ ticket, statusChanged: true })
+      .mockResolvedValueOnce({ ticket, statusChanged: false });
+    for (let i = 0; i < 2; i++) {
+      const res = await app.inject({
+        method: 'PATCH', url: '/v1/tickets/ticket-001',
+        headers: { authorization: 'Bearer ' + makeAdminToken() }, payload: { status: 'closed' },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual(ticket);
+    }
+    expect(notifyTicketClosed).toHaveBeenCalledOnce();
+  });
+
+  it('checks ownership before loading a bounded ticket message page', async () => {
+    const { getTicketById } = await import('../../src/db/tickets.js');
+    const url = '/v1/tickets/ticket-001?messages_offset=50&messages_limit=10';
+    getTicketById.mockClear();
+    getTicketById.mockResolvedValueOnce({ id: 'ticket-001', user_email: 'another@example.test' });
+    expect((await app.inject({ url, headers })).statusCode).toBe(403);
+    expect(getTicketById).toHaveBeenCalledExactlyOnceWith('ticket-001', { summary: true });
+    const owner = { id: 'ticket-001', user_email: 'user@test.com' };
+    getTicketById.mockResolvedValueOnce(owner).mockResolvedValueOnce({ ...owner, message_count: 61,
+      message_offset: 50, next_message_offset: 60, messages: [{ text: 'fixture reply' }], admin_notes: 'private fixture' });
+    const response = await app.inject({ url, headers });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ message_offset: 50, next_message_offset: 60 });
+    expect(response.json()).not.toHaveProperty('admin_notes');
+    expect(getTicketById).toHaveBeenLastCalledWith('ticket-001', { offset: 50, limit: 10 });
+  });
+
   it('shows internal notes only to ticket administrators', async () => {
     const { getTicketById, listTickets } = await import('../../src/db/tickets.js');
     const ticket = { id: 'ticket-001', user_email: 'user@test.com', admin_notes: 'internal fixture note' };

@@ -68,7 +68,7 @@ describe('createGeminiEmbedDispatch()', () => {
 
   it('uses known failure for a disabled or missing credential and sends no provider request', async () => {
     stores.getCredential.mockResolvedValue(null);
-    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null });
+    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: null, retryable: true });
     expect(stores.embed).not.toHaveBeenCalled();
   });
 
@@ -77,23 +77,28 @@ describe('createGeminiEmbedDispatch()', () => {
       status: 429,
       data: { error: secret, usageMetadata: { totalTokenCount: -1, promptTokenCount: 0 } },
     });
-    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: { source: 'observed', inputTokens: 0 } });
+    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: { source: 'observed', inputTokens: 0 },
+      providerStatus: 429, providerErrorClass: 'RATE_LIMITED', providerRateScope: 'minute', retryable: true });
   });
 
   it.each([
-    { status: 200, parseError: true },
     { status: 200, data: { embedding: { values: [0] } } },
     { status: 200, data: { embedding: { values: [0, NaN] } } },
     { status: 200, data: { embedding: { values: new Array(2) } } },
     { status: 200, data: { embedding: { values: [0, '0'] } } },
-  ])('leaves malformed success ambiguous instead of returning a vector', async providerResult => {
-    stores.embed.mockResolvedValue(providerResult);
+  ])('retains measured usage for a parsed but unusable vector', async providerResult => {
+    stores.embed.mockResolvedValue({ ...providerResult, data: { ...providerResult.data, usageMetadata: { totalTokenCount: 4 } } });
+    await expect(dispatch()).resolves.toEqual({ status: 'FAILED', usage: { source: 'observed', totalTokens: 4 } });
+  });
+
+  it('leaves a truncated or unreadable exchange ambiguous', async () => {
+    stores.embed.mockResolvedValue({ status: 200, parseError: true });
     await expect(dispatch()).rejects.toThrow('Gemini embedding dispatch did not confirm an outcome');
   });
 
   it('rejects a partial batch', async () => {
     stores.batch.mockResolvedValue({ status: 200, data: { embeddings: [{ values: [0, 1] }] } });
-    await expect(dispatch({ texts: ['one', 'two'] })).rejects.toThrow('Gemini embedding dispatch did not confirm an outcome');
+    await expect(dispatch({ texts: ['one', 'two'] })).resolves.toEqual({ status: 'FAILED', usage: null });
   });
 
   it('uses a fixed error if the upstream exchange aborts or fails', async () => {

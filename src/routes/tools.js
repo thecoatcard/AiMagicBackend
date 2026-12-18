@@ -49,7 +49,7 @@ export async function toolsRoutes(fastify) {
   // ── GET /v1/tools/:id/download — download a tool ───────────────────────────
   //   External type → 302 redirect to external_url
   //   ZIP type      → stream the file with Content-Disposition header
-  //   Both paths increment the download counter.
+  //   Archive delivery and external redirect intent are separate counters.
   fastify.get('/v1/tools/:id/download', async (request, reply) => {
     const tool = await getTool(request.params.id);
     if (!tool) {
@@ -63,11 +63,26 @@ export async function toolsRoutes(fastify) {
       return { error: 'Tool not found', id: request.params.id };
     }
 
-    // Increment download count only on successful delivery branches below
-    // (fire-and-forget — don't block the response). 404/502 paths skip it.
-    const bumpCount = () => incrementDownloadCount(tool.id).catch(err => {
-      fastify.log.warn({ err, toolId: tool.id }, '[tools] failed to increment download count');
-    });
+    const observeDelivery = (kind, stream) => {
+      if (request.method !== 'GET') return;
+      let readComplete = !stream || stream.readableEnded;
+      let readFailed = false;
+      stream?.once('end', () => { readComplete = true; });
+      stream?.once('error', () => { readFailed = true; });
+      const response = reply.raw;
+      const onFinish = () => {
+        response.removeListener('close', onClose);
+        if (response.statusCode !== (kind === 'redirect' ? 302 : 200) || !readComplete || readFailed) return;
+        // Server finish confirms sending, not that the user saved a file.
+        void incrementDownloadCount(tool.id, kind).catch(() => {
+          fastify.log.warn({ code: 'TOOL_DOWNLOAD_COUNTER_UNCONFIRMED', toolId: tool.id },
+            '[tools] failed to increment download count');
+        });
+      };
+      const onClose = () => response.removeListener('finish', onFinish);
+      response.once('finish', onFinish);
+      response.once('close', onClose);
+    };
 
     if (tool.type === 'external') {
       if (!tool.external_url) {
@@ -83,17 +98,17 @@ export async function toolsRoutes(fastify) {
       if (!target || !['https:', 'http:'].includes(target.protocol)) {
         return reply.code(502).send({ error: 'Invalid external tool URL' });
       }
-      bumpCount();
+      observeDelivery('redirect');
       return reply.redirect(target.href, 302);
     }
 
     // ZIP type — stream file
     const filename = tool.file_name ?? `${tool.name.replace(/\s+/g, '_')}.zip`;
-    reply.header('Content-Type', 'application/zip');
-    reply.header('Content-Disposition', `attachment; filename="${filename}"`);
-    if (tool.file_size) {
-      reply.header('Content-Length', tool.file_size);
-    }
+    const archiveHeaders = () => {
+      reply.header('Content-Type', 'application/zip');
+      reply.header('Content-Disposition', `attachment; filename="${filename}"`);
+      if (tool.file_size) reply.header('Content-Length', tool.file_size);
+    };
 
     if (tool.file_id) {
       // Stream from GridFS (New implementation)
@@ -107,7 +122,8 @@ export async function toolsRoutes(fastify) {
           }
         });
 
-        bumpCount();
+        archiveHeaders();
+        observeDelivery('archive', downloadStream);
         return reply.send(downloadStream);
       } catch (err) {
         reply.status(404);
@@ -115,8 +131,10 @@ export async function toolsRoutes(fastify) {
       }
     } else if (tool.file_path && existsSync(tool.file_path)) {
       // Stream from disk (Legacy implementation)
-      bumpCount();
-      return reply.send(createReadStream(tool.file_path));
+      const stream = createReadStream(tool.file_path);
+      archiveHeaders();
+      observeDelivery('archive', stream);
+      return reply.send(stream);
     } else {
       reply.status(404);
       return { error: 'Tool file not found on server', code: 'FILE_NOT_FOUND' };
