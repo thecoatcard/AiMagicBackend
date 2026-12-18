@@ -1,5 +1,6 @@
 import { getGatewayKeyHealthCounts } from '../../db/credentials.js';
 import { config } from '../../config.js';
+import { keyRing } from '../../gateway/fast/keyRing.js';
 import { peakCapacityShadow } from '../../gateway/peakCapacityShadow.js';
 
 /**
@@ -12,7 +13,7 @@ export async function adminGatewayKeyRoutes(fastify, { peakShadow = config.gatew
     try {
       const keys = await getGatewayKeyHealthCounts();
       try { peakShadow?.pool(keys); } catch { /* No change to the key health read. */ }
-      return { keys };
+      return { keys, replicaHealthWrites: keyRing.healthPersistence() };
     } catch (err) {
       request.log.error({ err }, '[admin] gateway key health read failed');
       return reply.code(503).send({ code: 'UNAVAILABLE', error: 'Key health is unavailable' });

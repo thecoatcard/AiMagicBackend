@@ -1,8 +1,5 @@
-import { redactDeveloperKey } from './requestSerializer.js';
-
 export function safeNotFoundHandler(request, reply) {
-  const { method, url } = request.raw;
-  const message = `Route ${method}:${redactDeveloperKey(url)} not found`;
+  const message = 'Route not found';
   request.log.info(message);
   return reply.code(404).send({ message, error: 'Not Found', statusCode: 404 });
 }
@@ -18,10 +15,10 @@ function sendRouterError(response, statusCode, code, message) {
 }
 
 export const safeRouterErrors = {
-  onBadUrl(path, _request, response) {
-    sendRouterError(response, 400, 'FST_ERR_BAD_URL', `'${redactDeveloperKey(path)}' is not a valid url component`);
+  onBadUrl(_path, _request, response) {
+    sendRouterError(response, 400, 'FST_ERR_BAD_URL', 'The request URL is invalid');
   },
-  onMaxParamLength(path, _request, response) {
-    sendRouterError(response, 414, 'FST_ERR_MAX_PARAM_LENGTH', `'${redactDeveloperKey(path)}' is exceeding the max param length`);
+  onMaxParamLength(_path, _request, response) {
+    sendRouterError(response, 414, 'FST_ERR_MAX_PARAM_LENGTH', 'A URL path segment exceeds the maximum length');
   },
 };

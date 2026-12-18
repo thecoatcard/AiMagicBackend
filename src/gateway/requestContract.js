@@ -37,6 +37,12 @@ function hasText(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/** Shared hard UTF-8 cap, optionally narrowed by a generation profile. */
+export function systemInstructionFits(value, maxBytes = CONTRACT_CAPS.systemInstructionBytes) {
+  return hasText(value) &&
+    Buffer.byteLength(value, 'utf8') <= Math.min(maxBytes, CONTRACT_CAPS.systemInstructionBytes);
+}
+
 /** Decoded size of a base64 string, or -1 when it is not strict base64. */
 export function decodedBase64Bytes(data) {
   if (typeof data !== 'string' || data.length === 0 || data.length % 4 !== 0 || !BASE64.test(data)) return -1;
@@ -78,8 +84,7 @@ export function parseGenerateInput(input) {
   const parsed = { text: input.text };
 
   if (Object.hasOwn(input, 'systemInstruction')) {
-    if (!hasText(input.systemInstruction) ||
-        Buffer.byteLength(input.systemInstruction, 'utf8') > CONTRACT_CAPS.systemInstructionBytes) return null;
+    if (!systemInstructionFits(input.systemInstruction)) return null;
     parsed.systemInstruction = input.systemInstruction;
   }
   if (Object.hasOwn(input, 'history')) {

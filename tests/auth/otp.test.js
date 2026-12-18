@@ -41,8 +41,17 @@ describe('persistOtp()', () => {
   beforeEach(() => { vi.clearAllMocks(); });
 
   it('should SET the OTP key with EX TTL (seconds)', async () => {
-    await persistOtp('User@Test.com', '123456');
+    const before = Date.now();
+    const receipt = await persistOtp('User@Test.com', '123456');
     expect(mockRedis.set).toHaveBeenCalledWith('otp:user@test.com', '123456', 'EX', 600);
+    expect(receipt.expiresAtMs).toBeGreaterThanOrEqual(before + 600_000);
+    expect(receipt.expiresAtMs).toBeLessThanOrEqual(Date.now() + 600_000);
+  });
+
+  it('rejects a missing storage acknowledgment before touching the attempts window', async () => {
+    mockRedis.set.mockResolvedValueOnce(null);
+    await expect(persistOtp('user@test.com', '123456', 'coatcard')).rejects.toThrow('not acknowledged');
+    expect(mockRedis.expire).not.toHaveBeenCalled();
   });
 
   it('rejects a missing storage acknowledgment before touching the attempts window', async () => {

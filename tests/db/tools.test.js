@@ -81,7 +81,9 @@ describe('deleteTool()', () => {
   it('keeps the file when metadata deletion fails', async () => {
     const { getToolsBucket } = await import('../../src/db/gridfs.js');
     mockDb.collection('tools').findOneAndDelete.mockRejectedValueOnce(new Error('write failed'));
-    await expect(deleteTool('507f1f77bcf86cd799439011')).rejects.toThrow('write failed');
+    await expect(deleteTool('507f1f77bcf86cd799439011')).rejects.toMatchObject({
+      statusCode: 503, code: 'TOOL_STORAGE_UNAVAILABLE',
+    });
     expect(getToolsBucket).not.toHaveBeenCalled();
   });
 
@@ -89,6 +91,31 @@ describe('deleteTool()', () => {
     mockDb.collection('tools').findOne.mockResolvedValue({ _id: 'id', file_id: null });
     mockDb.collection('tools').findOneAndDelete.mockResolvedValue({ file_id: null });
     expect(await deleteTool('507f1f77bcf86cd799439011')).toBe(true);
+  });
+});
+
+describe('Tool storage outcomes', () => {
+  const id = '507f1f77bcf86cd799439011';
+
+  it('distinguishes absent tools from an unavailable lookup', async () => {
+    const col = mockDb.collection('tools');
+    col.findOne.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('fixture offline'));
+    await expect(getTool(id)).resolves.toBeNull();
+    await expect(getTool(id)).rejects.toMatchObject({ statusCode: 503, code: 'TOOL_STORAGE_UNAVAILABLE' });
+  });
+
+  it('returns a typed conflict for a known duplicate metadata write', async () => {
+    const col = mockDb.collection('tools');
+    col.findOneAndUpdate.mockRejectedValueOnce(Object.assign(new Error('fixture duplicate'), { code: 11000 }));
+    await expect(updateTool(id, { name: 'fixture' })).rejects.toMatchObject({ statusCode: 409, code: 'DUPLICATE_NAME' });
+  });
+
+  it('reports storage failure distinctly when toggling or deleting', async () => {
+    const col = mockDb.collection('tools');
+    col.findOneAndUpdate.mockRejectedValueOnce(new Error('fixture offline'));
+    col.findOneAndDelete.mockRejectedValueOnce(new Error('fixture offline'));
+    await expect(toggleToolActive(id)).rejects.toMatchObject({ statusCode: 503, code: 'TOOL_STORAGE_UNAVAILABLE' });
+    await expect(deleteTool(id)).rejects.toMatchObject({ statusCode: 503, code: 'TOOL_STORAGE_UNAVAILABLE' });
   });
 });
 
@@ -100,8 +127,24 @@ describe('incrementDownloadCount()', () => {
     expect(await incrementDownloadCount('507f1f77bcf86cd799439011')).toBe(5);
   });
 
+  it('stores redirects in their own counter', async () => {
+    const col = mockDb.collection('tools');
+    col.findOneAndUpdate.mockResolvedValueOnce({ redirect_count: 5 });
+    await expect(incrementDownloadCount('507f1f77bcf86cd799439011', 'redirect')).resolves.toBe(5);
+    expect(col.findOneAndUpdate).toHaveBeenLastCalledWith(expect.anything(), { $inc: { redirect_count: 1 } },
+      { returnDocument: 'after', projection: { redirect_count: 1 } });
+  });
+
   it('should return null for invalid id', async () => {
-    mockDb.collection('tools').findOneAndUpdate.mockRejectedValue(new Error('bad'));
     expect(await incrementDownloadCount('invalid')).toBeNull();
+    expect(mockDb.collection('tools').findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it('lets callers observe a failed counter write separately from a missing record', async () => {
+    const attempted = mockDb.collection('tools').findOneAndUpdate;
+    const error = new Error('fixture storage unavailable');
+    attempted.mockRejectedValueOnce(error).mockResolvedValueOnce(null);
+    await expect(incrementDownloadCount('507f1f77bcf86cd799439011')).rejects.toBe(error);
+    await expect(incrementDownloadCount('507f1f77bcf86cd799439011')).resolves.toBeNull();
   });
 });

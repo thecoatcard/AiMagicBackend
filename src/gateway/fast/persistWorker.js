@@ -1,36 +1,16 @@
 // Background worker: reads persist jobs from the Redis stream and writes them to MongoDB.
 // Every write is idempotent (keyed by request_id and attempt id), so a job can be replayed safely.
 import { hostname } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
+import { getDb } from '../../db/client.js';
 import { config } from '../../config.js';
 import { persistPressureShadow } from '../persistPressureShadow.js';
 import { confirmedDeadLetterCategory, deadLetterShadow } from '../deadLetterShadow.js';
 import { readPersistAge, usageFreshnessShadow } from '../usageFreshnessShadow.js';
-import { isDeepStrictEqual } from 'node:util';
-import { getDb } from '../../db/client.js';
 import { buildGatewayUsageEvent } from '../../db/gatewayUsageEvents.js';
 import { getRedis, redisEvents } from '../../redis/client.js';
-import { runScript } from '../../redis/scripts.js';
 import { PERSIST_DEAD_STREAM, PERSIST_STREAM } from './fastStore.js';
-
-const GROUP = 'gateway-persist';
-const BATCH = 100;
-const BLOCK_MS = 2_000;
-const RECLAIM_IDLE_MS = 60_000;
-const RECLAIM_EVERY_MS = 30_000;
-const MAX_DELIVERIES = 5;
-
-// Both streams live on the same standalone Redis. Keep the pending check, review copy, then
-// acknowledgement in one script so a failed XADD stops before ACK and an uncertain response
-// can be retried without adding another dead copy once the original is no longer pending.
-const QUARANTINE_USAGE_CONFLICT_LUA = `
-  local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
-  if #pending == 0 then return 0 end
-  local copy = redis.call('XADD', KEYS[2], 'MAXLEN', '~', 10000, '*',
-    'id', ARGV[2], 'error', ARGV[3], 'job', ARGV[4])
-  redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
-  redis.call('XDEL', KEYS[1], ARGV[2])
-  return copy
-`;
+import { runScript } from '../../redis/scripts.js';
 
 class UsageEventConflict extends Error {
   constructor() {
@@ -39,6 +19,24 @@ class UsageEventConflict extends Error {
   }
 }
 
+const GROUP = 'gateway-persist';
+const BATCH = 100;
+const BLOCK_MS = 2_000;
+const RECLAIM_IDLE_MS = 60_000;
+const RECLAIM_EVERY_MS = 30_000;
+const MAX_DELIVERIES = 5;
+
+// Unlike MULTI, a failed XADD in this script stops before ACK/deletion.
+// Check pending first so a repeated call after an uncertain reply cannot add another copy.
+const DEAD_LETTER_LUA = `
+  local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+  if #pending == 0 then return 0 end
+  local copy = redis.call('XADD', KEYS[2], 'MAXLEN', '~', 10000, '*',
+    'id', ARGV[2], 'error', ARGV[3], 'job', ARGV[4])
+  redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+  redis.call('XDEL', KEYS[1], ARGV[2])
+  return copy
+`;
 
 // The job carries usage in its stored form (snake_case). The event writer takes the input form (camelCase).
 export function toInputUsage(usage) {
@@ -144,10 +142,11 @@ function usageEvent(job, attempt) {
 
 // Inserts events unordered. An event that already exists is fine when identical (a replayed job).
 async function insertUsageEvents(collection, events) {
-  if (!events.length) return;
+  if (!events.length) return false;
   try {
-    await collection.insertMany(events, { ordered: false, writeConcern: { w: 'majority' } });
-    return;
+    const result = await collection.insertMany(events, { ordered: false, writeConcern: { w: 'majority' } });
+    if (result?.acknowledged !== true) throw new Error('Gateway usage writes were not acknowledged');
+    return true;
   } catch (error) {
     const writeErrors = [error?.writeErrors ?? []].flat();
     if (error?.code !== 11000 || !writeErrors.length || writeErrors.some(item => item.code !== 11000)) throw error;
@@ -164,25 +163,14 @@ async function insertUsageEvents(collection, events) {
       if (!found) throw new Error('Duplicate gateway usage event is not majority committed');
       if (!isDeepStrictEqual(event, found)) throw new UsageEventConflict();
     }
+    return true;
   }
 }
 
 /** Writes jobs to MongoDB, one bulk call per collection. Safe to run again for the same jobs. */
-export async function persistJobs(jobs, { db, pressure = config.gatewayDecisionShadowEnabled ? persistPressureShadow : null,
+export async function persistJobs(jobs, { db, log = console,
+  pressure = config.gatewayDecisionShadowEnabled ? persistPressureShadow : null,
   freshness = config.gatewayDecisionShadowEnabled ? usageFreshnessShadow : null } = {}) {
-  const started = pressure ? performance.now() : 0;
-  try {
-    await persistVerifiedJobs(jobs, db);
-  } catch (error) {
-    try { if (pressure && jobs.length) pressure.write(performance.now() - started, false); } catch { /* observation only */ }
-    throw error;
-  }
-  try { if (pressure && jobs.length) pressure.write(performance.now() - started, true); } catch { /* observation only */ }
-  try { if (freshness) for (const job of jobs) if (job.attempts.length) freshness.observe('durable', job.request_id); }
-  catch { /* observation only */ }
-}
-
-async function persistVerifiedJobs(jobs, db) {
   if (!jobs.length) return;
   const database = db ?? await getDb();
   const attemptOps = [];
@@ -196,12 +184,26 @@ async function persistVerifiedJobs(jobs, db) {
       events.set(event._id, event);
     }
   }
-  // An immutable event conflict must not apply mutable request/attempt state from the rejected job.
-  await insertUsageEvents(database.collection('gateway_usage_events'), [...events.values()]);
-  await Promise.all([
-    database.collection('gateway_requests').bulkWrite(jobs.map(requestOperation), { ordered: false }),
-    attemptOps.length && database.collection('gateway_provider_attempts').bulkWrite(attemptOps, { ordered: false }),
-  ]);
+  const operations = jobs.map(requestOperation);
+  const started = pressure ? performance.now() : 0;
+  const record = completed => {
+    try { pressure?.write(performance.now() - started, completed); }
+    catch { /* Never change persistence, acknowledgement or retry behavior. */ }
+  };
+  let usageAcknowledged;
+  try {
+    usageAcknowledged = await insertUsageEvents(database.collection('gateway_usage_events'), [...events.values()]);
+    await Promise.all([
+      database.collection('gateway_requests').bulkWrite(operations, { ordered: false }),
+      attemptOps.length && database.collection('gateway_provider_attempts').bulkWrite(attemptOps, { ordered: false }),
+    ]);
+  } catch (error) {
+    record(false);
+    throw error;
+  }
+  record(true);
+  try { if (freshness && usageAcknowledged === true) for (const item of jobs) if (item.attempts?.length) freshness.observe('durable', item.request_id); }
+  catch { /* No changes to the Mongo result or Redis acknowledgement. */ }
 }
 
 /** Writes one job to MongoDB. Safe to run again for the same job. */
@@ -214,23 +216,30 @@ export function isPersistBacklogHigh(backlog) {
   return backlog.length !== null && backlog.length > PERSIST_BACKLOG_ALERT;
 }
 
-async function probeBacklogCount(probe) {
+const BACKLOG_PROBE_TIMEOUT_MS = 750;
+async function readBacklogCount(probe, timeoutMs) {
+  let timer;
   try {
-    const value = await probe();
-    const count = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+    const raw = await Promise.race([
+      Promise.resolve().then(probe),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); }),
+    ]);
+    const count = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
     return Number.isSafeInteger(count) && count >= 0 ? count : null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-/** Stream length and unacknowledged entries, for health checks. Unknown probes are null. Never throws. */
-export async function getPersistBacklog(redis) {
+/** A stalled count must not mask a healthy sibling, and unknown is never zero. */
+export async function getPersistBacklog(redis, timeoutMs = BACKLOG_PROBE_TIMEOUT_MS) {
   try {
-    const client = redis ?? getRedis();
+    const connection = redis ?? getRedis();
     const [length, pending] = await Promise.all([
-      probeBacklogCount(() => client.xlen(PERSIST_STREAM)),
-      probeBacklogCount(async () => (await client.xpending(PERSIST_STREAM, GROUP))?.[0]),
+      readBacklogCount(() => connection.xlen(PERSIST_STREAM), timeoutMs),
+      readBacklogCount(async () => (await connection.xpending(PERSIST_STREAM, GROUP))?.[0], timeoutMs),
     ]);
     return { length, pending };
   } catch {
@@ -238,75 +247,69 @@ export async function getPersistBacklog(redis) {
   }
 }
 
-export async function getPersistBacklogAge(redis) {
-  let timer;
-  try {
-    return await Promise.race([
-      Promise.resolve().then(() => readPersistAge(redis ?? getRedis(), PERSIST_STREAM)),
-      new Promise(resolve => { timer = setTimeout(() => resolve(null), 750); }),
-    ]);
-  } catch { return null; }
-  finally { clearTimeout(timer); }
+export function getPersistBacklogAge(redis) {
+  return readBacklogCount(() => readPersistAge(redis ?? getRedis(), PERSIST_STREAM), BACKLOG_PROBE_TIMEOUT_MS);
+}
+
+// Do not delete an entry if Redis cannot acknowledge it first. MULTI executes
+// later commands even if one command returned an error.
+const ACK_PERSISTED_LUA = `
+  local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], unpack(ARGV, 2))
+  local removed = redis.call('XDEL', KEYS[1], unpack(ARGV, 2))
+  return {acknowledged, removed}
+`;
+
+async function acknowledgePersisted(redis, ids) {
+  const receipt = await runScript(redis, ACK_PERSISTED_LUA, 1, PERSIST_STREAM, GROUP, ...ids);
+  if (!Array.isArray(receipt) || receipt.length !== 2 ||
+      !receipt.every(count => Number.isSafeInteger(count) && count >= 0 && count <= ids.length)) {
+    throw new Error('Persisted stream cleanup was not acknowledged');
+  }
 }
 
 function parseJob(fields) {
   try { return JSON.parse(fields[fields.indexOf('job') + 1]); } catch { return null; }
 }
 
-async function quarantineUsageConflict(redis, id, fields, log) {
-  try {
-    const copy = await runScript(redis, QUARANTINE_USAGE_CONFLICT_LUA, 2, PERSIST_STREAM, PERSIST_DEAD_STREAM,
-      GROUP, id, 'USAGE_EVENT_CONFLICT', fields[fields.indexOf('job') + 1]);
-    if (copy === 0) return; // A previous delivery already cleared the pending entry.
-    if (typeof copy !== 'string' || !/^\d+-\d+$/.test(copy)) throw new Error('Quarantine was not acknowledged');
-    log.error?.('[gateway] persist usage event conflict quarantined', { id, code: 'USAGE_EVENT_CONFLICT' });
-  } catch {
-    // It may have committed despite an uncertain response. Do not separately acknowledge;
-    // a later delivery will safely retry the script if Redis still shows the entry as pending.
-    log.warn?.('[gateway] persist usage conflict quarantine unconfirmed', { id, code: 'USAGE_EVENT_CONFLICT' });
-  }
-}
-
 // One entry at a time: leave a failure pending so it is retried after the idle time, then moved to the dead stream.
-async function handle(redis, id, fields, { persistOne, log,
-  deadShadow = config.gatewayDecisionShadowEnabled ? deadLetterShadow : null }) {
+async function handle(redis, id, fields, { persistOne, log, deadShadow }) {
   const job = parseJob(fields);
   try {
     if (!job) throw new Error('Unreadable persist job');
     await persistOne(job);
   } catch (error) {
-    if (error instanceof UsageEventConflict) {
-      await quarantineUsageConflict(redis, id, fields, log);
-      return;
-    }
     const [entry] = await redis.xpending(PERSIST_STREAM, GROUP, id, id, 1).catch(() => []);
     const deliveries = Number(entry?.[3] ?? 1);
-    if (!job || deliveries >= MAX_DELIVERIES) {
-      const receipt = await redis.multi()
-        .xadd(PERSIST_DEAD_STREAM, 'MAXLEN', '~', 10_000, '*', 'id', id, 'error', String(error?.message).slice(0, 300),
-          'job', fields[fields.indexOf('job') + 1] ?? '')
-        .xack(PERSIST_STREAM, GROUP, id).xdel(PERSIST_STREAM, id).exec();
+    if (!job || error instanceof UsageEventConflict || deliveries >= MAX_DELIVERIES) {
+      const reason = !job ? 'UNREADABLE_JOB' : 'PERSIST_RETRY_LIMIT';
+      let moved = false;
       try {
-        const confirmed = Array.isArray(receipt) && receipt.length === 3 && receipt.every(row => Array.isArray(row) && row[0] === null)
-          && typeof receipt[0][1] === 'string' && /^\d+-\d+$/.test(receipt[0][1])
-          && Number(receipt[1][1]) === 1 && Number(receipt[2][1]) === 1;
-        deadShadow?.observe(confirmed ? confirmedDeadLetterCategory(job, error) : 'unconfirmed');
-      } catch { /* observation only */ }
-      log.error?.('[gateway] persist job moved to the dead stream', { id });
+        const copy = await runScript(redis, DEAD_LETTER_LUA, 2, PERSIST_STREAM, PERSIST_DEAD_STREAM,
+          GROUP, id, reason, fields[fields.indexOf('job') + 1] ?? '');
+        if (copy === 0) return; // no longer pending
+        if (typeof copy !== 'string' || !/^\d+-\d+$/.test(copy)) throw new Error('Dead-letter write unconfirmed');
+        moved = true;
+        try { deadShadow?.observe(confirmedDeadLetterCategory(job, error)); } catch { /* Shadow evidence only. */ }
+        log.error?.('[gateway] persist job moved to the dead stream', { id, reason });
+      } catch {
+        try { if (!moved) deadShadow?.observe('unconfirmed'); } catch { /* Shadow evidence only. */ }
+        log.warn?.('[gateway] persist dead-letter move unconfirmed', { id, reason });
+      }
     } else {
       log.warn?.('[gateway] persist job failed, will retry', { id, deliveries });
     }
     return;
   }
-  await redis.multi().xack(PERSIST_STREAM, GROUP, id).xdel(PERSIST_STREAM, id).exec();
+  await acknowledgePersisted(redis, [id]);
 }
 
 /**
  * Persists stream entries together and acks them in one transaction. If the batch write fails, each entry
  * goes through the one-at-a-time path so a single bad job cannot block the rest.
  */
-export async function processEntries(redis, entries, { persistMany = persistJobs, persistOne = persistJob, log = console } = {}) {
-  const single = { persistOne, log };
+export async function processEntries(redis, entries, { persistMany = persistJobs, persistOne = persistJob, log = console,
+  deadShadow = config.gatewayDecisionShadowEnabled ? deadLetterShadow : null } = {}) {
+  const single = { persistOne, log, deadShadow };
   const valid = [];
   for (const [id, fields] of entries) {
     const job = parseJob(fields);
@@ -317,14 +320,12 @@ export async function processEntries(redis, entries, { persistMany = persistJobs
   try {
     await persistMany(valid.map(item => item.job), { log });
   } catch (error) {
-    if (!(error instanceof UsageEventConflict)) {
-      log.warn?.('[gateway] persist batch failed, retrying one job at a time', { size: valid.length, message: error?.message });
-    }
+    log.warn?.('[gateway] persist batch failed, retrying one job at a time', { size: valid.length, message: error?.message });
     for (const { id, fields } of valid) await handle(redis, id, fields, single);
     return;
   }
   const ids = valid.map(item => item.id);
-  await redis.multi().xack(PERSIST_STREAM, GROUP, ...ids).xdel(PERSIST_STREAM, ...ids).exec();
+  await acknowledgePersisted(redis, ids);
 }
 
 /**

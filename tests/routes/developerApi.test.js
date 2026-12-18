@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import { PassThrough } from 'node:stream';
 import Redis from 'ioredis';
+import { MongoClient } from 'mongodb';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../../src/config.js';
 import { generateApiKey, hashApiKey } from '../../src/developer/apiKeys.js';
@@ -21,9 +22,13 @@ const mocks = vi.hoisted(() => ({
     lease: vi.fn(), material: vi.fn(), release: vi.fn(), select: vi.fn(),
     selectCached: vi.fn(), cachedMaterial: vi.fn(), blockApi: vi.fn(), drop: vi.fn(),
   },
-  redis: null, quotaRedis: null, systemConfig: {}, routingRead: vi.fn(async () => ({})),
+  redis: null, mongoDb: null, quotaRedis: null, systemConfig: {}, routingRead: vi.fn(async () => ({})),
   quarantineKey: vi.fn(), rateCheck: vi.fn(),
 }));
+vi.mock('../../src/db/client.js', async original => {
+  const actual = await original();
+  return { ...actual, getDb: () => mocks.mongoDb ?? actual.getDb() };
+});
 vi.mock('../../src/redis/client.js', async original => ({
   ...await original(), getRedis: () => mocks.quotaRedis ?? mocks.redis ?? {
     status: 'end', hget: async (_hash, field) => mocks.systemConfig[field] ?? null,
@@ -198,6 +203,23 @@ afterAll(async () => {
 });
 
 describe('Developer API inference routes', () => {
+  it('blocks new completion and embedding work but keeps model listing available', async () => {
+    mocks.systemConfig.generation_enabled = '0';
+    for (const [path, payload] of [
+      ['/chat/completions', chat], ['/chat/completions', { ...chat, stream: true }],
+      ['/embeddings', { model: embeddingModel, input: 'fixture' }],
+    ]) {
+      const res = await inject(app, path, all.key, payload);
+      expect(res.statusCode).toBe(503);
+      expect(res.json()).toMatchObject({ error: { code: 'generation_disabled' } });
+    }
+    expect(gateway.prepare).not.toHaveBeenCalled();
+    expect(gateway.prepareStream).not.toHaveBeenCalled();
+    expect(gateway.prepareEmbed).not.toHaveBeenCalled();
+    expect(mocks.admit).not.toHaveBeenCalled();
+    expect((await inject(app, '/models', all.key)).statusCode).toBe(200);
+  });
+
   it('uses owner limits in admission and omits headers for a disabled token cap', async () => {
     mocks.systemConfig = {
       developer_api_hourly_requests: '250',
@@ -238,13 +260,37 @@ describe('Developer API inference routes', () => {
     });
   });
 
-  it('generates a UUID for a missing, invalid, or secret idempotency header', async () => {
-    for (const id of [undefined, 'invalid key', all.key]) {
-      const response = await inject(app, '/chat/completions', all.key, chat, id ? { 'idempotency-key': id } : {});
-      expect(response.statusCode).toBe(200);
-      expect(mocks.admit.mock.lastCall[0].request.idempotencyKey).toMatch(/^[\da-f-]{36}$/);
+  it('preserves the usage-status marker through chat and embedding JSON serialization', async () => {
+    gateway.prepare.mockImplementationOnce(async ({ profile }) => ({
+      ...prepared(profile), dispatch: async () => ({ status: 'SUCCEEDED', value: 'No usage receipt' }),
+    }));
+    gateway.prepareEmbed.mockImplementationOnce(async ({ profile }) => ({
+      ...prepared(profile), dispatch: async () => ({ status: 'SUCCEEDED', value: { embeddings: [[1, 0]] } }),
+    }));
+    const reply = await inject(app, '/chat/completions', all.key, chat);
+    expect(reply.statusCode).toBe(200);
+    expect(reply.json()).toMatchObject({
+      usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }, aimagic_usage_status: 'unavailable',
+    });
+    const embedding = await inject(app, '/embeddings', all.key, { model: 'aimagic-embed', input: 'example' });
+    expect(embedding.statusCode).toBe(200);
+    expect(embedding.json()).toMatchObject({
+      usage: { prompt_tokens: 0, total_tokens: 0 }, aimagic_usage_status: 'unavailable',
+    });
+  });
+
+  it('only creates an idempotency key when the client omitted it', async () => {
+    const response = await inject(app, '/chat/completions', all.key, chat);
+    expect(response.statusCode).toBe(200);
+    expect(mocks.admit.mock.lastCall[0].request.idempotencyKey).toMatch(/^[\da-f-]{36}$/);
+
+    for (const id of ['invalid key', all.key]) {
+      const rejected = await inject(app, '/chat/completions', all.key, chat, { 'idempotency-key': id });
+      expect(rejected.statusCode).toBe(400);
+      expect(rejected.json().error.code).toBe('invalid_idempotency_key');
+      expect(rejected.body).not.toContain(id);
     }
-    expect(new Set(mocks.admit.mock.calls.map(([args]) => args.request.idempotencyKey)).size).toBe(3);
+    expect(mocks.admit).toHaveBeenCalledTimes(1);
   });
 
   it('returns 404 for an unknown alias without reflecting it', async () => {
@@ -316,6 +362,27 @@ describe('Developer API inference routes', () => {
       ], usage: { prompt_tokens: 10, total_tokens: 13 },
     });
     checkRateHeaders(response.headers);
+  });
+
+  it('reports truncated JSON output as length rather than a natural stop', async () => {
+    gateway.prepare.mockResolvedValueOnce({ ...prepared(GATEWAY_CAPABILITY_PROFILES.api.api_generate),
+      dispatch: async () => ({ status: 'SUCCEEDED', value: 'partial', finishReason: 'MAX_TOKENS' }),
+    });
+    const response = await inject(app, '/chat/completions', all.key, chat);
+    expect(response.statusCode).toBe(200);
+    expect(response.json().choices[0]).toMatchObject({ finish_reason: 'length', message: { content: 'partial' } });
+  });
+
+  it('reports an uncertain provider outcome without inviting an SDK retry', async () => {
+    const dispatch = vi.fn(async () => { throw new Error(upstreamDetail); });
+    gateway.prepare.mockResolvedValueOnce({ ...prepared(GATEWAY_CAPABILITY_PROFILES.api.api_generate), dispatch });
+    const outcome = await inject(app, '/chat/completions', all.key, chat);
+    expect(outcome.statusCode).toBe(409);
+    expect(outcome.headers['x-should-retry']).toBe('false');
+    expect(outcome.headers['x-request-id']).toBe(requestId);
+    expect(outcome.json().error.code).toBe('outcome_unknown');
+    expect(outcome.body).not.toContain(upstreamDetail);
+    expect(dispatch).toHaveBeenCalledOnce();
   });
 
   it('maps quota denial, replays, conflicts and upstream errors to public errors', async () => {
@@ -480,7 +547,7 @@ describe('Developer API production cache reads', () => {
       expect(result.statusCode).toBe(200);
       expect(result.json().choices[0].message.content).toBe('retried');
       expect(mocks.routingRead).toHaveBeenCalledOnce();
-      expect(mocks.quarantineKey).toHaveBeenCalledExactlyOnceWith(credentialId, 'KEY_INVALID');
+      expect(mocks.quarantineKey).toHaveBeenCalledExactlyOnceWith(credentialId, 'KEY_INVALID', { operationId: expect.any(String) });
       expect(generateContent).toHaveBeenCalledTimes(2);
     } finally {
       routing.resolve({});
@@ -491,6 +558,21 @@ describe('Developer API production cache reads', () => {
 });
 
 describe('Developer API streams', () => {
+  it('uses length for a stream that reached the provider token ceiling', async () => {
+    const prepare = gateway.prepareStream.getMockImplementation();
+    gateway.prepareStream.mockImplementationOnce(async (...args) => {
+      const result = await prepare(...args);
+      const original = result.createDispatch;
+      return { ...result, createDispatch: sink => async context => {
+        const outcome = await original(sink)(context);
+        return { ...outcome, finishReason: 'MAX_TOKENS' };
+      } };
+    });
+    const result = await inject(app, '/chat/completions', all.key, { ...chat, stream: true });
+    expect(result.statusCode).toBe(200);
+    expect(events(result.body).find(chunk => chunk.choices?.[0]?.finish_reason)?.choices[0].finish_reason).toBe('length');
+  });
+
   it('returns JSON after a provider deadline even when Redis stalls before SSE starts', async () => {
     const pending = Promise.withResolvers();
     const readQuota = vi.fn(() => pending.promise);
@@ -525,12 +607,13 @@ describe('Developer API streams', () => {
     client.setTimeout(1000, () => client.destroy(new Error('No response before the test deadline')));
     try {
       const response = await responded;
-      expect(response.statusCode).toBe(503);
+      expect(response.statusCode).toBe(409);
+      expect(response.headers['x-should-retry']).toBe('false');
       expect(response.headers['content-type']).toContain('application/json');
       expect(response.headers['x-ratelimit-remaining-tokens']).toBe('0');
       let body = '';
       for await (const chunk of response) body += chunk.toString();
-      expect(JSON.parse(body).error.code).toBe('service_unavailable');
+      expect(JSON.parse(body).error.code).toBe('outcome_unknown');
       pending.resolve([[null, '7,9'], [null, 10_000]]);
       expect(await settledStart.promise).toBe('cancelled');
       expect(readQuota).toHaveBeenCalledOnce();
@@ -557,6 +640,23 @@ describe('Developer API streams', () => {
     expect(chunks[1].choices[0].delta.content + chunks[2].choices[0].delta.content).toBe('Hello!');
     expect(chunks[3].choices).toEqual([{ index: 0, delta: {}, finish_reason: 'stop' }]);
     if (includeUsage) expect(chunks[4]).toMatchObject({ choices: [], usage: publicUsage });
+  });
+
+  it('keeps unavailable usage distinct from reported zero on the final SSE usage chunk', async () => {
+    gateway.prepareStream.mockImplementationOnce(async ({ profile }) => ({
+      ...prepared(profile), limits,
+      createDispatch: sink => async () => {
+        await sink.start(requestId, upstreamDetail);
+        await sink.delta('Reply without counters');
+        return { status: 'SUCCEEDED' };
+      },
+    }));
+    const result = await inject(app, '/chat/completions', all.key, { ...chat, stream: true, stream_options: { include_usage: true } });
+    const chunks = events(result.body);
+    expect(chunks.at(-1)).toBe('[DONE]');
+    expect(chunks.at(-2)).toMatchObject({
+      choices: [], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }, aimagic_usage_status: 'unavailable',
+    });
   });
 
   it('reserves space for a sanitized error frame and DONE when an event bound is hit', async () => {
@@ -617,8 +717,17 @@ describe('Developer API streams', () => {
 });
 
 const fixtureUrl = process.env.GATEWAY_TEST_REDIS_URL;
-describe.skipIf(!fixtureUrl)('Developer API with real account quota and key RPM', () => {
+const fixtureMongo = process.env.GATEWAY_TEST_MONGO_URL;
+describe.skipIf(!fixtureUrl || !fixtureMongo)('Developer API with real account quota and key RPM', () => {
+  let mongo;
   beforeAll(async () => {
+    const dbUrl = new URL(fixtureMongo);
+    if (dbUrl.protocol !== 'mongodb:' || dbUrl.hostname !== '127.0.0.1' || !dbUrl.port ||
+        dbUrl.username || dbUrl.password || dbUrl.search || dbUrl.hash) {
+      throw new Error('Use a disposable loopback Mongo fixture with an explicit port');
+    }
+    mongo = await new MongoClient(fixtureMongo, { serverSelectionTimeoutMS: 3000 }).connect();
+    mocks.mongoDb = mongo.db('developer_api_runtime_fixture_' + randomUUID().replaceAll('-', ''));
     const url = new URL(fixtureUrl);
     if (url.protocol !== 'redis:' || url.hostname !== '127.0.0.1' || !url.port || url.pathname !== '/9') {
       throw new Error('Set GATEWAY_TEST_REDIS_URL to a dedicated Redis fixture on 127.0.0.1 with an explicit port and database 9');
@@ -627,9 +736,12 @@ describe.skipIf(!fixtureUrl)('Developer API with real account quota and key RPM'
     await mocks.redis.ping();
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     mocks.redis?.disconnect();
     mocks.redis = null;
+    await mocks.mongoDb?.dropDatabase();
+    mocks.mongoDb = null;
+    await mongo?.close();
   });
 
   it('enforces independent key RPM but draws tokens from one shared account window', async () => {

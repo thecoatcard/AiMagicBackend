@@ -63,12 +63,16 @@ it('forwards busy SSE unchanged while logging only the last genuine cumulative t
   await expectOutcome('success');
 });
 
-it('reports text-only early EOF as an error without changing bytes or inventing usage', async () => {
+it('reports text-only early EOF without changing the provider prefix or inventing usage', async () => {
   const wire = 'data: {"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}\n\n';
   vi.mocked(streamGenerateContent).mockResolvedValueOnce({ status: 200, bodyStream: Readable.from(split(wire)) });
   const response = await call();
   expect(response.statusCode).toBe(200);
-  expect(response.body).toBe(': ok\n\n' + wire);
+  expect(response.body.startsWith(': ok\n\n' + wire)).toBe(true);
+    const suffix = response.body.slice(6 + wire.length);
+    const terminal = suffix.trim().match(/^data: (.+)$/);
+    expect(terminal).not.toBeNull();
+    expect(JSON.parse(terminal[1])).toMatchObject({ code: 'STREAM_ERROR', request_id: expect.any(String) });
   await expectOutcome('error');
   expect(vi.mocked(logRequest).mock.calls[0][0]).not.toHaveProperty('usage_metadata');
 });
@@ -95,11 +99,15 @@ it.each([
   ['wrong terminal shape', 'data: {"finishReason":"STOP","candidates":[]}\n\n'],
   ['provider refusal followed by DONE', 'data: {"candidates":[{"finishReason":"SAFETY"}]}\n\ndata: [DONE]\n\n'],
   ['error after otherwise valid finish reason', 'data: {"candidates":[{"content":{"parts":[{"text":"fixture"}]},"finishReason":"STOP"}]}\n\ndata: {"error":"fixture"}\n\n'],
-])('does not record success for %s and forwards the original body', async (_case, wire) => {
+])('does not record success for %s and preserves the provider prefix before the terminal error', async (_case, wire) => {
   vi.mocked(streamGenerateContent).mockResolvedValueOnce({ status: 200, bodyStream: Readable.from(split(wire)) });
   const response = await call();
   expect(response.statusCode).toBe(200);
-  expect(response.body).toBe(': ok\n\n' + wire);
+  expect(response.body.startsWith(': ok\n\n' + wire)).toBe(true);
+    const suffix = response.body.slice(6 + wire.length);
+    const terminal = suffix.trim().match(/^data: (.+)$/);
+    expect(terminal).not.toBeNull();
+    expect(JSON.parse(terminal[1])).toMatchObject({ code: 'STREAM_ERROR', request_id: expect.any(String) });
   await expectOutcome('error');
   expect(streamGenerateContent).toHaveBeenCalledOnce();
 });

@@ -107,7 +107,7 @@ Set `stream: true` in the chat request and use `curl -N` to see the events as th
 
 Set `stream_options: { "include_usage": true }` to receive a usage chunk with `choices: []` before `[DONE]` on success. A stream failure after the headers may send an `error` object followed by `[DONE]`. Treat an error frame or an interrupted connection as an incomplete result.
 
-Chat usage includes `prompt_tokens`, `completion_tokens`, and `total_tokens`. Embedding usage includes `prompt_tokens` and `total_tokens`. Missing component counts default to zero. If the total is missing, it is computed from the available components.
+Chat usage includes `prompt_tokens`, `completion_tokens`, and `total_tokens`. Embedding usage includes `prompt_tokens` and `total_tokens`. Missing component counts default to zero for SDK compatibility. If the total is missing, it is computed from the available components. Check the optional `aimagic_usage_status` on JSON results or the requested final SSE usage chunk: `unavailable` means no valid counters, `partial` means some components are missing, and `estimated` means the available components are estimates. A genuine reported zero does not get an unavailable marker.
 
 ## Errors and idempotency
 

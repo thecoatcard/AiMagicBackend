@@ -37,20 +37,31 @@ async function waitFor(check, ms = 4000) {
   throw new Error('condition not met in time');
 }
 
-async function boot({ limits = {}, enabled = true, storeOptions = {}, authTtlMs = 3_600_000, upstreamOptions = {} } = {}) {
-  const stores = createFakeLiveDeps(storeOptions);
+async function boot({ limits = {}, enabled = true, storeOptions = {}, authTtlMs = 3_600_000, upstreamOptions = {},
+  generationAdmissionProblem, override, sharedStores, sharedMemory } = {}) {
+  const stores = sharedStores ?? createFakeLiveDeps(storeOptions);
   const ctx = { ...stores, upstreams: [], authTtlMs, upstreamOptions };
-  const memory = createMemoryTicketBackend();
+  const memory = sharedMemory ?? createMemoryTicketBackend();
   const options = {
-    profiles,
+    profiles, generationAdmissionProblem,
     ticketStore: createLiveTicketStore({ backend: memory }),
     durability: createLiveDurability(stores.deps),
     getLiveSession: async ({ sessionId, accountEmail, installationId, product }) => {
       const record = stores.state.sessions.get(sessionId);
       if (!record || record.accountEmail !== accountEmail.toLowerCase() ||
           record.installationId !== installationId || record.product !== product) return null;
-      return { session_id: sessionId, state: record.state, close_reason: record.reason };
+      return { session_id: sessionId, state: record.state, close_reason: record.reason,
+        cancel_requested_at: record.cancel_requested_at };
     },
+    requestCancellation: async ({ sessionId, accountEmail, installationId, product }) => {
+      const record = stores.state.sessions.get(sessionId);
+      if (record?.state !== 'OPEN' || record.accountEmail !== accountEmail.toLowerCase() ||
+          record.installationId !== installationId || record.product !== product) return null;
+      record.cancel_requested_at ??= new Date();
+      return { ...record };
+    },
+    readCancellations: async ids => ids.filter(id => stores.state.sessions.get(id)?.cancel_requested_at),
+    cancellationPollMs: 25,
     authExpiryMs: () => Date.now() + ctx.authTtlMs,
     checkAuthorization: async () => ctx.authorized !== false,
     validateAccessToken: async token => ctx.validate?.(token) ?? ctx.tokens?.[token] ?? { valid: false },
@@ -66,6 +77,7 @@ async function boot({ limits = {}, enabled = true, storeOptions = {}, authTtlMs 
       },
     }),
   };
+  Object.assign(options, override?.(options, ctx));
   const app = Fastify();
   app.register(async scope => {
     scope.addHook('preHandler', async request => {
@@ -97,6 +109,75 @@ async function createSession(t, { user = userA, payload = body, key = `key-${++k
   });
   return { status: response.status, json: await response.json(), headers: response.headers };
 }
+
+it('blocks new Live sessions before a ticket or upstream is created when generation is disabled', async () => {
+  const t = await boot({ generationAdmissionProblem: async () => ({ code: 'GENERATION_DISABLED', error: 'Disabled' }) });
+  const response = await createSession(t);
+  expect(response.status).toBe(503);
+  expect(response.json.code).toBe('GENERATION_DISABLED');
+  expect(t.state.sessions.size).toBe(0);
+  expect(t.upstreams).toHaveLength(0);
+});
+
+it.each(['flags', 'auth', 'prepare', 'admit', 'ticket'])('bounds Live %s and fences late results before upgrade', async stage => {
+  let unblock;
+  let entered = false;
+  let discarded = false;
+  const gate = new Promise(resolve => { unblock = resolve; });
+  const hold = async fn => {
+    entered = true;
+    await gate;
+    return fn();
+  };
+  const t = await boot({ override: ({ authExpiryMs, prepareLive, durability, ticketStore }) => ({
+    admissionTimeoutMs: 120,
+    ...(stage === 'flags' && { generationAdmissionProblem: () => hold(() => undefined) }),
+    ...(stage === 'auth' && { authExpiryMs: request => hold(() => authExpiryMs(request)) }),
+    ...(stage === 'prepare' && { prepareLive: input => hold(() => prepareLive(input)) }),
+    ...(stage === 'admit' && { durability: { ...durability,
+      admit: input => hold(() => durability.admit({ ...input, signal: undefined })) } }),
+    ...(stage === 'ticket' && { ticketStore: { ...ticketStore,
+      issue: (...args) => hold(() => ticketStore.issue(...args)),
+      discard: async id => { discarded = true; return ticketStore.discard(id); },
+    } }),
+  }) });
+  const response = await createSession(t);
+  expect(entered).toBe(true);
+  expect(response.status).toBe(503);
+  expect(response.json).not.toHaveProperty('ticket');
+  unblock();
+  if (stage === 'admit' || stage === 'ticket') {
+    await waitFor(() => t.state.releases.credential === 1 && (stage !== 'ticket' || discarded));
+    expect([...t.state.sessions.values()]).toEqual([expect.objectContaining({ state: 'CANCELLED' })]);
+  } else {
+    await new Promise(resolve => setImmediate(resolve));
+    expect(t.state.sessions.size).toBe(0);
+  }
+  expect(t.upstreams).toHaveLength(0);
+});
+
+it('cancels a late quota reservation without beginning Live credential or provider work', async () => {
+  let unblock;
+  let entered = false;
+  const gate = new Promise(resolve => { unblock = resolve; });
+  const t = await boot({ override: (_o, { deps }) => {
+    const reserve = deps.reserveGatewayQuota.getMockImplementation();
+    deps.reserveGatewayQuota.mockImplementation(async scope => {
+      entered = true;
+      await gate;
+      return reserve(scope);
+    });
+    return { admissionTimeoutMs: 120 };
+  } });
+  const response = await createSession(t);
+  expect(entered).toBe(true);
+  expect(response.status).toBe(503);
+  unblock();
+  await waitFor(() => t.state.releases.reservation === 1);
+  expect([...t.state.states.values()]).toEqual(['CANCELLED']);
+  expect(t.deps.acquireGatewayCredential).not.toHaveBeenCalled();
+  expect(t.upstreams).toHaveLength(0);
+});
 
 /** Real loopback WebSocket client that records everything it receives. */
 function connect(t, ticket, { protocols, path = '/v1/ai/live/connect', headers } = {}) {
@@ -420,6 +501,56 @@ describe('live gateway integration', () => {
     expect(t.state.events[0].status).toBe('FAILED');
   });
 
+  it.each(['deadline', 'disconnect', 'drain'])('settles a spent Live ticket when optional auth is held: %s', async outcome => {
+    let enterAuth;
+    let authorize;
+    const entered = new Promise(resolve => { enterAuth = resolve; });
+    const t = await boot({ override: () => ({ upgradeTimeoutMs: 300 }) });
+    t.validate = () => {
+      enterAuth();
+      return new Promise(resolve => { authorize = resolve; });
+    };
+    const created = await createSession(t);
+    expect(created.status).toBe(201);
+    const client = connect(t, created.json.ticket, { headers: { authorization: 'Bearer fixture' } });
+    await entered;
+    if (outcome === 'disconnect') client.ws.terminate();
+    if (outcome === 'drain') await t.relay.drain();
+    if (outcome === 'deadline') expect(await client.rejected).toBe(503);
+    await waitFor(() => t.state.releases.credential === 1);
+    const [session] = t.state.sessions.values();
+    expect(session.state).toBe('CANCELLED');
+    expect(session.reason).toBe({ deadline: 'upgrade_timeout', disconnect: 'upgrade_disconnected', drain: 'drained' }[outcome]);
+    authorize({ valid: true, ...userA });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(t.upstreams).toHaveLength(0);
+    expect(t.state.releases.reservation).toBe(1);
+  });
+
+  it('finalizes a ticket consumed after the upgrade deadline without starting a provider', async () => {
+    let unblock;
+    let entered = false;
+    const gate = new Promise(resolve => { unblock = resolve; });
+    const t = await boot({ override: ({ ticketStore }) => ({ upgradeTimeoutMs: 300, ticketStore: {
+      ...ticketStore,
+      consume: async ticket => {
+        entered = true;
+        await gate;
+        return ticketStore.consume(ticket);
+      },
+    } }) });
+    const created = await createSession(t);
+    expect(created.status).toBe(201);
+    const client = connect(t, created.json.ticket);
+    expect(await client.rejected).toBe(503);
+    expect(entered).toBe(true);
+    expect(t.state.releases.credential).toBe(0);
+    unblock();
+    await waitFor(() => t.state.releases.credential === 1);
+    expect([...t.state.sessions.values()]).toEqual([expect.objectContaining({ state: 'CANCELLED', reason: 'upgrade_timeout' })]);
+    expect(t.upstreams).toHaveLength(0);
+  });
+
   it('drains active sessions on server shutdown and refuses new ones', async () => {
     const t = await boot();
     const { client } = await openSession(t);
@@ -493,6 +624,43 @@ describe('live gateway integration', () => {
     const t = await boot({ storeOptions: { denyReserve: true } });
     expect((await createSession(t)).status).toBe(429);
     expect(t.upstreams).toHaveLength(0);
+  });
+
+  it('delivers a scoped remote cancellation to the replica owning an active Live session', async () => {
+    const shared = { sharedStores: createFakeLiveDeps(), sharedMemory: createMemoryTicketBackend() };
+    const ownerReplica = await boot(shared);
+    const controlReplica = await boot(shared);
+    const { created, client } = await openSession(ownerReplica);
+    const cancel = user => fetch(controlReplica.base + '/v1/ai/live/sessions/' + created.session_id, {
+      method: 'DELETE', headers: { 'x-test-user': JSON.stringify(user) },
+    });
+    expect((await cancel(userB)).status).toBe(404);
+    expect(ownerReplica.state.sessions.get(created.session_id).cancel_requested_at).toBeUndefined();
+    const requested = await cancel(userA);
+    expect(requested.status).toBe(202);
+    expect(await requested.json()).toEqual({ session_id: created.session_id, state: 'OPEN', cancel_requested: true });
+    await waitFor(() => ownerReplica.state.releases.credential === 1);
+    expect(await client.closed).not.toBeNull();
+    expect(ownerReplica.state.sessions.get(created.session_id).state).toBe('CANCELLED');
+    expect(ownerReplica.state.events).toHaveLength(1);
+    expect((await cancel(userA)).status).toBe(200);
+  });
+
+  it('prevents provider setup after a different replica cancels an unused ticket', async () => {
+    const shared = { sharedStores: createFakeLiveDeps(), sharedMemory: createMemoryTicketBackend() };
+    const creator = await boot(shared);
+    const control = await boot(shared);
+    const { json } = await createSession(creator);
+    const requested = await fetch(control.base + '/v1/ai/live/sessions/' + json.session_id, {
+      method: 'DELETE', headers: { 'x-test-user': JSON.stringify(userA) },
+    });
+    expect((await requested.json()).cancel_requested).toBe(true);
+    const client = connect(control, json.ticket);
+    expect([401, 403]).toContain(await client.rejected);
+    await waitFor(() => creator.state.releases.credential === 1);
+    expect(creator.upstreams).toHaveLength(0);
+    expect(control.upstreams).toHaveLength(0);
+    expect(creator.state.events).toHaveLength(1);
   });
 
   it('releases an unused ticket immediately on owner cancellation before upgrade', async () => {

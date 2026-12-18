@@ -12,7 +12,9 @@ function makeRedisConnection() {
   const url = getActiveRedisUrl();
   console.info(`[Queue] Connecting to Redis: ${url.split('@').pop()}`);
   return new IORedis(url, {
-    maxRetriesPerRequest: null, // required by BullMQ
+    maxRetriesPerRequest: 1,
+    enableOfflineQueue: false,
+    commandTimeout: 5_000,
     enableReadyCheck: false,
   });
 }
@@ -60,7 +62,7 @@ async function closeQueueNow() {
     } catch (err) {
       closeError = err;
     } finally {
-      if (connection) await connection.quit().catch(() => {});
+      if (connection) await connection.quit().catch(() => connection.disconnect());
     }
     if (closeError) throw closeError;
   }
@@ -76,10 +78,12 @@ export function closeQueue() {
 redisEvents.on('failover', async () => {
   console.info('[Queue] Resetting queue due to Redis failover...');
   const shouldRestart = _queueDesired;
-  _queueLifecycle = _queueLifecycle.then(async () => {
+  const reset = async () => {
     await closeQueueNow();
     if (shouldRestart && _queueDesired) getQueue();
-  });
+  };
+  // A prior rejected close must not suppress later failover work.
+  _queueLifecycle = _queueLifecycle.then(reset, reset);
   await _queueLifecycle.catch(err => {
     console.error('[Queue] Failover reset failed:', err);
   });

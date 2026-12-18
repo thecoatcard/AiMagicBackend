@@ -1,4 +1,5 @@
 import { AUDIO_IN_BYTES_PER_MS, AUDIO_OUT_BYTES_PER_MS } from './liveConstants.js';
+import { systemInstructionFits } from '../requestContract.js';
 
 const NAME = /^[a-z][a-z0-9_-]{0,63}$/;
 const ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -6,7 +7,6 @@ const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const IMAGE_MIME = new Set(['image/jpeg', 'image/png']);
 const MAX_TOKEN_CHARS = 8192;
 const MAX_TEXT_CHARS = 32_768;
-const MAX_CLEANUP_SYSTEM_CHARS = 16_384;
 
 const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value) &&
   [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -26,7 +26,7 @@ function image(value, maxChars) {
  * rebuilt frame (only known fields), or { ok: false, code } where code is
  * INVALID_FRAME or FRAME_TOO_LARGE. Ordering rules live in the session.
  */
-export function parseClientControlFrame(text, { maxMessageBytes }) {
+export function parseClientControlFrame(text, { maxMessageBytes, maxCleanupSystemBytes }) {
   if (Buffer.byteLength(text) > maxMessageBytes) return { ok: false, code: 'FRAME_TOO_LARGE' };
   let frame;
   try { frame = JSON.parse(text); } catch { return { ok: false, code: 'INVALID_FRAME' }; }
@@ -45,8 +45,11 @@ export function parseClientControlFrame(text, { maxMessageBytes }) {
       if (frame.cleanup === undefined) return { ok: true, frame: { type: 'audio_end' } };
       const spec = frame.cleanup;
       if (!isPlain(spec) || !exactKeys(spec, ['system']) || typeof spec.system !== 'string' ||
-          spec.system.trim().length === 0 || spec.system.length > MAX_CLEANUP_SYSTEM_CHARS) return bad;
-      return { ok: true, frame: { type: 'audio_end', cleanup: { system: spec.system } } };
+          spec.system.trim().length === 0) return bad;
+      // Optional cleanup may be unavailable without invalidating the end of speech.
+      const cleanup = systemInstructionFits(spec.system, maxCleanupSystemBytes)
+        ? { system: spec.system } : { tooLarge: true };
+      return { ok: true, frame: { type: 'audio_end', cleanup } };
     }
     case 'ping':
       if (!exactKeys(frame, ['type', 'id']) || (frame.id !== undefined && !ID.test(frame.id))) return bad;
@@ -81,7 +84,7 @@ export function toClientFrame(frame, { maxMessageBytes, toolNames }) {
   if (!isPlain(frame)) return null;
   switch (frame.type) {
     case 'audio':
-      return Buffer.isBuffer(frame.data) && frame.data.length > 0 ? { binary: frame.data } : null;
+      return Buffer.isBuffer(frame.data) && frame.data.length > 0 && frame.data.length % 2 === 0 ? { binary: frame.data } : null;
     case 'transcript':
       if (!['input', 'output'].includes(frame.role) || typeof frame.text !== 'string' || frame.text.length > MAX_TEXT_CHARS) return null;
       return { json: { type: 'transcript', role: frame.role, text: frame.text, final: frame.final === true,
@@ -91,7 +94,7 @@ export function toClientFrame(frame, { maxMessageBytes, toolNames }) {
         ? { json: { type: 'text', text: frame.text } } : null;
     case 'tool_call': {
       if (!ID.test(frame.call_id ?? '') || !NAME.test(frame.name ?? '') || !isPlain(frame.args)) return null;
-      if (!toolNames.has(frame.name)) return { denied: 'TOOL_NOT_ALLOWED' };
+      if (!toolNames.has(frame.name)) return { denied: 'TOOL_NOT_ALLOWED', callId: frame.call_id, name: frame.name };
       const json = { type: 'tool_call', call_id: frame.call_id, name: frame.name, args: frame.args };
       return Buffer.byteLength(JSON.stringify(json)) <= maxMessageBytes ? { json } : null;
     }

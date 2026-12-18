@@ -60,13 +60,27 @@ export async function createTool(data) {
   return serialize({ ...doc, _id: result.insertedId });
 }
 
+function toolStorageError(cause, write = false) {
+  if (write && cause?.code === 11000) return Object.assign(new Error('A tool with that name already exists', { cause }), {
+    statusCode: 409, code: 'DUPLICATE_NAME',
+  });
+  return Object.assign(new Error('Tool data is temporarily unavailable. Please try again shortly.', { cause }), {
+    statusCode: 503, code: 'TOOL_STORAGE_UNAVAILABLE',
+  });
+}
+
+function validToolId(id) {
+  return typeof id === 'string' && /^[a-f0-9]{24}$/i.test(id);
+}
+
 export async function getTool(id) {
+  if (!validToolId(id)) return null;
   try {
     const db = await getDb();
     const doc = await db.collection('tools').findOne({ _id: new ObjectId(id) });
     return serialize(doc);
-  } catch {
-    return null;
+  } catch (err) {
+    throw toolStorageError(err);
   }
 }
 
@@ -92,6 +106,10 @@ export async function listTools({ activeOnly = false, limit = 50, skip = 0, tag 
  * Update mutable fields of a tool.
  */
 export async function updateTool(id, updates) {
+  if (!validToolId(id)) return null;
+  if (updates.file_id && !ObjectId.isValid(updates.file_id)) {
+    throw Object.assign(new Error('Invalid tool file ID'), { statusCode: 400, code: 'INVALID_FILE_ID' });
+  }
   try {
     const db = await getDb();
     const $set = { updated_at: new Date() };
@@ -111,12 +129,13 @@ export async function updateTool(id, updates) {
       { returnDocument: 'after' },
     );
     return serialize(result);
-  } catch {
-    return null;
+  } catch (err) {
+    throw toolStorageError(err, true);
   }
 }
 
 export async function toggleToolActive(id) {
+  if (!validToolId(id)) return null;
   try {
     const db = await getDb();
     // Use aggregation pipeline update to atomically toggle is_active without TOCTOU race
@@ -128,15 +147,20 @@ export async function toggleToolActive(id) {
       { returnDocument: 'after' },
     );
     return serialize(result);
-  } catch {
-    return null;
+  } catch (err) {
+    throw toolStorageError(err, true);
   }
 }
 
 export async function deleteTool(id) {
-  if (!ObjectId.isValid(id)) return false;
-  const db = await getDb();
-  const doc = await db.collection('tools').findOneAndDelete({ _id: new ObjectId(id) });
+  if (!validToolId(id)) return false;
+  let doc;
+  try {
+    const db = await getDb();
+    doc = await db.collection('tools').findOneAndDelete({ _id: new ObjectId(id) });
+  } catch (err) {
+    throw toolStorageError(err, true);
+  }
   if (!doc) return false;
 
   if (doc.file_id) {
@@ -153,16 +177,14 @@ export async function deleteTool(id) {
 /**
  * Atomically increment download_count and return new count.
  */
-export async function incrementDownloadCount(id) {
-  try {
-    const db = await getDb();
-    const result = await db.collection('tools').findOneAndUpdate(
-      { _id: new ObjectId(id) },
-      { $inc: { download_count: 1 } },
-      { returnDocument: 'after', projection: { download_count: 1 } },
-    );
-    return result?.download_count ?? null;
-  } catch {
-    return null;
-  }
+export async function incrementDownloadCount(id, kind = 'archive') {
+  if (!validToolId(id)) return null;
+  const counter = kind === 'redirect' ? 'redirect_count' : 'download_count';
+  const db = await getDb();
+  const result = await db.collection('tools').findOneAndUpdate(
+    { _id: new ObjectId(id) },
+    { $inc: { [counter]: 1 } },
+    { returnDocument: 'after', projection: { [counter]: 1 } },
+  );
+  return result?.[counter] ?? null;
 }

@@ -1,3 +1,23 @@
+/** Worker start and ready publication are synchronous after the last drain check. */
+export async function finishBootstrap({ bootstrap, isDraining, warmQuota, startWorkers }) {
+  await bootstrap();
+  if (isDraining()) return false;
+  await warmQuota();
+  if (isDraining()) return false;
+  startWorkers();
+  return true;
+}
+
+/** A rejected cleanup must not stop subsequent cleanup steps. */
+export async function runShutdownSteps(steps, onError) {
+  let clean = true;
+  for (const [name, stop] of steps) {
+    try { await stop(); }
+    catch (err) { clean = false; onError(name, err); }
+  }
+  return clean;
+}
+
 export async function initializePersistence({
   getDb,
   ensureIndexes,

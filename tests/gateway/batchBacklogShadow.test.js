@@ -4,7 +4,7 @@ import { createBatchBacklogShadow } from '../../src/gateway/batchBacklogShadow.j
 import { evaluateOpsShadow } from '../../src/gateway/opsShadowPlaybook.js';
 import { modelRecommendationRoutes } from '../../src/routes/modelRecommendation.js';
 
-const state = { counts: { waiting: 40, active: 5 }, paused: false, concurrency: 5 };
+const state = { counts: { waiting: 40, active: 5 }, paused: false, fleetConcurrency: 5 };
 function window(obs, { age = 300, capped = 0, responses = 30 } = {}) {
   for (let i = 0; i < 30; i++) {
     const slot = obs.started(age);
@@ -19,11 +19,26 @@ it('does not turn a missing, paused or empty queue into a recommendation', () =>
   expect(obs.snapshot(state)).toBeNull();
   t += 300_000;
   window(obs, { age: 12000, capped: 7 });
-  for (const override of [{ paused: true }, { paused: undefined }, { concurrency: 0 }, { counts: { waiting: 0, active: 5 } },
+  for (const override of [{ paused: true }, { paused: undefined }, { counts: { waiting: 0, active: 5 } },
     { counts: { waiting: -1, active: 5 } }, { counts: { waiting: 3 } }]) {
     expect(obs.snapshot({ ...state, ...override })).toBeNull();
   }
   expect(obs.snapshot(state)).toMatchObject({ id: 13, samples: 30, stats: { queueAgeMs: 16000, baselineQueueAgeMs: 500 } });
+});
+
+it('does not mistake a shared queue count for one worker\'s utilization', () => {
+  let t = 2000;
+  const obs = createBatchBacklogShadow({ now: () => t });
+  window(obs);
+  t += 300_000;
+  window(obs, { age: 12000 });
+  const counts = { waiting: 20, active: 8 };
+  const uncertain = obs.snapshot({ counts, paused: false, concurrency: 5 });
+  expect(uncertain.stats.workerUtilization).toBeNull();
+  expect(evaluateOpsShadow(uncertain, { now: () => t }).baseline).toBe('observe');
+  const known = obs.snapshot({ counts, paused: false, fleetConcurrency: 10 });
+  expect(known.stats.workerUtilization).toBe(.8);
+  expect(evaluateOpsShadow(known, { now: () => t }).baseline).toBe('observe');
 });
 
 it('rejects missing provider coverage and receipts arriving outside their first-start window', () => {

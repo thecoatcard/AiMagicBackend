@@ -18,39 +18,6 @@ const provider = () => ({ status: 200, bodyStream: Readable.from([
   'data: {"candidates":[{"content":{"parts":[{"text":"Fixture response"}]},"finishReason":"STOP"}]}\n\n',
 ]) });
 
-it('keeps signed streaming tool results on their explicit model and allows portable fallback', async () => {
-  const app = await buildTestServer();
-  const dispatch = vi.mocked(streamGenerateContent);
-  dispatch.mockClear();
-  const call = { id: 'call_1', name: 'lookup', args: {} };
-  const send = (model, thoughtSignature) => app.inject({
-    method: 'POST', url: '/v1/generate/stream',
-    headers: { authorization: 'Bearer ' + makeToken({ client: 'coatcard' }) },
-    payload: {
-      model, thinkingBudget: 0,
-      history: [{ role: 'user', text: 'lookup' }, { role: 'model', parts: [{ functionCall: call, thoughtSignature }] }],
-      parts: [{ functionResponse: { id: call.id, name: call.name, response: { output: 'Z41' } } }],
-      tools: [{ functionDeclarations: [{ name: call.name }] }],
-    },
-  });
-  try {
-    const missing = await send(undefined, 'native');
-    expect(missing.statusCode).toBe(400);
-    expect(missing.json().code).toBe('SIGNED_HISTORY_MODEL_REQUIRED');
-    expect(dispatch).not.toHaveBeenCalled();
-    dispatch.mockResolvedValueOnce({ status: 503 });
-    expect((await send('test-model', 'native')).statusCode).toBe(503);
-    expect(dispatch).toHaveBeenCalledTimes(1);
-    dispatch.mockClear().mockResolvedValueOnce({ status: 503 }).mockResolvedValueOnce(provider());
-    vi.mocked(getBestModel).mockResolvedValueOnce('fallback-1').mockResolvedValueOnce('test-model');
-    const portable = await send(undefined, 'skip_thought_signature_validator');
-    expect(portable.statusCode).toBe(200);
-    expect(portable.body).toContain('Fixture response');
-    expect(dispatch.mock.calls.map(args => args[1])).toEqual(['fallback-1', 'test-model']);
-    expect(dispatch.mock.calls[1][3].parts[0].functionResponse.id).toBe(call.id);
-  } finally { dispatch.mockReset(); await app.close(); }
-});
-
 it('OBS-15 assigns an opaque not-admitted receipt to a request validation failure, without a provider attempt', async () => {
   const app = await buildTestServer();
   vi.mocked(logRequest).mockClear();

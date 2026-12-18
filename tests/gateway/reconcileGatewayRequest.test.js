@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   getDb: vi.fn(),
   finishProviderAttempt: vi.fn(),
   transitionAdmission: vi.fn(),
+  expireRetry: vi.fn(),
   finalizeGatewayReservation: vi.fn(),
   releaseGatewayCredential: vi.fn(),
 }));
@@ -15,6 +16,7 @@ vi.mock('../../src/db/client.js', () => ({ getDb: mocks.getDb }));
 vi.mock('../../src/db/admissions.js', async importOriginal => ({
   ...await importOriginal(),
   transitionAdmission: mocks.transitionAdmission,
+  expireGatewayRetryPlan: mocks.expireRetry,
 }));
 vi.mock('../../src/db/providerAttempts.js', async importOriginal => ({
   ...await importOriginal(),
@@ -86,6 +88,27 @@ beforeEach(() => {
 });
 
 describe('reconcileGatewayRequest', () => {
+  it('records an expired and still-unclaimed retry as unresolved without making provider or lease decisions', async () => {
+    mocks.readRequest.mockResolvedValueOnce({ ...request, retry_plan: {
+      state: 'pending', token: leaseToken, expires_at: new Date(0),
+    } });
+    mocks.expireRetry.mockResolvedValueOnce({ status: 'transitioned' });
+    await expect(reconcileGatewayRequest(requestId)).resolves.toEqual({
+      status: 'reconciled', requestId, state: 'UNRESOLVED', reason: 'retry_plan_expired', leaseReleased: false,
+    });
+    expect(mocks.expireRetry).toHaveBeenCalledExactlyOnceWith({ requestId, token: leaseToken });
+    expect(mocks.readAttempt).not.toHaveBeenCalled();
+    expect(mocks.finalizeGatewayReservation).not.toHaveBeenCalled();
+    expect(mocks.releaseGatewayCredential).not.toHaveBeenCalled();
+  });
+
+  it('flags old unfenced evidence without settling the request', async () => {
+    mocks.readEvent.mockResolvedValueOnce({ ...event, retry_planned: true, status: 'FAILED', occurred_at: new Date(0) });
+    await expect(reconcileGatewayRequest(requestId)).resolves.toEqual({ status: 'review_required', requestId });
+    expect(mocks.transitionAdmission).not.toHaveBeenCalled();
+    expect(mocks.expireRetry).not.toHaveBeenCalled();
+  });
+
   it('repairs both MongoDB writes from the final event, then releases the exact lease', async () => {
     await expect(reconcileGatewayRequest(requestId)).resolves.toEqual({
       status: 'reconciled', requestId, state: 'SUCCEEDED',
@@ -109,6 +132,21 @@ describe('reconcileGatewayRequest', () => {
     expect(mocks.finishProviderAttempt.mock.invocationCallOrder[0]).toBeLessThan(mocks.transitionAdmission.mock.invocationCallOrder[0]);
     expect(mocks.transitionAdmission.mock.invocationCallOrder[0]).toBeLessThan(mocks.finalizeGatewayReservation.mock.invocationCallOrder[0]);
     expect(mocks.transitionAdmission.mock.invocationCallOrder[0]).toBeLessThan(mocks.releaseGatewayCredential.mock.invocationCallOrder[0]);
+  });
+
+  it('does not start another settlement write after shutdown during an acknowledged write', async () => {
+    const controller = new AbortController();
+    mocks.finishProviderAttempt.mockImplementationOnce(async () => {
+      controller.abort();
+      return { status: 'finished', attempt: { ...attempt, state: 'SUCCEEDED' } };
+    });
+    await expect(reconcileGatewayRequest(requestId, { signal: controller.signal })).resolves.toEqual({
+      status: 'cancelled', requestId,
+    });
+    expect(mocks.finishProviderAttempt).toHaveBeenCalledOnce();
+    expect(mocks.transitionAdmission).not.toHaveBeenCalled();
+    expect(mocks.finalizeGatewayReservation).not.toHaveBeenCalled();
+    expect(mocks.releaseGatewayCredential).not.toHaveBeenCalled();
   });
 
   it('repairs an event-first partial write without changing its recorded usage', async () => {

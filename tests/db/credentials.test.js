@@ -39,6 +39,7 @@ import {
   createEncryptedCredential,
   disableCredential,
   cooldownCredential,
+  confirmCredentialHealth,
   ensureCredentialIndexes,
   getGatewayKeyHealthCounts,
   quarantineCredential,
@@ -284,6 +285,21 @@ describe('gateway key health', () => {
     expect(state.credentials[0]).toMatchObject({ quarantined: true, quarantine_reason: 'KEY_LEAKED' });
     await expect(getActiveCredentialMaterial(record.credential_id, { keyProvider: provider() })).resolves.toBeNull();
     await expect(quarantineCredential('not-a-uuid', 'KEY_LEAKED')).rejects.toThrow(TypeError);
+  });
+
+  it('requires a matching durable marker or a credential already outside rotation', async () => {
+    const record = await createEncryptedCredential({ material: 'fixture-credential' }, { keyProvider: provider() });
+    const operation = '2a9f0f2c-9b0e-4b1e-8d5b-3f2f6f7e1a11';
+    const unrelated = 'c6e96d60-fd57-45d5-9fd1-f0ac11cc6f29';
+    expect(await confirmCredentialHealth(record.credential_id, operation)).toBe(false);
+    state.credentials[0].gateway_health_cooldown_operation = unrelated;
+    expect(await confirmCredentialHealth(record.credential_id, operation)).toBe(false);
+    expect(await confirmCredentialHealth(record.credential_id, unrelated)).toBe(true);
+    await quarantineCredential(record.credential_id, 'KEY_REJECTED', { operationId: operation });
+    expect(await confirmCredentialHealth(record.credential_id, operation)).toBe(true);
+    expect(collection.findOne).toHaveBeenLastCalledWith(expect.any(Object), expect.objectContaining({
+      readConcern: { level: 'majority' }, projection: expect.not.objectContaining({ material: 1 }),
+    }));
   });
 
   it('sets a server-time cooldown and rejects a bad duration', async () => {

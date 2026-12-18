@@ -1,6 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import {
   ADMISSION_STATES as STATE,
   claimAdmissionReservationAndDispatch,
+  claimGatewayRetryPlan,
+  stageGatewayRetryPlan,
   createOrGetAdmission,
   transitionAdmission,
 } from '../db/admissions.js';
@@ -18,6 +21,7 @@ import {
 import { ensureGatewayExecutionIndexes } from './executionIndexes.js';
 import { sharedProviderPool } from './sharedProviderPool.js';
 import { concurrencyWaitMs, waitForConcurrency } from './concurrencyWait.js';
+import { planGatewayRetry } from './retryPlanning.js';
 
 const MAX_ATTEMPTS = 9;
 
@@ -25,8 +29,22 @@ function assertTransition(result) {
   if (result.status !== 'transitioned') throw new Error('Gateway request state changed');
 }
 
-export async function dispatchWithSignal(dispatch, context) {
+export async function dispatchWithSignal(dispatch, context, onMayHaveRun = () => {}) {
   const signal = context.signal;
+  if (signal.aborted) return { status: STATE.CANCELLED };
+  // Older/custom adapters are conservative by default. A trusted adapter can
+  // explicitly enter preparation, then mark the precise send boundary.
+  let phase = 'untracked';
+  let acceptingDispatch = true;
+  function beginProviderPreparation() {
+    if (acceptingDispatch && phase === 'untracked') phase = 'preparation';
+  }
+  function markProviderDispatched() {
+    signal.throwIfAborted();
+    if (!acceptingDispatch) throw new Error('Gateway dispatch already ended');
+    phase = 'dispatched';
+    onMayHaveRun();
+  }
   let onAbort;
   let observedUsage = null;
   let acceptingUsage = true;
@@ -43,20 +61,29 @@ export async function dispatchWithSignal(dispatch, context) {
     signal.addEventListener('abort', onAbort, { once: true });
   });
   try {
-    if (signal.aborted) return { status: STATE.CANCELLED };
-    const invoke = async () => dispatch({ ...context, observeUsage });
+    const invoke = async () => dispatch({ ...context, observeUsage, beginProviderPreparation, markProviderDispatched });
     const outcome = await Promise.race([invoke(), interrupted]);
-    if (outcome?.status === STATE.SUCCEEDED || outcome?.status === STATE.FAILED) return outcome;
+    if (outcome?.status === STATE.SUCCEEDED || outcome?.status === STATE.FAILED) {
+      // Do not trust a success receipt that conflicts with an adapter's own phase.
+      if (outcome.status === STATE.SUCCEEDED && phase === 'preparation') phase = 'untracked';
+      return outcome;
+    }
   } catch {
-    // Once dispatched, transport, adapter and cancellation errors are ambiguous.
+    // Past the send boundary, transport, adapter and cancellation errors are ambiguous.
   } finally {
     acceptingUsage = false;
+    acceptingDispatch = false;
+    if (phase === 'untracked') onMayHaveRun();
     signal.removeEventListener('abort', onAbort);
   }
+  if (phase === 'preparation') return {
+    status: STATE.CANCELLED,
+    ...(signal.reason?.name === 'TimeoutError' && { preparationDeadline: true }),
+  };
   return { status: STATE.UNRESOLVED, ...(observedUsage && { usage: observedUsage }) };
 }
 
-async function persistOutcome({ admission, attempt, attemptNumber, credentialId, outcome, latencyMs, retryPlanned }) {
+async function persistOutcome({ admission, attempt, attemptNumber, credentialId, outcome, occurredAt, latencyMs, retryPlanned }) {
   const requestId = admission.request_id;
   // The immutable usage event is the recovery source of truth. Commit it
   // before making the mutable attempt terminal so reconciliation can safely
@@ -69,7 +96,7 @@ async function persistOutcome({ admission, attempt, attemptNumber, credentialId,
     product: admission.product,
     operation: admission.operation,
     status: outcome.status,
-    occurredAt: new Date(),
+    occurredAt,
     latencyMs,
     retries: attemptNumber - 1,
     ...(retryPlanned && { retryPlanned: true }),
@@ -183,6 +210,7 @@ export async function executeGatewayRequest({
     }
     lap('claim');
     let candidate = { credentialId: normalizedCredential, dispatch };
+    let retryPlanToken;
     for (let attemptNumber = 1; attemptNumber <= MAX_ATTEMPTS; attemptNumber++) {
       timing.attempts = attemptNumber;
       mark = performance.now();
@@ -208,36 +236,50 @@ export async function executeGatewayRequest({
           getGatewayCredentialLeaseRemainingMs(credentialLease),
         ]),
       ]);
+      if (retryPlanToken) {
+        // A recovery sweep can expire an abandoned plan. Only a successful
+        // compare-and-set claim permits this loop to reach provider work.
+        assertTransition(await claimGatewayRetryPlan({ requestId, token: retryPlanToken, attemptNumber }));
+        retryPlanToken = undefined;
+      }
       const remaining = Math.min(quotaRemaining, credentialRemaining) - Math.ceil(performance.now() - checkedAt);
       lap('prepare');
 
       let outcome = { status: STATE.CANCELLED };
       let latencyMs = null;
+      let attemptDeadlineAtMs;
       if (remaining > 0 && !signal?.aborted) {
-        const timeout = AbortSignal.timeout(Math.min(maxProviderMs, remaining));
-        const dispatchSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
+        const dispatchBudgetMs = Math.min(maxProviderMs, remaining);
         const started = performance.now();
-        outcome = await dispatchWithSignal(context => {
-          providerMayHaveRun = true;
-          return candidate.dispatch(context);
-        }, { requestId, attemptId: attempt.attempt_id, credentialId: candidateCredential, credentialLease, signal: dispatchSignal });
+        attemptDeadlineAtMs = started + dispatchBudgetMs;
+        const timeout = AbortSignal.timeout(dispatchBudgetMs);
+        const dispatchSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
+        outcome = await dispatchWithSignal(candidate.dispatch,
+          { requestId, attemptId: attempt.attempt_id, credentialId: candidateCredential, credentialLease,
+            signal: dispatchSignal, deadlineAtMs: started + dispatchBudgetMs },
+          () => { providerMayHaveRun = true; });
         latencyMs = Math.ceil(performance.now() - started);
         lap('provider');
       }
 
+      // Freeze accounting time when the provider attempt completes, before
+      // asynchronous retry selection can carry it into another UTC day.
+      const occurredAt = new Date();
       let next = null;
       if (outcome.status === STATE.FAILED && outcome.retryable === true && retry && attemptNumber < MAX_ATTEMPTS && !signal?.aborted) {
-        try {
-          next = await retry({
-            attemptNumber, providerStatus: outcome.providerStatus, providerErrorClass: outcome.providerErrorClass,
-            providerRateScope: outcome.providerRateScope, credentialId: candidateCredential,
-            ...(outcome.retryReason && { retryReason: outcome.retryReason }),
-          });
-        }
-        catch { next = null; }
-        if (next && typeof next.dispatch !== 'function') next = null;
+        next = await planGatewayRetry(retry, {
+          attemptNumber, providerStatus: outcome.providerStatus, providerErrorClass: outcome.providerErrorClass,
+          providerRateScope: outcome.providerRateScope, credentialId: candidateCredential,
+          ...(outcome.retryReason && { retryReason: outcome.retryReason }),
+        }, { deadlineAtMs: attemptDeadlineAtMs, signal });
       }
-      await persistOutcome({ admission, attempt, attemptNumber, credentialId: candidateCredential, outcome, latencyMs,
+      if (next) {
+        retryPlanToken = randomUUID();
+        assertTransition(await stageGatewayRetryPlan({
+          requestId, token: retryPlanToken, priorAttemptId: attempt.attempt_id, attemptNumber: attemptNumber + 1,
+        }));
+      }
+      await persistOutcome({ admission, attempt, attemptNumber, credentialId: candidateCredential, outcome, occurredAt, latencyMs,
         retryPlanned: Boolean(next) });
       if (next) {
         await releaseGatewayCredential(credentialLease);
@@ -256,7 +298,7 @@ export async function executeGatewayRequest({
         return { status: 'succeeded', requestId, value: outcome.value, ...(usage && { usage }),
           ...(outcome.finishReason === 'MAX_TOKENS' && { finishReason: 'MAX_TOKENS' }) };
       }
-      return { status: outcome.status.toLowerCase(), requestId };
+      return { status: outcome.preparationDeadline ? 'unavailable' : outcome.status.toLowerCase(), requestId };
     }
   } catch {
     // Keep a claimed request fenced if a write may have failed after dispatch.

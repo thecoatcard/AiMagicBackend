@@ -1,5 +1,22 @@
 import { getDb } from './client.js';
 
+const AUDIT_WARNING_INTERVAL_MS = 60_000;
+let lastFailureWarningAt = null;
+let unreportedFailures = 0;
+
+function noteAuditWriteFailure() {
+  unreportedFailures++;
+  const now = Date.now();
+  const age = lastFailureWarningAt === null ? Infinity : now - lastFailureWarningAt;
+  if (age >= 0 && age < AUDIT_WARNING_INTERVAL_MS) return;
+  lastFailureWarningAt = now;
+  const count = unreportedFailures;
+  unreportedFailures = 0;
+  // Never include the event, user identifiers, or raw database error.
+  try { console.warn('[audit] Best-effort audit writes were not confirmed', { count }); }
+  catch { /* Logging must never fail the original request. */ }
+}
+
 /**
  * Ensure indexes for the audit_log collection.
  */
@@ -10,7 +27,7 @@ export async function ensureAuditLogIndexes() {
     col.createIndex({ actor_email: 1 }),
     col.createIndex({ action: 1 }),
     col.createIndex({ target_email: 1 }),
-    col.createIndex({ created_at: -1 }),
+    col.createIndex({ created_at: -1, _id: -1 }),
   ]);
 }
 
@@ -30,7 +47,7 @@ export function writeAuditLog({ actorEmail, action, targetEmail = null, meta = {
         created_at:   new Date(),
       })
     )
-    .catch(() => {}); // never block the request path
+    .catch(noteAuditWriteFailure); // never block the request path
 }
 
 /** Persist a security-critical audit event before reporting success. */
@@ -73,7 +90,7 @@ export async function listAuditLog({
   const col = db.collection('audit_log');
   const [logs, total] = await Promise.all([
     col.find(filter, { projection: { _id: 0 } })
-      .sort({ created_at: -1 })
+      .sort({ created_at: -1, _id: -1 })
       .skip(skip)
       .limit(limit)
       .toArray(),

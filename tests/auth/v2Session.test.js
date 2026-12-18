@@ -5,10 +5,13 @@ const state = vi.hoisted(() => ({
   refreshTokens: [],
   users: new Map(),
   failRefreshInsert: false,
+  sharedRead: vi.fn().mockResolvedValue(null),
 }));
 
 function matches(record, filter) {
   return Object.entries(filter).every(([key, expected]) => {
+    if (key === '$or') return expected.some(clause => matches(record, clause));
+    if (expected === null) return record[key] == null;
     if (expected && typeof expected === 'object' && '$gt' in expected) return record[key] > expected.$gt;
     return record[key] === expected;
   });
@@ -58,7 +61,7 @@ const db = vi.hoisted(() => ({
 
 vi.mock('../../src/db/client.js', () => ({ getDb: vi.fn(async () => db) }));
 vi.mock('../../src/redis/client.js', () => ({
-  getRedis: () => ({ get: vi.fn().mockResolvedValue(null), set: vi.fn().mockResolvedValue('OK'), del: vi.fn().mockResolvedValue(1) }),
+  getRedis: () => ({ get: state.sharedRead, set: vi.fn().mockResolvedValue('OK'), del: vi.fn().mockResolvedValue(1) }),
 }));
 vi.mock('../../src/redis/systemConfig.js', () => ({
   getMaxSessionsUser: vi.fn().mockResolvedValue(1),
@@ -66,23 +69,44 @@ vi.mock('../../src/redis/systemConfig.js', () => ({
 }));
 vi.mock('../../src/config.js', () => ({ config: { jwtSecret: 'v2-test-secret' } }));
 vi.mock('../../src/db/users.js', () => ({
-  getUser: vi.fn(async email => state.users.get(email) ?? null),
+  getUser: vi.fn(async (email, { authOnly } = {}) => state.users.get(email) ??
+    (authOnly ? [...state.users.values()].find(user => user.email.toLowerCase() === email.toLowerCase()) : null) ?? null),
   getUserForLogin: vi.fn(async email => [...state.users.values()].find(user => user.email.toLowerCase() === email) ?? null),
 }));
 
-import { createInstallationSession, logoutInstallationSession, rotateInstallationSession, validateInstallationAccessToken } from '../../src/auth/v2Session.js';
+import { clearInstallationAuthCache, createInstallationSession, logoutInstallationSession, rotateInstallationSession, validateInstallationAccessToken } from '../../src/auth/v2Session.js';
+import { config } from '../../src/config.js';
 import { revokeInstallation } from '../../src/db/installations.js';
 import { revokeRefreshTokensForInstallation } from '../../src/db/refreshTokens.js';
+import { getMaxSessionsUser } from '../../src/redis/systemConfig.js';
 
 beforeEach(() => {
   state.installations.length = 0;
   state.refreshTokens.length = 0;
   state.failRefreshInsert = false;
+  state.sharedRead.mockReset().mockResolvedValue(null);
   state.users.clear();
   state.users.set('user@example.test', { email: 'user@example.test', role: 'user', plan: 'free', status: 'active' });
 });
 
 describe('v2 installation session lifecycle', () => {
+  it('rejects cached old credentials after the same email is assigned to a different account', async () => {
+    const email = 'user@example.test';
+    const original = state.users.get(email);
+    state.users.set(email, { ...original, _id: 'fixture-original' });
+    const session = await createInstallationSession({
+      accountEmail: email, product: 'web', platform: 'web', version: 'fixture',
+    });
+    expect((await validateInstallationAccessToken(session.accessToken)).valid).toBe(true);
+    state.users.set(email, { ...original, _id: 'fixture-new', has_retirement: true });
+    expect(await validateInstallationAccessToken(session.accessToken)).toMatchObject({ valid: false });
+    expect(await rotateInstallationSession(session.refreshToken, { web: true })).toEqual({ status: 'revoked' });
+    const replacement = await createInstallationSession({
+      accountEmail: email, product: 'web', platform: 'web', version: 'fixture',
+    });
+    expect((await validateInstallationAccessToken(replacement.accessToken)).valid).toBe(true);
+  });
+
   const input = {
     accountEmail: 'user@example.test',
     role: 'user',
@@ -107,6 +131,51 @@ describe('v2 installation session lifecycle', () => {
     });
     expect(state.refreshTokens[0].token_hash).not.toBe(session.refreshToken);
     expect(JSON.stringify(state.refreshTokens[0])).not.toContain(session.refreshToken);
+  });
+
+  it('does not populate the local cache from shared hits when local caching is disabled', async () => {
+    const original = config.fastPathFor;
+    vi.stubEnv('AUTH_CACHE_TTL_MS', '0');
+    config.fastPathFor = () => true;
+    clearInstallationAuthCache();
+    try {
+      const session = await createInstallationSession(input);
+      state.sharedRead.mockClear().mockResolvedValue(JSON.stringify({
+        valid: true, email: input.accountEmail, role: 'user', plan: 'free', product: 'web',
+        installationId: session.installation.installation_id,
+      }));
+      await expect(validateInstallationAccessToken(session.accessToken)).resolves.toMatchObject({ valid: true });
+      await expect(validateInstallationAccessToken(session.accessToken)).resolves.toMatchObject({ valid: true });
+      expect(state.sharedRead).toHaveBeenCalledTimes(2);
+    } finally {
+      if (original === undefined) delete config.fastPathFor;
+      else config.fastPathFor = original;
+      vi.unstubAllEnvs();
+      clearInstallationAuthCache();
+    }
+  });
+
+  it('uses the current account status and role across local and shared installation caches', async () => {
+    const original = config.fastPathFor;
+    config.fastPathFor = () => true;
+    clearInstallationAuthCache();
+    try {
+      const session = await createInstallationSession(input);
+      state.sharedRead.mockResolvedValue(JSON.stringify({
+        valid: true, email: input.accountEmail, role: 'admin', plan: 'premium', product: 'web',
+        installationId: session.installation.installation_id,
+      }));
+      state.users.set(input.accountEmail, { email: input.accountEmail, role: 'user', plan: 'free', status: 'active' });
+      await expect(validateInstallationAccessToken(session.accessToken)).resolves.toMatchObject({ valid: true, role: 'user', plan: 'free' });
+      state.users.get(input.accountEmail).status = 'blocked';
+      await expect(validateInstallationAccessToken(session.accessToken)).resolves.toEqual({ valid: false, reason: 'account_unavailable' });
+      clearInstallationAuthCache();
+      await expect(validateInstallationAccessToken(session.accessToken)).resolves.toEqual({ valid: false, reason: 'account_unavailable' });
+    } finally {
+      if (original === undefined) delete config.fastPathFor;
+      else config.fastPathFor = original;
+      clearInstallationAuthCache();
+    }
   });
 
   it('revokes an installation if creating its refresh-token family fails', async () => {
@@ -211,6 +280,14 @@ describe('v2 installation session lifecycle', () => {
 
 describe('per product session limit', () => {
   const login = (product, email = 'user@example.test') => createInstallationSession({ accountEmail: email, role: 'user', product, platform: product === 'web' ? 'web' : 'windows', version: '1.0.0' });
+
+  it('keeps a new installation usable if a saved session limit is below one', async () => {
+    getMaxSessionsUser.mockResolvedValueOnce(-2);
+    const session = await login('flow');
+    expect(session.superseded).toBe(0);
+    expect(state.installations).toHaveLength(1);
+    expect(state.installations[0].state).toBe('active');
+  });
 
   it('keeps one active login per product and signs the previous device out', async () => {
     const first = await login('flow');

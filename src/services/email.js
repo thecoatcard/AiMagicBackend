@@ -9,7 +9,7 @@ import { config } from '../config.js';
  */
 export async function sendEmail(to, template, data = {}) {
   if (!config.emailApiSecret) {
-    throw new Error('EMAIL_API_SECRET is not configured');
+    throw Object.assign(new Error('EMAIL_API_SECRET is not configured'), { deliveryOutcome: 'rejected_before_send' });
   }
 
   let url;
@@ -45,7 +45,16 @@ export async function sendEmail(to, template, data = {}) {
 
 
     if (!response.ok) {
-      throw new Error(result.error || `HTTP error ${response.status}`);
+      const error = new Error(result.error || `HTTP error ${response.status}`);
+      // These exact broker replies are emitted by validation before it calls
+      // the mail provider. Timeout, unknown replies and provider errors are ambiguous.
+      const preSend = contentType?.includes('application/json') && (
+        (response.status === 401 && result.error === 'Unauthorized') ||
+        (response.status === 404 && result.error === 'Template not found') ||
+        (response.status === 400 && ['A recipient address and template are required', 'Invalid template data'].includes(result.error))
+      );
+      if (preSend) error.deliveryOutcome = 'rejected_before_send';
+      throw error;
     }
 
     return result;

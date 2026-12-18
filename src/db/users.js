@@ -1,6 +1,8 @@
 import { getDb } from './client.js';
 import { randomBytes } from 'crypto';
+import { ObjectId } from 'mongodb';
 import { invalidateDeveloperAccounts } from '../developer/invalidateAccounts.js';
+import { GiftEligibilityError } from './giftEligibilityError.js';
 
 /**
  * Generate a unique 8-character hex referral code.
@@ -29,7 +31,7 @@ const DEFAULT_LIMITS = {
 
 // Read APIs must never expose reusable OTP material. Internal authentication
 // paths continue to use getUser(), which deliberately returns these fields.
-const PUBLIC_USER_PROJECTION = { _id: 0, previous_otp: 0, previous_otp_expires_at: 0 };
+const PUBLIC_USER_PROJECTION = { _id: 0, previous_otp: 0, previous_otp_expires_at: 0, referral_count: 0, credential_epoch: 0 };
 const EMAIL_CASE_INSENSITIVE = { locale: 'en', strength: 2 };
 
 async function findUserForLogin(col, email) {
@@ -76,7 +78,7 @@ export async function getOrCreateUser(email, referralCode = null) {
       }
     }
 
-    const creation = await col.updateOne({ email }, { $setOnInsert: {
+    await col.updateOne({ email }, { $setOnInsert: {
       email,
       role:           'user',
       plan:           'free',
@@ -87,12 +89,8 @@ export async function getOrCreateUser(email, referralCode = null) {
       last_login:     new Date(),
       referral_code:  newReferralCode,
       referred_by:    referredByEmail,
-      referral_count: 0,
       gift_count:     0,
-    } }, { upsert: true });
-    if (creation.upsertedCount && referredByEmail) {
-      await col.updateOne({ email: referredByEmail }, { $inc: { referral_count: 1 } });
-    }
+    } }, { upsert: true, writeConcern: { w: 'majority' } });
 
     user = await col.findOne({ email }, { projection: { _id: 0 } });
   } else {
@@ -113,14 +111,46 @@ export async function getOrCreateUser(email, referralCode = null) {
  * Storage errors propagate so authentication callers can fail closed without
  * confusing an outage with a deleted account.
  */
-export async function getUser(email) {
+export async function getUser(email, { authOnly = false } = {}) {
   const db = await getDb();
-  return db.collection('users').findOne({ email }, { projection: { _id: 0 } });
+  const users = db.collection('users');
+  if (!authOnly) return users.findOne({ email }, { projection: { _id: 0 } });
+  const [account] = await users.aggregate([
+    { $match: { email: email.toLowerCase() } }, { $sort: { _id: 1 } }, { $limit: 1 },
+    { $project: { _id: 1, email: 1, status: 1, role: 1, plan: 1, developer_api_access: 1, premium_expires_at: 1,
+      credential_email: { $toLower: '$email' } } },
+    { $lookup: { from: 'account_retirements', localField: 'credential_email', foreignField: '_id',
+      pipeline: [{ $project: { _id: 1 } }, { $limit: 1 }], as: 'retirement' } },
+    { $set: { has_retirement: { $gt: [{ $size: '$retirement' }, 0] } } },
+    { $unset: ['credential_email', 'retirement'] },
+  ], { collation: EMAIL_CASE_INSENSITIVE, readPreference: 'primary', readConcern: { level: 'majority' }, timeoutMS: 3000 }).toArray();
+  return account ?? null;
+}
+
+/**
+ * Populate a missing legacy referral code without recording a login or
+ * creating a replacement account if this user disappears.
+ */
+export async function provisionReferralCode(email) {
+  const col = (await getDb()).collection('users');
+  const code = await generateUniqueReferralCode(col);
+  const updated = await col.findOneAndUpdate(
+    { email, referral_code: { $in: [null, ''] } },
+    { $set: { referral_code: code } },
+    { returnDocument: 'after', projection: { _id: 0 } },
+  );
+  // A parallel request may already have set a different code. Return only
+  // what Mongo persisted, never the unused candidate.
+  return updated ?? await col.findOne({ email }, { projection: { _id: 0 } });
 }
 
 export async function getPublicUser(email) {
   const db = await getDb();
-  return db.collection('users').findOne({ email }, { projection: PUBLIC_USER_PROJECTION });
+  const users = db.collection('users');
+  const user = await users.findOne({ email }, { projection: PUBLIC_USER_PROJECTION });
+  if (!user) return null;
+  const referral_count = await users.countDocuments({ referred_by: user.email }, { timeoutMS: 5000 });
+  return { ...user, referral_count };
 }
 
 /**
@@ -265,61 +295,83 @@ export async function setUserPlan(email, plan, expiresAt = null) {
   return result.matchedCount > 0;
 }
 
+function countActivePremiumReferrals(col, email, now) {
+  return col.countDocuments({
+    referred_by: email,
+    plan: 'premium',
+    // Missing/null expiry is a perpetual premium grant.
+    $or: [{ premium_expires_at: null }, { premium_expires_at: { $gt: now } }],
+  });
+}
+
+/** Derive both counts in the same read from the account links, not from a mutable mirror. */
+export async function getReferralOverviewCounts(email, now = new Date()) {
+  const db = await getDb();
+  const isPremium = {
+    $and: [
+      { $eq: ['$plan', 'premium'] },
+      { $or: [
+        { $eq: [{ $ifNull: ['$premium_expires_at', null] }, null] },
+        { $and: [{ $eq: [{ $type: '$premium_expires_at' }, 'date'] }, { $gt: ['$premium_expires_at', now] }] },
+      ] },
+    ],
+  };
+  return await db.collection('users').aggregate([
+    { $match: { referred_by: email } },
+    { $group: { _id: null, referral_count: { $sum: 1 }, premium_referrals_count: { $sum: { $cond: [isPremium, 1, 0] } } } },
+    { $project: { _id: 0 } },
+  ], { timeoutMS: 5000 }).next() ?? { referral_count: 0, premium_referrals_count: 0 };
+}
+
+export async function getPremiumReferralCount(email, now = new Date()) {
+  const db = await getDb();
+  return countActivePremiumReferrals(db.collection('users'), email, now);
+}
+
 /**
- * Check if a referrer has 5 or more successful premium referrals.
- * If they hit exactly 5, 10, 15... (multiples of 5), reward them with 1 month of premium.
+ * Reward every unclaimed five-referral threshold already reached. A single
+ * conditional document update records the thresholds and their rewards.
  */
 export async function checkAndRewardReferrer(referrerEmail) {
   const db = await getDb();
   const col = db.collection('users');
-  
-  // Count referrals who are currently premium
-  const premiumReferralsCount = await col.countDocuments({
-    referred_by: referrerEmail,
-    plan: 'premium'
-  });
+  const now = new Date();
+  const currentCount = await countActivePremiumReferrals(col, referrerEmail, now);
+  const target = Math.floor(currentCount / 5) * 5;
+  if (!Number.isSafeInteger(target) || target < 5) return;
 
-  if (premiumReferralsCount > 0 && premiumReferralsCount % 5 === 0) {
-    const milestone = premiumReferralsCount;
-    const referrer = await col.findOne({ email: referrerEmail });
-    
-    // Ensure this milestone hasn't been rewarded yet
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const referrer = await col.findOne({ email: referrerEmail },
+      { projection: { plan: 1, rewarded_milestones: 1 }, readPreference: 'primary', readConcern: { level: 'majority' }, timeoutMS: 5000 });
     if (!referrer) return;
-    const milestones = referrer.rewarded_milestones || [];
-    if (milestones.includes(milestone)) return;
-
-    if (referrer.plan === 'premium') {
-      // REWARD for Premium: Increment Gift Count
-      const award = await col.updateOne(
-        { email: referrerEmail, rewarded_milestones: { $ne: milestone }, plan: referrer.plan },
-        { 
-          $inc: { gift_count: 1 },
-          $push: { rewarded_milestones: milestone }
-        }
-      );
-      if (award.modifiedCount) console.info(`[Referrals] Rewarded Premium user ${referrerEmail} with 1 Gift for reaching ${premiumReferralsCount} premium referrals.`);
-    } else {
-      // REWARD for Free: 1 month of premium for self
-      const now = new Date();
-      const newExpiry = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
-
-      const award = await col.updateOne(
-        { email: referrerEmail, rewarded_milestones: { $ne: milestone }, plan: referrer.plan },
-        { 
-          $set: { 
-            plan: 'premium',
-            premium_expires_at: newExpiry
-          },
-          $push: { rewarded_milestones: milestone },
-          $unset: { 'limits.max_requests_per_day': '' }
-        }
-      );
-      if (award.modifiedCount) {
-        await invalidateDeveloperAccounts([referrerEmail]);
-        console.info(`[Referrals] Rewarded Free user ${referrerEmail} with 1 month premium for reaching ${premiumReferralsCount} premium referrals.`);
-      }
+    const previouslyAwarded = new Set(referrer.rewarded_milestones || []);
+    const pending = [];
+    for (let threshold = 5; threshold <= target; threshold += 5) {
+      if (!previouslyAwarded.has(threshold)) pending.push(threshold);
     }
+    if (!pending.length) return;
+
+    const premium = referrer.plan === 'premium';
+    const gifts = pending.length - (premium ? 0 : 1);
+    const update = { $addToSet: { rewarded_milestones: { $each: pending } } };
+    if (gifts) update.$inc = { gift_count: gifts };
+    if (!premium) {
+      update.$set = { plan: 'premium', premium_expires_at: new Date(now.getTime() + 30 * 86_400_000) };
+      update.$unset = { 'limits.max_requests_per_day': '' };
+    }
+    // A simultaneous award or plan edit invalidates the entire write. Reading
+    // back and recomputing all unclaimed thresholds avoids partial double credit.
+    const award = await col.updateOne({
+      email: referrerEmail,
+      plan: referrer.plan ?? null,
+      rewarded_milestones: { $nin: pending },
+    }, update, { writeConcern: { w: 'majority' }, timeoutMS: 5000 });
+    if (!award.acknowledged) throw new Error('Referral reward could not be confirmed');
+    if (!award.modifiedCount) continue;
+    if (!premium) await invalidateDeveloperAccounts([referrerEmail]);
+    return;
   }
+  throw new Error('Referral rewards changed repeatedly before they could be confirmed');
 }
 
 /**
@@ -327,59 +379,73 @@ export async function checkAndRewardReferrer(referrerEmail) {
  */
 export async function giftPremium(giverEmail, receiverEmail) {
   const db = await getDb();
+  if (typeof db.client?.withSession !== 'function') throw new Error('Premium gifting requires MongoDB transactions');
   const col = db.collection('users');
-
-  const giver = await col.findOne({ email: giverEmail });
-  if (!giver || giver.plan !== 'premium') {
-    throw new Error('Only premium users can gift premium');
-  }
-
-  if ((giver.gift_count || 0) <= 0) {
-    throw new Error('You have no gifts available. Refer 5 premium users to earn a gift!');
-  }
-
   const now = new Date();
-  const oneMonthLater = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+  const giftDurationMs = 30 * 86_400_000;
+  const transactionOptions = {
+    readConcern: { level: 'snapshot' }, readPreference: 'primary',
+    writeConcern: { w: 'majority' }, timeoutMS: 15_000,
+  };
 
-  // Consume gift and update receiver
-  const debit = await col.updateOne(
-    { email: giverEmail, plan: 'premium', gift_count: { $gt: 0 } },
-    { $inc: { gift_count: -1 } }
-  );
-  if (!debit.modifiedCount) throw new Error('You have no gifts available.');
-
-  let result;
-  try {
-    result = await col.updateOne(
-      { email: receiverEmail },
-      {
-        $set: {
-          plan: 'premium',
-          premium_expires_at: oneMonthLater
-        },
-        $unset: { 'limits.max_requests_per_day': '' },
-        $setOnInsert: {
-          status: 'active',
-          role: 'user',
-          usage: { total_requests: 0 },
-          created_at: now,
-          referral_count: 0,
-          gift_count: 0
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let changed;
+    try {
+      changed = await db.client.withSession(session => session.withTransaction(async () => {
+        const giver = await col.findOne({ email: giverEmail }, { session, projection: { plan: 1, gift_count: 1 } });
+        if (!giver || giver.plan !== 'premium') {
+          throw new GiftEligibilityError('PREMIUM_REQUIRED', 'Only premium users can gift premium');
         }
-      },
-      { upsert: true }
-    );
 
-  } catch (err) {
-    // Rollback giver's gift count if receiver update fails
-    await col.updateOne(
-      { email: giverEmail },
-      { $inc: { gift_count: 1 } }
-    ).catch(() => {});
-    throw err;
+        if ((giver.gift_count || 0) <= 0) {
+          throw new GiftEligibilityError('NO_GIFTS_AVAILABLE', 'You have no gifts available. Refer 5 premium users to earn a gift!');
+        }
+
+        const debit = await col.updateOne(
+          { email: giverEmail, plan: 'premium', gift_count: { $gt: 0 } },
+          { $inc: { gift_count: -1 } }, { session }
+        );
+        if (!debit.acknowledged) throw new Error('Gift debit was not acknowledged');
+        if (debit.modifiedCount !== 1) throw new GiftEligibilityError('NO_GIFTS_AVAILABLE', 'You have no gifts available.');
+        const credit = await col.updateOne({ email: receiverEmail }, [
+          { $set: {
+            plan: 'premium',
+            // Expressions are evaluated against this update's atomic preimage.
+            // Preserve indefinite premium and stack concurrent finite gifts.
+            premium_expires_at: { $cond: [
+              { $and: [{ $eq: ['$plan', 'premium'] }, { $eq: [{ $ifNull: ['$premium_expires_at', null] }, null] }] },
+              { $ifNull: ['$premium_expires_at', '$$REMOVE'] },
+              { $add: [
+                { $cond: [
+                  { $and: [{ $eq: ['$plan', 'premium'] }, { $eq: [{ $type: '$premium_expires_at' }, 'date'] }] },
+                  { $max: ['$premium_expires_at', now] },
+                  now,
+                ] },
+                giftDurationMs,
+              ] },
+            ] },
+          } },
+          { $unset: 'limits.max_requests_per_day' },
+        ], { session });
+        if (!credit.acknowledged) throw new Error('Gift credit was not acknowledged');
+        if (credit.matchedCount === 1) return credit.modifiedCount === 1;
+        const inserted = await col.insertOne({
+          email: receiverEmail, plan: 'premium', premium_expires_at: new Date(now.getTime() + giftDurationMs),
+          status: 'active', role: 'user', usage: { total_requests: 0 }, created_at: now, gift_count: 0,
+        }, { session });
+        if (!inserted.acknowledged || !inserted.insertedId) throw new Error('Gift recipient creation was not acknowledged');
+        return true;
+      }, transactionOptions));
+    } catch (err) {
+      // A concurrent recipient insert aborts the whole transaction. Re-read on a
+      // fresh snapshot. An uncertain commit must never start a new transaction.
+      if (err?.code === 11000 && !err.hasErrorLabel?.('UnknownTransactionCommitResult') && attempt === 0) continue;
+      throw err;
+    }
+    if (typeof changed !== 'boolean') throw new Error('Gift commit result was not confirmed');
+    if (changed) await invalidateDeveloperAccounts([receiverEmail]);
+    return true;
   }
-  if (result.modifiedCount || result.upsertedCount) await invalidateDeveloperAccounts([receiverEmail]);
-  return result.matchedCount > 0 || result.upsertedCount > 0;
 }
 
 
@@ -388,30 +454,33 @@ export async function giftPremium(giverEmail, receiverEmail) {
  * This is meant to be called by a periodic background worker.
  */
 export async function revertExpiredPremiums() {
-  const db = await getDb();
+  const users = (await getDb()).collection('users');
   const now = new Date();
 
-  // 1. Find the target users
-  const expiredUsers = await db.collection('users').find({
+  const expiredUsers = await users.find({
     plan:               'premium',
     premium_expires_at: { $lte: now },
-  }).toArray();
+  }, { projection: { _id: 0, email: 1 }, timeoutMS: 5_000 })
+    .sort({ premium_expires_at: 1, email: 1 }).limit(100).toArray();
 
   if (expiredUsers.length === 0) return { reverted: 0 };
 
   const emails = [];
   for (const user of expiredUsers) {
-    const result = await db.collection('users').updateOne(
+    const result = await users.updateOne(
       { email: user.email, plan: 'premium', premium_expires_at: { $lte: now } },
       {
         $set: { plan: 'free' },
         $unset: { premium_expires_at: '', 'limits.max_requests_per_day': '' },
-      }
-    ).catch(async error => {
-      // Earlier writes committed, and Mongo may have applied the interrupted write too.
-      await invalidateDeveloperAccounts([...emails, user.email]);
-      throw error;
-    });
+      },
+      { timeoutMS: 5_000 },
+    ).catch(() => null);
+    if (!result || result.acknowledged === false) {
+      // The interrupted write may have committed; do not label it a confirmed downgrade.
+      // Keep earlier acknowledgments so their caller can invalidate sessions and audit them.
+      await invalidateDeveloperAccounts([user.email]);
+      return { reverted: emails.length, emails, partial: true };
+    }
     if (result.modifiedCount) emails.push(user.email);
   }
   return { reverted: emails.length, emails };
@@ -419,43 +488,35 @@ export async function revertExpiredPremiums() {
 
 
 /**
- * Atomically increment total_requests usage counter.
- * Fire-and-forget — caller should not await.
- */
-export function incrementUserUsage(email, count = 1) {
-  getDb()
-    .then(db =>
-      db.collection('users').updateOne(
-        { email },
-        { $inc: { 'usage.total_requests': count } }
-      )
-    )
-    .catch(() => {}); // never block the request path
-}
-
-/**
- * Atomically decrement total_requests usage counter.
- * Fire-and-forget — caller should not await.
- */
-export function decrementUserUsage(email, count = 1) {
-  getDb()
-    .then(db =>
-      db.collection('users').updateOne(
-        { email },
-        { $inc: { 'usage.total_requests': -count } }
-      )
-    )
-    .catch(() => {});
-}
-
-/**
  * Delete a user document. Returns false if user not found.
  */
 export async function deleteUser(email) {
   const db = await getDb();
-  const result = await db.collection('users').deleteOne({ email });
-  if (result.deletedCount) await invalidateDeveloperAccounts([email]);
-  return result.deletedCount > 0;
+  const scope = email.toLowerCase();
+  const now = new Date();
+  const removed = await db.client.withSession(session => session.withTransaction(async () => {
+    const account = await db.collection('users').findOneAndDelete({ email: scope }, {
+      session, projection: { _id: 1, email: 1 }, collation: EMAIL_CASE_INSENSITIVE, sort: { _id: 1 },
+    });
+    if (!account) return false;
+    const retirement = await db.collection('account_retirements').updateOne({ _id: scope }, {
+      $setOnInsert: { first_retired_at: now },
+      $set: { last_retired_at: now, last_account_id: String(account._id) },
+    }, { session, upsert: true });
+    if (!retirement.acknowledged) throw new Error('Account retirement was not acknowledged');
+    const credentials = { account_email: scope, revoked_at: null,
+      $or: [{ account_id: String(account._id) }, { account_id: null }] };
+    const revocation = { revoked_at: now, revocation_reason: 'account_retired' };
+    const installations = await db.collection('installations').updateMany(credentials,
+      { $set: { ...revocation, state: 'revoked', updated_at: now } }, { session });
+    const refresh = await db.collection('refresh_tokens').updateMany(credentials, { $set: revocation }, { session });
+    const developer = await db.collection('developer_api_keys').updateMany(credentials,
+      { $set: revocation, $unset: { active_slot: '' } }, { session });
+    if (![installations, refresh, developer].every(result => result.acknowledged)) throw new Error('Credential retirement was not acknowledged');
+    return true;
+  }, { readConcern: { level: 'snapshot' }, readPreference: 'primary', writeConcern: { w: 'majority' }, timeoutMS: 15_000 }));
+  if (removed) await invalidateDeveloperAccounts([email, scope]);
+  return removed === true;
 }
 
 /**
@@ -469,12 +530,42 @@ export async function getUserByReferralCode(code) {
 /**
  * List all users referred by a specific email.
  */
-export async function getReferrals(email) {
+const MAX_REFERRAL_PAGE = 100;
+export function parseReferralCursor(cursor) {
+  if (typeof cursor !== 'string' || cursor.length > 49) return null;
+  const idText = cursor.slice(-24);
+  if (!/^[a-f0-9]{24}$/.test(idText) || cursor.at(-25) !== '.') return null;
+  const dateText = cursor.slice(0, -25);
+  const _id = new ObjectId(idText);
+  if (dateText === 'none') return { _id, created_at: null };
+  const created_at = new Date(dateText);
+  return Number.isFinite(created_at.getTime()) && created_at.toISOString() === dateText ? { _id, created_at } : null;
+}
+
+export async function getReferrals(email, { limit = MAX_REFERRAL_PAGE, after = null } = {}) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_REFERRAL_PAGE) throw new TypeError('Invalid referral page size');
   const db = await getDb();
-  return db.collection('users')
-    .find({ referred_by: email }, { projection: { email: 1, created_at: 1, plan: 1, _id: 0 } })
-    .sort({ created_at: -1 })
+  const filter = { referred_by: email };
+  if (after?.created_at) {
+    filter.$or = [
+      { created_at: { $lt: after.created_at } },
+      { created_at: after.created_at, _id: { $lt: after._id } },
+      { created_at: null },
+    ];
+  } else if (after) {
+    filter.created_at = null;
+    filter._id = { $lt: after._id };
+  }
+  const rows = await db.collection('users')
+    .find(filter, { projection: { email: 1, created_at: 1, plan: 1, _id: 1 }, timeoutMS: 5000 })
+    .sort({ created_at: -1, _id: -1 })
+    .limit(limit + 1)
     .toArray();
+  const items = rows.slice(0, limit);
+  const tail = items.at(-1);
+  const nextCursor = rows.length > limit
+    ? `${tail.created_at instanceof Date ? tail.created_at.toISOString() : 'none'}.${tail._id.toHexString()}` : null;
+  return { items, nextCursor };
 }
 
 
@@ -542,7 +633,7 @@ export async function getUserStats() {
     col.aggregate([{ $group: { _id: '$role',   count: { $sum: 1 } } }]).toArray(),
     col.aggregate([{ $group: { _id: '$plan',   count: { $sum: 1 } } }]).toArray(),
     col.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]).toArray(),
-    col.aggregate([{ $group: { _id: null, count: { $sum: '$referral_count' } } }]).next(),
+    col.countDocuments({ referred_by: { $type: 'string', $ne: '' } }, { timeoutMS: 5000 }),
     col.aggregate([{ $group: { _id: null, count: { $sum: '$usage.total_requests' } } }]).next(),
   ]);
   return {
@@ -550,7 +641,7 @@ export async function getUserStats() {
     by_role:        Object.fromEntries(byRole.map(r   => [r._id, r.count])),
     by_plan:        Object.fromEntries(byPlan.map(r   => [r._id, r.count])),
     by_status:      Object.fromEntries(byStatus.map(r => [r._id, r.count])),
-    total_referrals: totalReferrals?.count || 0,
+    total_referrals: totalReferrals,
     total_api_calls: totalApiCalls?.count  || 0,
   };
 }
@@ -584,6 +675,11 @@ export async function bulkUpdateUsers(emails, update, unset = null) {
  * Ensure indexes exist on the users collection.
  * Includes exact uniqueness and a case-insensitive lookup index on email.
  */
+export async function ensurePremiumExpiryIndex() {
+  const db = await getDb();
+  return db.collection('users').createIndex({ plan: 1, premium_expires_at: 1, email: 1 }, { maxTimeMS: 5_000 });
+}
+
 export async function ensureUserIndexes() {
   const db = await getDb();
   const col = db.collection('users');

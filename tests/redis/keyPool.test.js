@@ -50,6 +50,13 @@ describe('key inventory security', () => {
     expect(mockRedis.lrem).not.toHaveBeenCalled();
   });
 
+  it('does not persist a rejected cooldown over a broader existing restriction', async () => {
+    const { upsertApiKey } = await import('../../src/db/apiKeys.js');
+    mockRedis.eval.mockResolvedValueOnce(0);
+    await cooldownKey('fixture-key-123456', 1000);
+    expect(upsertApiKey).not.toHaveBeenCalled();
+  });
+
   it('refuses to re-enable compromised credentials', async () => {
     const { getApiKey } = await import('../../src/db/apiKeys.js');
     getApiKey.mockResolvedValueOnce({ key: 'leaked-key-123456', last_reason: 'key_leaked' });

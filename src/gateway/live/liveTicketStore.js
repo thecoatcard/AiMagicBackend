@@ -25,13 +25,26 @@ export function createMemoryTicketBackend({ now = Date.now } = {}) {
 
 /** Redis backend. Redis only ever sees the ticket hash and opaque IDs. */
 export function createRedisTicketBackend(redis) {
+  const active = typeof redis === 'function' ? redis : () => redis;
+  const confirmedGeneration = client => {
+    if (active() !== client) {
+      throw Object.assign(new Error('Live ticket store changed during the operation'), { code: 'LIVE_TICKET_STORE_CHANGED' });
+    }
+  };
   return {
     async set(key, value, ttlMs) {
-      await redis.set(KEY_PREFIX + key, value, 'PX', ttlMs);
+      const client = active();
+      const result = await client.set(KEY_PREFIX + key, value, 'PX', ttlMs);
+      confirmedGeneration(client);
+      if (result !== 'OK') throw new Error('Live ticket issuance was not confirmed');
     },
-    // GETDEL is atomic, so exactly one caller can ever receive the value.
+    // GETDEL is atomic in the active store. Do not fall back to an old store
+    // after rotation: a missing ticket requires a fresh session.
     async take(key) {
-      return redis.getdel(KEY_PREFIX + key);
+      const client = active();
+      const value = await client.getdel(KEY_PREFIX + key);
+      confirmedGeneration(client);
+      return value;
     },
   };
 }

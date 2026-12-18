@@ -2,8 +2,7 @@ import { runGenerate, runEmbed } from '../services/orchestrator.js';
 import { hasNativeSignedHistory } from '../services/generationRouting.js';
 import { checkUserRateLimit, refundQuota } from '../middleware/rateLimiter.js';
 import { checkGenerationEnabled } from '../middleware/systemChecks.js';
-import { decrementUserUsage } from '../db/users.js';
-import { parseFileToContent } from '../services/fileParsers.js';
+import { parseFilesToContent } from '../services/fileParsers.js';
 import { ALL_SUPPORTED_MODELS, getActiveFallbackModels } from '../redis/modelConfig.js';
 
 const MAX_LEGACY_EMBED_TEXTS = 32;
@@ -85,31 +84,22 @@ const historySchema = {
 
 export { imagesSchema, historySchema, filesSchema };
 
-async function validateLegacyGenerateInput(request, reply) {
-  const { prompt, images, files, parts } = request.body;
+// Validate both route shapes and model eligibility before any quota debit.
+export async function validateGenerationInput(request, reply) {
+  const { prompt, images, files, parts, model, history } = request.body;
+  const badRequest = error => reply.code(400).send({ error, code: 'BAD_REQUEST' });
   if (!prompt && !images?.length && !files?.length && !parts?.length) {
-    return reply.code(400).send({ error: 'Either prompt, images, files, or parts must be provided', code: 'BAD_REQUEST' });
+    return badRequest('Either prompt, images, files, or parts must be provided');
   }
   for (const image of images ?? []) {
-    const type = image.type ?? 'base64';
-    if (type === 'base64' && !image.data) {
-      return reply.code(400).send({ error: 'Images of type "base64" must include a "data" field', code: 'BAD_REQUEST' });
-    }
-    if (type === 'url' && !image.url) {
-      return reply.code(400).send({ error: 'Images of type "url" must include a "url" field', code: 'BAD_REQUEST' });
-    }
-    if (type === 'url' && !image.url.startsWith('https://')) {
-      return reply.code(400).send({ error: 'Image URLs must use HTTPS', code: 'BAD_REQUEST' });
+    if (image.type === 'url') {
+      if (!image.url) return badRequest('Images of type "url" must include a "url" field');
+      if (!image.url.startsWith('https://')) return badRequest('Image URLs must use HTTPS');
+    } else if (!image.data) {
+      return badRequest('Images of type "base64" must include a "data" field');
     }
   }
-}
-
-// Both routes reject unconfigured models before charging. Only post-charge local parsing failures need a credit.
-export async function validateGenerationInput(request, reply) {
-  const rejected = await validateLegacyGenerateInput(request, reply);
-  if (reply.sent) return rejected;
-  const { model } = request.body;
-  if (!model && hasNativeSignedHistory(request.body.history)) {
+  if (!model && hasNativeSignedHistory(history)) {
     return reply.code(400).send({
       error: 'Native signed history requires an explicit supported model', code: 'SIGNED_HISTORY_MODEL_REQUIRED',
     });
@@ -117,17 +107,6 @@ export async function validateGenerationInput(request, reply) {
   if (model && !ALL_SUPPORTED_MODELS.includes(model) && !(await getActiveFallbackModels()).includes(model)) {
     return reply.code(400).send({ error: "Model '" + model + "' is not supported", code: 'INVALID_MODEL' });
   }
-}
-
-// Only called by the sync handler after checkUserRateLimit accepted the request.
-// Privileged requests are counted in Mongo, not in the Redis rate-limit buckets.
-function creditLocalGenerateRejection(user) {
-  if (!user?.email) return;
-  if (user.role === 'admin' || user.role === 'owner') {
-    decrementUserUsage(user.email, 1);
-    return;
-  }
-  refundQuota(user.email, 1).catch(() => {});
 }
 
 export async function generateRoutes(fastify) {
@@ -145,7 +124,7 @@ export async function generateRoutes(fastify) {
           model:             { type: 'string' },
           temperature:       { type: 'number', minimum: 0, maximum: 2 },
           maxOutputTokens:   { type: 'integer', minimum: 1 },
-          systemInstruction: { type: 'string', minLength: 1, maxLength: 8192 },
+          systemInstruction: { type: 'string', minLength: 1, maxLength: 32768 },
           history:           historySchema,
           thinkingBudget:    { type: 'integer', minimum: 0, maximum: 24576 },
           responseModalities: { type: 'array', items: { type: 'string' } },
@@ -164,11 +143,11 @@ export async function generateRoutes(fastify) {
     let parsedFiles;
     if (files?.length) {
       try {
-        parsedFiles = files.map(f => parseFileToContent(f));
+        parsedFiles = await parseFilesToContent(files);
       } catch (err) {
-        creditLocalGenerateRejection(request.user);
-        reply.status(400);
-        return { error: err.message, code: 'BAD_REQUEST' };
+        await refundQuota(request.user.email, 1, request.legacyQuotaWindow).catch(() => {});
+        const status = [413, 503].includes(err.statusCode) ? err.statusCode : 400;
+        return reply.code(status).send({ error: err.message, code: err.code || 'BAD_REQUEST' });
       }
     }
  
@@ -204,7 +183,7 @@ export async function generateRoutes(fastify) {
       }
       if (result.error) {
         if (request.user?.email) {
-          refundQuota(request.user.email, 1).catch(() => {});
+          refundQuota(request.user.email, 1, request.legacyQuotaWindow).catch(() => {});
         }
         reply.status(result.httpStatus ?? 500);
       }
@@ -216,7 +195,7 @@ export async function generateRoutes(fastify) {
   });
 
   fastify.post('/v1/embeddings', {
-    preHandler: [validateLegacyEmbedModel, checkUserRateLimit],
+    preHandler: [checkGenerationEnabled, validateLegacyEmbedModel, checkUserRateLimit],
     schema: {
       body: {
         type: 'object',
@@ -234,16 +213,25 @@ export async function generateRoutes(fastify) {
     },
   }, async (request, reply) => {
     const { text, model } = request.body;
-    const result = await runEmbed({ text, model, userEmail: request.user?.email });
-
-    if (result.error) {
-      if (request.user?.email) {
-        refundQuota(request.user.email, 1).catch(() => {});
+    const controller = new AbortController();
+    const onClose = () => { if (!reply.raw.writableEnded) controller.abort(); };
+    reply.raw.once('close', onClose);
+    if (reply.raw.destroyed) onClose();
+    try {
+      const result = await runEmbed({ text, model, userEmail: request.user?.email, signal: controller.signal });
+      if (controller.signal.aborted) {
+        reply.hijack();
+        return;
       }
-      reply.status(result.httpStatus ?? 500);
+      if (result.error) {
+        if (request.user?.email) refundQuota(request.user.email, 1, request.legacyQuotaWindow).catch(() => {});
+        reply.status(result.httpStatus ?? 500);
+      }
+      const { httpStatus: _, ...response } = result;
+      return response;
+    } finally {
+      reply.raw.removeListener('close', onClose);
     }
-    const { httpStatus: _, ...response } = result;
-    return response;
   });
 
 }

@@ -21,10 +21,23 @@ function sanitizedUsage(metadata) {
   return Object.keys(counters).length ? counters : null;
 }
 
+export function projectHiddenTerminalMetadata(event) {
+  const result = {};
+  const usage = sanitizedUsage(event?.usageMetadata);
+  if (usage) result.usageMetadata = usage;
+  const reason = event?.candidates?.[0]?.finishReason;
+  if (typeof reason === 'string' && reason && reason !== 'FINISH_REASON_UNSPECIFIED') {
+    // Unknown reasons remain non-successful without exposing provider text.
+    const finishReason = SUCCESS_FINISH_REASONS.has(reason) || reason === 'SAFETY' ? reason : 'OTHER';
+    result.candidates = [{ finishReason }];
+  }
+  return Object.keys(result).length ? result : null;
+}
+
 function candidateHasOutput(candidate) {
   const parts = candidate?.content?.parts;
   return Array.isArray(parts) && parts.some(part => part && part.thought !== true && (
-    (typeof part.text === 'string' && part.text.length > 0) ||
+    (typeof part.text === 'string' && part.text.trim().length > 0) ||
     (typeof part.inlineData?.mimeType === 'string' && typeof part.inlineData?.data === 'string' && part.inlineData.data.length > 0) ||
     (typeof part.functionCall?.name === 'string' && part.functionCall.name.length > 0) ||
     (typeof part.executableCode?.code === 'string' && part.executableCode.code.length > 0) ||
@@ -59,7 +72,7 @@ export function createLegacySseUsageObserver() {
     if (!ended && !dropped && data.length) {
       const text = data.join('\n').trim();
       if (text === '[DONE]') {
-        // An incomplete marker or a marker without output is not completion.
+        // A marker without a well-formed provider result is not completion.
         if (completeFrame && hasProviderOutput && !invalidData && !providerFailure) terminalSuccess = true;
         else invalidData = true;
         ended = true;

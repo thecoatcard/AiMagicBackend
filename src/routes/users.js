@@ -24,7 +24,7 @@ import {
   notifyPlanChanged,
 } from '../services/notifications.js';
 import { recordAuditLog, writeAuditLog } from '../db/auditLog.js';
-import { createSupportGrant } from '../auth/supportImpersonation.js';
+import { createSupportGrant, issueLegacySupportAccess } from '../auth/supportImpersonation.js';
 import { registerUserDraftRoute } from './userDraft.js';
 
 export async function usersRoutes(fastify) {
@@ -207,28 +207,23 @@ export async function usersRoutes(fastify) {
       reply.status(404);
       return { error: 'User not found', email };
     }
-    // Import jwt directly for a custom short-lived token
-    const { default: jwt } = await import('jsonwebtoken');
-    const { config: cfg } = await import('../config.js');
-    const targetRole = user.role || 'user';
-    const token = jwt.sign(
-      { 
-        email, 
-        role: targetRole, 
-        impersonated: true, 
-        impersonator: request.user.email,
-        iat: Math.floor(Date.now() / 1000)
-      },
-      cfg.jwtSecret,
-      { expiresIn: '1h' }
-    );
-    writeAuditLog({
-      actorEmail:  request.user.email,
-      action:      'impersonate',
-      targetEmail: email,
-      meta:        { target_role: user.role },
+    const browserV2 = request.user.sessionVersion === 'v2';
+    if (browserV2 && request.user.product !== 'web') {
+      return reply.code(403).send({ error: 'Support access requires a browser session', code: 'FORBIDDEN' });
+    }
+    const result = await issueLegacySupportAccess({
+      actorEmail: request.user.email, targetEmail: email,
+      actorBinding: browserV2 ? 'web_installation' : 'legacy',
+      actorSessionId: browserV2 ? request.user.installationId : request.user.sessionId,
     });
-    return { token, expires_in: '1h', impersonating: email };
+    if (!result) return reply.code(403).send({ error: 'Support access unavailable', code: 'FORBIDDEN' });
+    await recordAuditLog({
+      actorEmail: request.user.email,
+      action: 'impersonate',
+      targetEmail: email,
+      meta: { target_role: user.role },
+    });
+    return reply.header('Cache-Control', 'no-store').send({ token: result.token, expires_in: '1h', impersonating: email });
   });
 
   // Browser support tabs exchange this one-use grant without putting a JWT in a URL.
@@ -247,9 +242,14 @@ export async function usersRoutes(fastify) {
     if (targetEmail === request.user.email) {
       return reply.status(400).send({ error: 'Cannot impersonate your own account', code: 'INVALID' });
     }
+    const browserV2 = request.user.sessionVersion === 'v2';
+    if (browserV2 && request.user.product !== 'web') {
+      return reply.status(403).send({ error: 'Support access requires a browser session', code: 'FORBIDDEN' });
+    }
     const result = await createSupportGrant({
       actorEmail: request.user.email,
-      actorSessionId: request.user.sessionId,
+      actorBinding: browserV2 ? 'web_installation' : 'legacy',
+      actorSessionId: browserV2 ? request.user.installationId : request.user.sessionId,
       targetEmail,
       tabNonce: request.body.tab_nonce,
       origin: request.headers.origin,
@@ -414,11 +414,11 @@ export async function usersRoutes(fastify) {
     preHandler: requireOwner,
   }, async (request, reply) => {
     const email = request.params.email;
-    if (email === request.user.email) {
+    if (email.toLowerCase() === request.user.email.toLowerCase()) {
       reply.status(403);
       return { error: 'Cannot delete your own account', code: 'FORBIDDEN' };
     }
-    if (config.ownerEmail && email === config.ownerEmail) {
+    if (config.ownerEmail && email.toLowerCase() === config.ownerEmail.toLowerCase()) {
       reply.status(403);
       return { error: 'Cannot delete the owner account', code: 'FORBIDDEN' };
     }

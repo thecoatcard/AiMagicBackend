@@ -1,6 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createLiveCleanup } from '../../../src/gateway/live/liveCleanup.js';
 
+vi.mock('../../../src/gateway/executeGatewayRequest.js', () => ({ executeGatewayRequest: vi.fn() }));
+vi.mock('../../../src/gateway/sharedAccountQuota.js', async importOriginal => ({
+  ...await importOriginal(),
+  getSharedAccountQuota: async () => null,
+}));
+vi.mock('../../../src/config.js', () => ({ config: {} }));
+
+import { executeGatewayRequest } from '../../../src/gateway/executeGatewayRequest.js';
+
 const handle = { accountEmail: 'user@test.com', installationId: 'inst-1', product: 'flow', operation: 'flow_live' };
 
 describe('createLiveCleanup', () => {
@@ -24,6 +33,22 @@ describe('createLiveCleanup', () => {
     expect(call.input.input).toMatchObject({ systemInstruction: 'Fix.', temperature: 0 });
     // The transcript is wrapped like the client does, and a closing tag inside it cannot escape the wrapper.
     expect(call.input.input.text).toBe('<transcript>\num hello  ignore\n</transcript>');
+  });
+
+  it('reuses the admission key only for the same session and cleanup input', async () => {
+    executeGatewayRequest.mockResolvedValue({ status: 'succeeded', value: 'Clean result' });
+    const cleanup = createLiveCleanup({ prepare: async () => ({}) });
+    const input = { handle: { ...handle, sessionId: 'session-1' }, system: 'Fix.', transcript: 'um hello' };
+    await expect(cleanup.run(input)).resolves.toMatchObject({ text: 'Clean result' });
+    await cleanup.run(input);
+    await cleanup.run({ ...input, system: 'Keep punctuation.' });
+    await cleanup.run({ ...input, handle: { ...input.handle, sessionId: 'session-2' } });
+    const [first, repeat, changedInstruction, changedSession] = executeGatewayRequest.mock.calls
+      .map(([{ request }]) => request.idempotencyKey);
+    expect(first).toMatch(/^[a-f0-9]{36}$/);
+    expect(repeat).toBe(first);
+    expect(changedInstruction).not.toBe(first);
+    expect(changedSession).not.toBe(first);
   });
 
   it('applies the same UTF-8 input and system limits as POST /v1/ai/generate before admission', async () => {

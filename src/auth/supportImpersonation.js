@@ -2,10 +2,12 @@ import { createHash, randomBytes, randomUUID } from 'crypto';
 import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
 import { getUser } from '../db/users.js';
+import { isActiveWebSupportInstallation } from '../db/installations.js';
 import { getRedis } from '../redis/client.js';
 
 const GRANT_TTL_SECONDS = 60;
 const ACCESS_TTL_SECONDS = 15 * 60;
+const LEGACY_ACCESS_TTL_SECONDS = 60 * 60;
 const GRANT_PREFIX = 'auth:support-grant:';
 const SESSION_PREFIX = 'auth:support-session:';
 const CONSUME_GRANT_LUA = `
@@ -27,6 +29,15 @@ export async function isAccountSessionActive(email, sessionId) {
   return Boolean(await getRedis().zscore(`sessions:v2:${email}`, sessionId));
 }
 
+export async function isSupportActorBindingActive(actorEmail, actorSessionId, actorBinding = 'legacy') {
+  if (!actorEmail || !actorSessionId) return false;
+  if (actorBinding === 'web_installation') {
+    return isActiveWebSupportInstallation({ accountEmail: actorEmail, installationId: actorSessionId });
+  }
+  if (actorBinding === 'legacy') return isAccountSessionActive(actorEmail, actorSessionId);
+  return false;
+}
+
 export async function isSupportSessionActive(sessionId) {
   if (!sessionId) return false;
   return (await getRedis().get(`${SESSION_PREFIX}${sessionId}`)) === '1';
@@ -37,18 +48,18 @@ export async function revokeSupportSession(sessionId) {
   await getRedis().del(`${SESSION_PREFIX}${sessionId}`);
 }
 
-export async function createSupportGrant({ actorEmail, actorSessionId, targetEmail, tabNonce, origin }) {
+export async function createSupportGrant({ actorEmail, actorSessionId, actorBinding = 'legacy', targetEmail, tabNonce, origin }) {
   if (!allowedOrigin(origin) || !actorSessionId || !tabNonce) return null;
   const [actor, target, sessionActive] = await Promise.all([
     getUser(actorEmail),
     getUser(targetEmail),
-    isAccountSessionActive(actorEmail, actorSessionId),
+    isSupportActorBindingActive(actorEmail, actorSessionId, actorBinding),
   ]);
   const actorIsOwner = actor?.role === 'owner' || actorEmail === config.ownerEmail;
   if (!actor || actor.status !== 'active' || !actorIsOwner || !target || target.status !== 'active' || !sessionActive) return null;
 
   const grant = randomBytes(32).toString('base64url');
-  const value = JSON.stringify({ actorEmail, actorSessionId, targetEmail, tabNonce, origin });
+  const value = JSON.stringify({ actorEmail, actorSessionId, actorBinding, targetEmail, tabNonce, origin });
   const stored = await getRedis().set(grantKey(grant), value, 'EX', GRANT_TTL_SECONDS, 'NX');
   if (stored !== 'OK') return null;
   return { grant, expires_in: GRANT_TTL_SECONDS };
@@ -64,13 +75,29 @@ export async function exchangeSupportGrant({ grant, tabNonce, origin }) {
   const [actor, target, sessionActive] = await Promise.all([
     getUser(record.actorEmail),
     getUser(record.targetEmail),
-    isAccountSessionActive(record.actorEmail, record.actorSessionId),
+    isSupportActorBindingActive(record.actorEmail, record.actorSessionId, record.actorBinding),
   ]);
   const actorIsOwner = actor?.role === 'owner' || record.actorEmail === config.ownerEmail;
   if (!actor || actor.status !== 'active' || !actorIsOwner || !target || target.status !== 'active' || !sessionActive) return null;
 
+  return issueBoundSupportToken(record, target, ACCESS_TTL_SECONDS);
+}
+
+/** Existing owner endpoint, now with the same live binding and revocation marker. */
+export async function issueLegacySupportAccess(record) {
+  const [actor, target, active] = await Promise.all([
+    getUser(record.actorEmail),
+    getUser(record.targetEmail),
+    isSupportActorBindingActive(record.actorEmail, record.actorSessionId, record.actorBinding),
+  ]);
+  const owner = actor?.role === 'owner' || record.actorEmail === config.ownerEmail;
+  if (!actor || actor.status !== 'active' || !owner || !target || target.status !== 'active' || !active) return null;
+  return issueBoundSupportToken(record, target, LEGACY_ACCESS_TTL_SECONDS);
+}
+
+async function issueBoundSupportToken(record, target, ttlSeconds) {
   const sessionId = randomUUID();
-  const stored = await getRedis().set(`${SESSION_PREFIX}${sessionId}`, '1', 'EX', ACCESS_TTL_SECONDS, 'NX');
+  const stored = await getRedis().set(`${SESSION_PREFIX}${sessionId}`, '1', 'EX', ttlSeconds, 'NX');
   if (stored !== 'OK') return null;
   const token = jwt.sign({
     email: record.targetEmail,
@@ -78,8 +105,9 @@ export async function exchangeSupportGrant({ grant, tabNonce, origin }) {
     impersonated: true,
     impersonator: record.actorEmail,
     impersonatorSessionId: record.actorSessionId,
+    impersonatorBinding: record.actorBinding ?? 'legacy',
     supportSession: true,
     jti: sessionId,
-  }, config.jwtSecret, { expiresIn: ACCESS_TTL_SECONDS });
-  return { token, expires_in: ACCESS_TTL_SECONDS, impersonating: record.targetEmail, actorEmail: record.actorEmail };
+  }, config.jwtSecret, { expiresIn: ttlSeconds });
+  return { token, expires_in: ttlSeconds, impersonating: record.targetEmail, actorEmail: record.actorEmail };
 }

@@ -8,6 +8,8 @@ const stores = vi.hoisted(() => ({
   create: vi.fn(),
   reserve: vi.fn(),
   claim: vi.fn(),
+  stageRetry: vi.fn(),
+  claimRetry: vi.fn(),
   begin: vi.fn(),
   remaining: vi.fn(),
   append: vi.fn(),
@@ -17,12 +19,16 @@ const stores = vi.hoisted(() => ({
   acquireCredential: vi.fn(),
   credentialRemaining: vi.fn(),
   releaseCredential: vi.fn(),
+  readMaterial: vi.fn(),
+  generate: vi.fn(),
 }));
 
 vi.mock('../../src/db/admissions.js', async importOriginal => ({
   ...await importOriginal(),
   createOrGetAdmission: stores.create,
   claimAdmissionReservationAndDispatch: stores.claim,
+  stageGatewayRetryPlan: stores.stageRetry,
+  claimGatewayRetryPlan: stores.claimRetry,
   transitionAdmission: stores.transition,
   ensureAdmissionIndexes: stores.ensureAdmissions,
 }));
@@ -53,7 +59,11 @@ vi.mock('../../src/db/credentials.js', () => ({
   acquireGatewayCredential: stores.acquireCredential,
   getGatewayCredentialLeaseRemainingMs: stores.credentialRemaining,
   releaseGatewayCredential: stores.releaseCredential,
+  getActiveCredentialMaterial: stores.readMaterial,
 }));
+
+vi.mock('../../src/services/gemini.js', () => ({ generateContent: stores.generate }));
+import { createGeminiTextDispatch } from '../../src/gateway/geminiTextAdapter.js';
 
 import { executeGatewayRequest, flushGatewayReleases } from '../../src/gateway/executeGatewayRequest.js';
 
@@ -102,6 +112,8 @@ beforeEach(() => {
   stores.reserve.mockResolvedValue({ allowed: true, reason: 'reserved', leaseToken });
   stores.claim.mockResolvedValue({ status: 'transitioned', admission: { ...admission, state: 'DISPATCHING' } });
   stores.begin.mockResolvedValue(attempt);
+  stores.stageRetry.mockResolvedValue({ status: 'transitioned' });
+  stores.claimRetry.mockResolvedValue({ status: 'transitioned' });
   stores.remaining.mockResolvedValue(2000);
   stores.append.mockResolvedValue({ status: 'created', eventId: `attempt-final:${attemptId}` });
   stores.finish.mockImplementation(async ({ state }) => ({ status: 'finished', attempt: { ...attempt, state } }));
@@ -130,6 +142,20 @@ describe('executeGatewayRequest()', () => {
     await expect(execute()).resolves.toMatchObject({ status: 'succeeded', requestId });
     expect(stores.ensureAdmissions).toHaveBeenCalledTimes(2);
     expect(dispatch).toHaveBeenCalledOnce();
+  });
+
+  it('never dispatches the next attempt after losing its retry handoff fence', async () => {
+    const alternate = vi.fn(async () => ({ status: 'SUCCEEDED', value, usage }));
+    dispatch.mockResolvedValueOnce({ status: 'FAILED', retryable: true });
+    stores.claimRetry.mockResolvedValueOnce({ status: 'not_found_or_state_changed' });
+    await expect(execute({ retry: async () => ({ credentialId, dispatch: alternate }) })).resolves.toEqual({
+      status: 'unresolved', requestId,
+    });
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(alternate).not.toHaveBeenCalled();
+    const staged = stores.stageRetry.mock.calls[0][0];
+    expect(staged).toMatchObject({ requestId, priorAttemptId: attemptId, attemptNumber: 2 });
+    expect(stores.claimRetry).toHaveBeenCalledExactlyOnceWith({ requestId, token: staged.token, attemptNumber: 2 });
   });
 
   it('persists admission, reservation and attempt before dispatch and releases after accounting', async () => {
@@ -167,6 +193,57 @@ describe('executeGatewayRequest()', () => {
     expect(stores.release).toHaveBeenCalledWith(expect.objectContaining({ reservationId: requestId, leaseToken }));
   });
 
+  it('settles a deadline during credential preparation without sending or fencing the request', async () => {
+    let releaseCredentialRead;
+    stores.readMaterial.mockReturnValue(new Promise(resolve => { releaseCredentialRead = resolve; }));
+    const adapter = createGeminiTextDispatch({ providerModel: 'fixture-text', text: 'fixture',
+      maxOutputTokens: 100, maxResponseBytes: 4096, log: { warn() {} } });
+    await expect(execute({ dispatch: adapter, maxProviderMs: 50 })).resolves.toEqual({ status: 'unavailable', requestId });
+    expect(stores.readMaterial).toHaveBeenCalledOnce();
+    expect(stores.generate).not.toHaveBeenCalled();
+    expect(stores.append).toHaveBeenCalledWith(expect.objectContaining({ status: 'CANCELLED', usage: null }));
+    expect(stores.transition).toHaveBeenCalledWith({ requestId, from: 'DISPATCHING', to: 'CANCELLED' });
+    await flushGatewayReleases();
+    expect(stores.release).toHaveBeenCalledOnce();
+    expect(stores.releaseCredential).toHaveBeenCalledOnce();
+    releaseCredentialRead('fixture-key');
+    await new Promise(resolve => setImmediate(resolve));
+    expect(stores.generate).not.toHaveBeenCalled();
+  });
+
+  it('keeps the request and its leases fenced after the actual provider dispatch times out', async () => {
+    stores.readMaterial.mockResolvedValue('fixture-key');
+    stores.generate.mockReturnValue(new Promise(() => {}));
+    const adapter = createGeminiTextDispatch({ providerModel: 'fixture-text', text: 'fixture',
+      maxOutputTokens: 100, maxResponseBytes: 4096, log: { warn() {} } });
+    const retry = vi.fn();
+    await expect(execute({ dispatch: adapter, maxProviderMs: 50, retry })).resolves.toEqual({ status: 'unresolved', requestId });
+    expect(stores.generate).toHaveBeenCalledOnce();
+    expect(stores.append).toHaveBeenCalledWith(expect.objectContaining({ status: 'UNRESOLVED' }));
+    expect(retry).not.toHaveBeenCalled();
+    await flushGatewayReleases();
+    expect(stores.release).not.toHaveBeenCalled();
+    expect(stores.releaseCredential).not.toHaveBeenCalled();
+  });
+
+  it('persists a known failure without waiting for a stuck retry planner', async () => {
+    dispatch.mockResolvedValueOnce({ status: 'FAILED', retryable: true, providerStatus: 503 });
+    let finishPlan, providedSignal;
+    const retry = vi.fn(({ retrySignal }) => {
+      providedSignal = retrySignal;
+      return new Promise(resolve => { finishPlan = resolve; });
+    });
+    await expect(execute({ retry, maxProviderMs: 180 })).resolves.toEqual({ status: 'failed', requestId });
+    expect(providedSignal.aborted).toBe(true);
+    expect(stores.append).toHaveBeenCalledWith(expect.objectContaining({ status: 'FAILED' }));
+    expect(stores.append.mock.calls[0][0]).not.toHaveProperty('retryPlanned');
+    const lateDispatch = vi.fn();
+    finishPlan({ credentialId, dispatch: lateDispatch });
+    await flushGatewayReleases();
+    expect(lateDispatch).not.toHaveBeenCalled();
+    expect(stores.release).toHaveBeenCalledOnce();
+  });
+
   it('gives back the early key lease when the admission cannot be claimed', async () => {
     stores.claim.mockResolvedValue({ status: 'conflict' });
 
@@ -196,6 +273,15 @@ describe('executeGatewayRequest()', () => {
     expect(stores.acquireCredential).toHaveBeenNthCalledWith(1, expect.objectContaining({ credentialId }));
     expect(stores.acquireCredential).toHaveBeenNthCalledWith(2, expect.objectContaining({ excludeIds: [credentialId] }));
     expect(stores.begin).toHaveBeenCalledWith(expect.objectContaining({ credentialId: otherCredential }));
+  });
+
+  it('keeps the model pool exclusions when acquiring an alternate durable credential', async () => {
+    const cooling = '4a212684-2a2f-4fb6-a8da-56c190d80167';
+    const other = 'd21990fc-adcf-4e24-a31f-95bae36969df';
+    stores.acquireCredential.mockResolvedValueOnce(null).mockResolvedValueOnce({ ...credentialLease, credentialId: other });
+    await expect(execute({ credentialExcludeIds: [cooling] })).resolves.toMatchObject({ status: 'succeeded' });
+    expect(stores.acquireCredential).toHaveBeenNthCalledWith(2, expect.objectContaining({ excludeIds: [cooling, credentialId] }));
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ credentialId: other }));
   });
 
   it('passes the provider error label to the retry callback', async () => {
@@ -252,6 +338,27 @@ describe('executeGatewayRequest()', () => {
     expect(stores.transition).toHaveBeenCalledExactlyOnceWith({ requestId, from: 'DISPATCHING', to: 'SUCCEEDED' });
     expect(stores.releaseCredential).toHaveBeenCalledTimes(2);
     expect(nextDispatch).toHaveBeenCalledOnce();
+  });
+
+  it('attributes each attempt to its finish time even if retry planning crosses midnight', async () => {
+    const before = new Date('2026-12-18T23:59:59.999Z');
+    const after = new Date('2026-12-19T00:00:00.100Z');
+    const nextCredential = 'dcb3fcb8-6dfa-4b5e-abe0-2c9b358dba9b';
+    const nextAttemptId = 'ff80d1f7-8c51-4536-8109-c2323899ca9d';
+    const nextDispatch = vi.fn().mockResolvedValue({ status: 'SUCCEEDED', value, usage });
+    stores.begin.mockResolvedValueOnce(attempt).mockResolvedValueOnce({ ...attempt, attempt_id: nextAttemptId, attempt_number: 2 });
+    stores.acquireCredential.mockResolvedValueOnce(credentialLease).mockResolvedValueOnce({ ...credentialLease, credentialId: nextCredential });
+    dispatch.mockResolvedValueOnce({ status: 'FAILED', retryable: true, providerStatus: 503 });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(before);
+    try {
+      await expect(execute({ retry: async () => {
+        vi.setSystemTime(after);
+        return { credentialId: nextCredential, dispatch: nextDispatch };
+      } })).resolves.toMatchObject({ status: 'succeeded', requestId });
+      expect(stores.append).toHaveBeenNthCalledWith(1, expect.objectContaining({ attemptId, occurredAt: before }));
+      expect(stores.append).toHaveBeenNthCalledWith(2, expect.objectContaining({ attemptId: nextAttemptId, occurredAt: after }));
+    } finally { vi.useRealTimers(); }
   });
 
   it('never retries an unresolved provider outcome', async () => {
@@ -336,6 +443,22 @@ describe('executeGatewayRequest()', () => {
     expect(stores.append).toHaveBeenCalledWith(expect.objectContaining({ status: 'UNRESOLVED', usage: null }));
     expect(stores.release).not.toHaveBeenCalled();
     expect(stores.releaseCredential).not.toHaveBeenCalled();
+  });
+
+  it('keeps counters observed before an interrupted stream without retrying or accepting late usage', async () => {
+    const client = new AbortController();
+    dispatch.mockImplementationOnce(async ({ observeUsage }) => {
+      observeUsage({ source: 'observed', inputTokens: 7, privateFixture: 'not a usage counter' });
+      client.abort();
+      observeUsage({ source: 'observed', inputTokens: 99 });
+      return { status: 'SUCCEEDED', value, usage };
+    });
+    await expect(execute({ signal: client.signal })).resolves.toMatchObject({ status: 'unresolved', requestId });
+    expect(stores.append).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'UNRESOLVED', usage: { source: 'observed', inputTokens: 7 },
+    }));
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(stores.release).not.toHaveBeenCalled();
   });
 
   it('returns the quota slot on an explicit stream disconnect while keeping the provider fenced', async () => {

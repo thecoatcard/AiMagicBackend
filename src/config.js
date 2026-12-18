@@ -32,6 +32,14 @@ function gatewayHttpEnabled() {
   return value === 'true';
 }
 
+function gatewaySharedPoolMode() {
+  const mode = process.env.GATEWAY_SHARED_POOL_MODE || 'off';
+  if (!['off', 'shadow', 'enforce'].includes(mode)) {
+    throw new Error('GATEWAY_SHARED_POOL_MODE must be "off", "shadow", or "enforce"');
+  }
+  return mode;
+}
+
 function gatewayLiveEnabled() {
   const value = process.env.GATEWAY_LIVE_ENABLED || 'false';
   if (value !== 'true' && value !== 'false') {
@@ -94,7 +102,7 @@ export const config = {
   gatewayDecisionRoutingEnabled: developerApiFlag('GATEWAY_DECISION_ROUTING_ENABLED'),
   gatewayDecisionShadowEnabled: developerApiFlag('GATEWAY_DECISION_SHADOW_ENABLED'),
   // off = existing policy, shadow = count both, enforce = use the shared account balance.
-  gatewaySharedPoolMode: process.env.GATEWAY_SHARED_POOL_MODE || 'off',
+  gatewaySharedPoolMode: gatewaySharedPoolMode(),
   // Turns on the new /v1/ai/live/sessions and /v1/ai/live/connect WSS relay. Off by default.
   gatewayLiveEnabled: gatewayLiveEnabled(),
   // null follows the environment default. true or false is the owner's choice from the admin system page.

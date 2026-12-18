@@ -87,6 +87,7 @@ export function createGeminiTextDispatch({
         throw new Error('Invalid dispatch context');
       }
       validContext = true;
+      context.beginProviderPreparation?.();
       signal.throwIfAborted();
       // The fast path passes a cached key, so no database read happens here.
       const key = useCachedCredential || context.credentialKey !== undefined
@@ -101,6 +102,7 @@ export function createGeminiTextDispatch({
       }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
+      context.markProviderDispatched?.();
       providerRequestSent = true;
       const result = await generateContent(key, providerModel, text, providerOptions, undefined, {
         signal,

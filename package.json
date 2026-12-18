@@ -28,7 +28,8 @@
     "undici": "^6.21.0",
     "ws": "^8.23.1",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
-    "yaml": "^2.9.1"
+    "yaml": "^2.9.1",
+    "yauzl": "3.4.0"
   },
   "devDependencies": {
     "openai": "^7.71.0",

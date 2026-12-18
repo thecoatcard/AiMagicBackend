@@ -22,12 +22,13 @@ beforeEach(async () => {
   ticket = { _id: new ObjectId(ticketId), user_email: 'holder@example.test', status: 'open', priority: 'medium', admin_notes: 'private fixture' };
   find = vi.fn(async (filter, options) => ticket && filter._id.equals(ticket._id)
     ? (options?.projection?._id ? { _id: ticket._id } : { ...ticket }) : null);
-  update = vi.fn(async (filter, command) => {
+  update = vi.fn(async (filter, command, options) => {
     if (!ticket || !filter._id.equals(ticket._id)) return null;
     if (Object.hasOwn(filter, 'admin_notes_version') &&
         filter.admin_notes_version !== (ticket.admin_notes_version ?? null)) return null;
+    const before = { ...ticket };
     Object.assign(ticket, command.$set);
-    return { ...ticket };
+    return options?.returnDocument === 'before' ? before : { ...ticket };
   });
   deps.db.mockResolvedValue({ collection: () => ({ findOne: find, findOneAndUpdate: update }) });
   app = Fastify();

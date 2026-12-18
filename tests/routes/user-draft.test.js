@@ -89,7 +89,10 @@ it('sets explicit daily override atomically with a plan and role, preserving unr
   expect(deps.cache).toHaveBeenCalledExactlyOnceWith(target);
   expect(deps.developer).toHaveBeenCalledTimes(1);
   expect(deps.audit.mock.calls.map(([entry]) => entry.action).sort()).toEqual(['change_limits', 'change_plan', 'change_role']);
-  expect(referralCount).toHaveBeenCalledExactlyOnceWith({ referred_by: 'referrer@example.test', plan: 'premium' });
+  expect(referralCount).toHaveBeenCalledExactlyOnceWith({
+      referred_by: 'referrer@example.test', plan: 'premium',
+      $or: [{ premium_expires_at: null }, { premium_expires_at: { $gt: expect.any(Date) } }],
+    });
   expect(deps.notice).toHaveBeenCalledExactlyOnceWith(target, {
     oldPlan: 'free', newPlan: 'premium', newLimit: 120, expiresAt: expect.any(Date),
   }, { confirmDispatch: true });

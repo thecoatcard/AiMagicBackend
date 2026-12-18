@@ -42,7 +42,16 @@ beforeEach(async () => {
   }));
   count = vi.fn(async filter => aggregate(rows, [{ $match: filter }]).length);
   grouped = vi.fn(pipeline => ({ toArray: async () => aggregate(rows, pipeline) }));
-  getDb.mockResolvedValue({ collection: () => ({ find: finder, countDocuments: count, aggregate: grouped }) });
+  const aggregateTickets = (pipeline, options) => {
+    if (pipeline.some(stage => stage.$group)) return grouped(pipeline, options);
+    const skip = pipeline.find(stage => stage.$skip !== undefined)?.$skip;
+    const limit = pipeline.find(stage => stage.$limit !== undefined)?.$limit;
+    if (!Number.isSafeInteger(skip) || !Number.isSafeInteger(limit) || !pipeline.some(stage => stage.$project?.messages)) {
+      throw new Error('Expected a bounded ticket preview pipeline');
+    }
+    return finder(pipeline[0].$match).sort(pipeline[1].$sort).skip(skip).limit(limit);
+  };
+  getDb.mockResolvedValue({ collection: () => ({ find: finder, countDocuments: count, aggregate: aggregateTickets }) });
   app = Fastify();
   app.addHook('onRequest', async request => { request.user = { email: own, role }; });
   await app.register(ticketsRoutes);

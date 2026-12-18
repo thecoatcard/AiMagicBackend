@@ -6,9 +6,19 @@ import { makeToken } from './helpers/setup.js';
 const mocks = vi.hoisted(() => ({
   execute: vi.fn(),
   getActiveInstallation: vi.fn(),
+  existing: vi.fn(),
+  fastExisting: vi.fn(),
+  legacyFastExisting: vi.fn(),
 }));
 
 vi.mock('../../src/gateway/executeGatewayRequest.js', () => ({ executeGatewayRequest: mocks.execute }));
+vi.mock('../../src/db/admissions.js', async importOriginal => ({
+  ...await importOriginal(), findGatewayAdmissionReplay: mocks.existing,
+}));
+vi.mock('../../src/gateway/fast/fastStore.js', async importOriginal => ({
+  ...await importOriginal(), findFastAdmissionReplay: mocks.fastExisting,
+  findLegacyFastAdmissionReplay: mocks.legacyFastExisting,
+}));
 vi.mock('../../src/db/installations.js', async importOriginal => ({
   ...await importOriginal(),
   getActiveInstallation: mocks.getActiveInstallation,
@@ -80,6 +90,8 @@ beforeEach(() => {
     status: 'succeeded', requestId, value: 'Fixture answer', credentialId,
   });
   prepare.mockReset().mockResolvedValue(executionContext);
+  mocks.existing.mockReset().mockResolvedValue(null);
+  mocks.fastExisting.mockReset().mockResolvedValue(null);
   executionContext.dispatch.mockClear();
 });
 
@@ -88,6 +100,44 @@ afterAll(async () => {
 });
 
 describe('POST /v1/ai/generate', () => {
+  it('blocks disabled or unknown generation settings before admission or provider preparation', async () => {
+    const { isGenerationEnabled } = await import('../../src/redis/systemConfig.js');
+    isGenerationEnabled.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('fixture unavailable'));
+    for (const code of ['GENERATION_DISABLED', 'SYSTEM_CONFIG_UNAVAILABLE']) {
+      const res = await post();
+      expect(res.statusCode).toBe(503);
+      expect(res.json().code).toBe(code);
+    }
+    expectNoAdmission();
+  });
+
+  it.each([false, true])('returns stored replay receipts without fresh model capacity (fast=%s)', async fast => {
+    const { config } = await import('../../src/config.js');
+    const original = config.fastPathFor;
+    config.fastPathFor = () => fast;
+    try {
+      const lookup = fast ? mocks.fastExisting : mocks.existing;
+      lookup.mockResolvedValueOnce({ status: 'replayed', requestId, state: 'SUCCEEDED' })
+        .mockResolvedValueOnce({ status: 'conflict', requestId })
+        .mockResolvedValueOnce(null);
+      prepare.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('pool unavailable')).mockResolvedValueOnce(null);
+      const replay = await post();
+      expect(replay.statusCode).toBe(200);
+      expect(replay.json()).toEqual({ request_id: requestId, state: 'SUCCEEDED' });
+      const conflict = await post({ body: { ...payload, input: { text: 'different text' } } });
+      expect(conflict.statusCode).toBe(409);
+      expect(conflict.json()).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', request_id: requestId });
+      const miss = await post({ idempotencyKey: 'another-key' });
+      expect(miss.statusCode).toBe(503);
+      expect(lookup.mock.calls[0][0]).toMatchObject({ accountEmail, installationId, product: 'web',
+        operation, idempotencyKey: 'request-1' });
+      expect(mocks.execute).not.toHaveBeenCalled();
+      expect(executionContext.dispatch).not.toHaveBeenCalled();
+    } finally {
+      config.fastPathFor = original;
+    }
+  });
+
   it('admits authorized requests with scope from the live installation and limits from the server', async () => {
     const res = await post();
 

@@ -51,6 +51,18 @@ export const cooldownKeysGauge = new Gauge({
 
 // ─── Model metrics ───────────────────────────────────────────────────────────
 
+export const disabledKeysGauge = new Gauge({
+  name: 'gemini_disabled_keys',
+  help: 'Number of API keys disabled in the legacy pool',
+  registers: [registry],
+});
+
+export function sampleCredentialPoolCounts({ active, cooldown, disabled }) {
+  activeKeysGauge.set(active);
+  cooldownKeysGauge.set(cooldown);
+  disabledKeysGauge.set(disabled);
+}
+
 export const model503Total = new Counter({
   name: 'gemini_model_503_total',
   help: 'Total 503 (overload) responses per model',
@@ -96,15 +108,8 @@ export const workerActiveGauge = new Gauge({
 
 export const queueWaitDuration = new Histogram({
   name: 'gemini_queue_wait_ms',
-  help: 'Time spent in queue before processing starts',
+  help: 'Time from queue submission to first processing start, excluding retries',
   buckets: [100, 500, 1000, 2500, 5000, 10000, 30000, 60000],
-  registers: [registry],
-});
-
-export const batchCompletionDuration = new Histogram({
-  name: 'gemini_batch_completion_ms',
-  help: 'Total time to complete an entire batch of jobs',
-  buckets: [1000, 5000, 15000, 30000, 60000, 120000, 300000],
   registers: [registry],
 });
 
@@ -118,30 +123,28 @@ export const hivemindEmbeddingsTotal = new Counter({
 });
 
 /**
- * Extract summary statistics (Avg, P50, P90, P99) from a Histogram.
- * Since we don't have a real PromQL engine, we compute approximate percentiles
- * based on the buckets or just return count/sum/max for now.
+ * Aggregate all label sets before computing the average and approximate P95.
+ * Latency histograms are in milliseconds. A null P95 means there is no finite
+ * bucket covering that quantile (including empty histograms).
  */
 export async function getMetricSummary(histogramName) {
   const metrics = await registry.getMetricsAsJSON();
   const h = metrics.find(m => m.name === histogramName);
   if (!h || !h.values) return null;
 
-  // Find the 'sum' and 'count' samples
-  const sumVal = h.values.find(v => v.metricName === `${histogramName}_sum`)?.value || 0;
-  const countVal = h.values.find(v => v.metricName === `${histogramName}_count`)?.value || 0;
-  
-  // Basic average
-  const avg = countVal > 0 ? Math.round(sumVal / countVal) : 0;
-
-  // Approximate P95 by looking at buckets (simplified: find the bucket where 95% of count is)
-  const buckets = h.values.filter(v => v.metricName === `${histogramName}_bucket`).sort((a,b) => a.labels.le - b.labels.le);
-  let p95 = 0;
-  if (countVal > 0) {
-    const target = countVal * 0.95;
-    const bucket = buckets.find(b => b.value >= target);
-    p95 = bucket ? bucket.labels.le : (buckets[buckets.length-1]?.labels?.le || 0);
+  let sum = 0;
+  let count = 0;
+  const bucketCounts = new Map();
+  for (const sample of h.values) {
+    if (sample.metricName === `${histogramName}_sum`) sum += sample.value;
+    else if (sample.metricName === `${histogramName}_count`) count += sample.value;
+    else if (sample.metricName === `${histogramName}_bucket` && Number.isFinite(sample.labels.le)) {
+      const upperBound = sample.labels.le;
+      bucketCounts.set(upperBound, (bucketCounts.get(upperBound) ?? 0) + sample.value);
+    }
   }
 
-  return { avg, p95, count: countVal };
+  const finiteBuckets = [...bucketCounts].sort(([a], [b]) => a - b);
+  const p95 = count > 0 ? (finiteBuckets.find(([, cumulative]) => cumulative >= count * 0.95)?.[0] ?? null) : null;
+  return { avg: count > 0 ? Math.round(sum / count) : 0, p95, count };
 }

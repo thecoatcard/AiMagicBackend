@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import Fastify from 'fastify';
+import { Queue } from 'bullmq';
+import { batchStatusRoutes } from '../../src/routes/queue.js';
+import { createBatch, getBatch } from '../../src/db/batches.js';
+import { chargeBatchUsage } from '../../src/db/batchUsageSettlement.js';
+import { runBatchExecutionOnce } from '../../src/queue/batchExecution.js';
+import { runBatchQueueRecovery } from '../../src/queue/batchQueueRecovery.js';
+import { readBatchQueueIntent } from '../../src/db/batchQueueIntent.js';
 import Redis from 'ioredis';
 import { MongoClient } from 'mongodb';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,7 +18,7 @@ const provider = vi.hoisted(() => ({
   generateContent: vi.fn(), embedContent: vi.fn(), batchEmbedContents: vi.fn(),
 }));
 vi.mock('../../src/db/client.js', () => ({ getDb: async () => db }));
-vi.mock('../../src/redis/client.js', () => ({ getRedis: () => redis }));
+vi.mock('../../src/redis/client.js', async original => ({ ...await original(), getRedis: () => redis }));
 vi.mock('../../src/services/gemini.js', () => provider);
 vi.mock('../../src/credentials/keyProvider.js', async () => {
   const { createEnvironmentKeyProvider } = await import('../../src/credentials/environmentKeyProvider.js');
@@ -22,6 +29,9 @@ vi.mock('../../src/credentials/keyProvider.js', async () => {
 });
 
 import { executeGatewayRequest } from '../../src/gateway/executeGatewayRequest.js';
+import { fastAdmit } from '../../src/gateway/fast/fastStore.js';
+import { config } from '../../src/config.js';
+import { sharedProviderPool } from '../../src/gateway/sharedProviderPool.js';
 import { createGeminiTextDispatch } from '../../src/gateway/geminiTextAdapter.js';
 import { createGeminiEmbedDispatch } from '../../src/gateway/geminiEmbedAdapter.js';
 import { gatewayInferenceRoutes } from '../../src/routes/gatewayInference.js';
@@ -92,6 +102,107 @@ describe.skipIf(!mongoUrl || !redisUrl)('gateway execution with disposable Mongo
     redis?.disconnect();
     await db?.dropDatabase();
     await mongo?.close();
+  });
+
+  it.skipIf(!secondaryRedisUrl)('recovers accepted jobs after a Redis cutover without executing previously claimed jobs', async () => {
+    validateFixture(secondaryRedisUrl, 'redis:');
+    const secondary = new Redis(new URL('/15', secondaryRedisUrl).href, {
+      connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null,
+    });
+    const name = 'fixture-' + randomUUID();
+    const first = new Queue(name, { connection: redis });
+    const next = new Queue(name, { connection: secondary });
+    try {
+      const batchId = randomUUID(), jobIds = [randomUUID(), randomUUID()];
+      const userEmail = 'batch-recovery@example.invalid';
+      const definitions = jobIds.map((requestId, index) => ({
+        name: 'fixture', opts: { jobId: requestId },
+        data: { requestId, batchId, userEmail, prompt_index: index, prompt: 'synthetic recovery prompt' },
+      }));
+      await db.collection('users').insertOne({ email: userEmail, status: 'active', usage: { total_requests: 0 } });
+      await createBatch(batchId, { jobIds, userEmail, total: jobIds.length });
+      await chargeBatchUsage({ batchId, userEmail, jobIds, definitions });
+      await first.addBulk(definitions);
+      const dispatch = vi.fn(async () => ({ text: 'synthetic result' }));
+      await runBatchExecutionOnce(await first.getJob(jobIds[0]), dispatch);
+      expect(await next.getJobState(jobIds[1])).toBe('unknown');
+      const app = Fastify();
+      try {
+        app.addHook('onRequest', async request => { request.user = { email: userEmail, role: 'user' }; });
+        await app.register(batchStatusRoutes, { getStatusQueue: () => { throw new Error('Fixture queue outage'); } });
+        const path = '/v1/queue/batch/' + batchId;
+        const during = await app.inject(path);
+        expect(during.statusCode).toBe(200);
+        expect(during.json().jobs).toMatchObject([
+          { state: 'completed', result: { text: 'synthetic result' } },
+          { state: 'waiting', code: 'BATCH_QUEUE_RECOVERING' },
+        ]);
+        expect((await app.inject(path + '/results/' + jobIds[0])).statusCode).toBe(200);
+      } finally { await app.close(); }
+
+      expect(await runBatchQueueRecovery({ db, queue: next })).toMatchObject({ republished: 1, handedOff: 0, retry: 0 });
+      expect(await next.getJobState(jobIds[0])).toBe('unknown');
+      expect(await next.getJobState(jobIds[1])).toBe('waiting');
+      expect((await getBatch(batchId, userEmail)).admission_status).toBe('accepted');
+      await runBatchExecutionOnce(await next.getJob(jobIds[1]), dispatch);
+      const later = new Date(Date.now() + 15_000);
+      expect(await runBatchQueueRecovery({ db, queue: next, now: later })).toMatchObject({ republished: 0, handedOff: 1, retry: 0 });
+      expect(await readBatchQueueIntent(batchId, userEmail, { db })).toMatchObject({ state: 'handed_off' });
+      expect(await db.collection('batch_queue_intents').findOne({ _id: batchId })).not.toHaveProperty('definitions');
+      expect(dispatch).toHaveBeenCalledTimes(2);
+    } finally {
+      await Promise.all([first.close(), next.close()]);
+      secondary.disconnect();
+    }
+  });
+
+  it('uses one durable fence when the same scope switches between fast and normal execution', async () => {
+    const fastInput = input();
+    const accepted = await fastAdmit(fastInput);
+    expect(accepted).toMatchObject({ status: 'created' });
+    const dispatch = vi.fn();
+    await expect(executeGatewayRequest({ ...fastInput, dispatch })).resolves.toMatchObject({
+      status: 'replayed', requestId: accepted.requestId,
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(await db.collection('gateway_requests').countDocuments({ request_id: accepted.requestId })).toBe(1);
+
+    const normalInput = input();
+    const normal = await createOrGetAdmission(normalInput.request);
+    await expect(fastAdmit(normalInput)).resolves.toMatchObject({
+      status: 'replayed', requestId: normal.admission.request_id,
+    });
+    await expect(fastAdmit({ ...normalInput, request: { ...normalInput.request, payload: { prompt: 'changed fixture' } } }))
+      .resolves.toMatchObject({ status: 'conflict', requestId: normal.admission.request_id });
+  });
+
+  it('keeps the shared Mongo lease exclusive across products and honors pool exclusions', async () => {
+    const oldMode = config.gatewaySharedPoolMode;
+    config.gatewaySharedPoolMode = 'enforce';
+    try {
+      const common = await createEncryptedCredential({ material: 'fixture-common-pool', scope: { products: ['api', 'flow'] } });
+      const alternate = await createEncryptedCredential({ material: 'fixture-alternate-pool', scope: { products: ['api'] } });
+      await createEncryptedCredential({ material: 'fixture-coatcard-only', scope: { products: ['coatcard'] } });
+      const options = { credentialId: common.credential_id, ttlMs: 10_000, excludeIds: [alternate.credential_id] };
+      const leases = await Promise.all(['flow', 'api'].map(product => sharedProviderPool.acquire({ ...options, product })));
+      expect(leases.filter(Boolean)).toHaveLength(1);
+      const first = leases.find(Boolean);
+      expect(first).toMatchObject({ product: 'shared', credentialId: common.credential_id });
+      expect(await sharedProviderPool.read(first)).toBe('fixture-common-pool');
+
+      const substitute = await sharedProviderPool.acquire({ product: 'api', credentialId: common.credential_id, ttlMs: 10_000 });
+      expect(substitute?.credentialId).toBe(alternate.credential_id);
+      await sharedProviderPool.release(first);
+      const current = await sharedProviderPool.acquire({ ...options, product: 'api' });
+      expect(current?.credentialId).toBe(common.credential_id);
+      expect(current?.leaseToken).not.toBe(first.leaseToken);
+      expect(await sharedProviderPool.release(first)).toBe(false);
+      expect(await sharedProviderPool.read(current)).toBe('fixture-common-pool');
+      await sharedProviderPool.release(current);
+      await sharedProviderPool.release(substitute);
+    } finally {
+      config.gatewaySharedPoolMode = oldMode;
+    }
   });
 
   it('runs one adapter under concurrent retries and writes one final event', async () => {

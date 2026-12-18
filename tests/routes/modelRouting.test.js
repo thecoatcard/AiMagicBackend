@@ -41,12 +41,64 @@ describe('owner Gemini catalog and routing', () => {
     expect(release).toHaveBeenCalledTimes(1);
   });
 
+  it('isolates malformed model rows and falls back to a plain model label', async () => {
+    const load = createCatalogReader({
+      acquire: async () => ({ credentialId: 'fixture' }), material: async () => 'fixture-key',
+      release: async () => {},
+      request: async () => Response.json({ models: [
+        null, { name: 17 },
+        { name: 'models/gemini-3.5-flash-lite', displayName: { label: 'fixture' },
+          supportedGenerationMethods: [null, 'generateContent', { method: 'ignored' }] },
+        { name: 'models/gemini-embedding-2', displayName: ' Fixture embeddings ', supportedGenerationMethods: ['embedContent'] },
+      ] }),
+    });
+    await expect(load()).resolves.toEqual([
+      { id: 'gemini-3.5-flash-lite', display_name: 'gemini-3.5-flash-lite', kinds: ['generate', 'stream'] },
+      { id: 'gemini-embedding-2', display_name: 'Fixture embeddings', kinds: ['embed'] },
+    ]);
+  });
+
+  it('rejects malformed response envelopes and releases the catalogue credential', async () => {
+    const release = vi.fn();
+    const load = createCatalogReader({
+      acquire: async () => ({ credentialId: 'fixture' }), material: async () => 'fixture-key',
+      release, request: async () => Response.json(null),
+    });
+    await expect(load()).rejects.toThrow('Invalid catalog');
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it('only advertises speech on a speech provider model with generation support', () => {
+    expect(catalogEntry({ name: 'models/gemini-3.1-flash-tts-preview', supportedGenerationMethods: ['generateContent'] }))
+      .toMatchObject({ kinds: ['speak'] });
+    expect(catalogEntry({ name: 'models/gemini-3.1-flash-tts-preview', supportedGenerationMethods: 'generateContent' }))
+      .toMatchObject({ kinds: [] });
+    expect(catalogEntry({ name: 1 })).toBeNull();
+  });
+
+  it('reads the catalog from the enforced shared pool and releases on repeated continuation', async () => {
+    const acquire = vi.fn(async () => ({ credentialId: 'fixture' }));
+    const release = vi.fn();
+    const request = vi.fn(async () => Response.json({ models: entries, nextPageToken: 'repeated' }));
+    const load = createCatalogReader({ acquire, material: async () => 'fixture', request, release, poolMode: () => 'enforce' });
+    await expect(load()).rejects.toThrow('Invalid catalog continuation');
+    expect(acquire).toHaveBeenCalledExactlyOnceWith({ product: 'shared', ttlMs: 20_000 });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it('falls back to the profile default when the routing lookup is unavailable', async () => {
+    const store = createRoutingStore({ collection: async () => ({ findOne: async () => { throw new Error('fixture'); } }) });
+    await expect(store.getAssignedModel('flow', 'flow_speak')).resolves.toBeNull();
+  });
+
   it('persists imports and scoped assignments in one durable update, reads after restart and resets', async () => {
     const { store, col, options } = fixture();
     const target = { product: 'flow', operation: 'flow_live', model: models[1].id };
     const result = await store.patch({ import_models: [target.model, target.model], assignments: [target] });
     expect(result.imported).toEqual([models[1]]);
     expect(col.findOneAndUpdate).toHaveBeenCalledTimes(1);
+    expect(store.getApiAssignedModel('flow', 'flow_live')).toBe(target.model);
     expect(col.findOneAndUpdate.mock.calls[0][2].writeConcern).toEqual({ w:'majority' });
     expect(await createRoutingStore(options).getAssignedModel('flow','flow_live')).toBe(target.model);
     expect(await store.getAssignedModel('dictation','dictation_live')).toBeNull();

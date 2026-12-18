@@ -23,9 +23,12 @@ import { beginProviderAttempt, finishProviderAttempt } from '../../db/providerAt
 import { finalizeGatewayReservation, reserveGatewayQuota } from '../../redis/gatewayReservation.js';
 import { ensureGatewayExecutionIndexes } from '../executionIndexes.js';
 import { reportedCoatcardAppVersion } from '../reportedAppVersion.js';
+import { credentialProductForPool } from '../sharedPoolProducts.js';
 
 const ATTEMPT_NUMBER = 1;
 const LEASE_SLACK_MS = 30_000;
+const FINALIZATION_BUDGET_MS = 5_000;
+
 const FINALIZATION_REPLAY_MS = 60_000;
 
 class LiveFinalizationConflict extends Error {
@@ -67,8 +70,12 @@ export function createLiveDurability(overrides = {}) {
   const finalizing = new Map();
   const byHandle = new WeakMap();
 
-  async function admit({ user, operation, model, tools, idempotencyKey, prepared, reportedAppVersion }) {
+  async function admit({ user, operation, model, tools, idempotencyKey, prepared, reportedAppVersion, signal }) {
     const { reservation, credentialId, limits } = prepared;
+    const credentialPoolProduct = prepared.credentialPoolProduct ?? user.product;
+    if (credentialPoolProduct !== user.product && credentialPoolProduct !== credentialProductForPool(user.product, 'enforce')) {
+      throw new TypeError('Live credential pool does not match the approved product scope');
+    }
     const leaseMs = limits.maxSessionMs + limits.ticketTtlMs + limits.upstreamCloseTimeoutMs + LEASE_SLACK_MS;
     if (!(reservation?.leaseTtlSeconds * 1000 >= leaseMs)) {
       throw new TypeError('reservation.leaseTtlSeconds must cover the full session lifetime');
@@ -77,7 +84,9 @@ export function createLiveDurability(overrides = {}) {
       accountEmail: user.email, product: user.product, operation, credentialId,
     });
 
+    signal?.throwIfAborted();
     await deps.ensureIndexes();
+    signal?.throwIfAborted();
     const { status, admission } = await deps.createOrGetAdmission({
       accountEmail: user.email, installationId: user.installationId, product: user.product,
       operation, idempotencyKey, payload: { live: true, model, tools },
@@ -94,6 +103,7 @@ export function createLiveDurability(overrides = {}) {
     let credentialLease;
     let handle;
     try {
+      signal?.throwIfAborted();
       const scope = {
         ...reservation,
         accountEmail: admission.account_email,
@@ -107,6 +117,7 @@ export function createLiveDurability(overrides = {}) {
         return { status: 'denied', requestId, reason: reserved.reason };
       }
       reservationLease = { ...scope, leaseToken: reserved.leaseToken };
+      signal?.throwIfAborted();
       const claim = async () => {
         if (useCombinedClaim) {
           mustTransition(await deps.claimAdmissionReservationAndDispatch({ requestId, leaseToken: reserved.leaseToken }));
@@ -115,21 +126,23 @@ export function createLiveDurability(overrides = {}) {
         }
         mustTransition(await deps.confirmAdmissionReservation({ requestId, leaseToken: reserved.leaseToken }));
         state = STATE.RESERVED;
+        signal?.throwIfAborted();
         mustTransition(await deps.claimAdmissionDispatch({ requestId, leaseToken: reserved.leaseToken }));
         state = STATE.DISPATCHING;
       };
       const [claimResult, credResult] = await Promise.allSettled([
         claim(),
         deps.acquireGatewayCredential({
-          credentialId: normalizedCredential, product: admission.product, ttlMs: leaseMs,
+          credentialId: normalizedCredential, product: credentialPoolProduct, ttlMs: leaseMs,
         }),
       ]);
       if (credResult.status === 'fulfilled') credentialLease = credResult.value;
       if (claimResult.status === 'rejected') throw claimResult.reason;
       if (credResult.status === 'rejected') throw credResult.reason;
+      signal?.throwIfAborted();
       if (!credentialLease) {
         credentialLease = await deps.acquireGatewayCredential({
-          product: admission.product, ttlMs: leaseMs, excludeIds: [normalizedCredential],
+          product: credentialPoolProduct, ttlMs: leaseMs, excludeIds: [normalizedCredential],
         });
       }
       if (!credentialLease) {
@@ -137,6 +150,7 @@ export function createLiveDurability(overrides = {}) {
         await deps.finalizeGatewayReservation(reservationLease);
         return { status: 'unavailable', requestId };
       }
+      signal?.throwIfAborted();
       let attempt;
       if (useParallelAttemptAndSession) {
         const attemptId = randomUUID();
@@ -199,9 +213,9 @@ export function createLiveDurability(overrides = {}) {
   }
 
   /** Cumulative usage checkpoint. Throws if it could not be stored. */
-  async function checkpoint(handle, sequence, usage) {
+  async function checkpoint(handle, sequence, usage, occurredAt = new Date()) {
     const result = await deps.appendLiveCheckpoint({
-      sessionId: handle.sessionId, attemptId: handle.attemptId, sequence, usage, occurredAt: new Date(),
+      sessionId: handle.sessionId, attemptId: handle.attemptId, sequence, usage, occurredAt,
     });
     return result.status;
   }
@@ -227,7 +241,7 @@ export function createLiveDurability(overrides = {}) {
       return Promise.reject(new Error('Gateway live handle identity changed'));
     }
     byHandle.set(handle, entry);
-    if (entry.pending) return entry.pending;
+    if (entry.pending) return entry.wait;
     finalizing.set(sessionId, entry);
     const expire = () => {
       clearTimeout(entry.timer);
@@ -238,7 +252,7 @@ export function createLiveDurability(overrides = {}) {
       }, FINALIZATION_REPLAY_MS);
       entry.timer.unref?.();
     };
-    expire();
+    clearTimeout(entry.timer);
     entry.pending = Promise.resolve().then(() => persistTerminal(handle, entry)).then(
       value => { expire(); return value; },
       error => {
@@ -247,7 +261,18 @@ export function createLiveDurability(overrides = {}) {
         throw error;
       },
     );
-    return entry.pending;
+    // A timed-out waiter must not start a second write while this write may still settle.
+    let deadline;
+    entry.wait = Promise.race([
+      entry.pending,
+      new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(Object.assign(
+          new Error('Live finalization could not be confirmed'),
+          { code: 'LIVE_FINALIZE_TIMEOUT', retryable: false },
+        )), FINALIZATION_BUDGET_MS);
+      }),
+    ]).finally(() => clearTimeout(deadline));
+    return entry.wait;
   }
 
   async function persistTerminal(handle, entry) {

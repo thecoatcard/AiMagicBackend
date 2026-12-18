@@ -49,6 +49,7 @@ const CREATE_SESSION_LUA = `
  * @returns {{ token: string, wasSuperseded: boolean }}
  */
 export async function createSession(email, role = 'user', plan = 'free', client = null) {
+  const ttlSeconds = parseDurationToSeconds(config.jwtExpiresIn);
   const redis = getRedis();
   const sessionId = randomBytes(32).toString('hex');
   const app = normalizeClient(client);
@@ -58,8 +59,6 @@ export async function createSession(email, role = 'user', plan = 'free', client 
   const limit = (role === 'admin' || role === 'owner') 
     ? await getMaxSessionsAdmin() 
     : await getMaxSessionsUser();
-
-  const ttlSeconds = parseDurationToSeconds(config.jwtExpiresIn);
 
   // Strictly monotonic score: combine wall-clock with a Redis-backed counter
   // so concurrent createSession calls within the same millisecond still
@@ -73,7 +72,7 @@ export async function createSession(email, role = 'user', plan = 'free', client 
   const token = jwt.sign(
     { email, sessionId, role, plan, ...(app ? { client: app } : {}) },
     config.jwtSecret,
-    { expiresIn: config.jwtExpiresIn }
+    { expiresIn: ttlSeconds }
   );
 
   return { token, wasSuperseded: removedCount > 0 };
@@ -127,17 +126,14 @@ export async function invalidateSession(email, sessionId = null, client = null) 
 
 /**
  * Parse a JWT-style duration string (e.g. '7d', '24h', '30m', '3600s', or plain seconds)
- * into seconds. Defaults to 86400 (24h) on unrecognised input.
+ * into seconds, which is passed to both the signing and session stores.
  */
 function parseDurationToSeconds(val) {
-  if (typeof val === 'number') return val;
-  const match = String(val).match(/^(\d+)(d|h|m|s)?$/i);
-  if (!match) return 86400;
-  const n = parseInt(match[1], 10);
-  switch ((match[2] || 's').toLowerCase()) {
-    case 'd': return n * 86400;
-    case 'h': return n * 3600;
-    case 'm': return n * 60;
-    default:  return n;
+  const match = /^(\d+)(d|h|m|s)?$/i.exec(String(val).trim());
+  const scale = { d: 86400, h: 3600, m: 60, s: 1 };
+  const seconds = match ? Number(match[1]) * scale[(match[2] || 's').toLowerCase()] : NaN;
+  if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 2_147_483_647) {
+    throw new Error('JWT_EXPIRES_IN must be a positive duration in seconds or use a d, h, m or s suffix');
   }
+  return seconds;
 }

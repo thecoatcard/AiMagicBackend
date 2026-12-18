@@ -16,6 +16,7 @@ vi.mock('../../src/redis/systemConfig.js', () => ({
 }));
 
 import jwt from 'jsonwebtoken';
+import { config } from '../../src/config.js';
 import { createSession, validateSession, invalidateSession } from '../../src/auth/session.js';
 
 const SECRET = 'test-secret-key';
@@ -47,6 +48,27 @@ describe('createSession()', () => {
     const decoded = jwt.verify(result.token, SECRET);
     expect(decoded.client).toBe('admin-mobile');
     expect(mockRedis.eval.mock.calls.at(-1)?.[2]).toBe('sessions:v2:owner@test.com:admin-mobile');
+  });
+
+  it.each([['3600', 3600], ['30m', 1800]])('uses identical token and Redis lifetimes for %s', async (input, seconds) => {
+    const original = config.jwtExpiresIn;
+    config.jwtExpiresIn = input;
+    try {
+      const { token } = await createSession('fixture@example.invalid');
+      const decoded = jwt.verify(token, SECRET);
+      expect(decoded.exp - decoded.iat).toBe(seconds);
+      expect(mockRedis.eval.mock.calls.at(-1)[5]).toBe(seconds);
+    } finally { config.jwtExpiresIn = original; }
+  });
+
+  it('rejects an unrecognized duration before writing session state', async () => {
+    const original = config.jwtExpiresIn;
+    config.jwtExpiresIn = 'not-a-duration';
+    try {
+      await expect(createSession('fixture@example.invalid')).rejects.toThrow('JWT_EXPIRES_IN');
+      expect(mockRedis.incr).not.toHaveBeenCalled();
+      expect(mockRedis.eval).not.toHaveBeenCalled();
+    } finally { config.jwtExpiresIn = original; }
   });
 
   it('should call Redis eval for atomic session creation', async () => {

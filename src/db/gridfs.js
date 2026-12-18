@@ -19,10 +19,11 @@ export async function getToolsBucket() {
 }
 
 /** Upload a multipart file and remove any partial GridFS object on stream failure. */
-export async function uploadGridFSPart(bucket, part, options = {}) {
-  const uploadStream = bucket.openUploadStream(part.filename, options);
+export async function uploadGridFSPart(bucket, part, options = {}, { signal, keepOnFailure = false } = {}) {
+  const uploadStream = options.id ? bucket.openUploadStreamWithId(options.id, part.filename, options)
+    : bucket.openUploadStream(part.filename, options);
   try {
-    await pipeline(part.file, uploadStream);
+    await pipeline(part.file, uploadStream, { signal });
     if (part.file.truncated) {
       const error = new Error('Uploaded file exceeded the configured size limit');
       error.code = 'FILE_TOO_LARGE';
@@ -30,7 +31,9 @@ export async function uploadGridFSPart(bucket, part, options = {}) {
     }
     return uploadStream;
   } catch (error) {
-    try { await bucket.delete(uploadStream.id); } catch { /* no reference was persisted */ }
+    if (!keepOnFailure) {
+      try { await bucket.delete(uploadStream.id); } catch { /* no reference was persisted */ }
+    }
     throw error;
   }
 }

@@ -38,16 +38,37 @@ async function keepAttemptsWithoutUsageEvent(db, rows) {
   return rows.filter(row => done.has(`attempt-final:${row.attempt_id}`));
 }
 
-async function deleteCheckpoints(db, rows) {
-  await db.collection('gateway_live_checkpoints')
-    .deleteMany({ session_id: { $in: rows.map(row => row._id) } }, WRITE_OPTIONS);
+async function deleteLiveSessionPage(db, collection, selection) {
+  if (typeof db.client?.withSession !== 'function') {
+    throw new Error('Live session retention requires MongoDB transactions');
+  }
+  return db.client.withSession(session => session.withTransaction(async () => {
+    // Select the exact parents that are still eligible inside the transaction.
+    // No checkpoint deletion survives a conflict or an unconfirmed parent write.
+    const selected = await collection.find(selection, { session, projection: { _id: 1 } }).toArray();
+    if (!selected.length) return 0;
+    const ids = selected.map(row => row._id);
+    const result = await collection.deleteMany({ ...selection, _id: { $in: ids } }, { session });
+    if (!result.acknowledged || result.deletedCount !== ids.length) {
+      throw new Error('Live session retention could not confirm every parent deletion');
+    }
+    const checkpoints = await db.collection('gateway_live_checkpoints')
+      .deleteMany({ session_id: { $in: ids } }, { session });
+    if (!checkpoints.acknowledged) throw new Error('Live checkpoint retention write was not acknowledged');
+    return result.deletedCount;
+  }, {
+    readConcern: { level: 'snapshot' },
+    readPreference: 'primary',
+    writeConcern: WRITE_OPTIONS.writeConcern,
+    timeoutMS: 15_000,
+  }));
 }
 
 // match: only these records may ever be deleted. field: the age timestamp.
 const RULES = [
   { name: 'gateway_requests', field: 'updated_at', match: { state: { $in: TERMINAL } }, guard: protectRequestsWithOpenAttempts },
   { name: 'gateway_provider_attempts', field: 'updated_at', match: { state: { $in: TERMINAL } }, guard: keepAttemptsWithoutUsageEvent },
-  { name: 'gateway_live_sessions', stringId: true, field: 'updated_at', match: { state: { $in: TERMINAL } }, beforeDelete: deleteCheckpoints },
+  { name: 'gateway_live_sessions', stringId: true, field: 'updated_at', match: { state: { $in: TERMINAL } }, deletePage: deleteLiveSessionPage },
   { name: 'gateway_usage_events', stringId: true, field: 'occurred_at', match: { status: { $in: TERMINAL } } },
   { name: 'installations', field: 'revoked_at', match: { state: 'revoked' } },
   { name: 'audit_log', field: 'created_at', match: {} },
@@ -121,11 +142,15 @@ async function purgeCollection(db, rule, { apply, pageSize, maxPages, cutoff, re
     report.eligible += allowed.length;
     report.protected += rows.length - allowed.length;
     if (apply && allowed.length > 0) {
-      await rule.beforeDelete?.(db, allowed);
       // The match and age filters apply again, so a record that changed since the read survives.
-      const result = await collection.deleteMany({ _id: { $in: allowed.map(row => row._id) }, ...aged }, WRITE_OPTIONS);
-      if (!result.acknowledged) throw new Error('Retention purge write was not acknowledged');
-      report.deleted += result.deletedCount;
+      const selection = { _id: { $in: allowed.map(row => row._id) }, ...aged };
+      if (rule.deletePage) {
+        report.deleted += await rule.deletePage(db, collection, selection);
+      } else {
+        const result = await collection.deleteMany(selection, WRITE_OPTIONS);
+        if (!result.acknowledged) throw new Error('Retention purge write was not acknowledged');
+        report.deleted += result.deletedCount;
+      }
     }
     if (rows.length < pageSize) { report.exhausted = true; break; }
   }

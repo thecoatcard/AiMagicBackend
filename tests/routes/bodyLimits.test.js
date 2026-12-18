@@ -14,13 +14,14 @@ vi.mock('../../src/services/orchestrator.js', () => ({
   runEmbed: vi.fn(async () => ({ httpStatus: 200, embeddings: [] })),
   maskKey: (k) => k,
 }));
-vi.mock('../../src/services/fileParsers.js', () => ({ parseFileToContent: vi.fn() }));
+vi.mock('../../src/services/fileParsers.js', () => ({ parseFilesToContent: vi.fn() }));
 vi.mock('../../src/redis/modelConfig.js', () => ({
   ALL_SUPPORTED_MODELS: [],
   getActiveFallbackModels: vi.fn(async () => []),
 }));
 vi.mock('../../src/queue/index.js', () => ({ getQueue: vi.fn(() => ({ addBulk: vi.fn(async () => []), add: vi.fn(async () => ({})) })) }));
-vi.mock('../../src/db/batches.js', () => ({ createBatch: vi.fn(async () => ({})) }));
+vi.mock('../../src/db/batchUsageSettlement.js', () => ({ chargeBatchUsage: vi.fn(async () => true) }));
+vi.mock('../../src/db/batches.js', () => ({ createBatch: vi.fn(async () => ({})), markBatchAdmissionAccepted: vi.fn(async () => {}) }));
 vi.mock('../../src/redis/keyPool.js', () => ({}));
 vi.mock('../../src/credentials/credentialFailure.js', () => ({}));
 vi.mock('../../src/redis/modelHealth.js', () => ({}));
@@ -53,6 +54,34 @@ async function post(url, body) {
   await app.close();
   return res.statusCode;
 }
+
+it.each(['/v1/generate', '/v1/generate/stream'])('returns a spreadsheet limit before calling the provider: %s', async url => {
+  const { parseFilesToContent } = await import('../../src/services/fileParsers.js');
+  const { refundQuota } = await import('../../src/middleware/rateLimiter.js');
+  const { runGenerate } = await import('../../src/services/orchestrator.js');
+  const { streamGenerateContent } = await import('../../src/services/gemini.js');
+  const email = 'fixture@example.test';
+  const app = Fastify();
+  try {
+    app.decorateRequest('user', null);
+    app.addHook('onRequest', async request => { request.user = { email }; });
+    await app.register(generateRoutes);
+    await app.register(streamRoutes);
+    vi.mocked(refundQuota).mockClear();
+    vi.mocked(runGenerate).mockClear();
+    vi.mocked(streamGenerateContent).mockClear();
+    vi.mocked(parseFilesToContent).mockRejectedValueOnce(Object.assign(new Error('Spreadsheet too large'), {
+      code: 'SPREADSHEET_LIMIT', statusCode: 413,
+    }));
+    const response = await app.inject({ method: 'POST', url, payload: { prompt: 'Fixture',
+      files: [{ mimeType: 'text/csv', data: Buffer.from('a,b\n1,2').toString('base64') }] } });
+    expect(response.statusCode).toBe(413);
+    expect(response.json().code).toBe('SPREADSHEET_LIMIT');
+    expect(refundQuota).toHaveBeenCalledExactlyOnceWith(email, 1, undefined);
+    expect(runGenerate).not.toHaveBeenCalled();
+    expect(streamGenerateContent).not.toHaveBeenCalled();
+  } finally { await app.close(); }
+});
 
 describe('JSON body limits', () => {
   it('server default is 1 MiB', () => {

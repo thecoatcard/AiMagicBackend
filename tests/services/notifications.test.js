@@ -2,10 +2,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('../../src/services/email.js', () => ({ sendEmail: vi.fn().mockResolvedValue({}) }));
 vi.mock('../../src/services/alertThrottle.js', () => ({
-  shouldSendAlert: vi.fn().mockResolvedValue(true),
+  deliverThrottledAlert: vi.fn(async (_key, _time, deliver) => deliver()),
 }));
 vi.mock('../../src/config.js', () => ({
-  config: { ownerEmail: 'owner@test.com' },
+  config: { ownerEmail: 'owner@test.com', emailApiSecret: 'fixture-secret' },
 }));
 vi.mock('../../src/redis/systemConfig.js', () => ({
   getSystemConfig: vi.fn().mockResolvedValue('1'),
@@ -62,7 +62,7 @@ describe('notifications', () => {
   it('records eligible admin alert types without changing throttle or suppressing notification attempts', async () => {
     const { config } = await import('../../src/config.js');
     const { incidentCorrelationShadow } = await import('../../src/gateway/incidentCorrelationShadow.js');
-    const { shouldSendAlert } = await import('../../src/services/alertThrottle.js');
+    const { deliverThrottledAlert } = await import('../../src/services/alertThrottle.js');
     const observe = vi.spyOn(incidentCorrelationShadow, 'observe').mockImplementationOnce(() => { throw new Error('offline'); });
     const prior = config.gatewayDecisionShadowEnabled;
     config.gatewayDecisionShadowEnabled = true;
@@ -70,7 +70,7 @@ describe('notifications', () => {
       await notifyAdminNoKeys();
       expect(observe).toHaveBeenCalledExactlyOnceWith('adminNoKeys');
       expect(sendEmail).toHaveBeenCalledExactlyOnceWith('owner@test.com', 'adminNoKeys', {});
-      shouldSendAlert.mockResolvedValueOnce(false);
+      deliverThrottledAlert.mockResolvedValueOnce({ status: 'suppressed' });
       await notifyAdminNoKeys();
       expect(observe).toHaveBeenCalledTimes(1);
       expect(sendEmail).toHaveBeenCalledTimes(1);

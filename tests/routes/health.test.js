@@ -7,6 +7,42 @@ vi.mock('../../src/redis/client.js', () => ({ getRedis: () => mockRedis }));
 const mockMongo = vi.hoisted(() => ({ command: vi.fn() }));
 vi.mock('../../src/db/client.js', () => ({ getDb: async () => mockMongo }));
 
+const { systemConfig } = vi.hoisted(() => ({ systemConfig: vi.fn() }));
+vi.mock('../../src/redis/systemConfig.js', () => ({
+  getAllSystemConfig: systemConfig,
+  getFailureRateCount: async () => 0,
+}));
+vi.mock('../../src/redis/keyPool.js', () => ({ getPoolStats: async () => ({ active: 0, cooldown: 0, disabled: 0, total: 0 }) }));
+vi.mock('../../src/queue/index.js', () => ({
+  getQueue: () => ({ getJobCounts: async () => ({ active: 0, waiting: 0, completed: 0, failed: 0, delayed: 0, paused: 0 }) }),
+}));
+
+import { healthRoutes } from '../../src/routes/health.js';
+import { adminHealthRoutes } from '../../src/routes/admin/health.js';
+import { activeKeysGauge, cooldownKeysGauge, disabledKeysGauge, sampleCredentialPoolCounts } from '../../src/metrics/index.js';
+
+it('keeps disabled and cooldown metrics separate across an admin health read', async () => {
+  sampleCredentialPoolCounts({ active: 4, cooldown: 2, disabled: 3 });
+  const route = { get: vi.fn() };
+  systemConfig.mockResolvedValueOnce({});
+  await adminHealthRoutes(route, { probeTimeoutMs: 25 });
+  const result = await route.get.mock.calls[0][1]();
+  expect(result.key_pool).toMatchObject({ active: 0, cooldown: 0, disabled: 0 });
+  const metrics = await Promise.all([activeKeysGauge.get(), cooldownKeysGauge.get(), disabledKeysGauge.get()]);
+  expect(metrics.map(metric => metric.values[0].value)).toEqual([4, 2, 3]);
+});
+
+it('does not present unknown admin configuration as disabled settings', async () => {
+  const route = { get: vi.fn() };
+  systemConfig.mockRejectedValueOnce(new Error('fixture config unreachable'));
+  await adminHealthRoutes(route, { probeTimeoutMs: 25 });
+  const result = await route.get.mock.calls[0][1]();
+  expect(result).toMatchObject({ pulse: 'degraded', failure_rate: { alert_threshold: null }, system_config: {
+    status: 'unavailable', maintenance_mode: null, generation_enabled: null,
+    registration_enabled: null, default_per_min: null,
+  } });
+});
+
 describe('healthRoutes', () => {
   let fastify;
 
@@ -70,6 +106,28 @@ describe('healthRoutes', () => {
     const reply = { status: vi.fn().mockReturnThis() };
     await expect(handler({}, reply)).resolves.toEqual({ status: 'degraded', redis: 'error', mongo: 'ok' });
     expect(reply.status).toHaveBeenCalledWith(503);
+  });
+
+  it('shares a hung Redis check across callers and starts a new check once it settles', async () => {
+    const handler = fastify.get.mock.calls[1][1];
+    const reply = () => ({ status: vi.fn().mockReturnThis() });
+    let finishPing;
+    mockRedis.ping.mockReturnValueOnce(new Promise(resolve => { finishPing = resolve; }));
+    const outcomes = await Promise.all([handler({}, reply()), handler({}, reply())]);
+    expect(outcomes).toEqual([
+      { status: 'degraded', redis: 'error', mongo: 'ok' },
+      { status: 'degraded', redis: 'error', mongo: 'ok' },
+    ]);
+    expect(mockRedis.ping).toHaveBeenCalledOnce();
+    expect(mockMongo.command).toHaveBeenCalledOnce();
+    await expect(handler({}, reply())).resolves.toEqual({ status: 'degraded', redis: 'error', mongo: 'ok' });
+    expect(mockRedis.ping).toHaveBeenCalledOnce();
+    expect(mockMongo.command).toHaveBeenCalledTimes(2);
+    finishPing('PONG');
+    await Promise.resolve();
+    await Promise.resolve();
+    await expect(handler({}, reply())).resolves.toEqual({ status: 'ok', redis: 'ok', mongo: 'ok' });
+    expect(mockRedis.ping).toHaveBeenCalledTimes(2);
   });
 
   it('/health/deep should return degraded when Redis is down', async () => {

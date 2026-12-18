@@ -28,6 +28,12 @@ describe('resolveAdminTextModel', () => {
     await expect(resolve(async () => ['gemini-3-flash-live'])).resolves.toBe(DEFAULT);
   });
 
+  it('does not revive the explicitly disabled default', async () => {
+    const deps = { getActive: async () => ['gemini-live'], getDisabled: async () => [DEFAULT] };
+    await expect(resolveAdminTextModels(DEFAULT, deps)).resolves.toEqual([]);
+    await expect(resolveAdminTextModel(DEFAULT, deps)).resolves.toBeNull();
+  });
+
   it('falls back to the default when the config cannot be read', async () => {
     await expect(resolve(async () => { throw new Error('redis down'); })).resolves.toBe(DEFAULT);
   });

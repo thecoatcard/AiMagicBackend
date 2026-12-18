@@ -52,6 +52,7 @@ import {
   confirmAdmissionReservation,
   createOrGetAdmission,
   ensureAdmissionIndexes,
+  findGatewayAdmissionReplay,
   listGatewayReconciliationCandidates,
   transitionAdmission,
 } from '../../src/db/admissions.js';
@@ -89,6 +90,18 @@ describe('canonicalPayloadHash()', () => {
     expect(() => canonicalPayloadHash(Array(1))).toThrow('sparse arrays');
     expect(() => canonicalPayloadHash({ parts: Array(2) })).toThrow('sparse arrays');
   });
+});
+
+it('looks up an existing receipt only in its original account, installation, product and operation', async () => {
+  const { admission } = await createOrGetAdmission(input);
+  const col = db.collection('gateway_requests');
+  const requestId = admission.request_id;
+  await expect(findGatewayAdmissionReplay(input)).resolves.toMatchObject({ status: 'replayed', requestId });
+  await expect(findGatewayAdmissionReplay({ ...input, payload: { prompt: 'different' } })).resolves.toEqual({ status: 'conflict', requestId });
+  await expect(findGatewayAdmissionReplay({ ...input, installationId: 'other' })).resolves.toBeNull();
+  await expect(findGatewayAdmissionReplay({ ...input, accountEmail: 'other@example.test' })).resolves.toBeNull();
+  expect(col.insertOne).toHaveBeenCalledOnce();
+  expect(col.findOneAndUpdate).not.toHaveBeenCalled();
 });
 
 describe('createOrGetAdmission()', () => {

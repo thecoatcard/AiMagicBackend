@@ -4,10 +4,10 @@ import { liveStageShadow } from '../liveStageShadow.js';
 import { dictationLimitSample, dictationLimitShadow } from '../dictationLimitShadow.js';
 import { assertUpstreamLive } from './liveUpstream.js';
 import { buildUsage, parseClientControlFrame, providerUsageFrom, toClientFrame } from './liveFrames.js';
-import { RELAY_AUDIO_USAGE_SOURCE } from '../../db/gatewayUsageEvents.js';
 
 const OPEN = 1;
 const MAX_PENDING_CALLS = 64;
+const PENDING_TOOL_IDLE_GRACE_MS = 2 * 60_000;
 const MAX_TOOL_REFUSALS = 8;
 const MAX_CHECKPOINT_FAILURES = 3;
 const MAX_AUTH_FAILURES = 2;
@@ -23,6 +23,7 @@ const POLL_MS = 5;
 const CLEANUP_QUIET_MS = 400;
 const CLEANUP_MAX_MS = 8000;
 const MAX_CLEANED_CHARS = 32_768;
+const MAX_RETAINED_TRANSCRIPT_BYTES = 32 * 1024;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -44,35 +45,11 @@ function publicUsage(usage) {
     ...(usage.inputTokens !== undefined && { input_tokens: usage.inputTokens }),
     ...(usage.outputTokens !== undefined && { output_tokens: usage.outputTokens }),
     ...(usage.totalTokens !== undefined && { total_tokens: usage.totalTokens }),
-    audio_source: RELAY_AUDIO_USAGE_SOURCE,
     audio_input_bytes: usage.audioInputBytes,
     audio_output_bytes: usage.audioOutputBytes,
     audio_input_duration_ms: usage.audioInputDurationMs,
     audio_output_duration_ms: usage.audioOutputDurationMs,
   };
-}
-
-const FINALIZATION_RETRY_BUDGET_MS = 750;
-
-async function finalizeWithRetry(durability, handle, outcome) {
-  try {
-    return await durability.finalize(handle, outcome);
-  } catch (error) {
-    if (error?.retryable === false || error instanceof TypeError) throw error;
-    // Retry persistence, never the provider. Do not extend socket close/shutdown
-    // indefinitely if a storage operation stalls during this additional attempt.
-    let timer;
-    try {
-      return await Promise.race([
-        Promise.resolve().then(() => durability.finalize(handle, outcome)),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('Live finalization retry deadline exceeded')), FINALIZATION_RETRY_BUDGET_MS);
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
 }
 
 /**
@@ -89,6 +66,8 @@ async function finalizeWithRetry(durability, handle, outcome) {
 export function runLiveSession({ socket, handle, authExpiresAt, upstream, durability, deps, log = () => {} }) {
   assertUpstreamLive(upstream);
   const { limits } = handle;
+  const cleanupEnabled = deps.cleanup?.supports(handle) === true;
+  const controlLimits = { ...limits, maxCleanupSystemBytes: deps.cleanup?.maxSystemBytes?.(handle) };
   const now = deps.now ?? Date.now;
   const toolNames = new Set(handle.tools);
   const startedAt = now();
@@ -110,6 +89,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let checkpointing = false;
   let pendingCheckpoint = null;
   let authChecking = false;
+  let reauthorizing = false;
   let connectPromise = null;
   const connectController = new AbortController();
   let windowStart = now();
@@ -118,10 +98,9 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let pendingInbound = 0;
   let inbound = Promise.resolve();
   const pendingCalls = new Map();
-  // A provider cancellation can cross an already-sent desktop result in flight.
-  // Keep only recent IDs and names, never tool arguments or results.
   const cancelledCalls = new Map();
   const refusedToolCalls = new Set();
+  const toolWarnings = new Set();
   let providerGoAwaySent = false;
   let cleanupSpec = null;
   let cleanupState = 'idle'; // idle, running, done
@@ -129,7 +108,10 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let cleanupController;
   let interimPending = false;
   let finals = '';
+  let finalBytes = 0;
   const queue = [];
+  const beforeReady = [];
+  let beforeReadyBytes = 0;
   let queuedBytes = 0;
   let pumping = false;
   let flushing = false;
@@ -220,8 +202,9 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     if (closed) return finishResult;
     closed = true;
     finishResult = doFinish(options).catch(error => {
-      log('live_finish_failed', { session_id: handle.sessionId, error: error?.message });
-      return { status: 'UNRESOLVED', reason: 'finalize_failed' };
+      const timedOut = error?.code === 'LIVE_FINALIZE_TIMEOUT';
+      log('live_finish_failed', { session_id: handle.sessionId, code: timedOut ? 'LIVE_FINALIZE_TIMEOUT' : 'LIVE_FINALIZE_FAILED' });
+      return { status: 'UNRESOLVED', reason: timedOut ? 'finalize_timeout' : 'finalize_failed' };
     }).then(result => { resolveDone(result); return result; });
     return finishResult;
   }
@@ -230,6 +213,8 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     for (const timer of timers) clearInterval(timer);
     clearTimeout(cleanupQuiet);
     cleanupController?.abort();
+    beforeReady.length = 0;
+    beforeReadyBytes = 0;
     const wasConnecting = phase === 'connecting';
     const wasOpen = phase === 'open';
     phase = 'closing';
@@ -264,7 +249,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       const confirmed = await stopped;
       const finalStatus = confirmed ? status : 'UNRESOLVED';
       const usage = buildUsage({ inBytes, outBytes, provider: providerUsage });
-      const terminal = await finalizeWithRetry(durability, handle, {
+      const terminal = await durability.finalize(handle, {
         status: finalStatus,
         reason: confirmed ? reason : `${reason}_unconfirmed`,
         usage,
@@ -360,15 +345,15 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     await sendUpstream({ type: 'audio', data: buffer });
   }
 
-  async function sendUpstream(frame) {
+  async function sendUpstream(frame, { countsActivity = true } = {}) {
     const sent = await within(upstream.sendFrame(frame).then(() => true), limits.slowConsumerMs, false);
     if (!sent && !closed) finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'upstream_send_timeout', graceful: false });
-    if (sent && !closed && phase === 'open' && frame.type !== 'audio_end') lastActivity = now();
+    if (sent && countsActivity && !closed && phase === 'open' && frame.type !== 'audio_end') lastActivity = now();
   }
 
   async function onControl(text) {
     if (closed) return;
-    const parsed = parseClientControlFrame(text, limits);
+    const parsed = parseClientControlFrame(text, controlLimits);
     if (!parsed.ok) {
       return parsed.code === 'FRAME_TOO_LARGE'
         ? violation(LIVE_CLOSE.TOO_BIG, 'FRAME_TOO_LARGE', 'frame_too_large')
@@ -390,17 +375,22 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       case 'close':
         return finish({ code: LIVE_CLOSE.NORMAL, status: 'SUCCEEDED', reason: 'client_close', graceful: true });
       case 'reauth':
-        return reauthorize(frame.access_token);
+        // Verification may perform storage I/O; never put it ahead of Stop or audio.
+        void reauthorize(frame.access_token).catch(() => {
+          if (!closed) violation(LIVE_CLOSE.UNAVAILABLE, 'GATEWAY_UNAVAILABLE', 'reauth_unavailable');
+        });
+        return;
       case 'tool_result': {
         if (cancelledCalls.get(frame.call_id) === frame.name) return;
-        const name = pendingCalls.get(frame.call_id);
+        const pending = pendingCalls.get(frame.call_id);
+        const name = pending?.name;
         if (name === undefined || name !== frame.name) return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'unknown_tool_call');
         if (!toolNames.has(name)) return violation(LIVE_CLOSE.INVALID_FRAME, 'TOOL_NOT_ALLOWED', 'tool_not_allowed');
         pendingCalls.delete(frame.call_id);
         return sendUpstream(frame);
       }
       case 'audio_end':
-        if (frame.cleanup && deps.cleanup?.supports(handle)) { cleanupSpec = frame.cleanup; armCleanupQuiet(); }
+        if (frame.cleanup && cleanupEnabled && cleanupState === 'idle') { cleanupSpec = frame.cleanup; armCleanupQuiet(); }
         return sendUpstream({ type: 'audio_end' });
       case 'video':
       case 'text':
@@ -449,7 +439,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       session_id: handle.sessionId,
       expires_at: new Date(sessionEndsAt).toISOString(),
       auth_expires_at: new Date(authExp).toISOString(),
-      features: deps.cleanup?.supports(handle) ? ['cleanup'] : [],
+      features: cleanupEnabled ? ['cleanup'] : [],
       limits: {
         max_audio_frame_bytes: limits.maxAudioFrameBytes,
         max_message_bytes: limits.maxMessageBytes,
@@ -459,6 +449,13 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         idle_timeout_ms: limits.idleTimeoutMs,
       },
     });
+    // The ready frame is already in the ordered output queue. Dispatch any
+    // bounded setup-adjacent output through the normal delivery path now.
+    for (const out of beforeReady.splice(0)) {
+      if (closed) break;
+      deliverUpstreamFrame(out);
+    }
+    beforeReadyBytes = 0;
   }
 
   function onUpstreamFrame(frame) {
@@ -479,7 +476,36 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     if (counters) { providerUsage = { ...providerUsage, ...counters }; return; }
     const out = toClientFrame(frame, { maxMessageBytes: limits.maxMessageBytes, toolNames });
     if (!out) return log('live_upstream_frame_dropped', { session_id: handle.sessionId, type: typeof frame?.type === 'string' ? frame.type : 'unknown' });
-    if (out.denied) return sendJson({ type: 'warning', code: out.denied });
+    if (phase === 'connecting') {
+      const size = out.binary?.length ?? Buffer.byteLength(JSON.stringify(out.json ?? out));
+      if (beforeReady.length >= limits.maxQueueFrames || beforeReadyBytes + size > limits.maxQueueBytes) {
+        return finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'early_output_capacity', graceful: false });
+      }
+      beforeReady.push(out);
+      beforeReadyBytes += size;
+      return;
+    }
+    if (phase === 'open') deliverUpstreamFrame(out);
+  }
+
+  function refuseProviderTool(callId, name, code, message) {
+    if (pendingCalls.has(callId) || refusedToolCalls.has(callId) || cancelledCalls.has(callId)) return;
+    if (refusedToolCalls.size >= MAX_TOOL_REFUSALS) {
+      return finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'tool_capacity_exceeded', graceful: false });
+    }
+    refusedToolCalls.add(callId);
+    if (!toolWarnings.has(code)) {
+      toolWarnings.add(code);
+      sendJson({ type: 'warning', code });
+    }
+    if (closed) return;
+    // The provider owns the refused call. No arguments or tool output leave the relay.
+    void sendUpstream({ type: 'tool_result', call_id: callId, name, response: { error: message } }, { countsActivity: false })
+      .catch(() => { if (!closed) finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'tool_refusal_send_failed', graceful: false }); });
+  }
+
+  function deliverUpstreamFrame(out) {
+    if (out.denied) return refuseProviderTool(out.callId, out.name, out.denied, 'This tool was not negotiated for the Live session.');
     if (out.binary) {
       outBytes += out.binary.length;
       if (enqueue(out.binary, true) && phase === 'open' && out.binary.length % 2 === 0) lastActivity = now();
@@ -489,32 +515,23 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     if (out.json.type === 'tool_call') {
       const { call_id, name } = out.json;
       // Do not overwrite an active call or send more than one refusal for an ID.
-      if (pendingCalls.has(call_id) || cancelledCalls.has(call_id) || refusedToolCalls.has(call_id)) return;
+      if (pendingCalls.has(call_id) || refusedToolCalls.has(call_id) || cancelledCalls.has(call_id)) return;
       if (pendingCalls.size >= MAX_PENDING_CALLS) {
-        if (refusedToolCalls.size >= MAX_TOOL_REFUSALS) {
-          return finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'tool_capacity_exceeded', graceful: false });
-        }
-        refusedToolCalls.add(call_id);
-        if (refusedToolCalls.size === 1) sendJson({ type: 'warning', code: 'TOOL_BUSY' });
-        if (closed) return;
-        // The provider, not the client, owns this refused call. Send no arguments or tool output.
-        void sendUpstream({ type: 'tool_result', call_id, name, response: { error: 'Live tool capacity is busy. This request was not run.' } })
-          .catch(() => { if (!closed) finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'tool_refusal_send_failed', graceful: false }); });
-        return;
+        return refuseProviderTool(call_id, name, 'TOOL_BUSY', 'Live tool capacity is busy. This request was not run.');
       }
-      pendingCalls.set(call_id, name);
+      pendingCalls.set(call_id, { name, idleGraceUntil: now() + PENDING_TOOL_IDLE_GRACE_MS });
     }
     if (out.json.type === 'tool_cancel') {
       for (const id of out.json.call_ids) {
-        if (!pendingCalls.has(id)) continue;
-        cancelledCalls.set(id, pendingCalls.get(id));
+        const call = pendingCalls.get(id);
+        if (!call) continue;
         pendingCalls.delete(id);
+        cancelledCalls.set(id, call.name);
         if (cancelledCalls.size > MAX_PENDING_CALLS) cancelledCalls.delete(cancelledCalls.keys().next().value);
       }
     }
-    const active = out.json.type === 'tool_call' ||
-      ((out.json.type === 'text' || out.json.type === 'transcript') && out.json.text.trim().length > 0);
-    if (enqueue(JSON.stringify(out.json)) && phase === 'open' && active) lastActivity = now();
+    const carriesText = (out.json.type === 'text' || out.json.type === 'transcript') && out.json.text.trim().length > 0;
+    if (enqueue(JSON.stringify(out.json)) && phase === 'open' && (carriesText || out.json.type === 'tool_call')) lastActivity = now();
   }
 
   // ---- transcript cleanup ---------------------------------------------------
@@ -527,10 +544,25 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   }
 
   function trackCleanup(frame) {
-    if (!deps.cleanup || cleanupState === 'done') return;
+    if (!cleanupEnabled || cleanupState === 'done') return;
     if (frame?.type === 'transcript' && frame.role === 'input' && typeof frame.text === 'string') {
       if (frame.final === true) {
-        finals = finals && frame.text.startsWith(finals) ? frame.text : finals + frame.text;
+        const replaces = finals && frame.text.startsWith(finals);
+        const incoming = frame.text.length > MAX_RETAINED_TRANSCRIPT_BYTES ? Infinity : Buffer.byteLength(frame.text, 'utf8');
+        const nextBytes = (replaces ? 0 : finalBytes) + incoming;
+        if (nextBytes > MAX_RETAINED_TRANSCRIPT_BYTES) {
+          // Abandon optional cleanup, never deliver a cleaned fragment or
+          // interfere with forwarding any of the original transcript frames.
+          clearTimeout(cleanupQuiet);
+          cleanupController?.abort();
+          cleanupState = 'done';
+          cleanupSpec = null;
+          finals = '';
+          finalBytes = 0;
+          return;
+        }
+        finals = replaces ? frame.text : finals + frame.text;
+        finalBytes = nextBytes;
         interimPending = false;
       } else if (frame.text) {
         interimPending = true;
@@ -557,7 +589,9 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     cleanupController = new AbortController();
     const { signal } = cleanupController;
     sendJson({ type: 'cleanup_started' });
-    const run = Promise.resolve().then(() => !signal.aborted && deps.cleanup.run({ handle, system: cleanupSpec.system, transcript, signal }));
+    const { system, tooLarge } = cleanupSpec;
+    const run = Promise.resolve().then(() => tooLarge || signal.aborted
+      ? null : deps.cleanup.run({ handle, system, transcript, signal }));
     const cancelled = new Promise(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }));
     const timeout = setTimeout(() => cleanupController.abort(), CLEANUP_MAX_MS);
     Promise.race([run, cancelled])
@@ -565,6 +599,9 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       .then(result => {
         clearTimeout(timeout);
         cleanupState = 'done';
+        cleanupSpec = null;
+        finals = '';
+        finalBytes = 0;
         if (closed) return;
         const text = signal.aborted ? null : result?.text;
         const usable = typeof text === 'string' && text.trim().length > 0 && text.length <= MAX_CLEANED_CHARS;
@@ -610,6 +647,9 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       sendJson({ type: 'auth_expiring', expires_at: new Date(authExp).toISOString(), grace_ms: limits.reauthGraceMs });
     }
     if (t - lastActivity >= limits.idleTimeoutMs) {
+      // A negotiated action may need time without audio. Only its original
+      // bounded window counts; duplicates and ping frames do not renew it.
+      for (const pending of pendingCalls.values()) if (pending.idleGraceUntil > t) return;
       return finish({ code: LIVE_CLOSE.IDLE_TIMEOUT, errorCode: 'IDLE_TIMEOUT', status: 'CANCELLED', reason: 'idle_timeout', graceful: false });
     }
   }
@@ -651,17 +691,25 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   }
 
   async function reauthorize(token) {
-    let result;
-    try { result = await deps.validateAccessToken(token); } catch { result = { valid: false }; }
-    if (closed) return;
-    if (!result?.valid) return violation(LIVE_CLOSE.TOKEN_EXPIRED, 'TOKEN_EXPIRED', 'reauth_invalid');
-    if (result.email?.toLowerCase() !== handle.accountEmail || result.installationId !== handle.installationId ||
-        result.product !== handle.product) {
-      return violation(LIVE_CLOSE.FORBIDDEN, 'FORBIDDEN', 'reauth_binding_mismatch');
+    if (closed || reauthorizing) return;
+    reauthorizing = true;
+    try {
+      let result;
+      try { result = await within(deps.validateAccessToken(token), AUTH_CHECK_TIMEOUT_MS, AUTH_CHECK_TIMED_OUT); }
+      catch { result = AUTH_CHECK_TIMED_OUT; }
+      if (closed) return;
+      if (result === AUTH_CHECK_TIMED_OUT) return violation(LIVE_CLOSE.UNAVAILABLE, 'GATEWAY_UNAVAILABLE', 'reauth_unavailable');
+      if (!result?.valid) return violation(LIVE_CLOSE.TOKEN_EXPIRED, 'TOKEN_EXPIRED', 'reauth_invalid');
+      if (result.email?.toLowerCase() !== handle.accountEmail || result.installationId !== handle.installationId ||
+          result.product !== handle.product) {
+        return violation(LIVE_CLOSE.FORBIDDEN, 'FORBIDDEN', 'reauth_binding_mismatch');
+      }
+      if (!(result.expiresAt > authExp)) return violation(LIVE_CLOSE.TOKEN_EXPIRED, 'TOKEN_EXPIRED', 'reauth_not_newer');
+      authExp = result.expiresAt;
+      sendJson({ type: 'auth_extended', expires_at: new Date(authExp).toISOString() });
+    } finally {
+      reauthorizing = false;
     }
-    if (!(result.expiresAt > authExp)) return violation(LIVE_CLOSE.TOKEN_EXPIRED, 'TOKEN_EXPIRED', 'reauth_not_newer');
-    authExp = result.expiresAt;
-    sendJson({ type: 'auth_extended', expires_at: new Date(authExp).toISOString() });
   }
 
   async function checkpoint() {
@@ -673,11 +721,12 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     try {
       if (!pendingCheckpoint) {
         const sequence = checkpointSeq + 1;
-        // Keep this exact snapshot during a slow write. Never race two Mongo writes for the same sequence.
-        const promise = Promise.resolve().then(() => durability.checkpoint(handle, sequence, usage));
-        pendingCheckpoint = { sequence, key, usage, promise };
+        // Pin both the counters and their time until the sequence is confirmed.
+        pendingCheckpoint = { sequence, key, usage, occurredAt: new Date(now()), promise: null };
       }
       const pending = pendingCheckpoint;
+      pending.promise ??= Promise.resolve().then(() =>
+        durability.checkpoint(handle, pending.sequence, pending.usage, pending.occurredAt));
       const result = await within(pending.promise, Math.min(limits.checkpointIntervalMs, CHECKPOINT_TIMEOUT_MS), CHECKPOINT_TIMED_OUT);
       if (closed) return;
       if (result === CHECKPOINT_TIMED_OUT) {
@@ -692,12 +741,13 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       lastCheckpointKey = pending.key;
       checkpointFailures = 0;
       sendJson({ type: 'usage_checkpoint', sequence: pending.sequence, usage: publicUsage(pending.usage) });
-    } catch {
-      pendingCheckpoint = null;
+    } catch (error) {
+      if (pendingCheckpoint) pendingCheckpoint.promise = null;
       if (closed) return;
       checkpointFailures += 1;
-      // Without durable accounting the session must not keep running.
-      if (checkpointFailures >= MAX_CHECKPOINT_FAILURES) {
+      // Never acknowledge a conflicting snapshot. Other failed writes can
+      // retry only the same sequence and frozen payload.
+      if (error?.code === 'LIVE_CHECKPOINT_CONFLICT' || checkpointFailures >= MAX_CHECKPOINT_FAILURES) {
         finish({ code: LIVE_CLOSE.UNAVAILABLE, errorCode: 'GATEWAY_UNAVAILABLE', status: 'CANCELLED', reason: 'accounting_unavailable', graceful: false });
       }
     } finally {

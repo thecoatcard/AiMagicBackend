@@ -222,7 +222,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       await recordAuditLog({
         actorEmail: request.user.email,
         action: 'installation_login',
-        details: { product: request.body.product, platform: request.body.platform, installation_id: session.installation.installation_id },
+        meta: { product: request.body.product, platform: request.body.platform, installation_id: session.installation.installation_id },
       }).catch(() => {});
       observeEnrollment(true);
       return {
@@ -384,7 +384,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     const isNewUser = !existingUser;
 
     let otp = null;
-    let isPrevious = false;
+    let previousExpiryMs = 0;
 
     // If opted-in, check if there's a valid previous OTP to reuse
     if (!otpScope && existingUser?.allow_previous_otp && existingUser.previous_otp) {
@@ -392,7 +392,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       const expiry = existingUser.previous_otp_expires_at ? new Date(existingUser.previous_otp_expires_at) : null;
       if (expiry && expiry > now) {
         otp = existingUser.previous_otp;
-        isPrevious = true;
+        previousExpiryMs = expiry.getTime();
       }
     }
 
@@ -402,9 +402,9 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     }
 
     // Store a usable code before asking the mail service to accept delivery.
+    let receipt;
     try {
-      if (otpScope) await persistOtp(email, otp, otpScope);
-      else await persistOtp(email, otp);
+      receipt = otpScope ? await persistOtp(email, otp, otpScope) : await persistOtp(email, otp);
     } catch {
       fastify.log.error('[auth] OTP persistence unavailable; email not attempted');
       return reply.code(503).send({
@@ -426,10 +426,11 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       };
     }
 
-    return { 
-      message: isPrevious 
-        ? 'Your previous OTP email was accepted for delivery. It remains valid for the 3-day window.'
-        : 'OTP email accepted for delivery. It expires in 10 minutes.',
+    const expiresAtMs = Math.max(receipt.expiresAtMs, previousExpiryMs);
+    return {
+      message: 'OTP email accepted for delivery.',
+      expires_at: new Date(expiresAtMs).toISOString(),
+      expires_in: Math.max(0, Math.floor((expiresAtMs - Date.now()) / 1000)),
       delivery_status: 'accepted',
       isNewUser,
       ...(client && { session_client: client }),
@@ -459,7 +460,12 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     const coatcard = client === COATCARD_DESKTOP_CLIENT;
     const otpScope = mobile || coatcard ? client : undefined;
     const email = mobile ? request.body.email.toLowerCase() : request.body.email;
-    const result = otpScope ? await verifyOtp(email, otp, otpScope) : await verifyOtp(email, otp);
+    let result;
+    try {
+      result = otpScope ? await verifyOtp(email, otp, otpScope) : await verifyOtp(email, otp);
+    } catch {
+      return reply.code(503).send({ error: 'Sign-in verification is temporarily unavailable', code: 'UNAVAILABLE' });
+    }
     let authResult = result;
 
     // If OTP is invalid, check if user has previous OTP enabled and it matches

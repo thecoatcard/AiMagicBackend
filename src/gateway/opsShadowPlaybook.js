@@ -1,5 +1,6 @@
 // Owner-reviewed shadow scenarios. All recommendations are inert labels, not commands.
 const rate = 'rate';
+const nullableRate = 'nullable_rate';
 const n = 'number';
 const bool = 'boolean';
 const watch = 'observe';
@@ -23,9 +24,10 @@ const definitions = [
       goodRateDelta(s.cooldownRate, s.baselineCooldownRate) ? 'review_provider_quota' : watch],
   [12, 'Fallback headroom', { exhaustedRate: rate, baselineExhaustedRate: rate, repeatedPeak: bool }, s =>
     s.repeatedPeak && (s.exhaustedRate >= .1 || goodRateDelta(s.exhaustedRate, s.baselineExhaustedRate)) ? 'review_fallback_capacity' : watch],
-  [13, 'Queue backlog', { queueAgeMs: n, baselineQueueAgeMs: n, providerLimitRate: rate, baselineProviderLimitRate: rate, workerUtilization: rate }, s =>
+  [13, 'Queue backlog', { queueAgeMs: n, baselineQueueAgeMs: n, providerLimitRate: rate, baselineProviderLimitRate: rate, workerUtilization: nullableRate }, s =>
     high(s.queueAgeMs, s.baselineQueueAgeMs, 1000) ? (goodRateDelta(s.providerLimitRate, s.baselineProviderLimitRate) ?
-      'review_backpressure' : s.workerUtilization >= .9 ? 'consider_bounded_concurrency_trial' : watch) : watch],
+      'review_backpressure' : typeof s.workerUtilization === 'number' && s.workerUtilization >= .9
+        ? 'consider_bounded_concurrency_trial' : watch) : watch],
   [14, 'Aging batch work', { oldestLargeJobMs: n, oldestShortJobMs: n, largeJobsWaiting: n }, s =>
     s.largeJobsWaiting >= 5 && high(s.oldestLargeJobMs, s.oldestShortJobMs, 60_000) ? 'review_age_based_priority' : watch],
   [15, 'Retry usefulness', { finalRetrySuccessRate: rate, baselineFinalRetrySuccessRate: rate, retryShare: rate }, s =>
@@ -87,7 +89,8 @@ export function listOpsShadowCases() {
 }
 
 const valid = (value, type) => type === bool ? typeof value === 'boolean' :
-  typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= (type === rate ? 1 : Number.MAX_SAFE_INTEGER);
+  type === nullableRate ? (value === null || valid(value, rate)) :
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= (type === rate ? 1 : Number.MAX_SAFE_INTEGER);
 
 export function evaluateOpsShadow(input, { now = Date.now } = {}) {
   const c = cases.get(input?.id);

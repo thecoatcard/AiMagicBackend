@@ -1,13 +1,11 @@
-import { config } from '../config.js';
 import { getGatewayRequestStatus } from '../db/gatewayRequestStatus.js';
 import { fastReadStatus } from '../gateway/fast/fastStore.js';
 
-// The longest provider time of any profile. A request older than this plus a margin is reported as unresolved.
-const LONGEST_PROVIDER_MS = 120_000;
+import { projectGatewayStatus } from '../gateway/requestStatusPolicy.js';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-export async function gatewayStatusRoutes(fastify) {
+export async function gatewayStatusRoutes(fastify, { profiles, now = Date.now } = {}) {
   fastify.get('/v1/ai/requests/:requestId', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     const user = request.user;
@@ -19,22 +17,24 @@ export async function gatewayStatusRoutes(fastify) {
       return reply.code(404).send({ code: 'NOT_FOUND', error: 'Request not found' });
     }
     try {
-      // Requests served by the fast path live in Redis first and reach MongoDB through the queue.
-      if (config.fastPathFor?.(user.email)) {
-        const fast = await fastReadStatus({
-          requestId: requestId.toLowerCase(), accountEmail: user.email, installationId: user.installationId,
-          product: user.product, maxProviderMs: LONGEST_PROVIDER_MS,
-        }).catch(() => null);
-        if (fast) return fast;
+      const identity = { requestId: requestId.toLowerCase(), accountEmail: user.email,
+        installationId: user.installationId, product: user.product };
+      const [durable, transient] = await Promise.allSettled([
+        getGatewayRequestStatus(identity), fastReadStatus(identity),
+      ]);
+      const fromMongo = durable.status === 'fulfilled' ? durable.value : null;
+      const fromRedis = transient.status === 'fulfilled' ? transient.value : null;
+      const finished = entry => entry && ['SUCCEEDED', 'FAILED', 'CANCELLED', 'UNRESOLVED'].includes(entry.state);
+      const lastSeen = entry => new Date(entry?.updated_at ?? entry?.created_at ?? 0).getTime();
+      const pending = fromMongo && fromRedis && lastSeen(fromRedis) > lastSeen(fromMongo) ? fromRedis : fromMongo ?? fromRedis;
+      const status = finished(fromMongo) ? fromMongo : finished(fromRedis) ? fromRedis : pending;
+      if (!status) {
+        if (durable.status === 'rejected' || transient.status === 'rejected') return reply.code(503).send({
+          code: 'GATEWAY_UNAVAILABLE', error: 'Status temporarily unavailable',
+        });
+        return reply.code(404).send({ code: 'NOT_FOUND', error: 'Request not found' });
       }
-      const status = await getGatewayRequestStatus({
-        requestId: requestId.toLowerCase(),
-        accountEmail: user.email,
-        installationId: user.installationId,
-        product: user.product,
-      });
-      if (!status) return reply.code(404).send({ code: 'NOT_FOUND', error: 'Request not found' });
-      return status;
+      return projectGatewayStatus(status, user.product, { profiles, now: now() });
     } catch {
       return reply.code(503).send({ code: 'GATEWAY_UNAVAILABLE', error: 'Status temporarily unavailable' });
     }

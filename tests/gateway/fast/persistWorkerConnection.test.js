@@ -44,9 +44,7 @@ function pacedConnection() {
     read = undefined;
   });
   redis.releaseRead = () => { read?.resolve([]); read = undefined; };
-  const chain = { xack: vi.fn(() => chain), xdel: vi.fn(() => chain), exec: vi.fn(async () => []) };
-  redis.multi = vi.fn(() => chain);
-  redis.chain = chain;
+  redis.eval = vi.fn(async (_script, _keys, _stream, _group, ...ids) => [ids.length, ids.length]);
   return redis;
 }
 
@@ -123,8 +121,8 @@ describe('persist worker connection', () => {
       expect(log.warn).toHaveBeenCalledExactlyOnceWith('[gateway] persist reclaim failed; retrying later');
       await nextPass(redis);
       expect(persistMany).toHaveBeenCalledExactlyOnceWith([trailing], { log });
-      expect(redis.chain.xack).toHaveBeenCalledExactlyOnceWith(expect.any(String), 'gateway-persist', '42-0');
-      expect(redis.chain.xdel).toHaveBeenCalledExactlyOnceWith(expect.any(String), '42-0');
+      expect(redis.eval).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('XACK'), 1, PERSIST_STREAM, 'gateway-persist', '42-0');
+      expect(redis.eval.mock.calls[0][0]).toContain('XDEL');
       await nextPass(redis);
       expect(redis.xautoclaim.mock.calls.map(args => args[4])).toEqual(['0-0', '41-0', '41-0', '0-0']);
       expect(state.source.duplicate).toHaveBeenCalledOnce();

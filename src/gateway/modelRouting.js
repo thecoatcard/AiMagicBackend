@@ -19,14 +19,14 @@ const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 
 export function createRoutingStore({ collection = async () => (await getDb()).collection('config'), catalog = getGeminiCatalog,
   textDefault = resolveAdminTextModel } = {}) {
-  const read = async () => (await (await collection()).findOne({ _id: configId }, { readPreference: 'primary' })) ?? {};
+  const read = async () => (await (await collection()).findOne({ _id: configId }, { readPreference: 'primary', maxTimeMS: 1500 })) ?? {};
   async function view(doc) {
     const defaults = new Map();
     for (const route of routes) if (['generate', 'stream'].includes(route.kind) && !defaults.has(route.default_model)) {
       defaults.set(route.default_model, await textDefault(route.default_model));
     }
     return { imported: Object.values(doc.imported ?? {}), routes: routes.map(route => ({ ...route,
-      default_model: defaults.get(route.default_model) ?? route.default_model,
+      default_model: defaults.has(route.default_model) ? defaults.get(route.default_model) : route.default_model,
       selected_model: doc.assignments?.[routeKey(route.product, route.operation)] ?? null })) };
   }
   const cacheMs = 3000;
@@ -52,8 +52,9 @@ export function createRoutingStore({ collection = async () => (await getDb()).co
   return {
     async getRouting() { return view(await read()); },
     async getAssignedModel(product, operation) {
-      const doc = !hot || Date.now() >= expires ? await refresh() : hot;
-      return doc.assignments?.[routeKey(product, operation)] ?? null;
+      // A routing config read is advisory. The credential path still enforces admission.
+      const doc = !hot || Date.now() >= expires ? await refresh().catch(() => null) : hot;
+      return doc?.assignments?.[routeKey(product, operation)] ?? null;
     },
     getApiAssignedModel(product, operation) {
       const now = Date.now();
@@ -105,8 +106,9 @@ export function createRoutingStore({ collection = async () => (await getDb()).co
       }
       // Fence off a read started before this administrative update.
       refreshing = null;
-      expires = 0;
-      apiRefreshAfter = 0;
+      hot = saved;
+      expires = Date.now() + cacheMs;
+      apiRefreshAfter = expires;
       return view(saved);
     },
   };

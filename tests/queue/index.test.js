@@ -11,6 +11,7 @@ vi.mock('ioredis', () => ({
   default: vi.fn().mockImplementation(function() {
     this.on = vi.fn();
     this.quit = vi.fn().mockResolvedValue('OK');
+    this.disconnect = vi.fn();
   }),
 }));
 vi.mock('../../src/config.js', () => ({
@@ -23,6 +24,50 @@ vi.mock('../../src/redis/client.js', () => ({
 
 import { getQueue, closeQueue, QUEUE_NAME, QUEUE_ATTEMPTS } from '../../src/queue/index.js';
 import { Queue } from 'bullmq';
+import IORedis from 'ioredis';
+
+import { redisEvents, getActiveRedisUrl } from '../../src/redis/client.js';
+const onFailover = redisEvents.on.mock.calls.find(([event]) => event === 'failover')[1];
+
+describe('producer failover lifecycle', () => {
+  it('tries the next reset even after a close error', async () => {
+    await closeQueue();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      getActiveRedisUrl.mockReturnValue('redis://fixture-one:6379');
+      const original = getQueue();
+      original.close.mockRejectedValueOnce(new Error('fixture close rejected'));
+      await onFailover();
+      expect(original.close).toHaveBeenCalledOnce();
+      expect(log).toHaveBeenCalledOnce();
+
+      getActiveRedisUrl.mockReturnValue('redis://fixture-two:6379');
+      const calls = Queue.mock.calls.length;
+      await onFailover();
+      expect(Queue.mock.calls.length).toBe(calls + 1);
+      const options = Queue.mock.calls.at(-1)[1];
+      expect(options.connection).toBeDefined();
+      expect(getActiveRedisUrl).toHaveBeenLastCalledWith();
+    } finally {
+      await closeQueue();
+      getActiveRedisUrl.mockReturnValue('redis://localhost:6379');
+      log.mockRestore();
+    }
+  });
+
+  it('does not restart after shutdown was requested during reset', async () => {
+    const original = getQueue();
+    let completeClose;
+    original.close.mockImplementationOnce(() => new Promise(resolve => { completeClose = resolve; }));
+    const count = Queue.mock.calls.length;
+    const reset = onFailover();
+    await Promise.resolve();
+    const shuttingDown = closeQueue();
+    completeClose();
+    await Promise.all([reset, shuttingDown]);
+    expect(Queue.mock.calls.length).toBe(count);
+  });
+});
 
 describe('queue/index', () => {
   beforeEach(() => { vi.clearAllMocks(); });
@@ -41,6 +86,18 @@ describe('queue/index', () => {
     const queue = getQueue();
     await closeQueue();
     expect(queue.close).toHaveBeenCalledOnce();
+  });
+
+  it('bounds producer retries and disconnects an unavailable retired connection', async () => {
+    await closeQueue();
+    getQueue();
+    expect(IORedis).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      maxRetriesPerRequest: 1, enableOfflineQueue: false, commandTimeout: 5_000,
+    }));
+    const conn = Queue.mock.calls.at(-1)[1].connection;
+    conn.quit.mockRejectedValueOnce(new Error('fixture connection unavailable'));
+    await closeQueue();
+    expect(conn.disconnect).toHaveBeenCalledOnce();
   });
 
   it('queue jobs default to 2 attempts', async () => {

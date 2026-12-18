@@ -9,7 +9,7 @@ import { batchBacklogShadow } from '../gateway/batchBacklogShadow.js';
 import { batchRetryShadow, classifyBatchRetryOutcome } from '../gateway/batchRetryShadow.js';
 import { peakCapacityShadow } from '../gateway/peakCapacityShadow.js';
 import { redisEvents, getActiveRedisUrl } from '../redis/client.js';
-import { refundQuota } from '../middleware/rateLimiter.js';
+import { runBatchExecutionOnce } from './batchExecution.js';
 import { CREDENTIALS_UNAVAILABLE_CODE } from '../credentials/credentialFailure.js';
 
 // Failures a queue-level retry cannot fix (the orchestrator already retried).
@@ -50,28 +50,36 @@ export function startWorker(concurrency = 5, { batchShadow = config.gatewayDecis
   _worker = new Worker(
     QUEUE_NAME,
     async (job) => {
-      // Record how long this job spent waiting in the queue
+      // BullMQ records starts separately from completed attempts. A job that
+      // stalled on its first run has another start but may still have made no attempts.
+      const firstStart = Number.isSafeInteger(job.attemptsStarted) && job.attemptsStarted > 0
+        ? job.attemptsStarted === 1 : job.attemptsMade === 0;
       const waitTime = Date.now() - job.timestamp;
-      queueWaitDuration.observe(waitTime);
+      const validFirstWait = firstStart && Number.isSafeInteger(job.timestamp) && job.timestamp >= 0 && waitTime >= 0;
+      try { if (validFirstWait) queueWaitDuration.observe(waitTime); }
+      catch { /* Metrics never change a worker result. */ }
 
       const { prompt, model, options, requestId, userEmail } = job.data;
       let shadowWindow;
-      try { if (batchShadow && job.data.batchId && job.attemptsMade === 0) shadowWindow = batchShadow.started(waitTime); }
+      try { if (batchShadow && job.data.batchId && validFirstWait) shadowWindow = batchShadow.started(waitTime); }
       catch { /* Shadow observations never fail a job. */ }
-      try { if (job.data.batchId && job.attemptsMade === 0) peakShadow?.batchWait(waitTime); }
+      try { if (job.data.batchId && validFirstWait) peakShadow?.batchWait(waitTime); }
       catch { /* Capacity shadow observations never change a batch result. */ }
       function observeBatchResult(result) {
         try { if (retryShadow && job.data.batchId) retryShadow.observe({ attemptsMade: job.attemptsMade,
           allowedAttempts: job.opts?.attempts ?? 1, outcome: classifyBatchRetryOutcome(result) }); }
         catch { /* Shadow observations never change a worker result. */ }
       }
+      const dispatch = () => runGenerate({ prompt, model, options, requestId, userEmail,
+        ...(shadowWindow !== undefined && { observeFirstProviderStatus(status) { batchShadow.firstProviderStatus(status, shadowWindow); } }),
+      });
       let result;
       try {
-        result = await runGenerate({ prompt, model, options, requestId, userEmail,
-          ...(shadowWindow !== undefined && { observeFirstProviderStatus(status) { batchShadow.firstProviderStatus(status, shadowWindow); } }),
-        });
+        result = job.data.batchId
+          ? await runBatchExecutionOnce(job, dispatch, { confirmedFailures: NON_RETRYABLE_CODES })
+          : await dispatch();
       } catch (error) {
-        observeBatchResult(null);
+        observeBatchResult(error?.code === 'BATCH_PROVIDER_FAILED' ? { error: 'Confirmed batch failure' } : null);
         throw error;
       }
       observeBatchResult(result);
@@ -129,12 +137,8 @@ export function startWorker(concurrency = 5, { batchShadow = config.gatewayDecis
         attempts: job.attemptsMade,
       });
 
-      // Credit back quota for terminally-failed BATCH jobs only — single-prompt
-      // generate (non-batch) doesn't go through this code path. Detection: the
-      // batch route is the only producer that sets `batchId` in job.data.
-      if (job.data?.batchId && job.data?.userEmail) {
-        refundQuota(job.data.userEmail, 1, job.data.legacyQuotaWindow).catch(() => {});
-      }
+      // Compensation is durable; the worker event never settles quota.
+
     }
   });
 
@@ -175,10 +179,12 @@ export function stopWorker() {
 redisEvents.on('failover', async () => {
   console.info('[Worker] Resetting worker due to Redis failover...');
   const shouldRestart = _workerDesired;
-  _workerLifecycle = _workerLifecycle.then(async () => {
+  const reset = async () => {
     await stopWorkerNow();
     if (shouldRestart && _workerDesired) startWorker(_currentConcurrency);
-  });
+  };
+  // A prior rejected close must not suppress later failover work.
+  _workerLifecycle = _workerLifecycle.then(reset, reset);
   await _workerLifecycle.catch(err => {
     console.error('[Worker] Failover reset failed:', err);
   });

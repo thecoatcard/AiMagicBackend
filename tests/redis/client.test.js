@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const redisMocks = vi.hoisted(() => ({ clients: [] }));
+const redisMocks = vi.hoisted(() => ({ clients: [], outcomes: new Map() }));
 
 vi.mock('ioredis', () => ({
   default: vi.fn().mockImplementation(function (url, options) {
     this.url = url;
     this.options = options;
     this.on = vi.fn();
+    this.status = options.lazyConnect ? 'wait' : 'ready';
+    this.connect = vi.fn(async () => { this.status = 'ready'; });
+    this.ping = vi.fn(() => redisMocks.outcomes.get(url)?.() ?? Promise.resolve('PONG'));
+    this.disconnect = vi.fn();
     this.quit = vi.fn().mockResolvedValue(undefined);
     redisMocks.clients.push(this);
   }),
@@ -15,53 +19,35 @@ vi.mock('../../src/config.js', () => ({
   config: { redisUrls: ['redis://one:6379', 'redis://two:6379', 'redis://three:6379'] },
 }));
 
-describe('redis failover', () => {
+describe('shared Redis primary', () => {
   beforeEach(() => {
     vi.resetModules();
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
     redisMocks.clients.length = 0;
+    redisMocks.outcomes.clear();
   });
 
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.restoreAllMocks();
-  });
+  afterEach(() => vi.restoreAllMocks());
 
-  it('can fail over again after the cooldown, not only once', async () => {
-    const { getActiveRedisUrl, switchToNextRedis } = await import('../../src/redis/client.js');
+  it('never promotes an independently configured backup, even after repeated transport failures', async () => {
+    const { getRedis, getActiveRedisUrl, switchToNextRedis, redisEvents } = await import('../../src/redis/client.js');
+    const current = getRedis();
+    const switched = vi.fn();
+    redisEvents.on('failover', switched);
+    expect(await Promise.all([switchToNextRedis(), switchToNextRedis()])).toEqual([false, false]);
+    expect(current.options.retryStrategy(6)).toBeGreaterThan(0);
+    expect(current.options.retryStrategy(20)).toBeGreaterThan(0);
+    expect(getRedis()).toBe(current);
     expect(getActiveRedisUrl()).toBe('redis://one:6379');
-
-    expect(await switchToNextRedis()).toBe(true);
-    expect(getActiveRedisUrl()).toBe('redis://two:6379');
-
-    vi.setSystemTime(new Date('2026-01-01T00:01:00Z'));
-    expect(await switchToNextRedis()).toBe(true);
-    expect(getActiveRedisUrl()).toBe('redis://three:6379');
+    expect(redisMocks.clients.map(row => row.url)).toEqual(['redis://one:6379']);
+    expect(switched).not.toHaveBeenCalled();
   });
 
-  it('skips a second switch inside the cooldown', async () => {
-    const { getActiveRedisUrl, switchToNextRedis } = await import('../../src/redis/client.js');
-    expect(await switchToNextRedis()).toBe(true);
-    expect(await switchToNextRedis()).toBe(false);
-    expect(getActiveRedisUrl()).toBe('redis://two:6379');
-  });
-
-  it('shares one switch between concurrent callers', async () => {
-    const { getActiveRedisUrl, switchToNextRedis } = await import('../../src/redis/client.js');
-    const results = await Promise.all([switchToNextRedis(), switchToNextRedis(), switchToNextRedis()]);
-    expect(results).toEqual([true, true, true]);
-    expect(getActiveRedisUrl()).toBe('redis://two:6379');
-  });
-
-  it('keeps retrying while failover is unavailable or cooling down', async () => {
+  it('reconnects on a managed replica becoming read-only without resending the failed command', async () => {
     const { getRedis } = await import('../../src/redis/client.js');
-    getRedis();
-    const { retryStrategy } = redisMocks.clients[0].options;
-
-    expect(retryStrategy(6)).toBeGreaterThan(0);
-    expect(retryStrategy(7)).toBeGreaterThan(0);
+    const reconnect = getRedis().options.reconnectOnError;
+    expect(reconnect(new Error('READONLY not primary'))).toBe(true);
+    expect(reconnect(new Error('MASTERDOWN not available'))).toBe(true);
+    expect(reconnect(new Error('ERR rejected fixture'))).toBe(false);
   });
 
   it('redis clients are created with auto-pipelining', async () => {

@@ -1,5 +1,5 @@
 import { waitForStreamDrain } from '../routes/streamCancellation.js';
-import { chatChunk, chatUsage } from './translate.js';
+import { chatChunk, chatUsage, tokenUsageStatus } from './translate.js';
 
 const POSITIVE_LIMITS = ['maxEvents', 'maxEventBytes', 'maxStreamBytes', 'drainTimeoutMs'];
 const DONE = 'data: [DONE]\n\n';
@@ -91,8 +91,10 @@ export function createOpenAiSseStream({ reply, signal, limits, model, created, i
         if (broken) throw new Error('Stream is not writable');
         if (!isOpen()) return;
         if (type === 'completed') {
-          await send(chunk({}, 'stop'), true);
-          if (includeUsage) await send({ ...chunk(), choices: [], usage: chatUsage(data?.usage) }, true);
+          await send(chunk({}, data?.finishReason === 'MAX_TOKENS' ? 'length' : 'stop'), true);
+          if (includeUsage) await send({
+            ...chunk(), choices: [], usage: chatUsage(data?.usage), ...tokenUsageStatus(data?.usage),
+          }, true);
         } else {
           const { message, type, code = null, param = null } = data;
           await send({ error: { message, type, code, param } }, true);

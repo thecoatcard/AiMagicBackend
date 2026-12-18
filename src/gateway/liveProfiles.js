@@ -128,7 +128,7 @@ export const LIVE_CAPABILITY_PROFILES = deepFreeze({
   web: { web_live: liveOperation('web_voice') },
   flow: { flow_live: liveOperation('transcribe') },
   interview: { interview_live: liveOperation('interview') },
-  coatcard: { coatcard_live: coatcardVoice },
+  coatcard: { coatcard_live: liveOperation('web_voice') },
   dictation: { dictation_live: liveOperation('transcribe') },
 });
 

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ADMISSION_STATES as STATE } from '../../db/admissions.js';
 import { gatewayUsageScope, normalizeGatewayUsage } from '../../db/gatewayUsageEvents.js';
 import { dispatchWithSignal } from '../executeGatewayRequest.js';
+import { planGatewayRetry } from '../retryPlanning.js';
 import { fastAdmit, fastFinish } from './fastStore.js';
 import { keyRing } from './keyRing.js';
 import { sharedProviderPool } from '../sharedProviderPool.js';
@@ -207,14 +208,15 @@ export async function executeFastRequest({
 
       let outcome = { status: STATE.CANCELLED };
       let latencyMs = null;
+      const attemptDeadlineAtMs = performance.now() + Math.max(remaining, 0);
       if (key !== null && remaining > 0 && !signal?.aborted) {
         const timeout = AbortSignal.timeout(remaining);
         const dispatchSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
         const started = performance.now();
-        outcome = await dispatchWithSignal(context => {
-          providerMayHaveRun = true;
-          return candidate.dispatch(context);
-        }, { requestId, attemptId: attempt.attempt_id, credentialId: id, credentialKey: key, signal: dispatchSignal });
+        outcome = await dispatchWithSignal(candidate.dispatch, {
+          requestId, attemptId: attempt.attempt_id, credentialId: id, credentialKey: key,
+          signal: dispatchSignal, deadlineAtMs: started + remaining,
+        }, () => { providerMayHaveRun = true; });
         latencyMs = Math.ceil(performance.now() - started);
         timing.provider = (timing.provider ?? 0) + latencyMs;
       } else if (key === null) {
@@ -225,14 +227,13 @@ export async function executeFastRequest({
       const finishedAt = new Date().toISOString();
       let next = null;
       if (outcome.status === STATE.FAILED && outcome.retryable === true && retry && attemptNumber < MAX_ATTEMPTS && !signal?.aborted) {
-        try {
-          next = await retry({
-            attemptNumber, providerStatus: outcome.providerStatus, providerErrorClass: outcome.providerErrorClass,
-            providerRateScope: outcome.providerRateScope, credentialId: id,
-            ...(outcome.retryReason && { retryReason: outcome.retryReason }),
-          });
-        } catch { next = null; }
-        if (next && typeof next.dispatch !== 'function') next = null;
+        next = await planGatewayRetry(retry, {
+          attemptNumber, providerStatus: outcome.providerStatus, providerErrorClass: outcome.providerErrorClass,
+          providerRateScope: outcome.providerRateScope, credentialId: id,
+          ...(!durable && { canReacquireLocalCredential: () =>
+            deps.ring.canReacquireForModel?.({ product: request.product, id, token }) === true }),
+          ...(outcome.retryReason && { retryReason: outcome.retryReason }),
+        }, { deadlineAtMs: attemptDeadlineAtMs, signal });
       }
       attempts.push({ ...attempt, finished_at: finishedAt, status: outcome.status, latency_ms: latencyMs, retries: attemptNumber - 1,
         ...(next && { retry_planned: true }), usage: safeUsage(outcome.usage) });
@@ -246,7 +247,7 @@ export async function executeFastRequest({
         ? { status: 'succeeded', requestId, value: outcome.value,
             ...(safeUsage(outcome.usage) && { usage: safeUsage(outcome.usage) }),
             ...(outcome.finishReason === 'MAX_TOKENS' && { finishReason: 'MAX_TOKENS' }) }
-        : { status: outcome.status.toLowerCase(), requestId };
+        : { status: outcome.preparationDeadline ? 'unavailable' : outcome.status.toLowerCase(), requestId };
     }
     return result ?? { status: 'failed', requestId };
   } catch {

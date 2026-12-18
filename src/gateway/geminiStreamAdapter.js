@@ -8,6 +8,7 @@ import { classifyProviderError, isConnectPhaseError, rateLimitScope, readErrorBo
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_OBSERVED_TOKEN_COUNT = 2_147_483_647;
+const TRAILING_USAGE_GRACE_MS = 250;
 const OWN_STOPS = new Set(['STREAM_LIMIT', 'STREAM_DRAIN_TIMEOUT', 'PROVIDER_STREAM_ERROR']);
 // Fixed reasons this adapter raises itself. Anything else is logged by error name only, never by message.
 const KNOWN_REASONS = new Set([
@@ -73,6 +74,7 @@ export function createGeminiStreamDispatch({
         throw new Error('Invalid dispatch context');
       }
       validContext = true;
+      context.beginProviderPreparation?.();
       signal.throwIfAborted();
       // The fast path passes a cached key, so no database read happens here.
       const key = useCachedCredential || context.credentialKey !== undefined
@@ -87,6 +89,7 @@ export function createGeminiStreamDispatch({
       }
       if (typeof key !== 'string' || key.length === 0) throw new Error('Credential unavailable');
 
+      context.markProviderDispatched?.();
       providerRequestSent = true;
       const providerStarted = performance.now();
       const result = await streamGenerateContent(key, providerModel, text, providerOptions, undefined, {
@@ -124,6 +127,8 @@ export function createGeminiStreamDispatch({
       let usage = null;
       let finished = false;
       let refused = false;
+      let trailingTimer;
+      const trailingDeadline = new Error('Trailing provider usage deadline');
       let hasVisibleText = false;
       let leadingWhitespace = '';
       const structured = request?.responseFormat === 'json' && typeof context.observeStructuredOutput === 'function'
@@ -138,6 +143,14 @@ export function createGeminiStreamDispatch({
         if (Buffer.byteLength(line, 'utf8') > maxLineBytes) {
           throw Object.assign(new Error('Line limit'), { code: 'STREAM_LIMIT' });
         }
+      }
+
+      function beginTrailingGrace() {
+        // Never extend the grace period on later frames. Destruction unblocks a
+        // held read; the exact local error is separate from a provider failure.
+        const budget = Number.isFinite(context.deadlineAtMs)
+          ? Math.max(0, context.deadlineAtMs - performance.now() - 20) : TRAILING_USAGE_GRACE_MS;
+        trailingTimer ??= setTimeout(() => body.destroy(trailingDeadline), Math.min(TRAILING_USAGE_GRACE_MS, budget));
       }
 
       async function finishEvent() {
@@ -157,9 +170,21 @@ export function createGeminiStreamDispatch({
         const block = chunk?.promptFeedback?.blockReason;
         if (typeof block === 'string' && block && block !== 'BLOCK_REASON_UNSPECIFIED') {
           refused = true;
+          beginTrailingGrace();
           return;
         }
         if (refused) return;
+        const terminal = candidate?.finishReason;
+        if (terminal && terminal !== 'FINISH_REASON_UNSPECIFIED' && terminal !== 'STOP' && terminal !== 'MAX_TOKENS') {
+          // Classify the whole event before exposing any of its content.
+          refused = true;
+          finished = true;
+          finishReason = 'PROVIDER_REFUSAL';
+          beginTrailingGrace();
+          return;
+        }
+        // After semantic completion, only usage/error metadata can matter.
+        if (finished) return;
         for (const part of candidate?.content?.parts ?? []) {
           if (part?.thought === true) continue;
           if (typeof part?.text !== 'string') throw new Error('Unexpected stream part');
@@ -184,11 +209,10 @@ export function createGeminiStreamDispatch({
           }
           await sink.delta(part.text);
         }
-        if (candidate?.finishReason && candidate.finishReason !== 'FINISH_REASON_UNSPECIFIED') {
-          finishReason = candidate.finishReason;
-          // SAFETY, RECITATION and the like are an answer from the provider, not a lost outcome.
-          if (!['STOP', 'MAX_TOKENS'].includes(candidate.finishReason)) refused = true;
+        if (terminal === 'STOP' || terminal === 'MAX_TOKENS') {
+          finishReason = terminal;
           finished = true;
+          beginTrailingGrace();
         }
       }
 
@@ -233,13 +257,18 @@ export function createGeminiStreamDispatch({
         if (pending.length > 0) await handleLine(pending);
         await finishEvent(); // Preserve compatibility with a complete final JSON event at clean EOF.
       } catch (error) {
-        // Our own bounds stop the upstream request and are a known failure.
-        if (OWN_STOPS.has(error?.code)) {
-          log.warn(`[gateway] stream failed: ${error.code.toLowerCase()}`, { requestId: context.requestId, model: providerModel });
-          return { status: 'FAILED', usage };
+        if (error !== trailingDeadline || (!finished && !refused) || signal.aborted) {
+          // Our own bounds stop the upstream request and are a known failure.
+          if (OWN_STOPS.has(error?.code)) {
+            log.warn(`[gateway] stream failed: ${error.code.toLowerCase()}`, { requestId: context.requestId, model: providerModel });
+            return { status: 'FAILED', usage };
+          }
+          throw error;
         }
-        throw error;
+      } finally {
+        clearTimeout(trailingTimer);
       }
+      signal.throwIfAborted();
       // A known refusal is a known failure. Output may already be sent, so it is not retried.
       if (refused) {
         log.warn('[gateway] stream failed: finish_reason', { requestId: context.requestId, model: providerModel, finishReason });

@@ -1,13 +1,34 @@
 import Redis from 'ioredis';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { config } from '../config.js';
 import { observeRetrievalEfficiency, retrievalEfficiencyShadow } from '../gateway/retrievalEfficiencyShadow.js';
 
 // ── Dedicated Redis client for hivemind ──────────────────────────────────────
 let _redis = null;
+let closing = false;
+let lastConnectionAttempt = null;
+const RECONNECT_COOLDOWN_MS = 5_000;
+const MAX_CONTEXTS = 96;
+const MAX_VECTOR_SIZE = 4_096;
+const MAX_PAYLOAD_BYTES = 128 * 1024;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const WRITE_CONTEXT = `
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+  redis.call('ZADD', KEYS[2], ARGV[3], KEYS[1])
+  redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', tonumber(ARGV[3]) - tonumber(ARGV[2]) * 1000)
+  redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -tonumber(ARGV[4]) - 1)
+  redis.call('EXPIRE', KEYS[2], ARGV[2])
+  return 1
+`;
 
 function getHivemindRedis() {
-  if (!_redis && config.hivemindRedisUrl) {
+  if (closing || !config.hivemindRedisUrl) return null;
+  if (_redis?.status === 'end') _redis = null;
+  if (!_redis) {
+    const now = Date.now();
+    const elapsed = lastConnectionAttempt === null ? Infinity : now - lastConnectionAttempt;
+    if (elapsed >= 0 && elapsed < RECONNECT_COOLDOWN_MS) return null;
+    lastConnectionAttempt = now;
     _redis = new Redis(config.hivemindRedisUrl, {
       maxRetriesPerRequest: 2,
       enableReadyCheck: true,
@@ -41,13 +62,10 @@ function cosineSimilarity(a, b) {
 }
 
 // ── Key helpers ──────────────────────────────────────────────────────────────
-// Key format: hm:{email}:{uuid}
-function userKeyPattern(userEmail) {
-  return `hm:${userEmail}:*`;
-}
-function entryKey(userEmail) {
-  // Full UUID (not truncated) — eliminates collision risk for high-volume users
-  return `hm:${userEmail}:${randomUUID()}`;
+function accountPrefix(email) {
+  if (typeof email !== 'string' || email.length > 320 || !/^[^\s@]+@[^\s@]+$/.test(email)) return null;
+  const scope = createHash('sha256').update(email.toLowerCase()).digest('hex');
+  return `hm:v2:{${scope}}:`;
 }
 
 /**
@@ -59,26 +77,26 @@ function entryKey(userEmail) {
  * @param {number[]} vector    - Embedding vector from Gemini
  */
 export async function storeContext(userEmail, text, vector) {
+  const prefix = accountPrefix(userEmail);
+  if (!prefix || typeof text !== 'string' || !Array.isArray(vector) || !vector.length || vector.length > MAX_VECTOR_SIZE) return false;
+  const values = Array.from(vector);
+  if (!values.every(Number.isFinite)) return false;
   const redis = getHivemindRedis();
-  if (!redis) return;
+  if (!redis) return false;
 
   try {
-    const key = entryKey(userEmail);
-    const snippet = text.length > config.hivemindMaxSnippetLen
-      ? text.slice(0, config.hivemindMaxSnippetLen) + '…'
-      : text;
-
-    // Store as JSON with float32-packed vector for memory efficiency
-    const payload = JSON.stringify({
-      t: snippet,
-      v: Array.from(vector),  // float64 array → JSON array
-      ts: Date.now(),
-    });
-
-    await redis.set(key, payload, 'EX', config.hivemindTtlSecs);
+    const key = prefix + 'entry:' + randomUUID();
+    const maxSnippet = Math.min(2_000, Math.max(1, config.hivemindMaxSnippetLen ?? 500));
+    const snippet = text.length > maxSnippet ? text.slice(0, maxSnippet) + '\u2026' : text;
+    const time = Date.now();
+    const payload = JSON.stringify({ t: snippet, v: values, ts: time });
+    if (Buffer.byteLength(payload) > MAX_PAYLOAD_BYTES) return false;
+    return await redis.eval(WRITE_CONTEXT, 2, key, prefix + 'index',
+      payload, config.hivemindTtlSecs, time, MAX_CONTEXTS) === 1;
   } catch (err) {
     // Fire-and-forget — hivemind is non-critical
-    console.warn('[Hivemind] storeContext error:', err.message);
+    console.warn('[Hivemind] storeContext write unconfirmed');
+    return false;
   }
 }
 
@@ -90,35 +108,38 @@ export async function storeContext(userEmail, text, vector) {
  * @returns {Promise<string[]>}  - Array of relevant text snippets, most relevant first
  */
 export async function retrieveContext(userEmail, queryVector, {
+  signal,
   retrievalShadow = config.gatewayDecisionShadowEnabled ? retrievalEfficiencyShadow : null,
 } = {}) {
+  const prefix = accountPrefix(userEmail);
+  if (signal?.aborted || !prefix || !Array.isArray(queryVector) || !queryVector.length ||
+      queryVector.length > MAX_VECTOR_SIZE || !Array.from(queryVector).every(Number.isFinite)) return [];
   const redis = getHivemindRedis();
   if (!redis) return [];
 
   try {
-    // SCAN for all user keys (avoids KEYS blocking)
+    const entryPrefix = prefix + 'entry:';
+    const indexed = await redis.zrevrange(prefix + 'index', 0, MAX_CONTEXTS - 1);
+    if (signal?.aborted) return [];
+    const keys = indexed.filter(key => typeof key === 'string' &&
+      key.startsWith(entryPrefix) && UUID.test(key.slice(entryPrefix.length)));
     const entries = [];
-    let corrupt = false;
-    let cursor = '0';
-    const pattern = userKeyPattern(userEmail);
-
-    do {
-      const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
-      cursor = nextCursor;
-
-      if (keys.length > 0) {
-        const values = await redis.mget(...keys);
-        for (const val of values) {
-          if (!val) continue;
-          try {
-            const entry = JSON.parse(val);
-            if (entry.v && entry.t) entries.push(entry);
-            else corrupt = true;
-          } catch { corrupt = true; /* skip corrupt entries */ }
-        }
+    let corrupt = keys.length !== indexed.length;
+    if (keys.length) {
+      const values = await redis.mget(...keys);
+      if (signal?.aborted) return [];
+      for (const val of values) {
+        if (!val) continue;
+        try {
+          if (Buffer.byteLength(val) > MAX_PAYLOAD_BYTES) { corrupt = true; continue; }
+          const entry = JSON.parse(val);
+          if (Array.isArray(entry?.v) && entry.v.length === queryVector.length &&
+              entry.v.every(Number.isFinite) && typeof entry.t === 'string' && entry.t.length > 0 && entry.t.length <= 2_001) {
+            entries.push(entry);
+          } else corrupt = true;
+        } catch { corrupt = true; }
       }
-    } while (cursor !== '0');
-
+    }
     if (entries.length === 0) {
       if (retrievalShadow && !corrupt) observeRetrievalEfficiency(true, 'retrieval_miss', retrievalShadow);
       return [];
@@ -137,7 +158,8 @@ export async function retrieveContext(userEmail, queryVector, {
     const threshold = config.hivemindSimThreshold ?? 0.3;
     const filtered = scored.filter(s => s.score > threshold);
     filtered.sort((a, b) => b.score - a.score);
-    const snippets = filtered.slice(0, config.hivemindTopK).map(s => s.text);
+    const topK = Number.isSafeInteger(config.hivemindTopK) ? Math.max(0, Math.min(config.hivemindTopK, 16)) : 3;
+    const snippets = filtered.slice(0, topK).map(s => s.text);
     if (retrievalShadow && (snippets.length || !corrupt)) {
       observeRetrievalEfficiency(true, snippets.length ? 'retrieval_hit' : 'retrieval_miss', retrievalShadow);
     }
@@ -166,8 +188,8 @@ export function buildContextPrefix(snippets) {
  * Graceful shutdown — disconnect hivemind Redis.
  */
 export async function shutdownHivemind() {
-  if (_redis) {
-    await _redis.quit().catch(() => {});
-    _redis = null;
-  }
+  closing = true;
+  const client = _redis;
+  _redis = null;
+  if (client && client.status !== 'end') await client.quit().catch(() => client.disconnect());
 }

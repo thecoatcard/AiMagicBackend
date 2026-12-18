@@ -45,12 +45,8 @@ beforeEach(async () => {
       g('Native A'), g('Native A'), g('Native B'), g('Native other', {account_email:'another@example.test'}),
       g('Different product', {product:'flow'}), g('At exact end', {occurred_at:to}),
     ],pipe);
-    expect(pipe[1].$group._id).toBe('$request_id');
-    if (pipe.some(stage => stage.$group?._id === '$product')) {
-      return [{_id:'coatcard', requests:4, attempts:5, succeeded:3, failed:1, cancelled:0, unresolved:0, observed_tokens:10, estimated_tokens:0}];
-    }
-    expect(pipe.at(-1).$facet).toHaveProperty('rows');
-    return [{rows:[],counts:[]}];
+    if (pipe.some(stage => stage.$group?._id === '$product')) return [{_id:'coatcard', requests:4, succeeded:3, failed:1, cancelled:0, unresolved:0, observed_tokens:10, estimated_tokens:0}];
+    return [];
   }}));
   vi.mocked(getDb).mockResolvedValue({ collection(name) {
     if (name === 'requests') return {aggregate:legacy};
@@ -65,8 +61,7 @@ describe('owner Coatcard recorded request coverage', () => {
     const response = await app.inject({url:endpoint('&product=coatcard&email=Fixture%40Example.test')});
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({
-      totals:{total_requests:4,total_attempts:5}, by_product:[{product:'coatcard',requests:4,attempts:5}],
-      by_user_page:{total:0,has_more:false,next_cursor:null}, by_user:[], recent_events:[],
+      totals:{total_requests:4}, by_product:[{product:'coatcard',requests:4}], by_user:[], recent_events:[],
       product_coverage:{ product:'coatcard', coverage:'attributed_only', recorded_legacy_requests:2, recorded_gateway_requests:2, total_recorded_requests:4 },
     });
     expect(legacy).toHaveBeenCalledExactlyOnceWith(expect.any(Array), {maxTimeMS:3000});
@@ -74,7 +69,7 @@ describe('owner Coatcard recorded request coverage', () => {
 
   it('shows only package-shaped reported Coatcard versions in recent activity; historical or invalid is null', async () => {
     recent = [
-      g('known', { reported_app_version: '1.2.3-rc.1', usage: { source:'observed', audio_input_bytes:20 } }),
+      g('known', { reported_app_version: '1.2.3-rc.1' }),
       g('historical'),
       g('invalid', { reported_app_version: 'not a package version' }),
       g('other', { product: 'flow', reported_app_version: '2.0.0' }),
@@ -83,7 +78,6 @@ describe('owner Coatcard recorded request coverage', () => {
     expect(response.statusCode).toBe(200);
     expect(response.json().recent_events.map(row => [row.request_id, row.reported_app_version]))
       .toEqual([['known', '1.2.3-rc.1'], ['historical', null], ['invalid', null], ['other', null]]);
-    expect(response.json().recent_events[0].usage).toEqual({source:'observed',audio_input_bytes:20,audio_source:'estimated'});
     for (const headers of [{ 'x-fixture-role': 'admin' }, { 'x-fixture-support': 'yes' }]) {
       const restricted = await app.inject({ url: endpoint(), headers });
       expect(restricted.statusCode).toBe(200);

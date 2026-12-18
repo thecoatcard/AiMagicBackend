@@ -46,6 +46,20 @@ it('deduplicates both stages across adjacent windows; missing or stale evidence 
   expect(s.snapshot()).toBeNull();
 });
 
+it('abstains on disjoint samples and counts only durable receipts from the same queued cohort', () => {
+  let t = 1000;
+  const s = createUsageFreshnessShadow({ now: () => t });
+  fill(s, 1, 40, 40, 500);
+  t += W;
+  fill(s, 200, 40, 0, 2500);
+  for (let i = 0; i < 40; i++) s.observe('durable', ID(i + 300));
+  expect(s.snapshot()).toBeNull();
+  for (let i = 0; i < 30; i++) s.observe('durable', ID(i + 200));
+  expect(s.snapshot()).toMatchObject({
+    samples: 30, stats: { logicalRequests: 40, dashboardRequests: 30, baselineDashboardRequests: 40 },
+  });
+});
+
 it('surfaces an ingest-to-persistence gap from confirmed volume in the owner report only', async () => {
   let t = 1000;
   const s = createUsageFreshnessShadow({ now: () => t });

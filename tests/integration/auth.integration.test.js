@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { buildTestServer, makeToken, makeExpiredToken, mockRedis } from './helpers/setup.js';
-import { persistOtp } from '../../src/auth/otp.js';
+import { persistOtp, verifyOtp } from '../../src/auth/otp.js';
 import { sendEmail } from '../../src/services/email.js';
 
 let app;
@@ -56,6 +56,27 @@ describe('OTP throttle and mail receipts', () => {
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ delivery_status: 'accepted', session_client: 'coatcard' });
     expect(sendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports the persisted code deadline rather than a hardcoded validity window', async () => {
+    const expiresAtMs = Date.now() + 17_000;
+    persistOtp.mockResolvedValueOnce({ expiresAtMs });
+    const response = await postOtp('/auth/login', { email: 'user@test.com', client: 'coatcard' });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().expires_at).toBe(new Date(expiresAtMs).toISOString());
+    expect(response.json().expires_in).toBeGreaterThan(0);
+    expect(response.json().expires_in).toBeLessThanOrEqual(17);
+    expect(response.json().message).not.toContain('10 minutes');
+  });
+
+  it('reports verification storage outages without starting the login flow', async () => {
+    const { getOrCreateUser } = await import('../../src/db/users.js');
+    getOrCreateUser.mockClear();
+    verifyOtp.mockRejectedValueOnce(new Error('fixture storage unavailable'));
+    const result = await postOtp('/auth/verify', { email: 'user@test.com', otp: '123456' });
+    expect(result.statusCode).toBe(503);
+    expect(result.json()).toEqual({ error: 'Sign-in verification is temporarily unavailable', code: 'UNAVAILABLE' });
+    expect(getOrCreateUser).not.toHaveBeenCalled();
   });
 
   it('does not resend, overwrite, or delete a newer saved OTP after an older mail acknowledgment is lost', async () => {

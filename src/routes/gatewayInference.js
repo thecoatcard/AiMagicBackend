@@ -5,6 +5,8 @@ import { executeFastRequest } from '../gateway/fast/executeFastRequest.js';
 import { createSseStream } from '../gateway/sseStream.js';
 import { parseGenerateInput } from '../gateway/requestContract.js';
 import { getSharedAccountQuota } from '../gateway/sharedAccountQuota.js';
+import { findGatewayAdmissionReplay } from '../db/admissions.js';
+import { findFastAdmissionReplay, findLegacyFastAdmissionReplay } from '../gateway/fast/fastStore.js';
 
 // Embed bodies are small. Generate and stream may carry inline base64 attachments;
 // the per-profile attachment limits in capabilityPolicy.js stay below this.
@@ -119,12 +121,12 @@ function serializeResult(reply, result, kind, payload) {
  * credential selection, and adapter. Preparation performs no provider I/O.
  */
 export async function gatewayInferenceRoutes(fastify, {
-  profiles = GATEWAY_CAPABILITY_PROFILES, prepare, prepareEmbed, prepareStream, prepareSpeak,
+  profiles = GATEWAY_CAPABILITY_PROFILES, prepare, prepareEmbed, prepareStream, prepareSpeak, generationAdmissionProblem,
 } = {}) {
-  registerOperation(fastify, 'generate', profiles, prepare);
-  registerOperation(fastify, 'embed', profiles, prepareEmbed);
-  registerOperation(fastify, 'stream', profiles, prepareStream);
-  registerOperation(fastify, 'speak', profiles, prepareSpeak);
+  registerOperation(fastify, 'generate', profiles, prepare, generationAdmissionProblem);
+  registerOperation(fastify, 'embed', profiles, prepareEmbed, generationAdmissionProblem);
+  registerOperation(fastify, 'stream', profiles, prepareStream, generationAdmissionProblem);
+  registerOperation(fastify, 'speak', profiles, prepareSpeak, generationAdmissionProblem);
 }
 
 // Shared by every operation: session, idempotency key, body and capability policy.
@@ -179,10 +181,12 @@ function streamErrorEvent(result) {
   }
 }
 
-function registerOperation(fastify, kind, profiles, prepare) {
+function registerOperation(fastify, kind, profiles, prepare, generationAdmissionProblem) {
   fastify.post(`/v1/ai/${kind}`, { bodyLimit: kind === 'embed' || kind === 'speak' ? EMBED_BODY_LIMIT : INLINE_BODY_LIMIT }, async (request, reply) => {
     const admitted = admitRequest(request, reply, kind, profiles, prepare);
     if (!admitted) return reply;
+    const generationProblem = await generationAdmissionProblem?.();
+    if (generationProblem) return sendProblem(reply, 503, generationProblem.code, generationProblem.error);
     const { user, input, profile, admissionRequest, fastPathEnabled } = admitted;
 
     const controller = new AbortController();
@@ -194,10 +198,27 @@ function registerOperation(fastify, kind, profiles, prepare) {
       if (controller.signal.aborted) return;
       const [sharedAccountQuota, prepared] = await Promise.all([
         getSharedAccountQuota(),
-        prepare({ user, profile, input, signal: controller.signal, fastPathEnabled }),
+        Promise.resolve().then(() => prepare({ user, profile, input, signal: controller.signal, fastPathEnabled })).catch(() => null),
       ]);
       if (controller.signal.aborted) return;
-      if (!prepared) return sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
+      if (!prepared) {
+        // Preparation selects a candidate but claims no capacity. The normal
+        // executor does the atomic replay check when a candidate is available;
+        // a busy or unavailable pool must not hide an already accepted receipt.
+        const existing = await (fastPathEnabled
+          ? findFastAdmissionReplay(admissionRequest, { sharedAccountQuota, maxProviderMs: profile.maxProviderMs })
+          : (await findGatewayAdmissionReplay(admissionRequest) ??
+            await findLegacyFastAdmissionReplay(admissionRequest, { maxProviderMs: profile.maxProviderMs })));
+        if (controller.signal.aborted) return;
+        return existing ? serializeResult(reply, existing, kind, admissionRequest.payload)
+          : sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
+      }
+      if (!fastPathEnabled) {
+        const existing = await findGatewayAdmissionReplay(admissionRequest) ??
+          await findLegacyFastAdmissionReplay(admissionRequest, { maxProviderMs: profile.maxProviderMs });
+        if (controller.signal.aborted) return;
+        if (existing) return serializeResult(reply, existing, kind, admissionRequest.payload);
+      }
       let execution = prepared;
       if (kind === 'stream') {
         // The prepared context owns the byte, event and drain bounds.

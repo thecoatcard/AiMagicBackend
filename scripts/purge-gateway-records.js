@@ -25,7 +25,7 @@ try {
   });
   console.info(JSON.stringify(summary));
 } catch {
-  console.error('Gateway purge failed. Check MongoDB and --database <configured-db> [--apply] [--page-size <n>] [--max-pages <n>] [--resume start|<token>].');
+  console.error('Gateway purge failed. Check MongoDB and --database <configured-db> [--apply] [--page-size <n>] [--max-pages <n>]. Applying Live session retention requires a transaction-capable MongoDB deployment.');
   process.exitCode = 1;
 } finally {
   await client?.close();

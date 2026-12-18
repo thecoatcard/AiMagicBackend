@@ -230,6 +230,21 @@ describe('createGeminiStreamDispatch()', () => {
     expect(body.destroyed).toBe(true);
   });
 
+  it('finishes after bounded trailing usage even if the provider leaves the stream open', async () => {
+    const body = new PassThrough();
+    body.write(line(['complete answer'], { finishReason: 'STOP' }));
+    body.write('data: {"usageMetadata":{"totalTokenCount":7}}\n\n');
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: body });
+    const sink = makeSink();
+    try {
+      expect(await run(sink)).toEqual({ status: 'SUCCEEDED', value: null, usage: { source: 'observed', totalTokens: 7 } });
+      expect(sink.delta.mock.calls).toEqual([['complete answer']]);
+      expect(body.destroyed).toBe(true);
+    } finally {
+      body.destroy();
+    }
+  });
+
   it('does not complete after a late provider error even if STOP was seen', async () => {
     const body = upstreamWith(
       line(['partial'], { finishReason: 'STOP', usageMetadata: { promptTokenCount: 5 } }),
@@ -253,9 +268,12 @@ describe('createGeminiStreamDispatch()', () => {
   });
 
   it('treats a provider refusal as a known failure', async () => {
-    const body = upstreamWith(line(['x'], { finishReason: 'SAFETY' }));
+    const body = upstreamWith(line(['fixture text'], { finishReason: 'SAFETY' }));
     stores.stream.mockResolvedValue({ status: 200, bodyStream: body });
-    expect(await run(makeSink())).toEqual({ status: 'FAILED', usage: null });
+    const sink = makeSink();
+    expect(await run(sink)).toEqual({ status: 'FAILED', usage: null });
+    expect(sink.start).not.toHaveBeenCalled();
+    expect(sink.delta).not.toHaveBeenCalled();
   });
 
   it('destroys the upstream body when the client sink fails', async () => {

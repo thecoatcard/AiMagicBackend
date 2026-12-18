@@ -18,11 +18,14 @@ describe('purge validation', () => {
 describe.skipIf(!mongoUrl)('gateway retention purge (real MongoDB)', () => {
   let client;
   let db;
+  let transactional;
   beforeAll(async () => {
     const url = new URL(mongoUrl);
     if (url.hostname !== '127.0.0.1' || !url.port) throw new Error('Use a disposable loopback MongoDB');
     client = await new MongoClient(mongoUrl).connect();
     db = client.db(`purge_test_${Date.now()}`);
+    const hello = await db.command({ hello: 1 });
+    transactional = Boolean(hello.setName || hello.msg === 'isdbgrid');
     await ensureRetentionIndexes(db);
   });
   afterAll(async () => {
@@ -50,13 +53,6 @@ describe.skipIf(!mongoUrl)('gateway retention purge (real MongoDB)', () => {
       { _id: 'attempt-final:old', status: 'SUCCEEDED', occurred_at: old(401) },
       { _id: 'attempt-final:unresolved', status: 'UNRESOLVED', occurred_at: old(401) },
     ]);
-    await db.collection('gateway_live_sessions').insertMany([
-      { _id: 's-done', state: 'SUCCEEDED', updated_at: at },
-      { _id: 's-open', state: 'OPEN', updated_at: at },
-    ]);
-    await db.collection('gateway_live_checkpoints').insertMany([
-      { _id: 'c1', session_id: 's-done' }, { _id: 'c2', session_id: 's-open' },
-    ]);
     await db.collection('installations').insertMany([
       { installation_id: 'i1', state: 'revoked', revoked_at: old(401) },
       { installation_id: 'i2', state: 'active', revoked_at: null },
@@ -81,9 +77,27 @@ describe.skipIf(!mongoUrl)('gateway retention purge (real MongoDB)', () => {
     // a4 is STARTED and a1 is UNRESOLVED. a3 has no usage event yet. Only a2 may go.
     expect(await ids('gateway_provider_attempts', 'attempt_id')).toEqual(['a1', 'a3', 'a4']);
     expect(await ids('gateway_usage_events', '_id')).toEqual(['attempt-final:a2', 'attempt-final:unresolved']);
-    expect(await ids('gateway_live_sessions', '_id')).toEqual(['s-open']);
-    expect(await ids('gateway_live_checkpoints', '_id')).toEqual(['c2']);
     expect(await ids('installations', 'installation_id')).toEqual(['i2']);
     expect(await db.collection('audit_log').countDocuments()).toBe(1);
+  });
+
+  it('deletes matching Live checkpoints and terminal parents together, or leaves both intact on standalone', async () => {
+    const at = old(120);
+    await db.collection('gateway_live_sessions').insertMany([
+      { _id: 's-done', state: 'SUCCEEDED', updated_at: at },
+      { _id: 's-open', state: 'OPEN', updated_at: at },
+    ]);
+    await db.collection('gateway_live_checkpoints').insertMany([
+      { _id: 'c1', session_id: 's-done' }, { _id: 'c2', session_id: 's-open' },
+    ]);
+    const run = purgeExpiredGatewayRecords(db, { now, apply: true, pageSize: 2 });
+    if (transactional) {
+      await expect(run).resolves.toMatchObject({ collections: { gateway_live_sessions: { deleted: 1 } } });
+    } else {
+      await expect(run).rejects.toThrow();
+    }
+    const ids = async name => (await db.collection(name).find().toArray()).map(row => row._id).sort();
+    expect(await ids('gateway_live_sessions')).toEqual(transactional ? ['s-open'] : ['s-done', 's-open']);
+    expect(await ids('gateway_live_checkpoints')).toEqual(transactional ? ['c2'] : ['c1', 'c2']);
   });
 });

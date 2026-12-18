@@ -1,6 +1,7 @@
 import { getDb } from './client.js';
 
-const READ_OPTIONS = { readConcern: { level: 'majority' }, readPreference: 'primary' };
+const READ_OPTIONS = { readConcern: { level: 'majority' }, readPreference: 'primary', maxTimeMS: 3000 };
+const TERMINAL_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'UNRESOLVED']);
 
 /**
  * Safe status of one gateway request, scoped to the caller's account,
@@ -21,11 +22,13 @@ export async function getGatewayRequestStatus({ requestId, accountEmail, install
   if (!admission) return null;
 
   // Missing usage stays null: unknown usage is never reported as zero.
-  const event = await db.collection('gateway_usage_events').findOne({
+  const event = TERMINAL_STATES.has(admission.state) ? await db.collection('gateway_usage_events').findOne({
     request_id: requestId,
     account_email: accountEmail.toLowerCase(),
     product,
-  }, { ...READ_OPTIONS, projection: { _id: 0, usage: 1 } });
+    status: admission.state,
+    retry_planned: { $ne: true },
+  }, { ...READ_OPTIONS, sort: { occurred_at: -1, _id: -1 }, projection: { _id: 0, usage: 1 } }) : null;
   return {
     request_id: admission.request_id,
     state: admission.state,

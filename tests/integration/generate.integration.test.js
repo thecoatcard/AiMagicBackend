@@ -3,11 +3,8 @@ import { buildTestServer, makeToken } from './helpers/setup.js';
 import { getKey, disableKey, cooldownKey, evictUnavailableKey } from '../../src/redis/keyPool.js';
 import { recordFailure } from '../../src/redis/modelHealth.js';
 import { streamGenerateContent } from '../../src/services/gemini.js';
+import { runGenerate, runEmbed } from '../../src/services/orchestrator.js';
 import { checkUserRateLimit, refundQuota } from '../../src/middleware/rateLimiter.js';
-import { runEmbed, runGenerate } from '../../src/services/orchestrator.js';
-import { getActiveFallbackModels, ALL_SUPPORTED_MODELS } from '../../src/redis/modelConfig.js';
-import { parseFileToContent } from '../../src/services/fileParsers.js';
-import { decrementUserUsage } from '../../src/db/users.js';
 
 let app;
 
@@ -33,107 +30,25 @@ describe('Generate Integration', () => {
   });
 
   describe('POST /v1/generate', () => {
-    const spreadsheet = { mimeType: 'text/csv', data: 'YQ==', name: 'sample.csv' };
-    const resetAccountingMocks = () => {
-      for (const fn of [checkUserRateLimit, refundQuota, decrementUserUsage, runGenerate, parseFileToContent, getActiveFallbackModels]) {
-        vi.mocked(fn).mockClear();
-      }
-    };
-
-    it.each([
-      {},
-      { model: 'not-a-model' },
-      { images: [{ mimeType: 'image/png', type: 'base64' }] },
-      { images: [{ mimeType: 'image/png', type: 'url' }] },
-      { images: [{ mimeType: 'image/png', type: 'url', url: 'http://example.test/image.png' }] },
-    ])('rejects cheap invalid input before quota, model lookup, or parsing: %j', async payload => {
-      resetAccountingMocks();
-      const res = await app.inject({ method: 'POST', url: '/v1/generate', headers, payload });
-      expect(res.statusCode).toBe(400);
-      expect(res.json().code).toBe('BAD_REQUEST');
-      for (const fn of [checkUserRateLimit, refundQuota, decrementUserUsage, runGenerate, parseFileToContent, getActiveFallbackModels]) {
-        expect(fn).not.toHaveBeenCalled();
-      }
-    });
-
-    it('does not do paid validation or refund after authentication, account, or quota rejection', async () => {
-      resetAccountingMocks();
-      const payload = { files: [spreadsheet], model: ALL_SUPPORTED_MODELS[0] };
-      const unauthenticated = await app.inject({ method: 'POST', url: '/v1/generate', payload });
-      expect(unauthenticated.statusCode).toBe(401);
-      const blocked = await app.inject({ method: 'POST', url: '/v1/generate', payload,
-        headers: { authorization: 'Bearer ' + makeToken({ email: 'blocked@test.com' }) } });
-      expect(blocked.statusCode).toBe(403);
-      expect(checkUserRateLimit).not.toHaveBeenCalled();
-      vi.mocked(checkUserRateLimit).mockImplementationOnce(async (_, reply) => {
-        reply.code(429).send({ error: 'Fixture rate limit', code: 'RATE_LIMIT_EXCEEDED' });
+    it('sends a stable malformed-response code and request ID, with no provider fragments', async () => {
+      vi.mocked(runGenerate).mockResolvedValueOnce({
+        error: 'Provider returned no content', code: 'MALFORMED_RESPONSE', httpStatus: 502,
+        request_id: 'fixture-request-id', usageMetadata: { promptTokenCount: 7 },
       });
-      const denied = await app.inject({ method: 'POST', url: '/v1/generate', headers, payload });
-      expect(denied.statusCode).toBe(429);
-      expect(checkUserRateLimit).toHaveBeenCalledOnce();
-      for (const fn of [refundQuota, decrementUserUsage, runGenerate, parseFileToContent, getActiveFallbackModels]) {
-        expect(fn).not.toHaveBeenCalled();
-      }
+      const response = await app.inject({ method: 'POST', url: '/v1/generate', headers,
+        payload: { prompt: 'fixture', model: 'test-model' } });
+      expect(response.statusCode).toBe(502);
+      expect(response.json()).toMatchObject({
+        code: 'MALFORMED_RESPONSE', request_id: expect.any(String), usageMetadata: { promptTokenCount: 7 },
+      });
+      expect(response.body).not.toMatch(/fixture-fragment|fixture-private/);
     });
-
-    it('rejects an unconfigured dynamic model before charging or parsing', async () => {
-      resetAccountingMocks();
-      const res = await app.inject({ method: 'POST', url: '/v1/generate', headers,
-        payload: { prompt: 'test', model: 'fixture-unsupported-model', files: [spreadsheet] } });
-      expect(res.statusCode).toBe(400);
-      expect(res.json().code).toBe('INVALID_MODEL');
-      expect(getActiveFallbackModels).toHaveBeenCalledOnce();
-      expect(checkUserRateLimit).not.toHaveBeenCalled();
-      expect(refundQuota).not.toHaveBeenCalled();
-      expect(decrementUserUsage).not.toHaveBeenCalled();
-      expect(parseFileToContent).not.toHaveBeenCalled();
-      expect(runGenerate).not.toHaveBeenCalled();
-    });
-
-    it.each(['user', 'admin', 'owner'])('credits only the counters charged when spreadsheet parsing rejects a %s', async role => {
-      resetAccountingMocks();
-      const email = role + '@test.com';
-      vi.mocked(parseFileToContent).mockImplementationOnce(() => { throw new Error('No readable spreadsheet data'); });
-      const res = await app.inject({ method: 'POST', url: '/v1/generate',
-        headers: { authorization: 'Bearer ' + makeToken({ email, role }) }, payload: { files: [spreadsheet] } });
-      expect(res.statusCode).toBe(400);
-      expect(res.json()).toEqual({ error: 'No readable spreadsheet data', code: 'BAD_REQUEST' });
-      expect(checkUserRateLimit).toHaveBeenCalledOnce();
-      expect(parseFileToContent).toHaveBeenCalledOnce();
-      expect(vi.mocked(checkUserRateLimit).mock.invocationCallOrder[0])
-        .toBeLessThan(vi.mocked(parseFileToContent).mock.invocationCallOrder[0]);
-      expect(runGenerate).not.toHaveBeenCalled();
-      if (role === 'user') {
-        expect(refundQuota).toHaveBeenCalledExactlyOnceWith(email, 1);
-        expect(decrementUserUsage).not.toHaveBeenCalled();
-      } else {
-        expect(decrementUserUsage).toHaveBeenCalledExactlyOnceWith(email, 1);
-        expect(refundQuota).not.toHaveBeenCalled();
-      }
-    });
-
-    it('charges valid input once and preserves the existing provider failure refund', async () => {
-      resetAccountingMocks();
-      vi.mocked(getActiveFallbackModels).mockResolvedValueOnce(['fixture-approved-dynamic']);
-      const valid = await app.inject({ method: 'POST', url: '/v1/generate', headers,
-        payload: { prompt: 'test', model: 'fixture-approved-dynamic', files: [spreadsheet] } });
-      expect(valid.statusCode).toBe(200);
-      expect(checkUserRateLimit).toHaveBeenCalledOnce();
-      expect(getActiveFallbackModels).toHaveBeenCalledOnce();
-      expect(parseFileToContent).toHaveBeenCalledOnce();
-      expect(runGenerate).toHaveBeenCalledOnce();
-      expect(refundQuota).not.toHaveBeenCalled();
-
-      resetAccountingMocks();
-      vi.mocked(runGenerate).mockResolvedValueOnce({ error: 'Fixture upstream unavailable', code: 'UPSTREAM_ERROR', httpStatus: 502 });
-      const failed = await app.inject({ method: 'POST', url: '/v1/generate', headers,
-        payload: { prompt: 'test', model: ALL_SUPPORTED_MODELS[0] } });
-      expect(failed.statusCode).toBe(502);
-      expect(failed.json()).toEqual({ error: 'Fixture upstream unavailable', code: 'UPSTREAM_ERROR' });
-      expect(checkUserRateLimit).toHaveBeenCalledOnce();
-      expect(runGenerate).toHaveBeenCalledOnce();
-      expect(refundQuota).toHaveBeenCalledExactlyOnceWith('user@test.com', 1);
-      expect(decrementUserUsage).not.toHaveBeenCalled();
+    it('passes an exact tool choice through the legacy generate route', async () => {
+      const toolConfig = { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['draft_pdf_chapter'] } };
+      const response = await app.inject({ method: 'POST', url: '/v1/generate', headers,
+        payload: { prompt: 'fixture', model: 'test-model', toolConfig } });
+      expect(response.statusCode).toBe(200);
+      expect(runGenerate).toHaveBeenLastCalledWith(expect.objectContaining({ options: expect.objectContaining({ toolConfig }) }));
     });
 
     it('should accept { prompt, model } and return { text, model, latency_ms, retries, status }', async () => {
@@ -199,6 +114,25 @@ describe('Generate Integration', () => {
       expect(body).toHaveProperty('code', 'BAD_REQUEST');
     });
 
+    it('should accept systemInstruction of 8193 and 32768 chars, and reject 32769 chars with 400', async () => {
+      for (const len of [8193, 32768]) {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/v1/generate',
+          headers,
+          payload: { prompt: 'Test', model: 'test-model', systemInstruction: 'a'.repeat(len) },
+        });
+        expect(res.statusCode).toBe(200);
+      }
+      const tooLong = await app.inject({
+        method: 'POST',
+        url: '/v1/generate',
+        headers,
+        payload: { prompt: 'Test', model: 'test-model', systemInstruction: 'a'.repeat(32769) },
+      });
+      expect(tooLong.statusCode).toBe(400);
+    });
+
     it('should reject temperature out of range with 400', async () => {
       const res = await app.inject({
         method: 'POST',
@@ -236,19 +170,19 @@ describe('Generate Integration', () => {
     vi.mocked(runEmbed).mockClear();
     const single = await app.inject({ method: 'POST', url: '/v1/embeddings', headers, payload: { text: 'one' } });
     expect(single.statusCode).toBe(200);
-    expect(runEmbed).toHaveBeenNthCalledWith(1, { text: 'one', model: undefined, userEmail: expect.any(String) });
+    expect(runEmbed).toHaveBeenNthCalledWith(1, { text: 'one', model: undefined, userEmail: expect.any(String), signal: expect.any(AbortSignal) });
     const text = Array.from({ length: 32 }, (_, index) => 'text ' + index);
     const batch = await app.inject({ method: 'POST', url: '/v1/embeddings', headers,
       payload: { text, model: 'gemini-embedding-2-preview' } });
     expect(batch.statusCode).toBe(200);
-    expect(runEmbed).toHaveBeenNthCalledWith(2, { text, model: 'gemini-embedding-2-preview', userEmail: expect.any(String) });
+    expect(runEmbed).toHaveBeenNthCalledWith(2, { text, model: 'gemini-embedding-2-preview', userEmail: expect.any(String), signal: expect.any(AbortSignal) });
   });
 
   it.each(['gemini-embedding-2', 'gemini-embedding-001'])('keeps the supported legacy model %s', async model => {
     vi.mocked(runEmbed).mockClear();
     const res = await app.inject({ method: 'POST', url: '/v1/embeddings', headers, payload: { text: 'test', model } });
     expect(res.statusCode).toBe(200);
-    expect(runEmbed).toHaveBeenCalledExactlyOnceWith({ text: 'test', model, userEmail: expect.any(String) });
+    expect(runEmbed).toHaveBeenCalledExactlyOnceWith({ text: 'test', model, userEmail: expect.any(String), signal: expect.any(AbortSignal) });
   });
 
   it.each([
@@ -279,7 +213,7 @@ describe('Generate Integration', () => {
     const res = await app.inject({ method: 'POST', url: '/v1/embeddings', headers, payload: { text: 'test' } });
     expect(res.statusCode).toBe(httpStatus);
     expect(res.json()).toEqual({ error, code, request_id: 'embed-terminal-route' });
-    expect(refundQuota).toHaveBeenCalledExactlyOnceWith(expect.any(String), 1);
+    expect(refundQuota).toHaveBeenCalledExactlyOnceWith(expect.any(String), 1, undefined);
   });
 
   describe('POST /v1/generate/stream', () => {
@@ -335,6 +269,25 @@ describe('Generate Integration', () => {
       // Accept 200 (success), 500 (stream plumbing), or 502 (upstream mock)
       // The important contract is that it doesn't 400 with valid input
       expect([200, 500, 502]).toContain(res.statusCode);
+    });
+
+    it('should accept systemInstruction of 8193 and 32768 chars on stream, and reject 32769 chars with 400', async () => {
+      for (const len of [8193, 32768]) {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/v1/generate/stream',
+          headers,
+          payload: { prompt: 'Test stream', systemInstruction: 'a'.repeat(len) },
+        });
+        expect([200, 500, 502]).toContain(res.statusCode);
+      }
+      const tooLong = await app.inject({
+        method: 'POST',
+        url: '/v1/generate/stream',
+        headers,
+        payload: { prompt: 'Test stream', systemInstruction: 'a'.repeat(32769) },
+      });
+      expect(tooLong.statusCode).toBe(400);
     });
 
     it('should reject empty body with 400', async () => {

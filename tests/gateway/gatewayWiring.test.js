@@ -6,6 +6,8 @@ import {
 } from '../../src/gateway/providerHealth.js';
 import { clearRejectedModels } from '../../src/gateway/textModelSelection.js';
 import { createGatewayWiring, estimateTokens } from '../../src/gateway/gatewayWiring.js';
+import { createKeyRing } from '../../src/gateway/fast/keyRing.js';
+import { executeFastRequest, flushFastFinishes } from '../../src/gateway/fast/executeFastRequest.js';
 import { getActiveCredentialMaterial } from '../../src/db/credentials.js';
 import { generateContent } from '../../src/services/gemini.js';
 
@@ -49,6 +51,49 @@ describe('gateway wiring', () => {
       expect(ring.select).not.toHaveBeenCalled();
     } finally {
       config.gatewaySharedPoolMode = previousMode;
+    }
+  });
+
+  it.each([
+    ['explicit model incompatibility', { status: 400, data: { error: { message: 'System instruction not supported' } } }, true],
+    ['confirmed empty completion', { status: 200, data: { candidates: [{ finishReason: 'STOP' }] } }, true],
+    ['invalid key', { status: 401, data: { error: { message: 'Credential expired' } } }, false],
+    ['uncategorized provider failure', { status: 503, data: {} }, false],
+    ['rate limit without known model scope', { status: 429, data: {} }, false],
+  ])('only reuses a leased key when safe: %s', async (_label, first, succeeds) => {
+    const previousMode = config.gatewaySharedPoolMode;
+    config.gatewaySharedPoolMode = 'off';
+    clearRejectedModels();
+    try {
+      const fixtureKey = 'test-key-material';
+      const ring = createKeyRing({ listIds: async () => [credentialId], loadMaterial: async () => fixtureKey });
+      const wiring = createGatewayWiring({ ring, fastPathFor: () => true, quarantineKey: async () => {},
+        resolveTextModels: async () => ['fixture-primary', 'fixture-alternate'] });
+      const generate = vi.mocked(generateContent);
+      generate.mockClear().mockResolvedValueOnce(first).mockResolvedValue({
+        status: 200, data: { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'Recovered' }] } }] },
+      });
+      const requestContext = context('flow', 'flow_cleanup', { text: 'fixture', systemInstruction: 'fixture instruction' });
+      const prepared = await wiring.prepare({ ...requestContext, fastPathEnabled: true });
+      expect(prepared.credentialId).toBe(credentialId);
+      const request = { product: 'flow', operation: 'flow_cleanup', accountEmail: 'user@test.com',
+        installationId: 'i-1', idempotencyKey: 'fixture', payload: requestContext.input };
+      const requestId = '8ab3fcb8-6dfa-4b5e-abe0-2c9b358dba9b';
+      const finish = vi.fn().mockResolvedValue(undefined);
+      const admit = async () => ({ status: 'created', createdMs: Date.now(), requestId, payloadHash: 'fixture',
+        lease: { ...request, leaseToken: 'fixture-lease' } });
+      const result = await executeFastRequest({
+        request, ...prepared, maxProviderMs: 5000, signal: requestContext.signal,
+      }, { admit, finish, ring });
+      await flushFastFinishes();
+      expect(result.status).toBe(succeeds ? 'succeeded' : 'failed');
+      if (succeeds) expect(result.value).toBe('Recovered');
+      expect(generate.mock.calls.map(([key, model]) => [key, model])).toEqual(succeeds
+        ? [[fixtureKey, 'fixture-primary'], [fixtureKey, 'fixture-alternate']] : [[fixtureKey, 'fixture-primary']]);
+    } finally {
+      config.gatewaySharedPoolMode = previousMode;
+      vi.mocked(generateContent).mockReset();
+      clearRejectedModels();
     }
   });
 
@@ -355,7 +400,7 @@ describe('gateway wiring', () => {
       resolveTextModels: async () => ['model-one', 'model-two'] });
     const prepared = await wiring.prepare(context('web', 'web_chat', { text: 'hello' }));
     await prepared.retry({ providerStatus: 403, providerErrorClass: 'KEY_LEAKED', credentialId });
-    expect(quarantineKey).toHaveBeenCalledWith(credentialId, 'KEY_LEAKED');
+    expect(quarantineKey).toHaveBeenCalledWith(credentialId, 'KEY_LEAKED', { operationId: expect.any(String) });
     // First 429 cools only the pair (key, model). The key stays usable for other models.
     const limited = await wiring.prepare(context('web', 'web_chat', { text: 'hello' }));
     await limited.retry({ providerStatus: 429, providerErrorClass: 'RATE_LIMITED', credentialId });
@@ -364,7 +409,7 @@ describe('gateway wiring', () => {
     expect(isKeyCooling(credentialId, 'model-two')).toBe(false);
     // The retry moved to model-two. A 429 there too means the key itself is out.
     await limited.retry({ providerStatus: 429, providerErrorClass: 'RATE_LIMITED', credentialId }).catch(() => {});
-    expect(cooldownKey).toHaveBeenCalledWith(credentialId);
+    expect(cooldownKey).toHaveBeenCalledWith(credentialId, undefined, { operationId: expect.any(String) });
     await prepared.retry({ providerStatus: 503, providerErrorClass: 'OTHER', credentialId }).catch(() => {});
     await prepared.retry({ providerStatus: 500, credentialId }).catch(() => {});
     expect(quarantineKey).toHaveBeenCalledTimes(1);

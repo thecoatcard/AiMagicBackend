@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { config } from '../config.js';
-import { cooldownCredential, quarantineCredential, selectGatewayCredentialId } from '../db/credentials.js';
-import { keyRing } from './fast/keyRing.js';
+import { confirmCredentialHealth, cooldownCredential, quarantineCredential, selectGatewayCredentialId } from '../db/credentials.js';
+import { boundKeyHealth, keyRing } from './fast/keyRing.js';
 import { createGeminiEmbedDispatch } from './geminiEmbedAdapter.js';
 import { createGeminiSpeakDispatch } from './geminiSpeakAdapter.js';
 import { createGeminiStreamDispatch } from './geminiStreamAdapter.js';
@@ -106,10 +107,11 @@ export function createGatewayWiring({
     if (user.product === 'api') return ring.selectCached(args);
     return fastPathEnabled ? ring.select(args) : selectCredential(args);
   }
-  function persistKeyHealth(product, credentialId, write) {
-    const pending = Promise.resolve().then(write);
-    ring.blockApi?.(credentialId, pending);
-    if (product !== 'api' || config.gatewaySharedPoolMode === 'enforce') return pending;
+  function persistKeyHealth(product, credentialId, write, quarantine = false) {
+    const operationId = randomUUID();
+    const pending = Promise.resolve().then(() => write(operationId));
+    ring.blockApi?.(credentialId, pending, { quarantine, confirm: () => confirmCredentialHealth(credentialId, operationId) });
+    if (product !== 'api' || config.gatewaySharedPoolMode === 'enforce') return boundKeyHealth(pending);
     void pending.catch(() => {});
   }
   // Acts on the provider error label. Never throws: health upkeep must not fail a request.
@@ -123,11 +125,11 @@ export function createGatewayWiring({
       else if (typeof credentialId !== 'string') return;
       else if (BAD_KEY_CLASSES.has(errorClass)) {
         ring.drop(credentialId);
-        await persistKeyHealth(product, credentialId, () => quarantineKey(credentialId, errorClass));
+        await persistKeyHealth(product, credentialId, operationId => quarantineKey(credentialId, errorClass, { operationId }), true);
       } else if (errorClass === ERROR_CLASS.RATE_LIMITED) {
         markRateLimited(credentialId, model, { scope });
         if (coolingModelCount(credentialId) >= KEY_EXHAUSTED_MODELS) {
-          await persistKeyHealth(product, credentialId, () => cooldownKey(credentialId));
+          await persistKeyHealth(product, credentialId, operationId => cooldownKey(credentialId, undefined, { operationId }));
         }
       } else if (SERVER_FAILURES.has(status) && serverRetried) markModelFailed(model);
     } catch {
@@ -287,13 +289,16 @@ export function createGatewayWiring({
     return {
       credentialId: initial.credentialId,
       first: initial,
-      retry: async ({ providerStatus, providerErrorClass, providerRateScope, credentialId: failedId, retryReason }) => {
+      retry: async ({ providerStatus, providerErrorClass, providerRateScope, credentialId: failedId, retryReason,
+        canReacquireLocalCredential, retrySignal }) => {
+        if (retrySignal?.aborted) return null;
         const emptyText = retryReason === 'empty_text';
         if (emptyText && models[modelIndex] !== assigned) markEmptyModelReply(models[modelIndex], weakScope);
         if (emptyText && emptyRecovered) return null;
         if (failedId) tried.add(failedId);
         await recordKeyHealth(user.product, failedId, providerErrorClass, models[modelIndex],
           { scope: providerRateScope, status: providerStatus, serverRetried, rejectionScope });
+        if (retrySignal?.aborted) return null;
         const attemptKind = shadowRetryReason(providerStatus, retryReason);
         const observedCooling = shadow && providerStatus === 429 && failedId ? {
           modelCoolingKeyCount: coolingKeyIds(models[modelIndex]).length,
@@ -307,6 +312,7 @@ export function createGatewayWiring({
         if (rotate && tried.size < MAX_KEYS_PER_MODEL) {
           const exclusions = avoid(models[modelIndex], [...tried]);
           const nextId = await approvedPick(exclusions);
+          if (retrySignal?.aborted) return null;
           if (nextId) {
             tried.add(nextId);
             return retryFinished(candidate(models[modelIndex], nextId, exclusions, attemptKind, observedCooling));
@@ -315,7 +321,15 @@ export function createGatewayWiring({
         for (modelIndex++; modelIndex < models.length; modelIndex++) {
           const model = models[modelIndex];
           const exclusions = avoid(model);
-          const nextId = await approvedPick(exclusions);
+          const alternateId = await approvedPick(exclusions);
+          if (retrySignal?.aborted) return null;
+          // The ring hides this request's own leased key from normal selection.
+          // Only a known model-level failure may reuse it on a different model.
+          // The executor releases and takes a fresh lease before sending anything.
+          const modelOnly = (emptyText && providerStatus === undefined && providerErrorClass === undefined) ||
+            (providerStatus === 400 && providerErrorClass === ERROR_CLASS.MODEL_UNSUPPORTED);
+          const nextId = alternateId || (modelOnly && failedId && !exclusions.includes(failedId) &&
+            canReacquireLocalCredential?.() === true ? failedId : null);
           if (!nextId) continue;
           tried = new Set([nextId]);
           serverRetried = false;
@@ -329,15 +343,16 @@ export function createGatewayWiring({
 
   function oneCredentialRetry({ user, signal, fastPathEnabled }, firstId, providerModel, dispatch) {
     let attempted = false;
-    return async ({ credentialId: failedId, providerStatus, providerErrorClass, providerRateScope }) => {
-      if (attempted || signal?.aborted) return null;
+    return async ({ credentialId: failedId, providerStatus, providerErrorClass, providerRateScope, retrySignal }) => {
+      if (attempted || signal?.aborted || retrySignal?.aborted) return null;
       if (providerStatus !== undefined && !KEY_FAILURES.has(providerStatus) && !SERVER_FAILURES.has(providerStatus)) return null;
       attempted = true;
       await recordKeyHealth(user.product, failedId, providerErrorClass, providerModel,
         { scope: providerRateScope, status: providerStatus });
+      if (retrySignal?.aborted) return null;
       const excludeIds = [...new Set([firstId, failedId, ...coolingKeyIds(providerModel)].filter(Boolean))];
       const nextId = await pick(user, { product: user.product, excludeIds }, fastPathEnabled);
-      return nextId && !excludeIds.includes(nextId) && !signal?.aborted
+      return nextId && !excludeIds.includes(nextId) && !signal?.aborted && !retrySignal?.aborted
         ? { credentialId: nextId, dispatch, credentialExcludeIds: excludeIds } : null;
     };
   }

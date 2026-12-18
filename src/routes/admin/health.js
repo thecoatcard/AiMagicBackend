@@ -4,14 +4,15 @@ import { getRedis } from '../../redis/client.js';
 import { getPoolStats } from '../../redis/keyPool.js';
 import { getQueue } from '../../queue/index.js';
 import { getAllSystemConfig, getFailureRateCount } from '../../redis/systemConfig.js';
-import { getMetricSummary, activeKeysGauge, cooldownKeysGauge, queueSizeGauge, workerActiveGauge } from '../../metrics/index.js';
+import { getMetricSummary, queueSizeGauge, workerActiveGauge } from '../../metrics/index.js';
 import { config as nodeConfig } from '../../config.js';
+import { settleHealthProbes } from '../health.js';
 
-export async function adminHealthRoutes(fastify) {
+export async function adminHealthRoutes(fastify, { probeTimeoutMs } = {}) {
   // ── GET /v1/admin/health — full system health snapshot ─────────────────────
   fastify.get('/v1/admin/health', async (request) => {
     const now = new Date();
-    const includeGatewayFailures = request.user?.role === 'owner';
+    const includeGatewayFailures = request?.user?.role === 'owner';
     const [
       mongoResult, 
       redisResult, 
@@ -22,17 +23,17 @@ export async function adminHealthRoutes(fastify) {
       gatewayFailureResult,
       queueWaitSummary,
       genLatencySummary
-    ] = await Promise.allSettled([
-      checkMongo(),
-      checkRedis(),
-      getPoolStats(),
-      checkQueue(),
-      getAllSystemConfig(),
-      getFailureRateCount(5),
-      includeGatewayFailures ? countGatewayFailures(now) : null,
-      getMetricSummary('gemini_queue_wait_ms'),
-      getMetricSummary('gemini_request_duration_ms')
-    ]);
+    ] = await settleHealthProbes([
+      checkMongo,
+      checkRedis,
+      getPoolStats,
+      checkQueue,
+      getAllSystemConfig,
+      () => getFailureRateCount(5),
+      () => includeGatewayFailures ? countGatewayFailures(now) : null,
+      () => getMetricSummary('gemini_queue_wait_ms'),
+      () => getMetricSummary('gemini_request_duration_ms'),
+    ], probeTimeoutMs);
 
     const configAvailable = configResult.status === 'fulfilled' && configResult.value && typeof configResult.value === 'object';
     const cfg = configAvailable ? configResult.value : {};
@@ -54,10 +55,6 @@ export async function adminHealthRoutes(fastify) {
     };
 
     // --- Sync Gauges for Real-time Monitoring ---
-    if (poolAvailable) {
-      activeKeysGauge.set(poolResult.value.active);
-      cooldownKeysGauge.set(poolResult.value.cooldown + poolResult.value.disabled);
-    }
     if (queueAvailable) {
       const q = queueResult.value;
       queueSizeGauge.set({ state: 'waiting' }, q.waiting);
@@ -98,7 +95,10 @@ export async function adminHealthRoutes(fastify) {
       ...(includeGatewayFailures && {
         gateway_failure_rate: { last_5_min: gatewayFailCount, alert_threshold: threshold, source: 'durably_recorded' },
       }),
-      system_config: {
+      system_config: !configAvailable ? {
+        status: 'unavailable', maintenance_mode: null, generation_enabled: null,
+        registration_enabled: null, default_per_min: null, worker_concurrency: concurrency,
+      } : {
         maintenance_mode:     cfg.maintenance_mode    === '1',
         generation_enabled:   cfg.generation_enabled  === '1',
         registration_enabled: cfg.registration_enabled === '1',

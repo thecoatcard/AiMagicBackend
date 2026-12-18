@@ -64,6 +64,13 @@ describe('checkGenerationEnabled()', () => {
     expect(reply._body.code).toBe('GENERATION_DISABLED');
   });
 
+  it('blocks new work when the generation setting is unavailable', async () => {
+    isGenerationEnabled.mockRejectedValueOnce(new Error('fixture settings unavailable'));
+    await checkGenerationEnabled(request, reply);
+    expect(reply.status).toHaveBeenCalledWith(503);
+    expect(reply._body.code).toBe('SYSTEM_CONFIG_UNAVAILABLE');
+  });
+
   it('should allow when generation is enabled', async () => {
     isGenerationEnabled.mockResolvedValue(true);
     await checkGenerationEnabled(request, reply);

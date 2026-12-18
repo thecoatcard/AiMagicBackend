@@ -75,7 +75,8 @@ async function requireShadowOwner(request, reply) {
 async function readBatchQueueState() {
   const q = getQueue();
   const [counts, paused] = await Promise.all([q.getJobCounts('waiting', 'active'), q.isPaused()]);
-  return { counts, paused, concurrency: config.workerConcurrency };
+  // Counts are fleet-wide, not scoped to this process's worker configuration.
+  return { counts, paused };
 }
 
 export async function modelRecommendationRoutes(app, { routing = modelRouting, recommend = recommendTaskModel,

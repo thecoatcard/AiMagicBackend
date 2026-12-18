@@ -5,8 +5,11 @@ const mockRedis = createMockRedis();
 vi.mock('../../src/redis/client.js', () => ({ getRedis: () => mockRedis }));
 vi.mock('../../src/db/users.js', () => ({
   getUser: vi.fn(),
-  incrementUserUsage: vi.fn(),
-  decrementUserUsage: vi.fn(),
+}));
+vi.mock('../../src/db/legacyUsageReceipts.js', () => ({
+  chargeLegacyUsage: vi.fn().mockResolvedValue(true),
+  stageLegacyUsageRefund: vi.fn(),
+  finishLegacyRefund: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('../../src/config/plans.js', () => ({
   PLANS: { free: { daily_requests: 5 }, premium: { daily_requests: 500 } },
@@ -20,8 +23,9 @@ vi.mock('../../src/redis/systemConfig.js', () => ({
   getPlanDailyLimit: vi.fn().mockResolvedValue(5),
 }));
 
-import { checkUserRateLimit, checkBatchRateLimit, getDailyUsage } from '../../src/middleware/rateLimiter.js';
-import { getUser, incrementUserUsage } from '../../src/db/users.js';
+import { checkUserRateLimit, checkBatchRateLimit, getDailyUsage, refundQuota } from '../../src/middleware/rateLimiter.js';
+import { getUser } from '../../src/db/users.js';
+import { chargeLegacyUsage, stageLegacyUsageRefund, finishLegacyRefund } from '../../src/db/legacyUsageReceipts.js';
 
 describe('checkUserRateLimit()', () => {
   let request, reply;
@@ -39,7 +43,7 @@ describe('checkUserRateLimit()', () => {
     request.user.role = 'admin';
     await checkUserRateLimit(request, reply);
     expect(reply.status).not.toHaveBeenCalled();
-    expect(incrementUserUsage).toHaveBeenCalledWith('user@test.com');
+    expect(chargeLegacyUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ email: 'user@test.com', count: 1 }));
   });
 
   it('should bypass rate limit for owner users', async () => {
@@ -52,6 +56,14 @@ describe('checkUserRateLimit()', () => {
     mockRedis.eval.mockResolvedValue([1, 60, 1, 86400]);
     await checkUserRateLimit(request, reply);
     expect(reply.status).not.toHaveBeenCalled();
+  });
+
+  it('does not admit provider work when the durable usage write cannot be confirmed', async () => {
+    chargeLegacyUsage.mockRejectedValueOnce(new Error('synthetic Mongo outage'));
+    await checkUserRateLimit(request, reply);
+    expect(reply.status).toHaveBeenCalledWith(503);
+    expect(reply._body.code).toBe('USAGE_UNAVAILABLE');
+    expect(request.legacyQuotaWindow).not.toHaveProperty('usageReceiptId');
   });
 
   it('should return 429 when per-minute limit exceeded', async () => {
@@ -89,7 +101,7 @@ describe('checkBatchRateLimit()', () => {
   it('should bypass for admin and count batch prompts', async () => {
     request.user.role = 'admin';
     await checkBatchRateLimit(request, reply);
-    expect(incrementUserUsage).toHaveBeenCalledWith('user@test.com', 3);
+    expect(chargeLegacyUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ email: 'user@test.com', count: 3 }));
   });
 
   it('should return 429 when batch exceeds per-minute limit', async () => {
@@ -108,6 +120,34 @@ describe('checkBatchRateLimit()', () => {
     expect(reply.status).toHaveBeenCalledWith(429);
     // Single eval call — rollback happens inside the Lua script
     expect(mockRedis.eval).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('refundQuota window receipts', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('passes the exact original minute and day markers to the refund', async () => {
+    const request = createMockRequest({ user: { email: 'fixture@example.test', role: 'user' } });
+    mockRedis.get.mockResolvedValue(null);
+    mockRedis.eval.mockResolvedValueOnce([1, 60, 1, 86399, 'old-minute', 'old-day']);
+    await checkUserRateLimit(request, createMockReply());
+    const id = request.legacyQuotaWindow.usageReceiptId;
+    stageLegacyUsageRefund.mockResolvedValueOnce({
+      _id: id, account_email: request.user.email, count: 1, window: { minuteWindow: 'old-minute', dailyWindow: 'old-day' },
+    });
+    mockRedis.eval.mockResolvedValueOnce('credited');
+    await refundQuota(request.user.email, 1, request.legacyQuotaWindow);
+    expect(mockRedis.eval).toHaveBeenLastCalledWith(expect.any(String), 5,
+      'rate:fixture@example.test:min', 'rate:fixture@example.test:day',
+      'rate:fixture@example.test:min:window', 'rate:fixture@example.test:day:window',
+      'batch:credit:' + id, 'old-minute', 'old-day', 1);
+    expect(finishLegacyRefund).toHaveBeenCalledWith(id, 'credited');
+  });
+
+  it('does not alter Redis without a proven window', async () => {
+    await refundQuota('staff@example.test', 1);
+    expect(mockRedis.eval).not.toHaveBeenCalled();
+    expect(stageLegacyUsageRefund).not.toHaveBeenCalled();
   });
 });
 

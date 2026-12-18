@@ -22,6 +22,8 @@ const RESTRICTED_REASONS = new Set([
 // Atomic LREM-from-active + ZADD-to-cooldown. Prevents the key from being
 // "lost" if the process crashes between the two ops.
 const COOLDOWN_LUA = `
+  local existing = redis.call('ZSCORE', KEYS[2], ARGV[1])
+  if existing and tonumber(existing) >= tonumber(ARGV[2]) then return 0 end
   redis.call('LREM', KEYS[1], 0, ARGV[1])
   redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
   return 1
@@ -136,10 +138,10 @@ export async function returnKey(key) {
 export async function cooldownKey(key, ttlMs, reason = 'unknown') {
   const expireAt = Date.now() + ttlMs;
   const redis = getRedis();
-  await evalPoolScript(redis, COOLDOWN_LUA, [ACTIVE_LIST, COOLDOWN_ZSET], key, expireAt);
+  const changed = await evalPoolScript(redis, COOLDOWN_LUA, [ACTIVE_LIST, COOLDOWN_ZSET], key, expireAt);
 
-  // Sync to MongoDB with reason
-  await upsertApiKey(key, { status: 'cooldown', cooldownUntil: new Date(expireAt), reason });
+  // A late weaker result is not allowed to undo a disable or a longer cooldown.
+  if (changed === 1) await upsertApiKey(key, { status: 'cooldown', cooldownUntil: new Date(expireAt), reason });
 
   checkPoolLow(redis).catch(() => {});
 }
@@ -630,8 +632,7 @@ async function persistStatToMongo(maskedKey, inc) {
  * Get all per-key stats.
  * @returns {Promise<Record<string, { calls: number, success: number, fail: number }>>}
  */
-export async function getAllKeyStats() {
-  const redis = getRedis();
+export async function getAllKeyStats(redis = getRedis()) {
   const raw = await redis.hgetall(KEY_STATS_HASH);
   const result = {};
   for (const [k, v] of Object.entries(raw)) {

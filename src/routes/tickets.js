@@ -19,13 +19,24 @@ import {
   notifyAdminNewTicket,
 } from '../services/notifications.js';
 import { writeAuditLog } from '../db/auditLog.js';
-import { createReadStream, existsSync } from 'fs';
 import path from 'path';
 import { ObjectId } from 'mongodb';
-import { deleteGridFSFile, getToolsBucket, uploadGridFSPart } from '../db/gridfs.js';
+import { getToolsBucket } from '../db/gridfs.js';
+import { discardTicketUpload, stageTicketUpload } from '../db/ticketAttachments.js';
 
 const ACCOUNT_EMAIL = /^[^\s@]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const VALID_PRIORITIES = ['low', 'medium', 'high'];
+const SCREENSHOT_MEDIA_TYPES = new Map([
+  ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'], ['.png', 'image/png'],
+  ['.webp', 'image/webp'], ['.gif', 'image/gif'],
+]);
+const SCREENSHOT_TYPES = new Set(SCREENSHOT_MEDIA_TYPES.values());
+
+function screenshotContentType(file) {
+  const stored = [file.metadata?.contentType, file.contentType]
+    .find(value => typeof value === 'string' && SCREENSHOT_TYPES.has(value.toLowerCase()));
+  return stored?.toLowerCase() || SCREENSHOT_MEDIA_TYPES.get(path.extname(file.filename || '').toLowerCase());
+}
 
 function ticketForViewer(ticket, role) {
   if (role === 'admin' || role === 'owner') return ticket;
@@ -42,6 +53,7 @@ export async function ticketsRoutes(fastify) {
     }
 
     let subject, description, priority = 'medium', screenshotId = null;
+    const ticketId = new ObjectId().toHexString();
     const parts = request.parts();
 
     let bucket;
@@ -57,14 +69,16 @@ export async function ticketsRoutes(fastify) {
             return { error: 'Invalid file type. Only JPG, PNG, and WebP are allowed.', code: 'INVALID_FILE' };
           }
           
-          // Stream directly to GridFS
+          if (screenshotId) {
+            part.file.resume();
+            await discardTicketUpload(screenshotId, ticketId).catch(() => {});
+            return reply.code(400).send({ error: 'Only one screenshot is allowed.', code: 'INVALID_FILE' });
+          }
           bucket ??= await getToolsBucket();
-          const uploadStream = await uploadGridFSPart(bucket, part, {
+          screenshotId = await stageTicketUpload(bucket, part, {
             contentType: part.mimetype || `image/${ext === 'jpg' ? 'jpeg' : ext}`,
-            metadata: { type: 'ticket_screenshot', user: request.user.email }
+            ticketId, type: 'ticket_screenshot', uploader: request.user.email,
           });
-
-          screenshotId = uploadStream.id.toString();
         } else {
           part.file.resume();
         }
@@ -76,17 +90,17 @@ export async function ticketsRoutes(fastify) {
     }
 
     if (!subject || subject.length < 3) {
-      await deleteGridFSFile(bucket, screenshotId);
+      await discardTicketUpload(screenshotId, ticketId).catch(() => {});
       reply.status(400);
       return { error: 'Subject is required (min 3 chars)', code: 'BAD_REQUEST' };
     }
     if (!description || description.length < 10) {
-      await deleteGridFSFile(bucket, screenshotId);
+      await discardTicketUpload(screenshotId, ticketId).catch(() => {});
       reply.status(400);
       return { error: 'Description is required (min 10 chars)', code: 'BAD_REQUEST' };
     }
     if (!VALID_PRIORITIES.includes(priority)) {
-      await deleteGridFSFile(bucket, screenshotId);
+      await discardTicketUpload(screenshotId, ticketId).catch(() => {});
       reply.status(400);
       return { error: `priority must be one of: ${VALID_PRIORITIES.join(', ')}`, code: 'INVALID_PRIORITY' };
     }
@@ -99,6 +113,7 @@ export async function ticketsRoutes(fastify) {
         description,
         priority,
         screenshotId,
+        ticketId,
       });
     } catch (err) {
       reply.status(503);
@@ -164,7 +179,7 @@ export async function ticketsRoutes(fastify) {
 
   fastify.get('/v1/tickets/:id/screenshot', async (request, reply) => {
     const { msg_idx } = request.query;
-    const ticket = await getTicketById(request.params.id);
+    const ticket = await getTicketById(request.params.id, { summary: true });
     if (!ticket) {
       reply.status(404);
       return { error: 'Ticket not found', code: 'NOT_FOUND' };
@@ -178,27 +193,31 @@ export async function ticketsRoutes(fastify) {
     }
 
     let screenshotId = ticket.screenshot_id;
-
-    // If msg_idx is provided, look in messages array
     if (msg_idx !== undefined) {
-      const idx = parseInt(msg_idx);
-      if (ticket.messages && ticket.messages[idx]) {
-        screenshotId = ticket.messages[idx].screenshot_id;
+      const idx = typeof msg_idx === 'string' && /^[0-9]+$/.test(msg_idx) ? Number(msg_idx) : NaN;
+      if (!Number.isSafeInteger(idx)) {
+        return reply.code(400).send({ error: 'Invalid message index', code: 'INVALID_MESSAGE_INDEX' });
       }
+      const page = idx <= 2_000_000_000 ? await getTicketById(request.params.id, { offset: idx, limit: 1 }) : null;
+      screenshotId = page?.messages?.[0]?.screenshot_id;
     }
 
-    if (screenshotId) {
+    if (screenshotId && ObjectId.isValid(screenshotId)) {
+      const fileId = new ObjectId(screenshotId);
+      let bucket, file;
       try {
-        const bucket = await getToolsBucket();
-        const downloadStream = bucket.openDownloadStream(new ObjectId(screenshotId));
-        downloadStream.on('error', () => {
-          if (!reply.sent) reply.status(404).send({ error: 'Screenshot not found in database' });
-        });
-        reply.header('Content-Type', 'image/png'); 
-        reply.header('Cache-Control', 'private, no-store');
-        return reply.send(downloadStream);
-      } catch (err) {
-        // Fall through
+        bucket = await getToolsBucket();
+        file = await bucket.find({ _id: fileId }, { limit: 1, maxTimeMS: 5000 }).next();
+      } catch {
+        return reply.code(503).send({ error: 'Screenshot storage unavailable', code: 'DB_UNAVAILABLE' });
+      }
+      if (file) {
+        const contentType = screenshotContentType(file);
+        if (!contentType) {
+          return reply.code(415).send({ error: 'Unsupported screenshot type', code: 'INVALID_FILE' });
+        }
+        return reply.type(contentType).header('X-Content-Type-Options', 'nosniff')
+          .header('Cache-Control', 'private, no-store').send(bucket.openDownloadStream(fileId));
       }
     }
 
@@ -295,8 +314,16 @@ export async function ticketsRoutes(fastify) {
 
   // ── GET /v1/tickets/:id — get a single ticket ──────────────────────────────
   //   Users can only view their own tickets.
-  fastify.get('/v1/tickets/:id', async (request, reply) => {
-    const ticket = await getTicketById(request.params.id);
+  fastify.get('/v1/tickets/:id', {
+    schema: { querystring: { type: 'object', properties: {
+      messages_offset: { type: 'integer', minimum: 0, maximum: 2000000000 },
+      messages_limit: { type: 'integer', minimum: 1, maximum: 100 },
+    } } },
+  }, async (request, reply) => {
+    const { messages_offset, messages_limit } = request.query;
+    const paging = messages_offset !== undefined || messages_limit !== undefined
+      ? { offset: messages_offset ?? 0, limit: messages_limit ?? 50 } : undefined;
+    const ticket = await getTicketById(request.params.id, paging ? { summary: true } : undefined);
 
     if (!ticket) {
       reply.status(404);
@@ -309,13 +336,19 @@ export async function ticketsRoutes(fastify) {
       return { error: 'Forbidden', code: 'FORBIDDEN' };
     }
 
-    return ticketForViewer(ticket, request.user.role);
+    if (!paging) return ticketForViewer(ticket, request.user.role);
+    const selected = await getTicketById(request.params.id, paging);
+    if (!selected) return reply.code(404).send({ error: 'Ticket not found', id: request.params.id });
+    if (selected.user_email !== ticket.user_email) {
+      return reply.code(503).send({ code: 'TICKET_LOOKUP_UNAVAILABLE', error: 'Could not confirm the ticket message page.' });
+    }
+    return ticketForViewer(selected, request.user.role);
   });
 
   // ── POST /v1/tickets/:id/messages — add a message to chat ─────────────
   fastify.post('/v1/tickets/:id/messages', async (request, reply) => {
     const isAdmin = request.user.role === 'admin' || request.user.role === 'owner';
-    const ticket = await getTicketById(request.params.id);
+    const ticket = await getTicketById(request.params.id, { summary: true });
 
     if (!ticket) {
       reply.status(404);
@@ -329,10 +362,11 @@ export async function ticketsRoutes(fastify) {
     }
 
     let text = '', screenshotId = null;
-    
+    let bucket;
+
     if (request.isMultipart()) {
       const parts = request.parts();
-      const bucket = await getToolsBucket();
+      bucket = await getToolsBucket();
       for await (const part of parts) {
         if (part.type === 'file') {
           if (part.fieldname === 'screenshot' || part.fieldname === 'image') {
@@ -342,11 +376,15 @@ export async function ticketsRoutes(fastify) {
               reply.status(400);
               return { error: 'Invalid image file type', code: 'INVALID_FILE' };
             }
-            const uploadStream = await uploadGridFSPart(bucket, part, {
+            if (screenshotId) {
+              part.file.resume();
+              await discardTicketUpload(screenshotId, request.params.id).catch(() => {});
+              return reply.code(400).send({ error: 'Only one screenshot is allowed.', code: 'INVALID_FILE' });
+            }
+            screenshotId = await stageTicketUpload(bucket, part, {
               contentType: part.mimetype || `image/${ext === 'jpg' ? 'jpeg' : ext}`,
-              metadata: { type: 'chat_image', user: request.user.email, ticketId: request.params.id }
+              ticketId: request.params.id, type: 'chat_image', uploader: request.user.email,
             });
-            screenshotId = uploadStream.id.toString();
           } else {
             part.file.resume();
           }
@@ -364,12 +402,25 @@ export async function ticketsRoutes(fastify) {
     }
 
     const role = isAdmin ? 'owner' : 'user';
-    const updated = await appendMessage(request.params.id, { role, text, screenshotId });
+    let updated;
+    try {
+      updated = await appendMessage(request.params.id, { role, text, screenshotId, uploader: request.user.email });
+    } catch {
+      // The write may have committed. Keep the attachment and do not send a notification.
+      return reply.code(503).send({
+        code: 'TICKET_REPLY_UNCONFIRMED', error: 'Could not confirm the reply was saved. Refresh the ticket before retrying.',
+      });
+    }
+
+    if (!updated) {
+      await discardTicketUpload(screenshotId, request.params.id).catch(() => {});
+      return reply.code(404).send({ code: 'NOT_FOUND', error: 'Ticket not found' });
+    }
 
     if (role === 'owner') {
-      notifyTicketReply(ticket.user_email, { ticketId: ticket.id, subject: ticket.subject, adminResponse: text, status: ticket.status });
+      notifyTicketReply(updated.user_email, { ticketId: updated.id, subject: updated.subject, adminResponse: text, status: updated.status });
     } else {
-      notifyAdminNewTicket({ ticketId: ticket.id, userEmail: ticket.user_email, subject: ticket.subject, description: text });
+      notifyAdminNewTicket({ ticketId: updated.id, userEmail: updated.user_email, subject: updated.subject, description: text });
     }
 
     return ticketForViewer(updated, request.user.role);
@@ -402,27 +453,25 @@ export async function ticketsRoutes(fastify) {
       return reply.code(400).send({ code: 'BAD_REQUEST', error: 'A note is required with a note version' });
     }
     const changes = { status, priority, admin_notes };
-    let updated;
+    let result;
     try {
-      if (guarded) {
-        const result = await updateTicketWithNotesVersion(request.params.id, changes, expected_admin_notes_version);
-        if (result.status === 'conflict') {
-          return reply.code(409).send({ code: 'TICKET_NOTE_CONFLICT', error: 'Private notes changed since you opened the editor. Reload and review before saving.' });
-        }
-        updated = result.ticket;
-      } else {
-        updated = await updateTicket(request.params.id, changes);
-      }
+      result = guarded
+        ? await updateTicketWithNotesVersion(request.params.id, changes, expected_admin_notes_version)
+        : await updateTicket(request.params.id, changes);
     } catch {
       return reply.code(503).send({ code: 'DB_UNAVAILABLE', error: 'Database unavailable' });
     }
+    if (result?.status === 'conflict') {
+      return reply.code(409).send({ code: 'TICKET_NOTE_CONFLICT', error: 'Private notes changed since you opened the editor. Reload and review before saving.' });
+    }
 
-    if (!updated) {
+    if (!result || result.status === 'missing') {
       reply.status(404);
       return { error: 'Ticket not found', id: request.params.id };
     }
 
-    if (status === 'resolved' || status === 'closed') {
+    const { ticket: updated, statusChanged } = result;
+    if (statusChanged && (status === 'resolved' || status === 'closed')) {
       notifyTicketClosed(updated.user_email, { ticketId: updated.id, subject: updated.subject, status });
     }
 

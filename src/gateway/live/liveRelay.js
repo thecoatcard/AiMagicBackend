@@ -6,6 +6,10 @@ import { runLiveSession } from './liveSession.js';
 
 const STATUS_TEXT = { 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 503: 'Service Unavailable' };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const MAX_PENDING_UPGRADES = 256;
+const UPGRADE_TIMEOUT_MS = 5000;
+const UPGRADE_DRAIN_BUDGET_MS = 5000;
+const STOPPED_UPGRADE = Symbol('stopped upgrade');
 
 function reject(socket, status) {
   if (socket.destroyed) return;
@@ -28,8 +32,13 @@ function readOffer(header) {
  */
 export function attachLiveRelay({
   server, ticketStore, durability, createUpstream, deps, log = () => {}, path = LIVE_CONNECT_PATH, drainGraceMs = 0,
+  upgradeTimeoutMs = UPGRADE_TIMEOUT_MS,
 }) {
+  if (!Number.isInteger(upgradeTimeoutMs) || upgradeTimeoutMs < 1 || upgradeTimeoutMs > UPGRADE_TIMEOUT_MS) {
+    throw new TypeError('Invalid Live upgrade timeout');
+  }
   const sessions = new Map();
+  const pendingUpgrades = new Map();
   let draining = false;
   const wss = new WebSocketServer({
     noServer: true,
@@ -39,8 +48,12 @@ export function attachLiveRelay({
   });
 
   async function cancelConsumed(record, reason) {
-    await durability.finalize(record.handle, { status: 'CANCELLED', reason, usage: null })
-      .catch(error => log('live_ticket_finalize_failed', { session_id: record.handle.sessionId, error: error?.message }));
+    try {
+      await durability.finalize(record.handle, { status: 'CANCELLED', reason, usage: null });
+    } catch {
+      try { log('live_ticket_finalize_failed', { session_id: record.handle.sessionId }); }
+      catch { /* Logging cannot keep an upgrade open. */ }
+    }
   }
 
   async function onUpgrade(req, socket, head) {
@@ -54,55 +67,127 @@ export function attachLiveRelay({
     const { hasVersion, ticket } = readOffer(req.headers['sec-websocket-protocol']);
     if (!hasVersion || !ticket) return reject(socket, 401);
 
+    if (pendingUpgrades.size >= MAX_PENDING_UPGRADES) return reject(socket, 503);
     let record;
-    try { record = await ticketStore.consume(ticket); } catch { return reject(socket, 503); }
-    if (!record?.handle) return reject(socket, 401);
-    deps.onConsumed?.(record.handle.sessionId);
-
-    // The ticket is spent. From here every path must start or finalize the session.
-    if (!(record.ticketExpiresAt > deps.now())) {
-      reject(socket, 401);
-      return cancelConsumed(record, 'ticket_expired');
+    let stopReason;
+    let cancelTask;
+    let handedOff = false;
+    let interrupt;
+    const stopped = new Promise(resolve => { interrupt = resolve; });
+    function finalizeSpent(reason) {
+      if (!record?.handle || handedOff) return null;
+      cancelTask ??= cancelConsumed(record, reason);
+      return cancelTask;
     }
-    if (!(record.authExpiresAt > deps.now())) {
-      reject(socket, 401);
-      return cancelConsumed(record, 'ticket_auth_expired');
-    }
-    const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
-    if (bearer) {
-      // Optional second proof. A different installation's token is refused.
-      const auth = await deps.validateAccessToken(bearer).catch(() => null);
-      const { handle } = record;
-      if (!auth?.valid || auth.email?.toLowerCase() !== handle.accountEmail ||
-          auth.installationId !== handle.installationId || auth.product !== handle.product) {
-        reject(socket, 403);
-        return cancelConsumed(record, 'binding_mismatch');
+    function stop(reason, status) {
+      if (!stopReason) {
+        stopReason = reason;
+        interrupt(STOPPED_UPGRADE);
+        if (status && !socket.destroyed) {
+          reject(socket, status);
+          socket.destroySoon?.();
+        } else {
+          socket.destroy();
+        }
       }
+      return finalizeSpent(stopReason);
     }
-    if (draining) {
-      reject(socket, 503);
-      return cancelConsumed(record, 'drained');
-    }
-    if (socket.destroyed || !socket.readable || !socket.writable) {
-      socket.destroy(); // A half-open HTTP upgrade can otherwise hold server.close() indefinitely.
-      return cancelConsumed(record, 'upgrade_disconnected');
-    }
-    if (Math.min(record.ticketExpiresAt, record.authExpiresAt) <= deps.now()) {
-      reject(socket, 401);
-      return cancelConsumed(record, 'ticket_expired');
-    }
-    // With no async verifyClient hook, ws either hands off synchronously or rejects
-    // the upgrade. In the latter case no session exists to release the spent ticket.
-    let accepted = false;
+    const onClose = () => stop('upgrade_disconnected');
+    // The HTTP parser has detached. Keep reading enough to observe the peer's
+    // FIN; new WebSocket data must wait for the server's upgrade response.
+    const onEarlyData = () => stop('upgrade_failed', 400);
+    const detachPendingSocket = () => {
+      socket.off('close', onClose);
+      socket.off('end', onClose);
+      socket.off('data', onEarlyData);
+    };
+    socket.once('close', onClose);
+    socket.once('end', onClose);
+    socket.on('data', onEarlyData);
+    pendingUpgrades.set(socket, stop);
+    const began = performance.now();
+    let timer = setTimeout(() => stop('upgrade_timeout', 503), upgradeTimeoutMs);
+    timer.unref();
     try {
+      const consumed = await Promise.race([stopped, Promise.resolve().then(async () => {
+        if (stopReason) return STOPPED_UPGRADE;
+        record = await ticketStore.consume(ticket);
+        if (record?.handle) {
+          try { deps.onConsumed?.(record.handle.sessionId); } catch { /* bookkeeping only */ }
+          if (stopReason) void finalizeSpent(stopReason);
+        }
+        return record;
+      })]);
+      if (consumed === STOPPED_UPGRADE || stopReason) return;
+      if (!record?.handle) return reject(socket, 401);
+      const expiresAt = Math.min(record.ticketExpiresAt, record.authExpiresAt);
+      if (!(record.ticketExpiresAt > deps.now())) {
+        reject(socket, 401);
+        return finalizeSpent('ticket_expired');
+      }
+      if (!(record.authExpiresAt > deps.now())) {
+        reject(socket, 401);
+        return finalizeSpent('ticket_auth_expired');
+      }
+      const remaining = expiresAt - deps.now();
+      if (remaining < upgradeTimeoutMs) {
+        const elapsed = Math.max(0, performance.now() - began);
+        clearTimeout(timer);
+        timer = setTimeout(() => stop('upgrade_timeout', 503),
+          Math.max(1, Math.min(remaining, upgradeTimeoutMs - elapsed)));
+        timer.unref();
+      }
+      const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
+      if (bearer) {
+        // Optional second proof. The original ticket binding still applies.
+        const auth = await Promise.race([stopped, Promise.resolve()
+          .then(() => stopReason ? STOPPED_UPGRADE : deps.validateAccessToken(bearer)).catch(() => null)]);
+        if (auth === STOPPED_UPGRADE || stopReason) return;
+        const { handle } = record;
+        if (!auth?.valid || auth.email?.toLowerCase() !== handle.accountEmail ||
+            auth.installationId !== handle.installationId || auth.product !== handle.product) {
+          reject(socket, 403);
+          return finalizeSpent('binding_mismatch');
+        }
+      }
+      if (deps.isCancelledBeforeConnect) {
+        const cancelled = await Promise.race([stopped, Promise.resolve()
+          .then(() => stopReason ? STOPPED_UPGRADE : deps.isCancelledBeforeConnect(record.handle))]);
+        if (cancelled === STOPPED_UPGRADE || stopReason) return;
+        if (cancelled) {
+          reject(socket, 403);
+          return finalizeSpent('client_cancelled');
+        }
+      }
+      if (draining) {
+        reject(socket, 503);
+        return finalizeSpent('drained');
+      }
+      if (socket.destroyed || !socket.readable || !socket.writable) {
+        socket.destroy();
+        return finalizeSpent('upgrade_disconnected');
+      }
+      if (Math.min(record.ticketExpiresAt, record.authExpiresAt) <= deps.now()) {
+        reject(socket, 401);
+        return finalizeSpent('ticket_expired');
+      }
+      // With no verifyClient hook the socket handoff is synchronous.
+      detachPendingSocket();
       wss.handleUpgrade(req, socket, head, ws => {
         start(ws, record);
-        accepted = true;
+        handedOff = true;
       });
+      if (!handedOff) return finalizeSpent('upgrade_failed');
     } catch {
-      socket.destroy();
+      if (!stopReason && !handedOff) {
+        reject(socket, 503);
+        return finalizeSpent('upgrade_failed');
+      }
+    } finally {
+      clearTimeout(timer);
+      detachPendingSocket();
+      pendingUpgrades.delete(socket);
     }
-    if (!accepted) return cancelConsumed(record, 'upgrade_failed');
   }
 
   function start(ws, record) {
@@ -130,6 +215,12 @@ export function attachLiveRelay({
    */
   async function drain({ graceMs = 0 } = {}) {
     draining = true;
+    const cancellations = [...pendingUpgrades.values()].map(stop => stop('drained')).filter(Boolean);
+    let upgradeDrainTimer;
+    const pendingDrain = cancellations.length ? Promise.race([
+      Promise.allSettled(cancellations),
+      new Promise(resolve => { upgradeDrainTimer = setTimeout(resolve, UPGRADE_DRAIN_BUDGET_MS); }),
+    ]).finally(() => clearTimeout(upgradeDrainTimer)) : null;
     const active = [...sessions.values()];
     active.forEach(session => session.notifyDraining());
     if (graceMs > 0 && active.length > 0) {
@@ -137,6 +228,7 @@ export function attachLiveRelay({
     }
     await Promise.allSettled([...sessions.values()].map(session => session.drain()));
     await Promise.allSettled(active.map(session => session.done));
+    await pendingDrain;
   }
 
   async function close() {
@@ -157,5 +249,13 @@ export function attachLiveRelay({
     return { status: 'closed', state: terminal.status };
   }
 
-  return { drain, close, terminateSession, isDraining: () => draining, activeCount: () => sessions.size };
+  async function cancelFromReceipt(sessionId) {
+    const session = sessions.get(sessionId);
+    if (!session) return false;
+    await session.cancel();
+    return true;
+  }
+
+  return { drain, close, terminateSession, cancelFromReceipt, activeIds: () => [...sessions.keys()],
+    isDraining: () => draining, activeCount: () => sessions.size };
 }

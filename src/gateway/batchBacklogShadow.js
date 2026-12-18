@@ -35,19 +35,21 @@ export function createBatchBacklogShadow({ now = Date.now } = {}) {
       row.attempts++;
       if (status === 429) row.limited++;
     },
-    snapshot({ counts, paused, concurrency }) {
+    snapshot({ counts, paused, fleetConcurrency }) {
       const observedAt = now();
       const w = Math.floor(observedAt / WINDOW);
       const row = rows.get(w), prior = rows.get(w - 1);
       if (paused !== false || !Number.isSafeInteger(counts?.waiting) || counts.waiting < 1 ||
-          !Number.isSafeInteger(counts?.active) || counts.active < 0 || !Number.isSafeInteger(concurrency) || concurrency < 1 ||
+          !Number.isSafeInteger(counts?.active) || counts.active < 0 ||
           !row || !prior || Math.min(row.starts, row.attempts, prior.starts, prior.attempts) < MIN) return null;
       // Reject biased samples: some jobs never reach a measured provider response.
       if (row.attempts < row.starts * .8 || prior.attempts < prior.starts * .8) return null;
+      const utilization = Number.isSafeInteger(fleetConcurrency) && fleetConcurrency > 0 && counts.active <= fleetConcurrency
+        ? counts.active / fleetConcurrency : null;
       return { id: 13, observedAt, samples: Math.min(row.starts, row.attempts, prior.starts, prior.attempts),
         stats: { queueAgeMs: waitP95(row), baselineQueueAgeMs: waitP95(prior),
           providerLimitRate: row.limited / row.attempts, baselineProviderLimitRate: prior.limited / prior.attempts,
-          workerUtilization: Math.min(1, counts.active / concurrency) } };
+          workerUtilization: utilization } };
     },
   };
 }

@@ -37,7 +37,12 @@ export const APPS = [
 ];
 
 const TTL_MS = 10 * 60 * 1000;
+const RELEASES_PER_PAGE = 50;
+const MAX_RELEASE_PAGES = 4;
 const cache = new Map(); // repo -> { at, releases }
+const inFlight = new Map();
+const failed = new Map();
+const RETRY_COOLDOWN_MS = 30_000;
 
 const cmp = (a, b) => {
   const x = a.split('.').map(Number), y = b.split('.').map(Number);
@@ -45,26 +50,71 @@ const cmp = (a, b) => {
   return 0;
 };
 
-async function fetchReleases(repo, { fetchImpl = fetch, token = process.env.GITHUB_TOKEN } = {}) {
-  const hit = cache.get(repo);
-  if (hit && Date.now() - hit.at < TTL_MS) return hit.releases;
-  try {
-    const res = await fetchImpl(`https://api.github.com/repos/${repo}/releases?per_page=50`, {
-      headers: { accept: 'application/vnd.github+json', 'user-agent': 'aimagic-backend', ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (res.status === 404) { cache.set(repo, { at: Date.now(), releases: [] }); return []; } // repo has no releases yet
+function validReleaseList(value) {
+  return Array.isArray(value) && value.every(release => {
+    if (!release || typeof release !== 'object' || Array.isArray(release)) return false;
+    const assets = release.assets ?? [];
+    return Array.isArray(assets) && assets.every(asset =>
+      asset && typeof asset === 'object' && !Array.isArray(asset) &&
+      typeof asset.name === 'string' && typeof asset.browser_download_url === 'string');
+  });
+}
+
+async function requestReleases(repo, { fetchImpl = fetch, token = process.env.GITHUB_TOKEN } = {}) {
+  const headers = { accept: 'application/vnd.github+json', 'user-agent': 'aimagic-backend',
+    ...(token ? { authorization: `Bearer ${token}` } : {}) };
+  const signal = AbortSignal.timeout(8_000);
+  const releases = [];
+  for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
+    const url = `https://api.github.com/repos/${repo}/releases?per_page=${RELEASES_PER_PAGE}${page === 1 ? '' : '&page=' + page}`;
+    const res = await fetchImpl(url, { headers, signal });
+    if (res.status === 404 && page === 1) return { releases: [], historyComplete: false };
     if (!res.ok) throw new Error(`GitHub ${res.status}`);
-    const releases = await res.json();
-    cache.set(repo, { at: Date.now(), releases });
-    return releases;
-  } catch (err) {
-    if (hit) return hit.releases; // stale beats nothing
+    const batch = await res.json();
+    if (!validReleaseList(batch) || batch.length > RELEASES_PER_PAGE) throw new Error('Invalid GitHub release data');
+    releases.push(...batch);
+    // Use the header only as a continuation hint; never fetch a provider-supplied URL.
+    const hasNext = /rel="next"/i.test(res.headers?.get?.('link') ?? '');
+    if (!hasNext && batch.length < RELEASES_PER_PAGE) return { releases, historyComplete: true };
+  }
+  return { releases, historyComplete: false };
+}
+
+async function fetchReleases(repo, options) {
+  const now = Date.now();
+  const hit = cache.get(repo);
+  if (hit && now - hit.at < TTL_MS) return hit.releases;
+  const previousFailure = failed.get(repo);
+  if (previousFailure && now - previousFailure.at < RETRY_COOLDOWN_MS) {
+    if (hit) return hit.releases;
+    throw previousFailure.error;
+  }
+
+  let pending = inFlight.get(repo);
+  if (!pending) {
+    pending = Promise.resolve().then(() => requestReleases(repo, options)).then(releases => {
+      if (inFlight.get(repo) === pending) {
+        failed.delete(repo);
+        cache.set(repo, { at: Date.now(), releases });
+      }
+      return releases;
+    }, error => {
+      if (inFlight.get(repo) === pending) failed.set(repo, { at: Date.now(), error });
+      throw error;
+    }).finally(() => {
+      if (inFlight.get(repo) === pending) inFlight.delete(repo);
+    });
+    inFlight.set(repo, pending);
+  }
+
+  try { return await pending; }
+  catch (err) {
+    if (hit) return hit.releases;
     throw err;
   }
 }
 
-/** Every app with all of its published versions, newest first. A repo that cannot be reached yields an empty list for its apps. */
+/** Published stable versions, newest first, with explicit coverage for each bounded history scan. */
 export async function listApps(opts = {}) {
   const failures = new Map();
   const repos = [...new Set(APPS.map((a) => a.repo))];
@@ -72,9 +122,9 @@ export async function listApps(opts = {}) {
     try { return [r, await fetchReleases(r, opts)]; } catch (err) { failures.set(r, err?.message ?? String(err)); return [r, null]; }
   })));
   return APPS.map(({ asset, repo, ...app }) => {
-    const releases = loaded.get(repo);
+    const catalog = loaded.get(repo);
     const byVersion = new Map();
-    for (const rel of releases ?? []) {
+    for (const rel of catalog?.releases ?? []) {
       if (rel.draft || rel.prerelease) continue;
       for (const a of rel.assets ?? []) {
         const m = asset.exec(a.name);
@@ -92,8 +142,13 @@ export async function listApps(opts = {}) {
       }
     }
     const versions = [...byVersion.values()].sort((a, b) => cmp(a.version, b.version));
-    return { ...app, repo, latest: versions[0]?.version ?? null, versions, available: releases !== null, error: failures.get(repo) ?? null };
+    return { ...app, repo, latest: versions[0]?.version ?? null, versions,
+      available: catalog !== null, history_complete: catalog?.historyComplete === true, error: failures.get(repo) ?? null };
   });
 }
 
-export const _resetAppsCache = () => cache.clear();
+export function _resetAppsCache() {
+  cache.clear();
+  inFlight.clear();
+  failed.clear();
+}

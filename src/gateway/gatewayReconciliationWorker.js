@@ -4,6 +4,7 @@ import { reconcileGatewayRequest } from './reconcileGatewayRequest.js';
 
 const INTERVAL_MS = 30_000;
 const PAGE_SIZE = 25;
+const SHUTDOWN_DRAIN_MS = 2_500;
 
 /**
  * Recover only from durable terminal evidence. Requests without an event
@@ -12,21 +13,24 @@ const PAGE_SIZE = 25;
 export async function runGatewayReconciliationPage({ before, after, signal } = {}) {
   if (signal?.aborted) return { nextCursor: after ?? null, counts: {} };
   await ensureGatewayExecutionIndexes();
+  if (signal?.aborted) return { nextCursor: after ?? null, counts: {} };
   const page = await listGatewayReconciliationCandidates({ before, after, limit: PAGE_SIZE });
   const counts = {};
   for (const requestId of page.requestIds) {
     if (signal?.aborted) return { nextCursor: after ?? null, counts };
-    const { status } = await reconcileGatewayRequest(requestId);
+    const { status } = await reconcileGatewayRequest(requestId, { signal });
+    if (signal?.aborted) return { nextCursor: after ?? null, counts };
     counts[status] = (counts[status] ?? 0) + 1;
   }
   return { nextCursor: page.nextCursor, counts };
 }
 
 /** Schedule one bounded page at a time. Returns an asynchronous stop handle. */
-export function startGatewayReconciliation({ onReport = () => {} } = {}) {
+export function startGatewayReconciliation({ onReport = () => {}, runPage = runGatewayReconciliationPage } = {}) {
   const controller = new AbortController();
   let timer;
   let inFlight;
+  let stopping;
   let before;
   let after = null;
 
@@ -38,7 +42,7 @@ export function startGatewayReconciliation({ onReport = () => {} } = {}) {
   async function tick() {
     before ??= new Date(Date.now() - INTERVAL_MS);
     try {
-      const page = await runGatewayReconciliationPage({ before, after, signal: controller.signal });
+      const page = await runPage({ before, after, signal: controller.signal });
       after = page.nextCursor;
       if (!after) before = undefined;
       if (Object.keys(page.counts).length > 0) report(page.counts);
@@ -58,9 +62,19 @@ export function startGatewayReconciliation({ onReport = () => {} } = {}) {
   }
 
   schedule();
-  return async () => {
+  return () => {
+    if (stopping) return stopping;
     controller.abort();
     clearTimeout(timer);
-    await inFlight;
+    const current = inFlight;
+    if (!current) return (stopping = Promise.resolve());
+    let deadline;
+    stopping = Promise.race([
+      current,
+      new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(new Error('Gateway reconciliation did not drain before shutdown')), SHUTDOWN_DRAIN_MS);
+      }),
+    ]).finally(() => clearTimeout(deadline));
+    return stopping;
   };
 }

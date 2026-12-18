@@ -66,7 +66,7 @@ app.log.level = 'silent';
 try {
   await Promise.all([ensureUserIndexes(), ensureInstallationIndexes(), ensureRefreshTokenIndexes(),
     ensureGatewayExecutionIndexes()]);
-  await createEncryptedCredential({ material: 'fixture-provider', scope: { products: ['web', 'flow', 'interview', 'dictation'] } });
+  const benchmarkCredential = await createEncryptedCredential({ material: 'fixture-provider', scope: { products: ['web', 'flow', 'interview', 'dictation'] } });
   if (flowLive && (process.argv.includes('--two-credentials') || process.argv.includes('--quota-check'))) {
     await createEncryptedCredential({ material: 'fixture-cleanup', scope: { products: ['flow'] } });
     if (process.argv.includes('--quota-check')) {
@@ -101,7 +101,7 @@ try {
     }
   }
   if (serve) await serveClients(base, tokens);
-  else await benchmark(base, tokens);
+  else await benchmark(base, tokens, benchmarkCredential.credential_id);
 } finally {
   await app.close();
   await flushGatewayReleases();
@@ -144,7 +144,8 @@ async function serveClients(base, tokens) {
   await rmdir(dir);
 }
 
-async function benchmark(base, tokens) {
+async function benchmark(base, tokens, credentialId) {
+  const { makeWebUsageHistory, assertWebUsagePage, WEB_USAGE_PAGE_SIZE } = await import('./benchmark-web-usage-fixture.mjs');
   const email = 'extension-' + id + '@example.test';
   const rows = Array.from({ length: 10000 }, (_, i) => ({
     user_email: email, created_at: new Date(Date.now() - i * 60000),
@@ -155,13 +156,24 @@ async function benchmark(base, tokens) {
     occurred_at: new Date(Date.now() - i * 3600000), product: 'web', account_email: email,
     operation: 'web_chat', status: 'SUCCEEDED',
   })));
+  const webUsage = makeWebUsageHistory({ accountEmail: 'web-' + id + '@example.test', credentialId });
+  await db.collection('gateway_usage_events').insertMany(webUsage);
+  const webFirstPath = '/v1/ai/usage/events?limit=' + WEB_USAGE_PAGE_SIZE;
+  const firstPage = await fetch(base + webFirstPath, {
+    headers: { authorization: 'Bearer ' + tokens.web }, signal: AbortSignal.timeout(15000),
+  });
+  assert.equal(firstPage.status, 200, 'Benchmark usage first page is unavailable');
+  const cursor = assertWebUsagePage(await firstPage.json(), webUsage, 0);
+  const webSecondPath = webFirstPath + '&cursor=' + encodeURIComponent(cursor);
+
   const text = { text: 'hello' };
   const cases = [
     ['/health'], ['/health/deep'], ['/auth/me'], ['/v1/users/me'], ['/v1/quota'],
     ['/v1/usage'], ['/v1/usage/services'], ['/v1/users', 'admin-mobile'],
     ['/v1/ai/status', 'flow'], ['/v1/ai/models', 'interview'],
     ['/v1/ai/usage?from=2026-10-01T00:00:00Z&to=2026-10-02T00:00:00Z', 'dictation'],
-    ['/v1/ai/usage/events', 'web'],
+    [webFirstPath, 'web'],
+    [webSecondPath, 'web'],
     ['/v1/generate', 'coatcard', { parts: [text] }, /fixture reply/],
     ['/v1/generate/stream', 'extension', { prompt: 'hello' }, /fixture reply/],
     ['/v1/embeddings', 'coatcard', { text: ['hello', 'world'] }, /embeddings/],
@@ -186,6 +198,9 @@ async function benchmark(base, tokens) {
       if (i >= 0) times.push(performance.now() - start);
       assert.equal(res.status, 200, path + ' ' + result.slice(0, 200));
       if (expected) assert.match(result, expected, path);
+      if (path === webFirstPath || path === webSecondPath) {
+        assertWebUsagePage(JSON.parse(result), webUsage, path === webFirstPath ? 0 : WEB_USAGE_PAGE_SIZE);
+      }
       if (path === '/v1/usage') {
         const usage = JSON.parse(result);
         assert.deepEqual(usage.overall, { total_requests: 10000, total_retries: 5000, avg_latency_ms: 50, max_latency_ms: 99 });

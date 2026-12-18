@@ -34,10 +34,12 @@ export async function persistOtp(email, otp, scope) {
 
   // Set OTP with TTL. Ensure attempts key has a TTL bounded by the OTP window
   // so attempts naturally expire (instead of growing forever or being reset).
+  const expiresAtMs = Date.now() + ttlSeconds * 1000;
   const acknowledgment = await redis.set(otpKey(email, scope), otp, 'EX', ttlSeconds);
   if (acknowledgment !== 'OK') throw new Error('OTP persistence not acknowledged');
   // EXPIRE is a no-op if the key doesn't exist; harmless if no attempts yet.
   await redis.expire(attemptsKey(email, scope), ttlSeconds);
+  return { expiresAtMs };
 }
 
 /**
@@ -99,5 +101,6 @@ export async function verifyOtp(email, otp, scope) {
   if (result === -1) return { valid: false, reason: 'too_many_attempts' };
   if (result === 0)  return { valid: false, reason: 'otp_expired_or_not_found' };
   if (result === 1)  return { valid: false, reason: 'invalid_otp' };
-  return { valid: true };
+  if (result === 2)  return { valid: true };
+  throw new Error('OTP verification result was not acknowledged');
 }

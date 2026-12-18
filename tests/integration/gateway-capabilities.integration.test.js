@@ -101,7 +101,7 @@ describe('GET /v1/ai/models and GET /v1/ai/status', () => {
     const models = await appEnabled.inject({ method: 'GET', url: '/v1/ai/models', headers });
     expect(models.statusCode).toBe(200);
     expect(models.json().operations).toEqual([expect.objectContaining({
-      operation: 'coatcard_live', models: ['live_voice'], tools: ['maya_chat'], enabled: true,
+      operation: 'coatcard_live', models: ['live_voice'], tools: [], enabled: true,
     })]);
     const enabled = await appEnabled.inject({ method: 'GET', url: '/v1/ai/status', headers });
     expect(enabled.json()).toMatchObject({ product: 'coatcard', capabilities: { http: false, live: true } });

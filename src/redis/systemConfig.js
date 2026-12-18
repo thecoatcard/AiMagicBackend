@@ -6,9 +6,24 @@
 
 import { getRedis } from './client.js';
 import { PLANS } from '../config/plans.js';
-import { savePersistentConfig, getPersistentConfig } from '../db/config.js';
+import { commitSystemConfigDelta, initializeSystemConfig, getPersistentConfig } from '../db/config.js';
+import { runScript } from './scripts.js';
 
 const CONFIG_KEY = 'system:config';
+const STAGING_KEY = '{system:config}:staging';
+const REVISION_FIELD = '__revision';
+const RESERVED_FIELDS = new Set(['_id', 'updated_at', 'revision', REVISION_FIELD]);
+
+// A failed staging write never deletes live settings. Both keys share one slot.
+const PUBLISH_SYSTEM_CONFIG = `
+local current = tonumber(redis.call('HGET', KEYS[1], '__revision'))
+local incoming = tonumber(ARGV[1])
+if current and incoming <= current then return 0 end
+redis.call('DEL', KEYS[2])
+redis.call('HSET', KEYS[2], '__revision', ARGV[1], unpack(ARGV, 2))
+redis.call('RENAME', KEYS[2], KEYS[1])
+return 1
+`;
 
 // Default values — used when a key has not been set in Redis yet.
 const DEFAULTS = {
@@ -57,22 +72,44 @@ export async function getSystemConfig(key) {
 // Per-instance cache for flags read on every request (maintenance, generation).
 const cache = new Map();     // key -> { value, at }
 const inflight = new Map();  // key -> Promise shared by concurrent misses
+const RUNTIME_CONTROL_MAX_AGE_MS = 5_000;
+const PREFERENCE_MAX_STALE_MS = 30_000;
+const RUNTIME_CONTROLS = new Set([
+  'maintenance_mode', 'generation_enabled', 'registration_enabled',
+  'developer_api_enabled', 'developer_api_public',
+]);
+
+function configUnavailable(cause) {
+  return Object.assign(new Error('Runtime configuration is temporarily unavailable.', { cause }), {
+    code: 'SYSTEM_CONFIG_UNAVAILABLE', statusCode: 503,
+  });
+}
+
+function withinAge(entry, now, limit) {
+  if (!entry) return false;
+  const age = now() - entry.at;
+  return age >= 0 && age < limit;
+}
 
 /**
- * Cached read of one system config value. Concurrent misses share one Redis read.
- * A failed read returns the last known value if there is one, otherwise rethrows.
- * A rejected read is never kept, so the next caller retries Redis.
+ * Runtime access, generation and quota decisions cannot use expired values.
+ * Other preferences may fall back briefly when Redis fails, never indefinitely.
  */
 export async function getSystemConfigCached(key, { maxAgeMs = 5000, now = Date.now } = {}) {
+  const isControl = RUNTIME_CONTROLS.has(key) || key.startsWith('developer_api_hourly_');
+  const freshMs = Math.min(maxAgeMs, isControl ? RUNTIME_CONTROL_MAX_AGE_MS : PREFERENCE_MAX_STALE_MS);
+  const fallbackMs = isControl ? freshMs : PREFERENCE_MAX_STALE_MS;
   const hit = cache.get(key);
-  if (hit && now() - hit.at < maxAgeMs) return hit.value;
+  if (withinAge(hit, now, freshMs)) return hit.value;
 
   let pending = inflight.get(key);
   if (!pending) {
     const p = getSystemConfig(key).then(
       (value) => {
-        // Skip the write if the entry was invalidated while the read was in flight.
-        if (inflight.get(key) === p) cache.set(key, { value, at: now() });
+        // A write invalidates any in-flight read; never return that older
+        // value as a fresh decision or let it populate the cache.
+        if (inflight.get(key) !== p) throw configUnavailable();
+        cache.set(key, { value, at: now() });
         return value;
       },
     ).finally(() => {
@@ -84,8 +121,9 @@ export async function getSystemConfigCached(key, { maxAgeMs = 5000, now = Date.n
   try {
     return await pending;
   } catch (err) {
-    if (hit) return hit.value;
-    throw err;
+    const latest = cache.get(key);
+    if (withinAge(latest, now, fallbackMs)) return latest.value;
+    throw configUnavailable(err);
   }
 }
 
@@ -99,72 +137,53 @@ export function clearSystemConfigCache() {
  * Get all system config values, merging stored values over defaults.
  */
 export async function getAllSystemConfig() {
-  const stored = (await getRedis().hgetall(CONFIG_KEY)) ?? {};
+  const { [REVISION_FIELD]: _, ...stored } = (await getRedis().hgetall(CONFIG_KEY)) ?? {};
   return { ...DEFAULTS, ...stored };
 }
 
-/**
- * Set one or more system config values (all values stored as strings).
- * Persists ONLY the delta to MongoDB (per-field $set) so concurrent writers
- * don't stomp on each other's keys, and updates Redis.
- * @param {Record<string, string>} updates
- */
-export async function setSystemConfig(updates) {
-  const flat = [];
-  const delta = {};
-  for (const [k, v] of Object.entries(updates)) {
-    const sv = String(v);
-    flat.push(k, sv);
-    delta[k] = sv;
-  }
-  if (flat.length > 0) {
-    await getRedis().hset(CONFIG_KEY, ...flat);
-    for (const k of Object.keys(delta)) { cache.delete(k); inflight.delete(k); }
+async function publishSystemConfig(doc, redis) {
+  const revision = doc?.revision ?? 0;
+  if (!doc || !Number.isSafeInteger(revision) || revision < 0) throw new Error('Invalid system settings snapshot');
+  const flat = Object.entries(doc).filter(([key]) => !RESERVED_FIELDS.has(key))
+    .flatMap(([key, value]) => [key, String(value)]);
+  const outcome = await runScript(redis, PUBLISH_SYSTEM_CONFIG, 2, CONFIG_KEY, STAGING_KEY, String(revision), ...flat);
+  if (outcome !== 0 && outcome !== 1) throw new Error('System settings publication not acknowledged');
+  if (outcome === 1) clearSystemConfigCache();
+}
 
-    // Persist ONLY the delta to MongoDB. savePersistentConfig already uses
-    // $set semantics, so passing just the changed fields means concurrent
-    // updaters touching different keys won't overwrite each other.
-    await savePersistentConfig('system', delta);
+/** Save in MongoDB before projecting the committed revision into Redis. */
+export async function setSystemConfig(updates) {
+  const fields = Object.entries(updates);
+  if (!fields.length) return;
+  if (fields.some(([key]) => RESERVED_FIELDS.has(key))) throw new TypeError('Reserved settings field');
+  const delta = Object.fromEntries(fields.map(([key, value]) => [key, String(value)]));
+  let committed;
+  try {
+    committed = await commitSystemConfigDelta(delta);
+    if (!committed || !Number.isSafeInteger(committed.revision) || committed.revision < 1) {
+      throw new Error('System settings commit not acknowledged');
+    }
+  } catch (cause) {
+    throw Object.assign(new Error('Could not confirm that the settings were saved. Refresh before retrying.', { cause }), {
+      statusCode: 503, code: 'SYSTEM_CONFIG_SAVE_UNCONFIRMED',
+    });
+  }
+  try {
+    await publishSystemConfig(committed, getRedis());
+    clearSystemConfigCache();
+  } catch (cause) {
+    throw Object.assign(new Error('Settings were saved but are not yet confirmed live. Refresh before retrying.', { cause }), {
+      statusCode: 503, code: 'SYSTEM_CONFIG_PUBLISH_PENDING',
+    });
   }
 }
 
-/**
- * Load system configuration from MongoDB into Redis.
- * Called on server startup or during multi-Redis failover.
- *
- * Reconciles deletions: any field present in Redis but NOT in the Mongo
- * doc (and not a DEFAULTS-seeded field) is HDEL'd so stale keys don't
- * persist forever after a failover or admin removal.
- * @param {import('ioredis').Redis} [client] - optional client to target (defaults to active)
- */
+/** Recover the live projection from MongoDB on startup, failover, or reconciliation. */
 export async function loadSystemConfigFromDb(client) {
-  const redis = client || getRedis();
   const doc = await getPersistentConfig('system');
-  if (doc) {
-    const { _id, updated_at, ...config } = doc;
-
-    // Reconcile: drop Redis fields that are no longer in Mongo
-    // (but never drop DEFAULTS-seeded fields — those are always valid).
-    const redisFields = (await redis.hkeys(CONFIG_KEY)) ?? [];
-    const mongoFields = new Set(Object.keys(config));
-    const toDelete = redisFields.filter(
-      f => !mongoFields.has(f) && !(f in DEFAULTS)
-    );
-    if (toDelete.length > 0) {
-      await redis.hdel(CONFIG_KEY, ...toDelete);
-    }
-
-    const flat = [];
-    for (const [k, v] of Object.entries(config)) {
-      flat.push(k, String(v));
-    }
-    if (flat.length > 0) {
-      await redis.hset(CONFIG_KEY, ...flat);
-    }
-    clearSystemConfigCache();
-    return true;
-  }
-  return false;
+  if (!doc) return false;
+  await publishSystemConfig(doc, client || getRedis());
+  return true;
 }
 
 /** Is the system currently in maintenance mode? */
@@ -233,22 +252,15 @@ export async function getPlanDailyLimit(plan) {
 }
 
 /**
- * Seed plan limits to Redis from plans.js on startup.
- * Only sets keys that are not already stored (preserves admin overrides).
+ * Initialize defaults and publish the canonical settings.
+ * Concurrent administrator changes are not overwritten by boot defaults.
  * @param {import('ioredis').Redis} [client]
  */
 export async function seedPlanLimitsToRedis(client) {
-  const redis = client || getRedis();
-  for (const [planName, planDef] of Object.entries(PLANS)) {
-    const key = `plan_limit_${planName}`;
-    const existing = await redis.hget(CONFIG_KEY, key);
-    if (!existing) {
-      await redis.hset(CONFIG_KEY, key, String(planDef.daily_requests));
-    }
-  }
-  // Sync the final state up to MongoDB
-  const current = await getAllSystemConfig();
-  await savePersistentConfig('system', current);
+  const planLimits = Object.fromEntries(Object.entries(PLANS).map(([name, plan]) =>
+    [`plan_limit_${name}`, String(plan.daily_requests)]));
+  const doc = await initializeSystemConfig({ ...DEFAULTS, ...planLimits });
+  await publishSystemConfig(doc, client || getRedis());
 }
 
 /**

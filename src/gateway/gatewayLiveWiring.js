@@ -1,4 +1,7 @@
 import { selectGatewayCredentialId } from '../db/credentials.js';
+import { config } from '../config.js';
+import { credentialProductForPool } from './sharedPoolProducts.js';
+import { providerModelFamily } from './textModelSelection.js';
 import { GATEWAY_CAPABILITY_PROFILES } from './capabilityPolicy.js';
 import { LIVE_CAPABILITY_PROFILES, mergeLiveProfiles } from './liveProfiles.js';
 import { createGeminiLiveUpstream } from './live/geminiLiveUpstream.js';
@@ -12,26 +15,31 @@ import { createGeminiLiveUpstream } from './live/geminiLiveUpstream.js';
 export function createGatewayLiveWiring({
   selectCredential = selectGatewayCredentialId,
   getAssignedModel = async () => null,
+  poolMode = () => config.gatewaySharedPoolMode,
   profiles = mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES, LIVE_CAPABILITY_PROFILES),
   createUpstreamImpl = createGeminiLiveUpstream,
 } = {}) {
   return {
     profiles,
 
-    async prepareLive({ user, profile, input }) {
+    async prepareLive({ user, profile, input, signal }) {
+      signal?.throwIfAborted();
       if (profile?.kind !== 'live') return null;
       const providerModel = profile.providerModels?.[input?.model];
       if (typeof providerModel !== 'string' || !profile.live?.limits || !profile.live?.config) {
         return null;
       }
+      const credentialPoolProduct = credentialProductForPool(user.product, poolMode());
       const [credentialId, assignedModel] = await Promise.all([
-        selectCredential({ product: user.product }),
+        selectCredential({ product: credentialPoolProduct }),
         getAssignedModel(user.product, input.operation),
       ]);
+      signal?.throwIfAborted();
       if (!credentialId) return null;
       return {
         credentialId,
-        providerModel: assignedModel ?? providerModel,
+        providerModel: providerModelFamily(assignedModel) === 'live' ? assignedModel : providerModel,
+        ...(credentialPoolProduct !== user.product && { credentialPoolProduct }),
         reservation: {
           limits: { ...profile.limits },
           units: { requests: 1, tokens: profile.estimatedTokens, concurrent: 1 },
@@ -49,13 +57,16 @@ export function createGatewayLiveWiring({
       if (profile?.kind !== 'live' || typeof providerModel !== 'string' || !profile.live?.config) {
         throw new Error('Live profile unavailable');
       }
+      const toolNames = new Set(handle.tools ?? []);
+      const liveConfig = { ...profile.live.config };
+      if (Array.isArray(liveConfig.toolDeclarations)) {
+        liveConfig.toolDeclarations = liveConfig.toolDeclarations.filter(tool => toolNames.has(tool.name));
+      }
       return createUpstreamImpl({
         credentialId: handle.credentialId,
         credentialLease: handle.credentialLease,
         providerModel,
-        config: handle.product === 'coatcard' && !handle.tools?.includes('maya_chat')
-          ? LIVE_CAPABILITY_PROFILES.web.web_live.live.config
-          : profile.live.config,
+        config: liveConfig,
         closeTimeoutMs: handle.limits.upstreamCloseTimeoutMs,
       });
     },

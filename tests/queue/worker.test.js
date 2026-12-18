@@ -35,15 +35,82 @@ vi.mock('../../src/redis/client.js', () => ({
   getActiveRedisUrl: vi.fn().mockReturnValue('redis://localhost:6379'),
 }));
 
+vi.mock('../../src/queue/batchExecution.js', () => ({
+  runBatchExecutionOnce: vi.fn((_job, dispatch) => dispatch()),
+}));
+vi.mock('../../src/middleware/rateLimiter.js', () => ({
+  refundQuota: vi.fn().mockResolvedValue(undefined),
+}));
+import { runBatchExecutionOnce } from '../../src/queue/batchExecution.js';
+import { refundQuota } from '../../src/middleware/rateLimiter.js';
+
 import { startWorker, stopWorker, NON_RETRYABLE_CODES } from '../../src/queue/worker.js';
 import { Worker, UnrecoverableError } from 'bullmq';
 import { runGenerate } from '../../src/services/orchestrator.js';
+import { queueWaitDuration } from '../../src/metrics/index.js';
 import { CREDENTIALS_UNAVAILABLE_CODE } from '../../src/credentials/credentialFailure.js';
+
+import { redisEvents, getActiveRedisUrl } from '../../src/redis/client.js';
+const onFailover = redisEvents.on.mock.calls.find(([event]) => event === 'failover')[1];
+
+describe('consumer failover lifecycle', () => {
+  it('tries the next reset even after a close error', async () => {
+    await stopWorker();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      getActiveRedisUrl.mockReturnValue('redis://fixture-one:6379');
+      const original = startWorker(2);
+      original.close.mockRejectedValueOnce(new Error('fixture close rejected'));
+      await onFailover();
+      expect(original.close).toHaveBeenCalledOnce();
+      expect(log).toHaveBeenCalledOnce();
+
+      getActiveRedisUrl.mockReturnValue('redis://fixture-two:6379');
+      const calls = Worker.mock.calls.length;
+      await onFailover();
+      expect(Worker.mock.calls.length).toBe(calls + 1);
+      const options = Worker.mock.calls.at(-1)[2];
+      expect(options.connection).toBeDefined();
+      expect(getActiveRedisUrl).toHaveBeenLastCalledWith();
+    } finally {
+      await stopWorker();
+      getActiveRedisUrl.mockReturnValue('redis://localhost:6379');
+      log.mockRestore();
+    }
+  });
+
+  it('does not restart after shutdown was requested during reset', async () => {
+    const original = startWorker(2);
+    let completeClose;
+    original.close.mockImplementationOnce(() => new Promise(resolve => { completeClose = resolve; }));
+    const count = Worker.mock.calls.length;
+    const reset = onFailover();
+    await Promise.resolve();
+    const shuttingDown = stopWorker();
+    completeClose();
+    await Promise.all([reset, shuttingDown]);
+    expect(Worker.mock.calls.length).toBe(count);
+  });
+});
 
 describe('worker', () => {
   beforeEach(async () => {
     await stopWorker();
     vi.clearAllMocks();
+  });
+
+  it('dispatches batch jobs through durable execution without best-effort refunds in the listener', async () => {
+    const worker = startWorker(2);
+    const process = Worker.mock.calls.at(-1)[1];
+    const job = { data: { batchId: 'fixture', userEmail: 'worker@example.invalid', legacyQuotaWindow: 'fixture' } };
+    await process(job);
+    await process({ data: {} });
+    expect(runBatchExecutionOnce).toHaveBeenCalledExactlyOnceWith(job, expect.any(Function), { confirmedFailures: NON_RETRYABLE_CODES });
+    const handler = worker.on.mock.calls.find(([name]) => name === 'failed')[1];
+    handler(job, new UnrecoverableError('Unconfirmed'));
+    expect(refundQuota).not.toHaveBeenCalled();
+    handler(job, Object.assign(new UnrecoverableError('Fixture rejection'), { allowBatchRefund: true }));
+    expect(refundQuota).not.toHaveBeenCalled();
   });
 
   it('startWorker() should create a Worker instance', () => {
@@ -90,6 +157,27 @@ describe('worker', () => {
     expect(batchShadow.started).toHaveBeenCalledTimes(1);
     batchShadow.started.mockImplementationOnce(() => { throw new Error('observer broken'); });
     await expect(process({ timestamp: Date.now(), attemptsMade: 0, data })).resolves.toEqual({ text: 'result' });
+  });
+
+  it('does not mix requeued jobs or invalid timestamps into initial queue wait', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    const batchShadow = { started: vi.fn(), firstProviderStatus: vi.fn() };
+    const peakShadow = { batchWait: vi.fn() };
+    startWorker(2, { batchShadow, peakShadow });
+    const process = Worker.mock.calls.at(-1)[1];
+    const data = { prompt: 'test fixture', batchId: 'fixture', options: {}, requestId: 'request-id' };
+    try {
+      await process({ timestamp: 9_750, attemptsStarted: 1, attemptsMade: 0, data });
+      await process({ timestamp: 9_000, attemptsStarted: 2, attemptsMade: 0, data });
+      await process({ timestamp: 8_000, attemptsStarted: 2, attemptsMade: 1, data });
+      await process({ timestamp: 10_001, attemptsStarted: 1, attemptsMade: 0, data });
+      expect(queueWaitDuration.observe).toHaveBeenCalledExactlyOnceWith(250);
+      expect(batchShadow.started).toHaveBeenCalledExactlyOnceWith(250);
+      expect(peakShadow.batchWait).toHaveBeenCalledExactlyOnceWith(250);
+      expect(runGenerate).toHaveBeenCalledTimes(4);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('counts batch retry worker outcomes without changing thrown errors or retry behavior', async () => {

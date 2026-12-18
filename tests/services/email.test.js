@@ -45,6 +45,20 @@ describe('sendEmail()', () => {
     await expect(sendEmail('user@test.com', 'otp', {})).rejects.toThrow('Internal error');
   });
 
+  it('only labels known broker validation failures as rejected before sending', async () => {
+    const response = (status, error) => ({
+      ok: false, status, headers: { get: () => 'application/json' }, json: async () => ({ error }),
+    });
+    mockFetch.mockResolvedValueOnce(response(400, 'Invalid template data'))
+      .mockResolvedValueOnce(response(502, 'Failed to send email'))
+      .mockResolvedValueOnce(response(400, 'Unknown proxy error'));
+    await expect(sendEmail('fixture@example.test', 'otp')).rejects.toMatchObject({
+      deliveryOutcome: 'rejected_before_send',
+    });
+    await expect(sendEmail('fixture@example.test', 'otp')).rejects.not.toHaveProperty('deliveryOutcome');
+    await expect(sendEmail('fixture@example.test', 'otp')).rejects.not.toHaveProperty('deliveryOutcome');
+  });
+
   it('should fail clearly when emailApiSecret is empty', async () => {
     const { config } = await import('../../src/config.js');
     config.emailApiSecret = '';

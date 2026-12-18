@@ -23,6 +23,16 @@ function toLegacyRow(record) {
   };
 }
 
+function cooldownGuard(statusField, cooldownField, until) {
+  return {
+    [statusField]: { $nin: ['disabled', 'removed'] },
+    $or: [
+      { [cooldownField]: null },
+      { [cooldownField]: { $lt: until } },
+    ],
+  };
+}
+
 /**
  * Persist an API key with its state.
  */
@@ -33,7 +43,9 @@ export async function upsertApiKey(key, { status = 'active', cooldownUntil = nul
     if (reason) update['legacy_state.last_reason'] = reason;
     // Top-level flag the gateway lease filters read. It is never cleared here.
     if (COMPROMISED_REASONS.has(reason)) update.quarantined = true;
-    await db.collection(CREDENTIALS).updateOne(byId(key), { $set: update }, { writeConcern: { w: 'majority' } });
+    const filter = status === 'cooldown' ? { ...byId(key), quarantined: { $ne: true },
+      ...cooldownGuard('legacy_state.status', 'legacy_state.cooldown_until', cooldownUntil) } : byId(key);
+    await db.collection(CREDENTIALS).updateOne(filter, { $set: update }, { writeConcern: { w: 'majority' } });
     return;
   }
   const update = {
@@ -43,9 +55,9 @@ export async function upsertApiKey(key, { status = 'active', cooldownUntil = nul
   };
   if (reason) update.last_reason = reason;
   await db.collection(COLLECTION).updateOne(
-    { key },
+    status === 'cooldown' ? { key, ...cooldownGuard('status', 'cooldown_until', cooldownUntil) } : { key },
     { $set: update },
-    { upsert: true }
+    { upsert: status !== 'cooldown' }
   );
 }
 

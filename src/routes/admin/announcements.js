@@ -1,11 +1,13 @@
 import { 
+  announcementPageQuery,
+  parseAnnouncementCursor,
   createAnnouncement, 
   listAllAnnouncements, 
   deleteAnnouncement 
 } from '../../db/announcements.js';
-import { listUsersFiltered } from '../../db/users.js';
-import { sendEmail } from '../../services/email.js';
-import { marked } from 'marked';
+import { ObjectId } from 'mongodb';
+import { getDb } from '../../db/client.js';
+import { getAnnouncementDeliveryCounts } from '../../db/announcementCampaigns.js';
 
 export async function adminAnnouncementsRoutes(fastify) {
   // ── POST /v1/admin/announcements — Create and send announcement (Owner only) ──
@@ -25,68 +27,49 @@ export async function adminAnnouncementsRoutes(fastify) {
     const { title, content, target_audience } = request.body;
     const created_by = request.user.email;
 
-    // 1. Save to DB
-    const announcement = await createAnnouncement({ 
-      title, 
-      content, 
-      target_audience, 
-      created_by 
-    });
-
-    // 2. Fetch target users for email
-    const filter = {};
-    if (target_audience === 'premium') {
-      filter.plan = 'premium';
-    }
-    
-    // We fetch users in batches to avoid memory issues if there are many
-    let skip = 0;
-    const limit = 100;
-    let hasMore = true;
-
-    // Convert Markdown to HTML for email
-    const htmlContent = marked.parse(content);
-
-    // Fire-and-forget email sending
-    (async () => {
-      while (hasMore) {
-        const { users } = await listUsersFiltered({ ...filter, skip, limit });
-        if (users.length === 0) {
-          hasMore = false;
-          break;
-        }
-
-        for (const user of users) {
-          try {
-            await sendEmail(user.email, 'broadcast', {
-              title,
-              content: htmlContent, // Send rendered HTML to the email template
-              rawContent: content   // Also send raw markdown if needed
-            });
-          } catch (err) {
-            fastify.log.warn(`[Announcements] Failed to send email to ${user.email}: ${err.message}`);
-          }
-        }
-
-        skip += limit;
-        if (users.length < limit) hasMore = false;
-      }
-    })().catch(err => {
-      fastify.log.error(`[Announcements] Background email processing failed: ${err.message}`);
-    });
-
+    const announcement = await createAnnouncement({ title, content, target_audience, created_by });
     return announcement;
   });
 
+  fastify.get('/v1/admin/announcements/:id/delivery', { schema: {
+    params: { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: '^[a-fA-F0-9]{24}$' } } },
+  } }, async (request, reply) => {
+    const _id = new ObjectId(request.params.id);
+    const row = await (await getDb()).collection('announcements').findOne({ _id }, {
+      projection: { 'campaign.state': 1 }, timeoutMS: 5000,
+    });
+    if (!row) return reply.code(404).send({ error: 'Announcement not found' });
+    if (!row.campaign) return { delivery_status: 'legacy_untracked' };
+    return { delivery_status: row.campaign.state, ...await getAnnouncementDeliveryCounts(_id) };
+  });
+
   // ── GET /v1/admin/announcements — List all announcements (Owner only) ──
-  fastify.get('/v1/admin/announcements', async () => {
-    return await listAllAnnouncements();
+  fastify.get('/v1/admin/announcements', { schema: { querystring: announcementPageQuery } }, async (request, reply) => {
+    const { cursor, limit } = request.query;
+    const after = parseAnnouncementCursor(cursor);
+    if (cursor !== undefined && !after) return reply.code(400).send({ error: 'Invalid announcement cursor' });
+    const { items, nextCursor } = await listAllAnnouncements({ limit, after });
+    if (nextCursor) reply.header('X-Next-Cursor', nextCursor);
+    return items;
   });
 
   // ── DELETE /v1/admin/announcements/:id — Delete an announcement (Owner only) ──
-  fastify.delete('/v1/admin/announcements/:id', async (request, reply) => {
+  fastify.delete('/v1/admin/announcements/:id', {
+    schema: {
+      params: {
+        type: 'object',
+        required: ['id'],
+        properties: { id: { type: 'string', pattern: '^[a-fA-F0-9]{24}$' } },
+      },
+    },
+  }, async (request, reply) => {
     const { id } = request.params;
-    const deleted = await deleteAnnouncement(id);
+    let deleted;
+    try { deleted = await deleteAnnouncement(id); }
+    catch (error) {
+      if (error.code === 'CAMPAIGN_IN_PROGRESS') return reply.code(409).send({ code: error.code, error: error.message });
+      throw error;
+    }
     if (!deleted) {
       reply.status(404);
       return { error: 'Announcement not found' };

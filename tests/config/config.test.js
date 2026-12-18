@@ -61,6 +61,25 @@ describe('config', () => {
   });
 });
 
+describe('shared gateway pool configuration', () => {
+  it.each([undefined, '', 'off', 'shadow', 'enforce'])('accepts the supported mode %s', async mode => {
+    vi.resetModules();
+    vi.stubEnv('GATEWAY_SHARED_POOL_MODE', mode);
+    try {
+      const { config: fresh } = await import('../../src/config.js');
+      expect(fresh.gatewaySharedPoolMode).toBe(mode || 'off');
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('reports a malformed setting rather than silently disabling shared quota', async () => {
+    vi.resetModules();
+    vi.stubEnv('GATEWAY_SHARED_POOL_MODE', 'enfroce');
+    try {
+      await expect(import('../../src/config.js')).rejects.toThrow('GATEWAY_SHARED_POOL_MODE');
+    } finally { vi.unstubAllEnvs(); }
+  });
+});
+
 describe('config legacyCredentialMode', () => {
   it('defaults to the plaintext legacy pool', () => {
     expect(config.legacyCredentialMode).toBe('plaintext');

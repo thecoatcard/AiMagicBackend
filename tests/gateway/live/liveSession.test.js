@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { createLiveDurability } from '../../../src/gateway/live/liveDurability.js';
 import { LIVE_CLOSE, PLACEHOLDER_LIVE_LIMITS } from '../../../src/gateway/live/liveConstants.js';
@@ -20,12 +19,12 @@ async function waitFor(check, ms = 1500) {
   throw new Error('condition not met in time');
 }
 
-async function setup({ limits = {}, upstreamOptions = {}, storeOptions = {}, authExpiresIn = 3_600_000, depsOverride = {}, tools = ['report_question'], hello = true } = {}) {
+async function setup({ limits = {}, upstreamOptions = {}, storeOptions = {}, authExpiresIn = 3_600_000, depsOverride = {}, tools = ['report_question'], hello = true, product = 'web', operation = 'live_transcribe' } = {}) {
   const stores = createFakeLiveDeps(storeOptions);
   const durability = createLiveDurability(stores.deps);
   const admitted = await durability.admit({
-    user: { email: 'user@test.com', installationId: 'inst-1', product: 'web' },
-    operation: 'live_transcribe', model: 'live', tools, idempotencyKey: 'k1',
+    user: { email: 'user@test.com', installationId: 'inst-1', product },
+    operation, model: 'live', tools, idempotencyKey: 'k1',
     prepared: { reservation, credentialId, limits: PLACEHOLDER_LIVE_LIMITS },
   });
   const handle = { ...admitted.handle, limits: { ...PLACEHOLDER_LIVE_LIMITS, ...limits } };
@@ -49,6 +48,39 @@ const pcm = bytes => Buffer.alloc(bytes, 1);
 const closing = socket => socket.frames().find(frame => frame.type === 'closing');
 
 describe('live session', () => {
+  it('counts confirmed long PCM dictation cutoffs without changing the socket result', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let clock = Date.now();
+      const dictationLimitShadow = { observe: vi.fn() };
+      const t = await setup({ product: 'flow', operation: 'flow_live', depsOverride: { now: () => clock, dictationLimitShadow },
+        limits: { maxSessionMs: 100, idleTimeoutMs: 15000, maxBytesPerSecond: 1_000_000,
+          maxAudioFrameBytes: 500000, maxMessageBytes: 500000, maxInputBytesTotal: 500000 } });
+      t.socket.receiveBinary(pcm(480000));
+      await waitFor(() => t.upstream.sent.length === 1);
+      clock += 110;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(await t.session.done).toMatchObject({ status: 'SUCCEEDED', reason: 'max_duration' });
+      expect(dictationLimitShadow.observe).toHaveBeenCalledExactlyOnceWith({ product: 'flow', bucket: 'long', limit: true });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('observes Coatcard setup success and failure but not cancellation or another product', async () => {
+    const stageShadow = { observe: vi.fn() };
+    const ok = await setup({ product: 'coatcard', depsOverride: { stageShadow } });
+    await ok.session.cancel();
+    const bad = await setup({ product: 'coatcard', hello: false, upstreamOptions: { failConnect: true }, depsOverride: { stageShadow } });
+    bad.hello();
+    expect(await bad.session.done).toMatchObject({ reason: 'upstream_connect_failed' });
+    const cancelled = await setup({ product: 'coatcard', hello: false, upstreamOptions: { connectDelayMs: 1000 }, depsOverride: { stageShadow } });
+    cancelled.hello();
+    await waitFor(() => cancelled.upstream.connect.mock.calls.length === 1);
+    await cancelled.session.cancel();
+    const unrelated = await setup({ depsOverride: { stageShadow } });
+    await unrelated.session.cancel();
+    expect(stageShadow.observe.mock.calls).toEqual([['setup_ok'], ['setup_failed']]);
+  });
+
   it('relays a normal session and records one SUCCEEDED event with measured usage', async () => {
     const t = await setup();
     expect(t.socket.frames().find(frame => frame.type === 'ready')).toMatchObject({ session_id: t.handle.sessionId });
@@ -65,6 +97,73 @@ describe('live session', () => {
     expect(t.state.releases).toEqual({ reservation: 1, credential: 1 });
     expect(t.upstream.close).toHaveBeenCalledTimes(1);
     expect(t.socket.closeCode).toBe(LIVE_CLOSE.NORMAL);
+  });
+
+  it('finishes draining with an unconfirmed receipt if the first accounting write is still pending', async () => {
+    const t = await setup({ product: 'flow', operation: 'flow_live' });
+    t.deps.appendGatewayUsageEvent.mockReturnValueOnce(new Promise(() => {}));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const draining = t.session.drain();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(draining).resolves.toMatchObject({ status: 'UNRESOLVED', reason: 'finalize_timeout' });
+      expect(t.socket.frames().some(frame => frame.type === 'released')).toBe(false);
+      expect(t.deps.appendGatewayUsageEvent).toHaveBeenCalledOnce();
+      expect(t.state.releases).toEqual({ reservation: 0, credential: 0 });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('delivers ready before valid setup-adjacent provider text and audio', async () => {
+    const t = await setup({ hello: false });
+    const opening = Promise.withResolvers();
+    t.upstream.connect.mockReturnValueOnce(opening.promise);
+    try {
+      t.hello();
+      await waitFor(() => t.upstream.connect.mock.calls.length === 1);
+      t.upstream.emit({ type: 'text', text: 'first words' });
+      t.upstream.emit({ type: 'audio', data: pcm(16) });
+      expect(t.socket.sent).toHaveLength(0);
+      opening.resolve();
+      await waitFor(() => t.socket.sent.length === 3);
+      expect(t.socket.frames().map(frame => frame.type)).toEqual(['ready', 'text']);
+      expect(t.socket.sent[2].binary).toBe(true);
+      expect(t.socket.sent[2].data).toEqual(pcm(16));
+    } finally {
+      opening.resolve();
+      await t.session.cancel();
+    }
+  });
+
+  it('retries a failed checkpoint with the same counters and timestamp, then records newer usage separately', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const t = await setup({ limits: { checkpointIntervalMs: 20 } });
+      t.deps.appendLiveCheckpoint.mockRejectedValueOnce(new Error('fixture acknowledgment lost'));
+      t.upstream.emit({ type: 'audio', data: pcm(4_800) });
+      await waitFor(() => t.socket.sent.length === 2);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(t.socket.frames().some(frame => frame.type === 'usage_checkpoint')).toBe(false);
+      t.upstream.emit({ type: 'audio', data: pcm(4_800) });
+      await waitFor(() => t.socket.sent.length === 3);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(t.deps.appendLiveCheckpoint.mock.calls[1][0]).toEqual(t.deps.appendLiveCheckpoint.mock.calls[0][0]);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(t.socket.frames().filter(frame => frame.type === 'usage_checkpoint')).toMatchObject([
+        { sequence: 1, usage: { audio_output_bytes: 4_800 } },
+        { sequence: 2, usage: { audio_output_bytes: 9_600 } },
+      ]);
+      await t.session.cancel();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('drops incomplete provider samples before delivery or usage accounting', async () => {
+    const t = await setup();
+    t.upstream.emit({ type: 'audio', data: Buffer.from([1, 2, 3]) });
+    t.upstream.emit({ type: 'audio', data: Buffer.from([4, 5]) });
+    await waitFor(() => t.socket.sent.length >= 2);
+    t.socket.receiveJson({ type: 'close' });
+    await t.session.done;
+    expect(t.state.events[0].usage).toMatchObject({ audioOutputBytes: 2 });
   });
 
   it('LIVE-17 warns once without terminating or dropping ordinary audio; an abnormal end remains failed', async () => {
@@ -128,51 +227,6 @@ describe('live session', () => {
     expect(t.state.events).toHaveLength(1);
     expect(t.state.releases).toEqual({ reservation: 1, credential: 1 });
     expect(t.deps.finishLiveSessionRecord).toHaveBeenCalledTimes(1);
-  });
-
-  it('recovers a post-event persistence failure through WebSocket close without replaying the provider', async () => {
-    const t = await setup();
-    let stored;
-    t.deps.appendGatewayUsageEvent.mockImplementation(async event => {
-      if (stored) return { status: isDeepStrictEqual(stored, event) ? 'replayed' : 'conflict' };
-      stored = structuredClone(event);
-      t.state.events.push(stored);
-      return { status: 'created' };
-    });
-    t.deps.finishLiveSessionRecord.mockRejectedValueOnce(new Error('temporary write failure after usage save'));
-    t.socket.receiveJson({ type: 'close' });
-    await expect(t.session.done).resolves.toMatchObject({ status: 'SUCCEEDED', reason: 'client_close' });
-    expect(t.state.events).toHaveLength(1);
-    expect(t.deps.appendGatewayUsageEvent.mock.calls.map(([event]) => event)).toEqual([stored, stored]);
-    expect(t.deps.finishProviderAttempt).toHaveBeenCalledOnce();
-    expect(t.state.releases).toEqual({ reservation: 1, credential: 1 });
-    expect(t.upstream.connect).toHaveBeenCalledOnce();
-    expect(t.upstream.close).toHaveBeenCalledOnce();
-  });
-
-  it('does not retry a confirmed live usage conflict', async () => {
-    const t = await setup();
-    t.deps.appendGatewayUsageEvent.mockResolvedValue({ status: 'conflict' });
-    t.socket.receiveJson({ type: 'close' });
-    await expect(t.session.done).resolves.toMatchObject({ status: 'UNRESOLVED', reason: 'finalize_failed' });
-    expect(t.deps.appendGatewayUsageEvent).toHaveBeenCalledOnce();
-    expect(t.state.releases).toEqual({ reservation: 0, credential: 0 });
-    expect(t.upstream.close).toHaveBeenCalledOnce();
-  });
-
-  it('does not keep a live close waiting on a stalled additional persistence attempt', async () => {
-    const t = await setup();
-    t.deps.finishLiveSessionRecord.mockRejectedValueOnce(new Error('temporary write failure'))
-      .mockImplementationOnce(() => new Promise(() => {}));
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
-      t.socket.receiveJson({ type: 'close' });
-      await vi.advanceTimersByTimeAsync(1000);
-      await expect(t.session.done).resolves.toMatchObject({ status: 'UNRESOLVED', reason: 'finalize_failed' });
-      expect(t.deps.finishLiveSessionRecord).toHaveBeenCalledTimes(2);
-      expect(t.upstream.close).toHaveBeenCalledOnce();
-      expect(t.state.releases).toEqual({ reservation: 0, credential: 0 });
-    } finally { vi.useRealTimers(); }
   });
 
   it('requires hello first and rejects a wrong installation', async () => {
@@ -263,6 +317,24 @@ describe('live session', () => {
     expect(broken.socket.closeCode).toBe(LIVE_CLOSE.UNAVAILABLE);
   });
 
+  it('ends the session when successive authorization lookups never settle', async () => {
+    const checkAuthorization = vi.fn(() => new Promise(() => {}));
+    const t = await setup({ limits: { revocationCheckMs: 20 }, depsOverride: { checkAuthorization } });
+    await expect(t.session.done).resolves.toMatchObject({ status: 'CANCELLED', reason: 'auth_unavailable' });
+    expect(t.socket.closeCode).toBe(LIVE_CLOSE.UNAVAILABLE);
+    expect(checkAuthorization).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels a session with a stuck checkpoint without issuing duplicate writes', async () => {
+    const t = await setup({ limits: { checkpointIntervalMs: 20 } });
+    t.deps.appendLiveCheckpoint.mockImplementation(() => new Promise(() => {}));
+    t.socket.receiveBinary(pcm(64));
+    await expect(t.session.done).resolves.toMatchObject({ status: 'CANCELLED', reason: 'accounting_unavailable' });
+    expect(t.socket.closeCode).toBe(LIVE_CLOSE.UNAVAILABLE);
+    expect(t.deps.appendLiveCheckpoint).toHaveBeenCalledTimes(1);
+    expect(t.socket.frames().some(frame => frame.type === 'usage_checkpoint')).toBe(false);
+  });
+
   it('warns before expiry, closes after the grace, and accepts a reauthorization', async () => {
     const expired = await setup({ authExpiresIn: 150, limits: { reauthWarnMs: 100, reauthGraceMs: 60 } });
     await expired.session.done;
@@ -282,6 +354,35 @@ describe('live session', () => {
     expect(extended.socket.closeCode).toBeNull();
     extended.socket.receiveJson({ type: 'close' });
     await extended.session.done;
+  });
+
+  it('keeps Stop responsive during a pending renewal and ignores a late result after close', async () => {
+    const check = Promise.withResolvers();
+    const validateAccessToken = vi.fn(() => check.promise);
+    const t = await setup({ depsOverride: { validateAccessToken } });
+    try {
+      t.socket.receiveJson({ type: 'reauth', access_token: 'fixture' });
+      await waitFor(() => validateAccessToken.mock.calls.length === 1);
+      t.socket.receiveJson({ type: 'reauth', access_token: 'duplicate' });
+      t.socket.receiveJson({ type: 'close' });
+      await expect(t.session.done).resolves.toMatchObject({ reason: 'client_close' });
+      check.resolve({ valid: true, email: 'user@test.com', installationId: 'inst-1', product: 'web', expiresAt: Date.now() + 9e6 });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(validateAccessToken).toHaveBeenCalledOnce();
+      expect(t.socket.frames().some(frame => frame.type === 'auth_extended')).toBe(false);
+    } finally { check.resolve({ valid: false }); }
+  });
+
+  it('does not grant renewal when authorization storage remains unavailable', async () => {
+    const validateAccessToken = vi.fn(() => new Promise(() => {}));
+    const t = await setup({ depsOverride: { validateAccessToken } });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      t.socket.receiveJson({ type: 'reauth', access_token: 'fixture' });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(t.session.done).resolves.toMatchObject({ status: 'CANCELLED', reason: 'reauth_unavailable' });
+      expect(t.socket.frames().some(frame => frame.type === 'auth_extended')).toBe(false);
+    } finally { vi.useRealTimers(); }
   });
 
   it('refuses a reauthorization token for another installation', async () => {
@@ -323,6 +424,43 @@ describe('live session', () => {
       t.upstream.emit({ type: 'transcript', role: 'input', text: '', final: true, finished: true });
       t.upstream.emit({ type: 'usage', counters: { outputTokens: 0 } });
       time += 15;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(await t.session.done).toMatchObject({ reason: 'idle_timeout' });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('lets a negotiated desktop action finish after the ordinary audio idle limit', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let time = Date.now();
+      const t = await setup({ limits: { idleTimeoutMs: 60 }, depsOverride: { now: () => time } });
+      t.upstream.emit({ type: 'tool_call', call_id: 'work', name: 'report_question', args: { fixture: true } });
+      await waitFor(() => t.socket.frames().some(frame => frame.type === 'tool_call'));
+      time += 65;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(t.socket.closeCode).toBeNull();
+      t.socket.receiveJson({ type: 'tool_result', call_id: 'work', name: 'report_question', response: { ok: true } });
+      await waitFor(() => t.upstream.sent.some(frame => frame.type === 'tool_result'));
+      time += 60;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(await t.session.done).toMatchObject({ reason: 'idle_timeout' });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('does not let repeated tool IDs extend the original action deadline', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let time = Date.now();
+      const t = await setup({ limits: { idleTimeoutMs: 60, maxSessionMs: 180_000 }, depsOverride: { now: () => time } });
+      const call = { type: 'tool_call', call_id: 'work', name: 'report_question', args: {} };
+      t.upstream.emit(call);
+      await waitFor(() => t.socket.frames().some(frame => frame.type === 'tool_call'));
+      time += 119_999;
+      t.upstream.emit(call);
+      await vi.advanceTimersByTimeAsync(60);
+      expect(t.socket.closeCode).toBeNull();
+      expect(t.socket.frames().filter(frame => frame.type === 'tool_call')).toHaveLength(1);
+      time++;
       await vi.advanceTimersByTimeAsync(60);
       expect(await t.session.done).toMatchObject({ reason: 'idle_timeout' });
     } finally { vi.useRealTimers(); }
@@ -500,7 +638,7 @@ describe('live session', () => {
     t.socket.receiveBinary(pcm(640));
     await waitFor(() => t.socket.frames().some(frame => frame.type === 'usage_checkpoint'));
     const frame = t.socket.frames().find(item => item.type === 'usage_checkpoint');
-    expect(frame.usage).toMatchObject({ source: 'estimated', audio_source: 'estimated', audio_input_bytes: 640 });
+    expect(frame.usage).toMatchObject({ source: 'estimated', audio_input_bytes: 640 });
     expect(t.state.checkpoints[0]).toMatchObject({ sequence: 1 });
     t.socket.receiveJson({ type: 'close' });
     await t.session.done;
@@ -510,21 +648,6 @@ describe('live session', () => {
     const result = await failing.session.done;
     expect(result.reason).toBe('accounting_unavailable');
     expect(failing.socket.closeCode).toBe(LIVE_CLOSE.UNAVAILABLE);
-  });
-
-  it('keeps provider tokens observed and marks relay PCM estimated on mixed checkpoints', async () => {
-    const t = await setup({ limits: { checkpointIntervalMs: 25 } });
-    t.socket.receiveBinary(pcm(640));
-    t.upstream.emit({ type: 'usage', counters: { inputTokens: 0, totalTokens: 7 } });
-    const observedFrame = () => t.socket.frames().find(frame => frame.type === 'usage_checkpoint' && frame.usage.source === 'observed');
-    await waitFor(() => observedFrame());
-    expect(observedFrame().usage).toMatchObject({
-      source: 'observed', input_tokens: 0, total_tokens: 7, audio_source: 'estimated',
-      audio_input_bytes: 640, audio_output_bytes: 0,
-    });
-    expect(observedFrame().usage).not.toHaveProperty('output_tokens');
-    t.socket.receiveJson({ type: 'close' });
-    await t.session.done;
   });
 
   it('reports observed usage when the provider supplies counters', async () => {
@@ -571,6 +694,21 @@ describe('live session', () => {
     expect(unknown.socket.closeCode).toBe(LIVE_CLOSE.INVALID_FRAME);
   });
 
+  it('settles an unnegotiated provider tool once without exposing its arguments to the client', async () => {
+    const t = await setup({ tools: [] });
+    try {
+      const call = { type: 'tool_call', call_id: 'not-enabled', name: 'report_question', args: { q: 'fixture text' } };
+      t.upstream.emit(call);
+      t.upstream.emit(call);
+      await waitFor(() => t.upstream.sent.length > 0);
+      expect(t.upstream.sent).toEqual([{
+        type: 'tool_result', call_id: 'not-enabled', name: 'report_question',
+        response: { error: 'This tool was not negotiated for the Live session.' },
+      }]);
+      expect(t.socket.frames().some(frame => frame.type === 'tool_call')).toBe(false);
+    } finally { await t.session.cancel(); }
+  });
+
   it('forwards video, text and audio_end to the upstream in order', async () => {
     const t = await setup();
     t.socket.receiveBinary(pcm(64));
@@ -595,6 +733,41 @@ describe('live session', () => {
       await waitFor(() => t.socket.frames().some(f => f.type === 'cleaned'));
       expect(t.socket.frames().map(f => f.type)).toEqual(['ready', 'transcript', 'cleanup_started', 'turn_complete', 'cleaned']);
       await t.session.cancel();
+    });
+
+    it('keeps the raw transcript and does not call cleanup when the localized instruction is too large', async () => {
+      const run = vi.fn(async () => ({ text: 'Do not use' }));
+      const t = await setup({ depsOverride: { cleanup: { supports: () => true, maxSystemBytes: () => 8, run } } });
+      try {
+        t.socket.receiveJson({ type: 'audio_end', cleanup: { system: '\u00e9'.repeat(5) } });
+        await waitFor(() => t.upstream.sent.some(f => f.type === 'audio_end'));
+        say(t, 'original words');
+        t.upstream.emit({ type: 'turn_complete' });
+        await waitFor(() => t.socket.frames().some(f => f.type === 'cleaned'));
+        expect(t.socket.frames()).toContainEqual({ type: 'cleaned', source: 'original words', text: null });
+        expect(t.socket.frames().some(f => f.type === 'error')).toBe(false);
+        expect(run).not.toHaveBeenCalled();
+      } finally {
+        await t.session.cancel();
+      }
+    });
+
+    it('drops only the optional cleanup cache when individually valid transcript frames exceed its total byte budget', async () => {
+      const run = vi.fn(async () => ({ text: 'must not be a clipped cleanup' }));
+      const t = await setup({ depsOverride: cleanupDeps(run) });
+      const parts = ['a'.repeat(17_000), 'b'.repeat(17_000)];
+      try {
+        for (const text of parts) say(t, text);
+        t.socket.receiveJson({ type: 'audio_end', cleanup: { system: 'Fix.' } });
+        await waitFor(() => t.upstream.sent.some(frame => frame.type === 'audio_end'));
+        t.upstream.emit({ type: 'turn_complete' });
+        await waitFor(() => t.socket.frames().some(frame => frame.type === 'turn_complete'));
+        expect(t.socket.frames().filter(frame => frame.type === 'transcript').map(frame => frame.text)).toEqual(parts);
+        expect(t.socket.frames().some(frame => frame.type === 'cleanup_started')).toBe(false);
+        expect(run).not.toHaveBeenCalled();
+      } finally {
+        await t.session.cancel();
+      }
     });
 
     it('avoids cleaning an unfinished interim and waits for the late final', async () => {

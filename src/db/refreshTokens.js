@@ -21,7 +21,7 @@ function expiresAt(ttlSeconds) {
   return new Date(Date.now() + ttlSeconds * 1000);
 }
 
-export async function issueRefreshToken({ accountEmail, installationId, familyId = randomUUID(), ttlSeconds = DEFAULT_TTL_SECONDS, parentTokenId = null }) {
+export async function issueRefreshToken({ accountEmail, accountId, installationId, familyId = randomUUID(), ttlSeconds = DEFAULT_TTL_SECONDS, parentTokenId = null }) {
   if (typeof accountEmail !== 'string' || !accountEmail || typeof installationId !== 'string' || !installationId) {
     throw new TypeError('accountEmail and installationId are required');
   }
@@ -32,6 +32,7 @@ export async function issueRefreshToken({ accountEmail, installationId, familyId
     family_id: familyId,
     parent_token_id: parentTokenId,
     account_email: accountEmail.toLowerCase(),
+    ...(accountId && { account_id: accountId }),
     installation_id: installationId,
     created_at: new Date(),
     expires_at: expiresAt(ttlSeconds),
@@ -70,6 +71,7 @@ export async function rotateRefreshToken(token, { ttlSeconds = DEFAULT_TTL_SECON
     ) {
       const issued = await issueRefreshToken({
         accountEmail: existing.account_email,
+        accountId: existing.account_id,
         installationId: existing.installation_id,
         familyId: existing.family_id,
         parentTokenId: existing.token_id,
@@ -89,6 +91,7 @@ export async function rotateRefreshToken(token, { ttlSeconds = DEFAULT_TTL_SECON
 
   const issued = await issueRefreshToken({
     accountEmail: current.account_email,
+    accountId: current.account_id,
     installationId: current.installation_id,
     familyId: current.family_id,
     parentTokenId: current.token_id,

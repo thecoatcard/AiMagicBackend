@@ -136,6 +136,18 @@ function tokenCount(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+// Keep OpenAI-compatible numeric fields, but distinguish compatibility zeros
+// from actual measurements. Missing totals can be derived from complete components.
+export function tokenUsageStatus(usage, { embeddings = false } = {}) {
+  const input = tokenCount(usage?.input_tokens);
+  const output = embeddings ? null : tokenCount(usage?.output_tokens);
+  const total = tokenCount(usage?.total_tokens);
+  if (input === null && output === null && total === null) return { aimagic_usage_status: 'unavailable' };
+  if (input === null || (!embeddings && output === null)) return { aimagic_usage_status: 'partial' };
+  if (usage?.source === 'estimated') return { aimagic_usage_status: 'estimated' };
+  return {};
+}
+
 export function chatUsage(usage) {
   const prompt_tokens = tokenCount(usage?.input_tokens) ?? 0;
   const completion_tokens = tokenCount(usage?.output_tokens) ?? 0;
@@ -149,8 +161,10 @@ export function gatewayResultToChatCompletion(result, { model, created }) {
     object: 'chat.completion',
     created,
     model,
-    choices: [{ index: 0, message: { role: 'assistant', content: value }, finish_reason: 'stop' }],
+    choices: [{ index: 0, message: { role: 'assistant', content: value },
+      finish_reason: result.finishReason === 'MAX_TOKENS' ? 'length' : 'stop' }],
     usage: chatUsage(usage),
+    ...tokenUsageStatus(usage),
   };
 }
 
@@ -162,6 +176,7 @@ export function gatewayResultToEmbeddings(result, { model }) {
     data: value.embeddings.map((embedding, index) => ({ object: 'embedding', index, embedding })),
     model,
     usage: { prompt_tokens, total_tokens: tokenCount(usage?.total_tokens) ?? prompt_tokens },
+    ...tokenUsageStatus(usage, { embeddings: true }),
   };
 }
 

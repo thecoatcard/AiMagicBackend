@@ -111,6 +111,18 @@ describe('developer key cache', () => {
     expect(canUseDeveloperApi(indefinite, { publicAccess: false })).toEqual({ allowed: true });
   });
 
+  it('does not reuse a cached positive key grant for a replacement account', async () => {
+    const redis = fakeRedis();
+    const cache = createKeyCache({ getRedis: () => redis, requireFreshPositive: true });
+    start(cache);
+    await tick();
+    findDeveloperKeyByHash.mockResolvedValue({ ...record, account_id: 'fixture-owner-generation' });
+    getUser.mockResolvedValue({ ...user, _id: 'fixture-owner-generation' });
+    expect(await cache.lookupKey('old-account-fixture')).toMatchObject({ revoked: false });
+    getUser.mockResolvedValue({ ...user, _id: 'fixture-replacement', has_retirement: true });
+    await expect(cache.lookupKey('old-account-fixture')).resolves.toBeNull();
+  });
+
   it('serves from memory within 30 seconds', async () => {
     const redis = fakeRedis();
     let time = 0;
@@ -128,10 +140,22 @@ describe('developer key cache', () => {
     time = 29_999;
     expect(await cache.lookupKey('hash')).toEqual(first);
     expect(redis.mget).toHaveBeenCalledTimes(1);
-    expect(getUser).toHaveBeenCalledExactlyOnceWith(EMAIL);
+    expect(getUser).toHaveBeenCalledExactlyOnceWith(EMAIL, { authOnly: true });
     time = 30_000;
     expect(await cache.lookupKey('hash')).toEqual(first);
     expect(redis.mget).toHaveBeenCalledTimes(2);
+  });
+
+  it('requires a fresh key record before a locally cached positive grant can be used', async () => {
+    const redis = fakeRedis();
+    const cache = createKeyCache({ getRedis: () => redis, requireFreshPositive: true });
+    start(cache);
+    await tick();
+    expect(await cache.lookupKey('fixture-key')).toMatchObject({ revoked: false });
+    findDeveloperKeyByHash.mockResolvedValueOnce({ ...record, revoked_at: new Date('2026-12-18T00:00:00Z') });
+    expect(await cache.lookupKey('fixture-key')).toMatchObject({ revoked: true });
+    findDeveloperKeyByHash.mockRejectedValueOnce(new Error('fixture backing store unavailable'));
+    await expect(cache.lookupKey('fixture-key')).rejects.toThrow('fixture backing store unavailable');
   });
 
   it('falls back to Redis, then MongoDB', async () => {

@@ -1,0 +1,9 @@
+# Support ticket message pages
+
+`GET /v1/tickets` now returns at most the latest message preview, with text capped at 512 characters, plus the total `message_count`. Open the ticket for full content. The audited Web lists already use only the final entry for their previews.
+
+Old detail clients can still call `GET /v1/tickets/:id` without paging arguments. Clients that can page should request `?messages_offset=0&messages_limit=50` (limit 1–100). A paged result includes `message_offset`, `next_message_offset`, and `message_count`. The next offset is null when there are no more messages. Screenshot requests use the global zero-based message position: `msg_idx=message_offset+local_index`. Server-side ownership rules are unchanged.
+
+Existing inline messages remain readable, in their original order. New replies are written to indexed message records and linked to the parent within one MongoDB replica-set transaction. Ticket deletion atomically removes the message records and queues attachment cleanup. Ticket images are staged with a durable receipt before upload, then linked in the same transaction as their ticket or reply. Expired stages and deleted-ticket files are cleaned in a background transaction only when no current ticket or message references them. Objects with unclear legacy ownership are marked for review; this does not scan or delete untracked historical orphans. Standalone MongoDB cannot safely execute these transactional writes/deletes.
+
+Do not roll this storage change out concurrently with the old ticket writer. Drain or disable older ticket writers before accepting new ticket replies with this version. If a stale writer does append an inline reply after the first new-format reply, newer servers reject affected message reads or appends rather than silently shifting screenshot positions. Rollback must account for messages in the external collection.
