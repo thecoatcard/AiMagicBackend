@@ -9,6 +9,7 @@ import { sendEmail } from './email.js';
 import { shouldSendAlert } from './alertThrottle.js';
 import { config } from '../config.js';
 import { getSystemConfig } from '../redis/systemConfig.js';
+import { incidentCorrelationShadow } from '../gateway/incidentCorrelationShadow.js';
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -23,6 +24,8 @@ function send(to, template, data = {}) {
 }
 
 function sendAdmin(template, data = {}) {
+  try { if (config.ownerEmail && config.gatewayDecisionShadowEnabled) incidentCorrelationShadow.observe(template); }
+  catch { /* Shadow clustering never suppresses an alert. */ }
   if (!config.ownerEmail) return; // no owner configured — skip silently
   send(config.ownerEmail, template, data);
 }

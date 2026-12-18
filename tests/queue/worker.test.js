@@ -72,6 +72,48 @@ describe('worker', () => {
     // (the implementation guards with if (_worker) return _worker)
   });
 
+  it('collects a first-start sample only for a real batch attempt and keeps normal outcomes intact', async () => {
+    const batchShadow = { started: vi.fn(() => 42), firstProviderStatus: vi.fn() };
+    startWorker(2, { batchShadow });
+    const process = Worker.mock.calls.at(-1)[1];
+    runGenerate.mockImplementationOnce(async args => {
+      args.observeFirstProviderStatus(429);
+      return { text: 'unchanged' };
+    });
+    const data = { prompt: 'test fixture', batchId: 'fixture', options: {}, requestId: 'request-id' };
+    await expect(process({ timestamp: Date.now() - 500, attemptsMade: 0, data })).resolves.toEqual({ text: 'unchanged' });
+    expect(batchShadow.started).toHaveBeenCalledExactlyOnceWith(expect.any(Number));
+    expect(batchShadow.firstProviderStatus).toHaveBeenCalledExactlyOnceWith(429, 42);
+    await process({ timestamp: Date.now(), attemptsMade: 1, data });
+    expect(runGenerate.mock.lastCall[0]).not.toHaveProperty('observeFirstProviderStatus');
+    await process({ timestamp: Date.now(), attemptsMade: 0, data: { ...data, batchId: undefined } });
+    expect(batchShadow.started).toHaveBeenCalledTimes(1);
+    batchShadow.started.mockImplementationOnce(() => { throw new Error('observer broken'); });
+    await expect(process({ timestamp: Date.now(), attemptsMade: 0, data })).resolves.toEqual({ text: 'result' });
+  });
+
+  it('counts batch retry worker outcomes without changing thrown errors or retry behavior', async () => {
+    const retryShadow = { observe: vi.fn() };
+    startWorker(2, { retryShadow });
+    const process = Worker.mock.calls.at(-1)[1];
+    const job = { timestamp: Date.now(), attemptsMade: 1, opts: { attempts: 2 },
+      data: { batchId: 'fixture', prompt: 'fixture', requestId: 'request' } };
+    runGenerate.mockResolvedValueOnce({ request_id: 'request', text: 'unchanged' });
+    await expect(process(job)).resolves.toMatchObject({ text: 'unchanged' });
+    runGenerate.mockResolvedValueOnce({ error: 'provider failed', code: 'NO_KEYS', httpStatus: 503 });
+    await expect(process(job)).rejects.toBeInstanceOf(UnrecoverableError);
+    const original = new Error('storage unknown');
+    runGenerate.mockRejectedValueOnce(original);
+    await expect(process(job)).rejects.toBe(original);
+    expect(retryShadow.observe.mock.calls.map(([entry]) => entry)).toEqual([
+      { attemptsMade: 1, allowedAttempts: 2, outcome: 'succeeded' },
+      { attemptsMade: 1, allowedAttempts: 2, outcome: 'failed' },
+      { attemptsMade: 1, allowedAttempts: 2, outcome: 'unknown' },
+    ]);
+    await process({ ...job, data: { ...job.data, batchId: undefined } });
+    expect(retryShadow.observe).toHaveBeenCalledTimes(3);
+  });
+
   describe('processor failure classification', () => {
     async function runJob(result) {
       startWorker(2);

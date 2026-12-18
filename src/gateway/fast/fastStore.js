@@ -2,6 +2,8 @@
 // quota and concurrency), one pipeline finishes it (state, lease release, persist job).
 // No database is touched here. The persist worker writes the job to MongoDB later.
 import { createHash, randomUUID } from 'node:crypto';
+import { config } from '../../config.js';
+import { usageFreshnessShadow } from '../usageFreshnessShadow.js';
 import { concurrencyWaitMs, waitForConcurrency } from '../concurrencyWait.js';
 import { canonicalPayloadHash, claimAdmissionReservationAndDispatch, createOrGetAdmission, discardUnclaimedAdmission } from '../../db/admissions.js';
 import { getRedis } from '../../redis/client.js';
@@ -141,7 +143,8 @@ export async function fastAdmit({ request, reservation, maxProviderMs, signal })
  * Finishes a request in one pipeline: releases the quota lease (unless the outcome is unknown),
  * stores the final state for replays and status reads, and queues the persist job.
  */
-export function fastFinish({ lease, requestId, state, usage, job, releaseLease }) {
+export function fastFinish({ lease, requestId, state, usage, job, releaseLease },
+  { freshness = config.gatewayDecisionShadowEnabled ? usageFreshnessShadow : null } = {}) {
   const keys = keysFor(lease);
   const pipeline = getRedis().multi();
   if (releaseLease) pipeline.eval(FINALIZE_GATEWAY_RESERVATION_LUA, 2, keys.concurrent, keys.reservation, lease.leaseToken);
@@ -160,6 +163,12 @@ export function fastFinish({ lease, requestId, state, usage, job, releaseLease }
     if (typeof streamId !== 'string' || !/^\d+-\d+$/.test(streamId)) {
       throw new Error('Redis did not acknowledge the gateway persist job');
     }
+    try {
+      const receipt = results?.at(-1)?.[1];
+      if (freshness && Array.isArray(job?.attempts) && job.attempts.length && typeof receipt === 'string' && /^\d+-\d+$/.test(receipt)) {
+        freshness.observe('queued', requestId);
+      }
+    } catch { /* No changes to the Redis acknowledgement or quota release. */ }
     if (releaseLease) {
       // The Redis finish already committed. A failed journal release can expire
       // naturally, and must not replay the persist job.

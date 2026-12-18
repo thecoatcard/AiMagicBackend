@@ -141,7 +141,7 @@ function safeUsage(usage) {
  * output moves to another key or model.
  */
 export async function executeFastRequest({
-  request, reservation, credentialId, maxProviderMs, signal, dispatch, retry,
+  request, reservation, credentialId, maxProviderMs, signal, dispatch, retry, credentialExcludeIds = [],
   releaseConcurrencyOnDisconnect = request.product === 'api' && request.operation === 'api_chat',
 }, deps = { admit: fastAdmit, finish: fastFinish, ring: keyRing }) {
   const { credential_id: firstCredential } = gatewayUsageScope({ ...request, credentialId });
@@ -175,20 +175,22 @@ export async function executeFastRequest({
     const { requestId, lease, createdMs } = admitted;
     const leaseMs = reservation.leaseTtlSeconds * 1000;
 
-    let candidate = { credentialId: firstCredential, dispatch };
+    let candidate = { credentialId: firstCredential, dispatch, credentialExcludeIds };
     let result = null;
     for (let attemptNumber = 1; attemptNumber <= MAX_ATTEMPTS && !result; attemptNumber++) {
       timing.attempts = attemptNumber;
       let id = gatewayUsageScope({ ...request, credentialId: candidate.credentialId }).credential_id;
       const leaseStarted = performance.now();
-      const durable = pool && await pool.acquire({ credentialId: id, product: request.product, ttlMs: maxProviderMs });
+      const excludeIds = candidate.credentialExcludeIds ?? [];
+      const durable = pool && await pool.acquire({ credentialId: id, product: request.product, ttlMs: maxProviderMs,
+        ...(excludeIds.length && { excludeIds }) });
       if (durable) id = durable.credentialId;
-      let token = pool ? durable?.leaseToken : deps.ring.lease(id, maxProviderMs);
+      let token = pool ? durable?.leaseToken : excludeIds.includes(id) ? null : deps.ring.lease(id, maxProviderMs);
       if (!pool && !token) {
-        // The picked key was taken since it was chosen. Take any other free key.
-        const selection = { product: request.product, excludeIds: [id] };
+        // A lease race must respect the same model-specific exclusions as the selection.
+        const selection = { product: request.product, excludeIds: [...new Set([id, ...excludeIds])] };
         const other = api ? deps.ring.selectCached(selection) : await deps.ring.select(selection);
-        if (other) { id = other; token = deps.ring.lease(id, maxProviderMs); }
+        if (other && !selection.excludeIds.includes(other)) { id = other; token = deps.ring.lease(id, maxProviderMs); }
       }
       if (!token) {
         finalState = attemptNumber === 1 ? STATE.CANCELLED : STATE.FAILED;
@@ -227,6 +229,7 @@ export async function executeFastRequest({
           next = await retry({
             attemptNumber, providerStatus: outcome.providerStatus, providerErrorClass: outcome.providerErrorClass,
             providerRateScope: outcome.providerRateScope, credentialId: id,
+            ...(outcome.retryReason && { retryReason: outcome.retryReason }),
           });
         } catch { next = null; }
         if (next && typeof next.dispatch !== 'function') next = null;
@@ -241,7 +244,8 @@ export async function executeFastRequest({
       finalState = outcome.status;
       result = outcome.status === STATE.SUCCEEDED
         ? { status: 'succeeded', requestId, value: outcome.value,
-            ...(safeUsage(outcome.usage) && { usage: safeUsage(outcome.usage) }) }
+            ...(safeUsage(outcome.usage) && { usage: safeUsage(outcome.usage) }),
+            ...(outcome.finishReason === 'MAX_TOKENS' && { finishReason: 'MAX_TOKENS' }) }
         : { status: outcome.status.toLowerCase(), requestId };
     }
     return result ?? { status: 'failed', requestId };

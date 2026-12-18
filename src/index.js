@@ -31,7 +31,9 @@ import { enableGatewayQuotaRecovery, ensureGatewayQuotaReady, isGatewayQuotaReco
 import { gatewayQuotaJournal } from './db/gatewayQuotaJournal.js';
 import { startGatewayReconciliation } from './gateway/gatewayReconciliationWorker.js';
 import { drainFastFinishes } from './gateway/fast/executeFastRequest.js';
-import { startFastPersistWorker, getPersistBacklog, isPersistBacklogHigh } from './gateway/fast/persistWorker.js';
+import { startFastPersistWorker, getPersistBacklog, getPersistBacklogAge, isPersistBacklogHigh } from './gateway/fast/persistWorker.js';
+import { persistPressureShadow } from './gateway/persistPressureShadow.js';
+ import { usageFreshnessShadow } from './gateway/usageFreshnessShadow.js';
 import { startGatewayKeyHealthSweep } from './gateway/keyHealthSweep.js';
 import { flushGatewayReleases } from './gateway/executeGatewayRequest.js';
 import { isReady, markReady } from './middleware/readiness.js';
@@ -311,6 +313,10 @@ setInterval(async () => {
     // D. Fast path persist backlog (each probe can independently be unknown)
     const backlog = await getPersistBacklog();
     setGatewayPersistBacklogMetrics(backlog);
+    try { if (config.gatewayDecisionShadowEnabled) persistPressureShadow.pending(backlog.pending); }
+    catch { /* No impact on monitoring or alerts. */ }
+    try { if (config.gatewayDecisionShadowEnabled) usageFreshnessShadow.lag(await getPersistBacklogAge()); }
+    catch { /* No impact on monitoring or alerts. */ }
     if (isPersistBacklogHigh(backlog)) {
       server.log.error({ backlog }, '[gateway] persist backlog is high');
     }

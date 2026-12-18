@@ -1,4 +1,7 @@
 import { LIVE_CLOSE, LIVE_ERRORS } from './liveConstants.js';
+import { config } from '../../config.js';
+import { liveStageShadow } from '../liveStageShadow.js';
+import { dictationLimitSample, dictationLimitShadow } from '../dictationLimitShadow.js';
 import { assertUpstreamLive } from './liveUpstream.js';
 import { buildUsage, parseClientControlFrame, providerUsageFrom, toClientFrame } from './liveFrames.js';
 import { RELAY_AUDIO_USAGE_SOURCE } from '../../db/gatewayUsageEvents.js';
@@ -8,6 +11,10 @@ const MAX_PENDING_CALLS = 64;
 const MAX_TOOL_REFUSALS = 8;
 const MAX_CHECKPOINT_FAILURES = 3;
 const MAX_AUTH_FAILURES = 2;
+const AUTH_CHECK_TIMEOUT_MS = 5000;
+const AUTH_CHECK_TIMED_OUT = Symbol('live auth check timed out');
+const CHECKPOINT_TIMEOUT_MS = 5000;
+const CHECKPOINT_TIMED_OUT = Symbol('live checkpoint timed out');
 const CLOSE_GRACE_MS = 2000;
 const CONNECT_TIMEOUT_MS = 10_000;
 const POLL_MS = 5;
@@ -101,6 +108,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let checkpointFailures = 0;
   let authFailures = 0;
   let checkpointing = false;
+  let pendingCheckpoint = null;
   let authChecking = false;
   let connectPromise = null;
   const connectController = new AbortController();
@@ -262,6 +270,11 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         usage,
         latencyMs: Math.max(0, now() - startedAt),
       });
+      try {
+        const observer = deps.dictationLimitShadow ?? (config.gatewayDecisionShadowEnabled ? dictationLimitShadow : null);
+        if (observer) observer.observe(dictationLimitSample({ product: handle.product, operation: handle.operation,
+          inBytes, wasOpen, confirmed, reason }));
+      } catch { /* Never change settlement or socket shutdown. */ }
       released = confirmed && terminal?.released === true;
       if (pendingClose && released && writable()) {
         await rawSend(JSON.stringify({ type: 'released', state: finalStatus }), false, 500);
@@ -400,23 +413,34 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   // ---- upstream ------------------------------------------------------------
 
   async function connect() {
+    const observer = deps.stageShadow ?? (config.gatewayDecisionShadowEnabled ? liveStageShadow : null);
+    let observed = false;
+    const setup = success => {
+      if (observed || closed || !observer || handle.product !== 'coatcard') return;
+      observed = true;
+      try { observer.observe(success ? 'setup_ok' : 'setup_failed'); }
+      catch { /* A report never affects the socket. */ }
+    };
     phase = 'connecting';
     clearTimeout(helloTimer);
     upstream.onFrame(onUpstreamFrame);
     // Include credential loading and provider setup, even before heartbeat and idle timers start.
     const connectTimer = setTimeout(() => {
+      setup(false);
       finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'upstream_connect_timeout', graceful: false });
     }, Math.min(CONNECT_TIMEOUT_MS, limits.maxSessionMs));
     try {
       connectPromise = upstream.connect({ signal: connectController.signal });
       await connectPromise;
     } catch {
+      setup(false);
       if (!closed) finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'upstream_connect_failed', graceful: false });
       return;
     } finally {
       clearTimeout(connectTimer);
     }
     if (closed) return;
+    setup(true);
     phase = 'open';
     lastActivity = now();
     startTimers();
@@ -606,9 +630,11 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     if (closed || authChecking) return;
     authChecking = true;
     try {
-      const allowed = await deps.checkAuthorization({
+      const allowed = await within(deps.checkAuthorization({
         accountEmail: handle.accountEmail, installationId: handle.installationId, product: handle.product,
-      });
+      }), Math.min(limits.revocationCheckMs, AUTH_CHECK_TIMEOUT_MS), AUTH_CHECK_TIMED_OUT);
+      if (closed) return;
+      if (allowed === AUTH_CHECK_TIMED_OUT) throw new Error('Live authorization check timed out');
       authFailures = 0;
       if (allowed !== true) {
         finish({ code: LIVE_CLOSE.REVOKED, errorCode: 'SESSION_REVOKED', status: 'CANCELLED', reason: 'revoked', graceful: false });
@@ -642,16 +668,33 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     if (closed || checkpointing) return;
     const usage = buildUsage({ inBytes, outBytes, provider: providerUsage });
     const key = usage ? JSON.stringify(usage) : '';
-    if (!usage || key === lastCheckpointKey) return;
+    if (!pendingCheckpoint && (!usage || key === lastCheckpointKey)) return;
     checkpointing = true;
     try {
-      const sequence = checkpointSeq + 1;
-      await durability.checkpoint(handle, sequence, usage);
-      checkpointSeq = sequence;
-      lastCheckpointKey = key;
+      if (!pendingCheckpoint) {
+        const sequence = checkpointSeq + 1;
+        // Keep this exact snapshot during a slow write. Never race two Mongo writes for the same sequence.
+        const promise = Promise.resolve().then(() => durability.checkpoint(handle, sequence, usage));
+        pendingCheckpoint = { sequence, key, usage, promise };
+      }
+      const pending = pendingCheckpoint;
+      const result = await within(pending.promise, Math.min(limits.checkpointIntervalMs, CHECKPOINT_TIMEOUT_MS), CHECKPOINT_TIMED_OUT);
+      if (closed) return;
+      if (result === CHECKPOINT_TIMED_OUT) {
+        checkpointFailures += 1;
+        if (checkpointFailures >= MAX_CHECKPOINT_FAILURES) {
+          finish({ code: LIVE_CLOSE.UNAVAILABLE, errorCode: 'GATEWAY_UNAVAILABLE', status: 'CANCELLED', reason: 'accounting_unavailable', graceful: false });
+        }
+        return;
+      }
+      pendingCheckpoint = null;
+      checkpointSeq = pending.sequence;
+      lastCheckpointKey = pending.key;
       checkpointFailures = 0;
-      sendJson({ type: 'usage_checkpoint', sequence, usage: publicUsage(usage) });
+      sendJson({ type: 'usage_checkpoint', sequence: pending.sequence, usage: publicUsage(pending.usage) });
     } catch {
+      pendingCheckpoint = null;
+      if (closed) return;
       checkpointFailures += 1;
       // Without durable accounting the session must not keep running.
       if (checkpointFailures >= MAX_CHECKPOINT_FAILURES) {

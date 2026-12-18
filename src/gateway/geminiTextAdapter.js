@@ -1,6 +1,7 @@
 import { getActiveCredentialMaterial } from '../db/credentials.js';
 import { generateContent } from '../services/gemini.js';
-import { buildProviderOptions } from './geminiRequestOptions.js';
+import { buildProviderOptions, emptyTextRecovery } from './geminiRequestOptions.js';
+import { isObservedProviderTimeout } from './largeDocumentShadow.js';
 import { classifyProviderError, isConnectPhaseError, rateLimitScope } from './providerErrors.js';
 
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
@@ -8,6 +9,9 @@ const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_OBSERVED_TOKEN_COUNT = 2_147_483_647;
 const RETRYABLE_PROVIDER_STATUS = new Set([400, 401, 403, 404, 429, 500, 502, 503, 504]);
+const KNOWN_REFUSALS = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'MALFORMED_FUNCTION_CALL',
+  'UNEXPECTED_TOOL_CALL', 'TOO_MANY_TOOL_CALLS', 'MISSING_THOUGHT_SIGNATURE']);
+const KNOWN_BLOCK_REASONS = new Set(['SAFETY', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'IMAGE_SAFETY', 'JAILBREAK']);
 const USAGE_NAMES = {
   promptTokenCount: 'inputTokens',
   candidatesTokenCount: 'outputTokens',
@@ -42,6 +46,17 @@ function firstCandidateText(data) {
   }
   const text = output.join('');
   return text.trim().length > 0 ? text : null;
+}
+
+function knownNoOutput(data) {
+  if (KNOWN_BLOCK_REASONS.has(data?.promptFeedback?.blockReason)) return true;
+  const candidate = data?.candidates?.[0];
+  if (KNOWN_REFUSALS.has(candidate?.finishReason)) return true;
+  if (!['STOP', 'MAX_TOKENS'].includes(candidate?.finishReason)) return false;
+  const parts = candidate?.content?.parts;
+  // Only positively identified empty text is known. An unexpected shape stays unresolved.
+  return parts == null || (Array.isArray(parts) && parts.every(part => part?.thought === true ||
+    (part?.thought == null || part.thought === false) && typeof part?.text === 'string' && !part.text.trim()));
 }
 
 /** Creates a dispatch callback from server-approved model and output limits. */
@@ -106,10 +121,18 @@ export function createGeminiTextDispatch({
         };
       }
 
+      if (!parseError && knownNoOutput(data)) {
+        const stopped = data?.candidates?.[0]?.finishReason === 'STOP' && !data?.promptFeedback?.blockReason;
+        return { status: 'FAILED', usage, ...(stopped && emptyTextRecovery(request)) };
+      }
+      if (status === 204 || (!parseError && data?.error != null)) return { status: 'FAILED', usage };
       const value = parseError ? null : firstCandidateText(data);
       if (value === null || value.includes(key)) throw new Error('Invalid Gemini text response');
-      return { status: 'SUCCEEDED', value, usage };
+      return { status: 'SUCCEEDED', value, usage,
+        ...(data?.candidates?.[0]?.finishReason === 'MAX_TOKENS' && { finishReason: 'MAX_TOKENS' }) };
     } catch (error) {
+      try { if (providerRequestSent && isObservedProviderTimeout(error, context.signal)) context.observeDocumentTimeout?.(); }
+      catch { /* Advisory instrumentation only. */ }
       // Never sent, or failed while connecting: no provider work happened, so a retry is safe.
       if ((validContext && !providerRequestSent) || isConnectPhaseError(error)) {
         log.warn('[gateway] generate failed: before_provider_response', { requestId: context?.requestId, model: providerModel });

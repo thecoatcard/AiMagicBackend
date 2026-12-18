@@ -13,7 +13,8 @@ export const PROVIDER_ERROR_CLASS = Object.freeze({
 const C = PROVIDER_ERROR_CLASS;
 const MAX_ERROR_BODY_BYTES = 8 * 1024;
 const ERROR_BODY_TIMEOUT_MS = 1000;
-const CONNECT_CODES = new Set(['UND_ERR_CONNECT_TIMEOUT', 'ECONNREFUSED', 'ENOTFOUND', 'ECONNRESET', 'EAI_AGAIN']);
+// ECONNRESET can occur after sending the request but before receiving headers. It is not proof of a connect failure.
+const CONNECT_CODES = new Set(['UND_ERR_CONNECT_TIMEOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
 
 function errorText(data) {
   const error = data?.error;

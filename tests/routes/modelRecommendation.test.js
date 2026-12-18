@@ -13,7 +13,7 @@ it('uses a typed decision over compatible options and releases the product lease
     decide: vi.fn(async () => ({ status: 200, data: { answers: { model: { type: 'choice', choice: 'option_0' } } } })) };
   expect(await recommendTaskModel(route, models, deps)).toBe(models[1].id);
   const payload = deps.decide.mock.calls[0][1];
-  expect(payload.model).toBe('gemini-decision-1');
+  expect(payload.model).toBe('gemini-decision-2');
   expect(JSON.parse(payload.input)).toEqual(route);
   expect(Object.keys(payload.questions.model.criteria)).toEqual(['option_0', 'option_1']);
   expect(deps.acquire).toHaveBeenCalledWith({ product: 'flow', ttlMs: 20_000 });

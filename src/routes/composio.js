@@ -4,6 +4,8 @@ import { Composio } from '@composio/core';
 import { getDb } from '../db/client.js';
 import { watchStreamDisconnect } from './streamCancellation.js';
 import { compactComposioSearch, exactComposioSchema, isDiscoverableTool } from './composioDiscovery.js';
+import { classifyComposioSchemaSignal, composioReliabilityShadow, recognizedComposioToolkit } from '../gateway/composioReliabilityShadow.js';
+import { composioConnectShadow } from '../gateway/composioConnectShadow.js';
 
 let client;
 function composio() {
@@ -106,7 +108,9 @@ function readOnlyMetadata(metadata, tool) {
     && !/(?:^|_)(?:CREATE|UPDATE|DELETE|REMOVE|SEND|POST|PUT|PATCH|WRITE|PUBLISH|ARCHIVE|REVOKE)(?:_|$)/.test(tool);
 }
 
-export async function composioRoutes(fastify, { client: injectedClient } = {}) {
+export async function composioRoutes(fastify, { client: injectedClient,
+  reliabilityShadow = config.gatewayDecisionShadowEnabled ? composioReliabilityShadow : null,
+  connectShadow = config.gatewayDecisionShadowEnabled ? composioConnectShadow : null } = {}) {
   fastify.addHook('preHandler', async (request, reply) => {
     if (request.user?.impersonated || request.user?.sessionClient === 'admin-mobile')
       return reply.code(403).send({ error: 'This session cannot use Composio', code: 'FORBIDDEN' });
@@ -184,10 +188,14 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
     const toolkit = request.query?.toolkit;
     if (typeof toolkit !== 'string' || !exactSlug.test(toolkit)) return reply.code(400).send({ error: 'Invalid toolkit' });
     reply.header('Cache-Control', 'private, no-store');
-    return withSession(request, reply, async (session) => {
+    return withSession(request, reply, async (session, owner) => {
       const unknown = { toolkit, connectionState: 'unknown' };
       const match = await exactToolkit(session, toolkit);
-      return match ? { toolkit, connectionState: toolkitConnectionState(match.isNoAuth, match.connection) } : unknown;
+      if (!match) return unknown;
+      const connectionState = toolkitConnectionState(match.isNoAuth, match.connection);
+      try { connectShadow?.status({ owner, toolkit, state: connectionState, accountId: match.connection?.connectedAccount?.id }); }
+      catch { /* A status read must not depend on shadow reporting. */ }
+      return { toolkit, connectionState };
     });
   });
 
@@ -220,11 +228,23 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
       const discoveryRequired = () => reply.code(428).send({ error: 'Search for this action again before requesting its schema.', code: 'COMPOSIO_SCHEMA_DISCOVERY_REQUIRED' });
       if (!validSchemaProof(discovery, owner, tool)) return discoveryRequired();
       // This SDK endpoint retrieves catalogue metadata only: no connected account, user data or router session.
+      const observe = status => {
+        try {
+          if (!status || !reliabilityShadow) return;
+          const toolkit = recognizedComposioToolkit(tool);
+          if (toolkit) reliabilityShadow.observe(toolkit, status);
+        } catch { /* No effect on Composio discovery. */ }
+      };
       try {
         const metadata = await (injectedClient ?? composio()).tools.getRawComposioToolBySlug(tool, undefined, { signal, maxRetries: 0 });
-        if (!signal.aborted) return validSchemaProof(discovery, owner, tool) ? exactComposioSchema(tool, metadata) : discoveryRequired();
+        if (!signal.aborted) {
+          if (!validSchemaProof(discovery, owner, tool)) return discoveryRequired();
+          observe('observed');
+          return exactComposioSchema(tool, metadata);
+        }
       } catch (error) {
         if (signal.aborted) return;
+        observe(classifyComposioSchemaSignal(error));
         if (error?.name === 'ComposioToolNotFoundError' || error?.name === 'ComposioToolSchemaInvalidError') {
           return { tool, schemaStatus: 'unsupported' };
         }
@@ -246,8 +266,18 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
   fastify.post('/v1/composio/connect', async (request, reply) => {
     const toolkit = request.body?.toolkit;
     if (typeof toolkit !== 'string' || !slug.test(toolkit)) return reply.code(400).send({ error: 'Invalid toolkit' });
-    return withSession(request, reply, async (session) => {
-      const link = await session.authorize(toolkit);
+    return withSession(request, reply, async (session, owner) => {
+      let link;
+      try { link = await session.authorize(toolkit); }
+      catch (error) {
+        try {
+          const status = Number(error?.status ?? error?.statusCode ?? error?.response?.status);
+          if (Number.isInteger(status) && status >= 400 && status < 600) connectShadow?.requested({ owner, toolkit, verdict: 'rejected' });
+        } catch { /* Leave the original broker error unchanged. */ }
+        throw error;
+      }
+      try { connectShadow?.requested({ owner, toolkit, receipt: link, verdict: 'issued' }); }
+      catch { /* Never retry or change an authorization flow to obtain telemetry. */ }
       return { id: link.id, redirectUrl: link.redirectUrl, status: link.status };
     }, { invalidate: true });
   });
@@ -291,7 +321,17 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
       try {
         const result = await session.execute(tool, args, undefined, { signal, maxRetries: 0 });
         return { ...result, reviewedExecution: null }; // external data never grants review trust
-      } catch (error) { if (!signal.aborted) throw error; }
+      } catch (error) {
+        if (signal.aborted) return;
+        const status = Number(error?.status ?? error?.statusCode ?? error?.response?.status);
+        if ((status === 400 || status === 422) && error?.name === 'ComposioToolExecutionError') {
+          // A provider rejection isn't an unavailable gateway. Never forward raw provider
+          // messages or arguments, and never retry the action here.
+          request.log.warn({ status, tool }, 'Composio rejected action');
+          return reply.code(422).send({ error: 'Composio rejected this action', code: 'COMPOSIO_ACTION_REJECTED' });
+        }
+        throw error;
+      }
     });
   });
 }

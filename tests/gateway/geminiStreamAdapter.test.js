@@ -71,6 +71,108 @@ describe('createGeminiStreamDispatch()', () => {
     expect(body.destroyed).toBe(true);
   });
 
+  it.each([[[]], [['   ']], [[{ text: 'thought only', thought: true }]]])('does not complete an empty visible answer (%j)', async parts => {
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(line(parts, {
+      finishReason: 'STOP', usageMetadata: { totalTokenCount: 5 },
+    })) });
+    const sink = makeSink();
+    expect(await run(sink)).toEqual({ status: 'FAILED', usage: { source: 'observed', totalTokens: 5 },
+      retryable: true, retryReason: 'empty_text' });
+    expect(sink.start).not.toHaveBeenCalled();
+    expect(sink.delta).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [['{"first":', 'true}'], 'STOP', false, 'valid'],
+    [['{bad}'], 'STOP', false, 'invalid'],
+    [['[]'], 'STOP', true, 'invalid'],
+    [['{"unfinished":'], 'MAX_TOKENS', true, 'unverified'],
+  ])('keeps structured shadow verdicts separate from the stream outcome', async (parts, reason, objectOnly, verdict) => {
+    const observeStructuredOutput = vi.fn();
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(...parts.map((part, i) =>
+      line([part], i === parts.length - 1 ? { finishReason: reason } : {}))) });
+    const sink = makeSink();
+    await expect(createGeminiStreamDispatch({ ...settings, request: { responseFormat: 'json' } })(sink)({
+      requestId, credentialId, signal: new AbortController().signal, observeStructuredOutput, shadowJsonObject: objectOnly,
+    })).resolves.toMatchObject({ status: 'SUCCEEDED' });
+    expect(sink.delta.mock.calls.flat()).toEqual(parts);
+    expect(observeStructuredOutput).toHaveBeenCalledExactlyOnceWith(verdict);
+  });
+
+  it('has no structured verdict for an unresolved stream or an ordinary free-text request', async () => {
+    const observer = vi.fn();
+    const ctx = { requestId, credentialId, signal: new AbortController().signal, observeStructuredOutput: observer };
+    stores.stream.mockResolvedValueOnce({ status: 200, bodyStream: upstreamWith(line(['partial'])) });
+    await expect(createGeminiStreamDispatch({ ...settings, request: { responseFormat: 'json' } })(makeSink())(ctx))
+      .rejects.toThrow('did not confirm');
+    stores.stream.mockResolvedValueOnce({ status: 200, bodyStream: upstreamWith(line(['text'], { finishReason: 'STOP' })) });
+    await expect(createGeminiStreamDispatch(settings)(makeSink())(ctx)).resolves.toMatchObject({ status: 'SUCCEEDED' });
+    expect(observer).not.toHaveBeenCalled();
+  });
+
+  it('accepts multiline provider events and fragmented CRLF boundaries', async () => {
+    const chunks = [
+      'event: message\r\ndata: {"candidates": [\r',
+      '\ndata: {"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}],\r\n',
+      'data: "usageMetadata":{"totalTokenCount":9}}\r\n\r',
+      '\ndata: [DONE]\n\n',
+    ];
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(...chunks) });
+    const sink = makeSink();
+    expect(await run(sink)).toMatchObject({ status: 'SUCCEEDED', usage: { totalTokens: 9, source: 'observed' } });
+    expect(sink.delta.mock.calls).toEqual([['hello']]);
+  });
+
+  it('observes the first visible text once without passing any content to shadow telemetry', async () => {
+    const observeFirstText = vi.fn();
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(
+      line([{ text: 'thought', thought: true }]), line(['   ']), line(['first']), line(['last'], { finishReason: 'STOP' }),
+    ) });
+    await expect(createGeminiStreamDispatch(settings)(makeSink())({
+      requestId, credentialId, signal: new AbortController().signal, observeFirstText,
+    })).resolves.toMatchObject({ status: 'SUCCEEDED' });
+    expect(observeFirstText).toHaveBeenCalledExactlyOnceWith(expect.any(Number));
+    expect(observeFirstText.mock.calls[0][0]).toBeGreaterThanOrEqual(0);
+  });
+
+  it('holds leading indentation until the first real text', async () => {
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(line(['  ']), line(['word'], { finishReason: 'STOP' })) });
+    const sink = makeSink();
+    expect(await run(sink)).toMatchObject({ status: 'SUCCEEDED' });
+    expect(sink.events).toEqual([['start', requestId, settings.providerModel], ['delta', '  '], ['delta', 'word']]);
+  });
+
+  it('records an explicit provider prompt block without starting or replaying the stream', async () => {
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(
+      'data: {"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":7}}\n\n') });
+    const sink = makeSink();
+    expect(await run(sink)).toEqual({ status: 'FAILED', usage: { source: 'observed', inputTokens: 7 } });
+    expect(sink.start).not.toHaveBeenCalled();
+  });
+
+  it('merges sparse cumulative snapshots without summing repeated counters', async () => {
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(
+      line(['one'], { usageMetadata: { promptTokenCount: 6, candidatesTokenCount: 1 } }),
+      line(['two'], { finishReason: 'STOP', usageMetadata: { candidatesTokenCount: 2, totalTokenCount: 8 } }),
+    ) });
+    expect((await run(makeSink())).usage).toEqual({ source: 'observed', inputTokens: 6, outputTokens: 2, totalTokens: 8 });
+  });
+
+  it('publishes observed counters before an incomplete stream falls into the unresolved outcome', async () => {
+    const observeUsage = vi.fn();
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(
+      line(['partial'], { usageMetadata: { promptTokenCount: 6 } })) });
+    await expect(createGeminiStreamDispatch(settings)(makeSink())({
+      requestId, credentialId, signal: new AbortController().signal, observeUsage,
+    })).rejects.toThrow('did not confirm');
+    expect(observeUsage).toHaveBeenCalledExactlyOnceWith({ inputTokens: 6, source: 'observed' });
+  });
+
+  it('keeps the provider token ceiling on a partial but usable answer', async () => {
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(line(['partial'], { finishReason: 'MAX_TOKENS' })) });
+    expect(await run(makeSink())).toMatchObject({ status: 'SUCCEEDED', finishReason: 'MAX_TOKENS' });
+  });
+
   it('reports no usage rather than inventing zeros', async () => {
     stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(line(['x'], { finishReason: 'STOP' })) });
     expect((await run(makeSink())).usage).toBeNull();
@@ -99,6 +201,14 @@ describe('createGeminiStreamDispatch()', () => {
     expect(body.destroyed).toBe(true);
   });
 
+  it.each(['a'.repeat(1050), 'é'.repeat(600)])('checks every complete line in UTF-8 bytes', async text => {
+    const body = upstreamWith(line([text], { finishReason: 'STOP' }));
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: body });
+    const sink = makeSink();
+    expect(await run(sink)).toEqual({ status: 'FAILED', usage: null });
+    expect(sink.delta).not.toHaveBeenCalled();
+  });
+
   it('bounds upstream bytes and line length', async () => {
     stores.stream.mockResolvedValueOnce({ status: 200, bodyStream: upstreamWith('x'.repeat(2000)) });
     expect(await run(makeSink())).toEqual({ status: 'FAILED', usage: null });
@@ -118,6 +228,28 @@ describe('createGeminiStreamDispatch()', () => {
 
     await expect(run(makeSink())).rejects.toThrow('Gemini stream dispatch did not confirm an outcome');
     expect(body.destroyed).toBe(true);
+  });
+
+  it('does not complete after a late provider error even if STOP was seen', async () => {
+    const body = upstreamWith(
+      line(['partial'], { finishReason: 'STOP', usageMetadata: { promptTokenCount: 5 } }),
+      'data: {"error":{"status":"INTERNAL","message":"private fixture detail"}}\n\n',
+      line(['stale delta']),
+    );
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: body });
+    const sink = makeSink();
+    expect(await run(sink)).toEqual({ status: 'FAILED', usage: { source: 'observed', inputTokens: 5 } });
+    expect(sink.delta.mock.calls).toEqual([['partial']]);
+    expect(body.destroyed).toBe(true);
+  });
+
+  it('waits for a real terminal reason after a provider placeholder', async () => {
+    const body = upstreamWith(line(['Part one'], { finishReason: 'FINISH_REASON_UNSPECIFIED' }),
+      line([' part two'], { finishReason: 'STOP' }));
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: body });
+    const sink = makeSink();
+    expect(await run(sink)).toMatchObject({ status: 'SUCCEEDED' });
+    expect(sink.delta.mock.calls).toEqual([['Part one'], [' part two']]);
   });
 
   it('treats a provider refusal as a known failure', async () => {

@@ -1,6 +1,10 @@
 // Background worker: reads persist jobs from the Redis stream and writes them to MongoDB.
 // Every write is idempotent (keyed by request_id and attempt id), so a job can be replayed safely.
 import { hostname } from 'node:os';
+import { config } from '../../config.js';
+import { persistPressureShadow } from '../persistPressureShadow.js';
+import { confirmedDeadLetterCategory, deadLetterShadow } from '../deadLetterShadow.js';
+import { readPersistAge, usageFreshnessShadow } from '../usageFreshnessShadow.js';
 import { isDeepStrictEqual } from 'node:util';
 import { getDb } from '../../db/client.js';
 import { buildGatewayUsageEvent } from '../../db/gatewayUsageEvents.js';
@@ -164,7 +168,21 @@ async function insertUsageEvents(collection, events) {
 }
 
 /** Writes jobs to MongoDB, one bulk call per collection. Safe to run again for the same jobs. */
-export async function persistJobs(jobs, { db } = {}) {
+export async function persistJobs(jobs, { db, pressure = config.gatewayDecisionShadowEnabled ? persistPressureShadow : null,
+  freshness = config.gatewayDecisionShadowEnabled ? usageFreshnessShadow : null } = {}) {
+  const started = pressure ? performance.now() : 0;
+  try {
+    await persistVerifiedJobs(jobs, db);
+  } catch (error) {
+    try { if (pressure && jobs.length) pressure.write(performance.now() - started, false); } catch { /* observation only */ }
+    throw error;
+  }
+  try { if (pressure && jobs.length) pressure.write(performance.now() - started, true); } catch { /* observation only */ }
+  try { if (freshness) for (const job of jobs) if (job.attempts.length) freshness.observe('durable', job.request_id); }
+  catch { /* observation only */ }
+}
+
+async function persistVerifiedJobs(jobs, db) {
   if (!jobs.length) return;
   const database = db ?? await getDb();
   const attemptOps = [];
@@ -220,6 +238,17 @@ export async function getPersistBacklog(redis) {
   }
 }
 
+export async function getPersistBacklogAge(redis) {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => readPersistAge(redis ?? getRedis(), PERSIST_STREAM)),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), 750); }),
+    ]);
+  } catch { return null; }
+  finally { clearTimeout(timer); }
+}
+
 function parseJob(fields) {
   try { return JSON.parse(fields[fields.indexOf('job') + 1]); } catch { return null; }
 }
@@ -239,7 +268,8 @@ async function quarantineUsageConflict(redis, id, fields, log) {
 }
 
 // One entry at a time: leave a failure pending so it is retried after the idle time, then moved to the dead stream.
-async function handle(redis, id, fields, { persistOne, log }) {
+async function handle(redis, id, fields, { persistOne, log,
+  deadShadow = config.gatewayDecisionShadowEnabled ? deadLetterShadow : null }) {
   const job = parseJob(fields);
   try {
     if (!job) throw new Error('Unreadable persist job');
@@ -252,10 +282,16 @@ async function handle(redis, id, fields, { persistOne, log }) {
     const [entry] = await redis.xpending(PERSIST_STREAM, GROUP, id, id, 1).catch(() => []);
     const deliveries = Number(entry?.[3] ?? 1);
     if (!job || deliveries >= MAX_DELIVERIES) {
-      await redis.multi()
+      const receipt = await redis.multi()
         .xadd(PERSIST_DEAD_STREAM, 'MAXLEN', '~', 10_000, '*', 'id', id, 'error', String(error?.message).slice(0, 300),
           'job', fields[fields.indexOf('job') + 1] ?? '')
         .xack(PERSIST_STREAM, GROUP, id).xdel(PERSIST_STREAM, id).exec();
+      try {
+        const confirmed = Array.isArray(receipt) && receipt.length === 3 && receipt.every(row => Array.isArray(row) && row[0] === null)
+          && typeof receipt[0][1] === 'string' && /^\d+-\d+$/.test(receipt[0][1])
+          && Number(receipt[1][1]) === 1 && Number(receipt[2][1]) === 1;
+        deadShadow?.observe(confirmed ? confirmedDeadLetterCategory(job, error) : 'unconfirmed');
+      } catch { /* observation only */ }
       log.error?.('[gateway] persist job moved to the dead stream', { id });
     } else {
       log.warn?.('[gateway] persist job failed, will retry', { id, deliveries });

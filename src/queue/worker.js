@@ -5,6 +5,9 @@ import { runGenerate } from '../services/orchestrator.js';
 import { QUEUE_NAME } from './index.js';
 import { notifyAdminWorkerFailure } from '../services/notifications.js';
 import { queueWaitDuration } from '../metrics/index.js';
+import { batchBacklogShadow } from '../gateway/batchBacklogShadow.js';
+import { batchRetryShadow, classifyBatchRetryOutcome } from '../gateway/batchRetryShadow.js';
+import { peakCapacityShadow } from '../gateway/peakCapacityShadow.js';
 import { redisEvents, getActiveRedisUrl } from '../redis/client.js';
 import { refundQuota } from '../middleware/rateLimiter.js';
 import { CREDENTIALS_UNAVAILABLE_CODE } from '../credentials/credentialFailure.js';
@@ -36,7 +39,9 @@ let _currentConcurrency = 5;
 let _workerDesired = false;
 let _workerLifecycle = Promise.resolve();
 
-export function startWorker(concurrency = 5) {
+export function startWorker(concurrency = 5, { batchShadow = config.gatewayDecisionShadowEnabled ? batchBacklogShadow : null,
+  retryShadow = config.gatewayDecisionShadowEnabled ? batchRetryShadow : null,
+  peakShadow = config.gatewayDecisionShadowEnabled ? peakCapacityShadow : null } = {}) {
   _currentConcurrency = concurrency;
   _workerDesired = true;
   if (_worker) return _worker;
@@ -50,7 +55,26 @@ export function startWorker(concurrency = 5) {
       queueWaitDuration.observe(waitTime);
 
       const { prompt, model, options, requestId, userEmail } = job.data;
-      const result = await runGenerate({ prompt, model, options, requestId, userEmail });
+      let shadowWindow;
+      try { if (batchShadow && job.data.batchId && job.attemptsMade === 0) shadowWindow = batchShadow.started(waitTime); }
+      catch { /* Shadow observations never fail a job. */ }
+      try { if (job.data.batchId && job.attemptsMade === 0) peakShadow?.batchWait(waitTime); }
+      catch { /* Capacity shadow observations never change a batch result. */ }
+      function observeBatchResult(result) {
+        try { if (retryShadow && job.data.batchId) retryShadow.observe({ attemptsMade: job.attemptsMade,
+          allowedAttempts: job.opts?.attempts ?? 1, outcome: classifyBatchRetryOutcome(result) }); }
+        catch { /* Shadow observations never change a worker result. */ }
+      }
+      let result;
+      try {
+        result = await runGenerate({ prompt, model, options, requestId, userEmail,
+          ...(shadowWindow !== undefined && { observeFirstProviderStatus(status) { batchShadow.firstProviderStatus(status, shadowWindow); } }),
+        });
+      } catch (error) {
+        observeBatchResult(null);
+        throw error;
+      }
+      observeBatchResult(result);
 
       if (result.error) {
         if (NON_RETRYABLE_CODES.has(result.code) || (result.httpStatus >= 400 && result.httpStatus < 500)) {
@@ -109,7 +133,7 @@ export function startWorker(concurrency = 5) {
       // generate (non-batch) doesn't go through this code path. Detection: the
       // batch route is the only producer that sets `batchId` in job.data.
       if (job.data?.batchId && job.data?.userEmail) {
-        refundQuota(job.data.userEmail, 1).catch(() => {});
+        refundQuota(job.data.userEmail, 1, job.data.legacyQuotaWindow).catch(() => {});
       }
     }
   });

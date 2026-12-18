@@ -18,6 +18,10 @@ const MAX_ENTRIES = 2_000;
 
 const pairs = new Map(); // `${model}|${keyId}` -> expiry ms
 const demoted = new Map(); // model -> expiry ms
+const demotionHistory = new Map(); // exact latest cooldown receipt, retained for shadow only
+const SHADOW_RECOVERY_MS = 15 * 60_000;
+const emptyOnce = new Map(); // route + request shape + model -> recent verified empty reply
+const weakReplies = new Map(); // same scope, after repeated empty replies
 
 function prune(map, now) {
   if (map.size <= MAX_ENTRIES) return;
@@ -41,14 +45,13 @@ export function markRateLimited(keyId, model, { scope = 'minute', now = Date.now
   if (typeof keyId !== 'string' || typeof model !== 'string') return 0;
   const ttl = scope === 'day' ? DAILY_COOLDOWN_MS : MINUTE_COOLDOWN_MS;
   const id = `${model}|${keyId}`;
+  const until = Math.max(pairs.get(id) ?? 0, now + ttl);
   pairs.delete(id);
-  pairs.set(id, now + ttl);
+  pairs.set(id, until);
   prune(pairs, now);
   const cooling = coolingKeyIds(model, now).length;
   if (cooling >= MODEL_DEMOTE_AFTER_KEYS) {
-    demoted.delete(model);
-    demoted.set(model, now + MODEL_DEMOTE_MS);
-    prune(demoted, now);
+    markModelFailed(model, now);
   }
   return cooling;
 }
@@ -57,8 +60,19 @@ export function markRateLimited(keyId, model, { scope = 'minute', now = Date.now
 export function markModelFailed(model, now = Date.now()) {
   if (typeof model !== 'string') return;
   demoted.delete(model);
-  demoted.set(model, now + MODEL_DEMOTE_MS);
+  const expiresAt = now + MODEL_DEMOTE_MS;
+  demoted.set(model, expiresAt);
   prune(demoted, now);
+  demotionHistory.delete(model);
+  demotionHistory.set(model, expiresAt);
+  prune(demotionHistory, now - SHADOW_RECOVERY_MS);
+}
+
+export function observedRecoveryEpoch(model, now = Date.now()) {
+  const expiry = demotionHistory.get(model);
+  if (expiry === undefined || expiry > now) return null;
+  if (expiry + SHADOW_RECOVERY_MS <= now) { demotionHistory.delete(model); return null; }
+  return expiry;
 }
 
 export function isKeyCooling(keyId, model, now = Date.now()) {
@@ -85,22 +99,37 @@ export function coolingModelCount(keyId, now = Date.now()) {
   return count;
 }
 
-export function isModelDemoted(model, now = Date.now()) {
-  return live(demoted, model, now);
+const weakKey = (model, scope) => JSON.stringify([model, scope]);
+
+export function markEmptyModelReply(model, scope, now = Date.now()) {
+  const key = weakKey(model, scope);
+  if (live(emptyOnce, key, now)) {
+    weakReplies.set(key, now + MODEL_DEMOTE_MS);
+    prune(weakReplies, now);
+  }
+  emptyOnce.set(key, now + MODEL_DEMOTE_MS);
+  prune(emptyOnce, now);
+}
+
+export function isModelDemoted(model, now = Date.now(), weakScope) {
+  return live(demoted, model, now) || (weakScope !== undefined && live(weakReplies, weakKey(model, weakScope), now));
 }
 
 /**
  * Keeps the configured order, except demoted models move behind the healthy ones.
  * Nothing is dropped, so a request can still use a demoted model as a last resort.
  */
-export function orderModels(models, now = Date.now()) {
+export function orderModels(models, now = Date.now(), weakScope) {
   const healthy = [];
   const weak = [];
-  for (const model of models) (isModelDemoted(model, now) ? weak : healthy).push(model);
+  for (const model of models) (isModelDemoted(model, now, weakScope) ? weak : healthy).push(model);
   return weak.length && healthy.length ? [...healthy, ...weak] : models;
 }
 
 export function resetProviderHealth() {
   pairs.clear();
   demoted.clear();
+  demotionHistory.clear();
+  emptyOnce.clear();
+  weakReplies.clear();
 }

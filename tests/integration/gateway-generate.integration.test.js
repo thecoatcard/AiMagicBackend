@@ -112,6 +112,203 @@ describe('POST /v1/ai/generate', () => {
     expect(mocks.execute).toHaveBeenCalledOnce();
   });
 
+  it('reports case 06 from real gateway dispatches without modifying the HTTP response or routing', async () => {
+    const { buildServer } = await import('../../src/server.js');
+    const { createGatewayWiring } = await import('../../src/gateway/gatewayWiring.js');
+    const { createRoutingShadow } = await import('../../src/gateway/routingShadow.js');
+    const { GATEWAY_CAPABILITY_PROFILES } = await import('../../src/gateway/capabilityPolicy.js');
+    const { generateContent } = await import('../../src/services/gemini.js');
+    const { modelRecommendationRoutes } = await import('../../src/routes/modelRecommendation.js');
+    const { default: Fastify } = await import('fastify');
+    const mockDecision = vi.fn(async () => ({ status: 200, data: { answers: {
+      structured: { type: 'choice', choice: 'prefer_validated_json_candidate', confidence: .9 },
+    } } }));
+    const shadow = createRoutingShadow({ decide: mockDecision });
+    const [weak, strong] = ['fixture-weak', 'fixture-strong'];
+    let assigned = strong;
+    const wiring = createGatewayWiring({ shadow, decisionRanker: null, selectCredential: async () => credentialId,
+      resolveTextModels: async () => [weak, strong], getAssignedModel: async () => assigned });
+    const instance = buildServer({ gateway: { ...wiring, profiles: GATEWAY_CAPABILITY_PROFILES } });
+    const owner = Fastify();
+    owner.addHook('onRequest', async req => { req.user = { role: req.headers.role }; });
+    owner.register(modelRecommendationRoutes, { shadow, shadowEnabled: true });
+    mocks.execute.mockImplementation(async ({ dispatch, signal }) => {
+      const result = await dispatch({ requestId, credentialId, signal, credentialKey: 'fixture-provider-secret' });
+      return { status: 'succeeded', requestId, value: result.value, credentialId, finishReason: result.finishReason };
+    });
+    let providerText = '{"a":1}', finishReason = 'STOP';
+    vi.mocked(generateContent).mockImplementation(async (_key, model) => {
+      expect(model).toBe(assigned);
+      return { status: 200, data: { candidates: [{ finishReason, content: { parts: [{ text: providerText }] } }] } };
+    });
+    const send = (i, responseFormat = 'json') => post({ instance, idempotencyKey: 'structured-' + i,
+      body: { operation: 'web_generate', model: 'text_fast', input: { text: 'private fixture prompt',
+        ...(responseFormat && { responseFormat }) } } });
+    try {
+      for (let i = 0; i < 30; i++) expect((await send(i)).statusCode).toBe(200);
+      expect(shadow.reports()[0].structuredOutput.status).toBe('insufficient_evidence');
+      expect(mockDecision).not.toHaveBeenCalled();
+      assigned = weak;
+      providerText = '{not-json}';
+      for (let i = 30; i < 60; i++) {
+        const result = await send(i);
+        expect(result.statusCode).toBe(200);
+        expect(result.json().text).toBe(providerText);
+      }
+      await shadow.flush();
+      expect(mockDecision).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(mockDecision.mock.lastCall[0])).not.toMatch(/private fixture prompt|not-json|fixture-provider-secret/);
+      finishReason = 'MAX_TOKENS';
+      expect((await send(60)).statusCode).toBe(200);
+      finishReason = 'STOP';
+      expect((await send(61, null)).statusCode).toBe(200);
+      const reportUrl = '/v1/models/gateway-routing/shadow';
+      expect((await owner.inject({ url: reportUrl, headers: { role: 'admin' } })).statusCode).toBe(403);
+      const result = await owner.inject({ url: reportUrl, headers: { role: 'owner' } });
+      expect(result.json().reports.find(row => row.shape === 4)).toMatchObject({
+        actualModel: weak, decisionStructuredOutput: 'prefer_validated_json_candidate',
+        structuredOutput: { id: 6, status: 'evaluated', baseline: 'prefer_validated_json_candidate',
+          actual: { model: weak, verified: 30, invalid: 30, unverified: 1 },
+          alternative: { model: strong, verified: 30, invalid: 0 } },
+      });
+      expect(result.json().reports.find(row => row.shape === 0)).not.toHaveProperty('structuredOutput');
+    } finally {
+      vi.mocked(generateContent).mockReset();
+      await Promise.all([instance.close(), owner.close()]);
+    }
+  });
+
+  it('reports case 07 only after measuring large PDFs and matching plain text through gateway dispatch', async () => {
+    const { buildServer } = await import('../../src/server.js');
+    const { createGatewayWiring } = await import('../../src/gateway/gatewayWiring.js');
+    const { createRoutingShadow } = await import('../../src/gateway/routingShadow.js');
+    const { createRoutingShadowStats } = await import('../../src/gateway/routingShadowStats.js');
+    const { GATEWAY_CAPABILITY_PROFILES } = await import('../../src/gateway/capabilityPolicy.js');
+    const { LARGE_PDF_BYTES } = await import('../../src/gateway/largeDocumentShadow.js');
+    const { generateContent } = await import('../../src/services/gemini.js');
+    const stats = createRoutingShadowStats();
+    const cohort = { product: 'web', operation: 'web_generate', kind: 'generate' };
+    const [weak, strong] = ['fixture-pdf-weak', 'fixture-pdf-strong'];
+    for (let i = 0; i < 29; i++) {
+      stats.observe(cohort, { model: weak, shape: 16, attemptKind: 'primary', documentOutcome: i < 4 ? 'timed_out' : 'completed' });
+      stats.observe(cohort, { model: weak, shape: 0, attemptKind: 'primary', documentOutcome: 'completed' });
+      stats.observe(cohort, { model: strong, shape: 16, attemptKind: 'primary', documentOutcome: 'completed' });
+    }
+    const decide = vi.fn(async () => ({ status: 200, data: { answers: {
+      document: { type: 'choice', choice: 'trial_large_document_candidate', confidence: .9 },
+    } } }));
+    const shadow = createRoutingShadow({ stats, decide });
+    let assigned = weak, mode = 'ok';
+    const wiring = createGatewayWiring({ shadow, decisionRanker: null, selectCredential: async () => credentialId,
+      resolveTextModels: async () => [weak, strong], getAssignedModel: async () => assigned });
+    const instance = buildServer({ gateway: { ...wiring, profiles: GATEWAY_CAPABILITY_PROFILES } });
+    mocks.execute.mockImplementation(async ({ dispatch, signal }) => {
+      try {
+        const result = await dispatch({ requestId, credentialId, signal, credentialKey: 'fixture-secret' });
+        return result.status === 'SUCCEEDED' ? { status: 'succeeded', requestId, value: result.value, credentialId }
+          : { status: 'failed', requestId };
+      } catch { return { status: 'unresolved', requestId }; }
+    });
+    vi.mocked(generateContent).mockImplementation(async () => {
+      if (mode === 'timeout') throw Object.assign(new Error('fixture'), { code: 'TIMEOUT' });
+      if (mode === 'unknown') throw Object.assign(new Error('fixture'), { code: 'ECONNRESET' });
+      return { status: 200, data: { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'unchanged' }] } }] } };
+    });
+    const large = Buffer.alloc(LARGE_PDF_BYTES, 42).toString('base64');
+    const send = (i, data) => post({ instance, idempotencyKey: 'pdf-' + i,
+      body: { operation: cohort.operation, model: 'text_fast', input: {
+        text: 'fixture-authenticated-request', ...(data && { files: [{ mimeType: 'application/pdf', data }] }),
+      } } });
+    const report = () => shadow.reports().find(row => row.documentClass === 'large_pdf');
+    try {
+      expect((await send(1)).json().text).toBe('unchanged');
+      assigned = strong;
+      expect((await send(2, large)).json().text).toBe('unchanged');
+      expect(report().largeDocument.status).toBe('insufficient_evidence');
+      assigned = weak;
+      mode = 'unknown';
+      expect((await send(3, large)).statusCode).toBe(409);
+      expect(report().largeDocument.status).toBe('insufficient_evidence');
+      expect(decide).not.toHaveBeenCalled();
+      mode = 'timeout';
+      expect((await send(4, large)).statusCode).toBe(409);
+      await shadow.flush();
+      expect(report()).toMatchObject({ actualModel: weak, decisionLargeDocument: 'trial_large_document_candidate',
+        largeDocument: { id: 7, status: 'evaluated', baseline: 'trial_large_document_candidate',
+          largePdf: { model: weak, measured: 30, timedOut: 5 }, plain: { model: weak, measured: 30, timedOut: 0 },
+          alternative: { model: strong, measured: 30, timedOut: 0 } },
+      });
+      expect(decide).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(decide.mock.lastCall[0])).not.toMatch(/fixture-authenticated-request|fixture-secret|KioqKioq/);
+      mode = 'ok';
+      expect((await send(5, 'YWJj')).statusCode).toBe(200);
+      expect(report().largeDocument.largePdf.measured).toBe(30);
+    } finally {
+      vi.mocked(generateContent).mockReset();
+      await instance.close();
+    }
+  }, 20000);
+
+  it('reports case 08 from fresh post-cooldown gateway samples and clears it on a new demotion', async () => {
+    const { buildServer } = await import('../../src/server.js');
+    const { createGatewayWiring } = await import('../../src/gateway/gatewayWiring.js');
+    const { createRoutingShadow } = await import('../../src/gateway/routingShadow.js');
+    const { createRoutingShadowStats } = await import('../../src/gateway/routingShadowStats.js');
+    const { captureRecoveryPair } = await import('../../src/gateway/modelRecoveryShadow.js');
+    const { markModelFailed, resetProviderHealth, MODEL_DEMOTE_MS } = await import('../../src/gateway/providerHealth.js');
+    const { GATEWAY_CAPABILITY_PROFILES } = await import('../../src/gateway/capabilityPolicy.js');
+    const { generateContent } = await import('../../src/services/gemini.js');
+    const [candidate, incumbent] = ['fixture-recovery', 'fixture-incumbent'];
+    const now = Date.now();
+    markModelFailed(candidate, now - MODEL_DEMOTE_MS - 500);
+    const pair = captureRecoveryPair([candidate, incumbent], { documentClass: 'plain' });
+    const stats = createRoutingShadowStats();
+    const cohort = { product: 'web', operation: 'web_generate', kind: 'generate' };
+    for (const model of [candidate, incumbent]) {
+      for (let i = 0; i < 29; i++) stats.observe(cohort, {
+        model, shape: 0, attemptKind: 'primary', session: pair.session, outcome: 'ok', elapsedMs: 30,
+      });
+    }
+    const decide = vi.fn(async () => ({ status: 200, data: { answers: {
+      recovery: { type: 'choice', choice: 'review_model_restoration', confidence: .9 },
+    } } }));
+    const shadow = createRoutingShadow({ stats, decide });
+    let assigned = incumbent;
+    const wiring = createGatewayWiring({ shadow, decisionRanker: null, selectCredential: async () => credentialId,
+      resolveTextModels: async () => [candidate, incumbent], getAssignedModel: async () => assigned });
+    const instance = buildServer({ gateway: { ...wiring, profiles: GATEWAY_CAPABILITY_PROFILES } });
+    vi.mocked(generateContent).mockResolvedValue({ status: 200, data: {
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'unchanged' }] } }],
+    } });
+    mocks.execute.mockImplementation(async ({ dispatch, signal }) => {
+      const result = await dispatch({ requestId, credentialId, signal, credentialKey: 'fixture-secret' });
+      return { status: 'succeeded', requestId, value: result.value, credentialId };
+    });
+    const send = i => post({ instance, idempotencyKey: 'recovery-' + i,
+      body: { operation: cohort.operation, model: 'text_fast', input: { text: 'fixture request' } } });
+    try {
+      expect((await send(1)).json().text).toBe('unchanged');
+      expect(shadow.reports()[0].modelRecovery.status).toBe('insufficient_evidence');
+      assigned = candidate;
+      expect((await send(2)).json().text).toBe('unchanged');
+      await shadow.flush();
+      expect(shadow.reports()[0]).toMatchObject({
+        actualModel: candidate, decisionModelRecovery: 'review_model_restoration',
+        modelRecovery: { id: 8, candidate: { model: candidate, samples: 30 }, incumbent: { model: incumbent, samples: 30 } },
+      });
+      expect(decide).toHaveBeenCalledTimes(1);
+      markModelFailed(candidate);
+      expect(shadow.reports()[0]).toMatchObject({ modelRecovery: { status: 'insufficient_evidence' }, decisionModelRecovery: null });
+      assigned = incumbent;
+      expect((await send(3)).json().text).toBe('unchanged');
+      expect(vi.mocked(generateContent).mock.lastCall[1]).toBe(incumbent);
+    } finally {
+      vi.mocked(generateContent).mockReset();
+      resetProviderHealth();
+      await instance.close();
+    }
+  });
+
   it('keeps the default server fail closed with an active installation', async () => {
     expect((await post({ instance: disabledApp })).statusCode).toBe(503);
     expectNoAdmission();

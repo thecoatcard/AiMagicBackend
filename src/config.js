@@ -90,6 +90,9 @@ export const config = {
   legacyCredentialMode: legacyCredentialMode(),
   // Turns on the new /v1/ai/generate, stream and embed wiring. Off by default.
   gatewayHttpEnabled: gatewayHttpEnabled(),
+  // Decision 2 is advisory; activation requires a provider key with Decisions API access.
+  gatewayDecisionRoutingEnabled: developerApiFlag('GATEWAY_DECISION_ROUTING_ENABLED'),
+  gatewayDecisionShadowEnabled: developerApiFlag('GATEWAY_DECISION_SHADOW_ENABLED'),
   // off = existing policy, shadow = count both, enforce = use the shared account balance.
   gatewaySharedPoolMode: process.env.GATEWAY_SHARED_POOL_MODE || 'off',
   // Turns on the new /v1/ai/live/sessions and /v1/ai/live/connect WSS relay. Off by default.

@@ -20,6 +20,7 @@ import { recordFailureRateTick, isHivemindRuntimeEnabled } from '../redis/system
 import { isHivemindEnabled, retrieveContext, storeContext, buildContextPrefix } from '../services/hivemind.js';
 import { runEmbed } from '../services/orchestrator.js';
 import { config as appConfig } from '../config.js';
+import { observeRetrievalEfficiency } from '../gateway/retrievalEfficiencyShadow.js';
 import { getRedis } from '../redis/client.js';
 import { waitForStreamDrain, watchStreamDisconnect } from './streamCancellation.js';
 import { createLegacySseUsageObserver } from './legacySseUsage.js';
@@ -177,6 +178,7 @@ export async function streamRoutes(fastify) {
         // Time-box the embedding call so a slow / retrying embed pipeline
         // never blocks SSE response start for more than 1.5s. If it doesn't
         // finish in time, skip hivemind retrieval and proceed to stream.
+        observeRetrievalEfficiency(appConfig.gatewayDecisionShadowEnabled, 'embedding_requested');
         const embedPromise = runEmbed({ text: prompt, model: appConfig.hivemindEmbeddingModel });
         let timedOut = false;
         let timer;

@@ -59,6 +59,30 @@ describe('notifications', () => {
     expect(sendEmail).not.toHaveBeenCalled();
   });
 
+  it('records eligible admin alert types without changing throttle or suppressing notification attempts', async () => {
+    const { config } = await import('../../src/config.js');
+    const { incidentCorrelationShadow } = await import('../../src/gateway/incidentCorrelationShadow.js');
+    const { shouldSendAlert } = await import('../../src/services/alertThrottle.js');
+    const observe = vi.spyOn(incidentCorrelationShadow, 'observe').mockImplementationOnce(() => { throw new Error('offline'); });
+    const prior = config.gatewayDecisionShadowEnabled;
+    config.gatewayDecisionShadowEnabled = true;
+    try {
+      await notifyAdminNoKeys();
+      expect(observe).toHaveBeenCalledExactlyOnceWith('adminNoKeys');
+      expect(sendEmail).toHaveBeenCalledExactlyOnceWith('owner@test.com', 'adminNoKeys', {});
+      shouldSendAlert.mockResolvedValueOnce(false);
+      await notifyAdminNoKeys();
+      expect(observe).toHaveBeenCalledTimes(1);
+      expect(sendEmail).toHaveBeenCalledTimes(1);
+      await notifyNewDeviceLogin('user@test.com');
+      expect(observe).toHaveBeenCalledTimes(1);
+      expect(sendEmail).toHaveBeenCalledTimes(2);
+    } finally {
+      config.gatewayDecisionShadowEnabled = prior;
+      observe.mockRestore();
+    }
+  });
+
   it('notifyAdminNoKeys should send to owner', async () => {
     await notifyAdminNoKeys();
     await new Promise(r => setTimeout(r, 10));

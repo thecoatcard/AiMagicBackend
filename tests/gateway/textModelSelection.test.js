@@ -25,6 +25,13 @@ describe('text model selection', () => {
     expect(isRecentlyRejectedModel(`m-${REJECTED_MODEL_MAX + 4}`, now)).toBe(true);
   });
 
+  it('does not demote a model for an unrelated capability after a feature-scoped rejection', () => {
+    rememberRejectedModel('fixture-primary', Date.now(), 'generate/json');
+    const models = ['fixture-primary', 'fixture-secondary'];
+    expect(selectTextModels(models, { needsInstructionOrTools: false, rejectionScope: 'stream/plain' })).toEqual(models);
+    expect(selectTextModels(models, { needsInstructionOrTools: false, rejectionScope: 'generate/json' })).toEqual(['fixture-secondary']);
+  });
+
   it('keeps the list when every model was recently rejected', () => {
     rememberRejectedModel('a');
     rememberRejectedModel('b');

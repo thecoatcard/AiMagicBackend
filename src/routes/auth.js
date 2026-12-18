@@ -8,6 +8,7 @@ import { notifyNewDeviceLogin, notifySessionInvalidated } from '../services/noti
 import { authenticate } from '../auth/middleware.js';
 import { getOrCreateUser, getUserForLogin, updatePreviousOtp } from '../db/users.js';
 import { config } from '../config.js';
+import { liveStageShadow } from '../gateway/liveStageShadow.js';
 import { isEmailAllowed } from '../db/whitelist.js';
 import { isRegistrationEnabled } from '../redis/systemConfig.js';
 import { getRedis } from '../redis/client.js';
@@ -85,7 +86,8 @@ function signInFailure(error, reply) {
   return reply.code(503).send({ error: 'Sign-in temporarily unavailable', code: 'UNAVAILABLE' });
 }
 
-export async function authRoutes(fastify, { checkCoatcardLive = async () => false } = {}) {
+export async function authRoutes(fastify, { checkCoatcardLive = async () => false,
+  stageShadow = config.gatewayDecisionShadowEnabled ? liveStageShadow : null } = {}) {
   const canCheckCoatcardLive = user => Boolean(user?.email && !user.impersonated &&
     !user.supportSession && user.sessionClient !== ADMIN_MOBILE_CLIENT && user.sessionVersion !== 'v2');
 
@@ -189,7 +191,12 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     if (request.user?.impersonated || request.user?.supportSession) {
       return reply.status(403).send({ error: 'Support sessions cannot register installations', code: 'FORBIDDEN' });
     }
-    if (request.body.purpose === 'coatcard_live') {
+    const enrollForLive = request.body.purpose === 'coatcard_live';
+    const observeEnrollment = successful => {
+      try { if (enrollForLive) stageShadow?.observe(successful ? 'enrollment_ok' : 'enrollment_failed'); }
+      catch { /* Never change enrollment based on telemetry. */ }
+    };
+    if (enrollForLive) {
       reply.header('Cache-Control', 'no-store');
       if (request.body.product !== 'coatcard') {
         return reply.code(400).send({ error: 'Invalid installation purpose', code: 'INVALID_REQUEST' });
@@ -198,6 +205,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
         return reply.code(403).send({ error: 'Installation sign-in unavailable', code: 'FORBIDDEN' });
       }
       if (!await checkCoatcardLive(request.user)) {
+        observeEnrollment(false);
         return reply.code(503).send({ error: 'Live voice temporarily unavailable', code: 'GATEWAY_UNAVAILABLE' });
       }
     }
@@ -216,6 +224,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
         action: 'installation_login',
         details: { product: request.body.product, platform: request.body.platform, installation_id: session.installation.installation_id },
       }).catch(() => {});
+      observeEnrollment(true);
       return {
         installation_id: session.installation.installation_id,
         product: session.installation.product,
@@ -227,6 +236,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
         user: { email: request.user.email, role: request.user.role, plan: request.user.plan },
       };
     } catch (error) {
+      observeEnrollment(false);
       return signInFailure(error, reply);
     }
   });

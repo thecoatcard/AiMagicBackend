@@ -79,7 +79,8 @@ function serializeResult(reply, result, kind, payload) {
   switch (result.status) {
     case 'succeeded': {
       const output = outputFields(kind, payload, result.value);
-      if (output) return { request_id: requestId, model_used: payload.model, ...output, ...(result.usage && { usage: result.usage }) };
+      if (output) return { request_id: requestId, model_used: payload.model, ...output, ...(result.usage && { usage: result.usage }),
+        ...(result.finishReason === 'MAX_TOKENS' && { truncated: true }) };
       console.warn(`[gateway] ${kind} failed: invalid_provider_response`, { requestId });
       return sendProblem(reply, 502, 'INVALID_PROVIDER_RESPONSE', 'Provider response could not be read', requestId);
     }
@@ -201,11 +202,13 @@ function registerOperation(fastify, kind, profiles, prepare) {
       if (kind === 'stream') {
         // The prepared context owns the byte, event and drain bounds.
         const { createDispatch, limits, retry, ...rest } = prepared;
-        sse = createSseStream({ reply, signal: controller.signal, limits });
+        sse = createSseStream({ reply, signal: controller.signal, limits, modelAlias: admissionRequest.payload.model });
         execution = { ...rest, dispatch: createDispatch(sse),
           ...(retry && { retry: async details => {
+            if (sse.started) return null;
             const next = await retry(details);
-            return next && { credentialId: next.credentialId, dispatch: next.createDispatch(sse) };
+            return next && { credentialId: next.credentialId, dispatch: next.createDispatch(sse),
+              ...(next.credentialExcludeIds?.length && { credentialExcludeIds: next.credentialExcludeIds }) };
           } }),
         };
       }
@@ -221,7 +224,9 @@ function registerOperation(fastify, kind, profiles, prepare) {
       if (sse?.started) {
         if (result.status === 'succeeded') {
           return await sse.finish('completed', {
-            model_used: admissionRequest.payload.model, state: 'SUCCEEDED', usage: result.usage ?? null,
+            model_used: admissionRequest.payload.model, model_alias: admissionRequest.payload.model,
+            provider_model: sse.providerModel, state: 'SUCCEEDED', usage: result.usage ?? null,
+            ...(result.finishReason === 'MAX_TOKENS' && { truncated: true }),
           });
         }
         return await sse.finish('error', streamErrorEvent(result));

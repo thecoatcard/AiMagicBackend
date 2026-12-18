@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from 'crypto';
 import { config } from '../config.js';
+import { observeRetrievalEfficiency } from '../gateway/retrievalEfficiencyShadow.js';
 import { getKey, returnKey, cooldownKey, disableKey, recordKeySuccess, recordKeyFailure, isPoolExhausted, classifyKeyFailure } from '../redis/keyPool.js';
 import { isCredentialError, settleCredentialError, CREDENTIALS_UNAVAILABLE_CODE, CREDENTIALS_UNAVAILABLE_MESSAGE } from '../credentials/credentialFailure.js';
 import { generateContent, embedContent, batchEmbedContents, generateImage } from './gemini.js';
@@ -177,7 +178,7 @@ function isTypedGenerateInputRejection(result) {
  * | Retries exhausted           | Return RETRIES_EXHAUSTED (503)                 |
  * | Other status code           | Return immediately (no retry)                  |
  */
-export async function runGenerate({ prompt, model, options = {}, requestId, userEmail, signal } = {}) {
+export async function runGenerate({ prompt, model, options = {}, requestId, userEmail, signal, observeFirstProviderStatus } = {}) {
   const reqId = requestId ?? randomUUID();
   const wallStart = Date.now();
   const deadline = Date.now() + config.maxRetryWallMs;
@@ -335,6 +336,9 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       await returnKey(key);
       return finishCancelled(currentModel, lastKeyMasked, retries);
     }
+
+    try { if (providerAttempts === 1) observeFirstProviderStatus?.(result?.status); }
+    catch { /* Shadow observations never change generation or retries. */ }
 
     // Non-JSON upstream response: treat as a transient model-level error and switch model
     if (result.parseError) {
@@ -816,6 +820,7 @@ export async function runImageGeneration({ prompt, options = {}, requestId, user
  * @returns {Promise<number[]|null>} - Embedding vector or null on failure
  */
 async function _embedForHivemind(text) {
+  observeRetrievalEfficiency(config.gatewayDecisionShadowEnabled, 'embedding_requested');
   const result = await runEmbed({ text, model: config.hivemindEmbeddingModel });
   if (result.error) {
     try { hivemindEmbeddingsTotal.inc({ operation: 'retrieve', status: 'failure' }); } catch { /* metrics outage */ }

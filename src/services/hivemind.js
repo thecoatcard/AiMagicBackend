@@ -1,6 +1,7 @@
 import Redis from 'ioredis';
 import { randomUUID } from 'crypto';
 import { config } from '../config.js';
+import { observeRetrievalEfficiency, retrievalEfficiencyShadow } from '../gateway/retrievalEfficiencyShadow.js';
 
 // ── Dedicated Redis client for hivemind ──────────────────────────────────────
 let _redis = null;
@@ -88,13 +89,16 @@ export async function storeContext(userEmail, text, vector) {
  * @param {number[]} queryVector - Embedding of the current prompt
  * @returns {Promise<string[]>}  - Array of relevant text snippets, most relevant first
  */
-export async function retrieveContext(userEmail, queryVector) {
+export async function retrieveContext(userEmail, queryVector, {
+  retrievalShadow = config.gatewayDecisionShadowEnabled ? retrievalEfficiencyShadow : null,
+} = {}) {
   const redis = getHivemindRedis();
   if (!redis) return [];
 
   try {
     // SCAN for all user keys (avoids KEYS blocking)
     const entries = [];
+    let corrupt = false;
     let cursor = '0';
     const pattern = userKeyPattern(userEmail);
 
@@ -109,12 +113,16 @@ export async function retrieveContext(userEmail, queryVector) {
           try {
             const entry = JSON.parse(val);
             if (entry.v && entry.t) entries.push(entry);
-          } catch { /* skip corrupt entries */ }
+            else corrupt = true;
+          } catch { corrupt = true; /* skip corrupt entries */ }
         }
       }
     } while (cursor !== '0');
 
-    if (entries.length === 0) return [];
+    if (entries.length === 0) {
+      if (retrievalShadow && !corrupt) observeRetrievalEfficiency(true, 'retrieval_miss', retrievalShadow);
+      return [];
+    }
 
     // Score each entry by cosine similarity
     const scored = entries.map(e => ({
@@ -129,7 +137,11 @@ export async function retrieveContext(userEmail, queryVector) {
     const threshold = config.hivemindSimThreshold ?? 0.3;
     const filtered = scored.filter(s => s.score > threshold);
     filtered.sort((a, b) => b.score - a.score);
-    return filtered.slice(0, config.hivemindTopK).map(s => s.text);
+    const snippets = filtered.slice(0, config.hivemindTopK).map(s => s.text);
+    if (retrievalShadow && (snippets.length || !corrupt)) {
+      observeRetrievalEfficiency(true, snippets.length ? 'retrieval_hit' : 'retrieval_miss', retrievalShadow);
+    }
+    return snippets;
   } catch (err) {
     console.warn('[Hivemind] retrieveContext error:', err.message);
     return [];

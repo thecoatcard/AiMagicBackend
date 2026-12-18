@@ -3,6 +3,8 @@ import { getDb } from '../../db/client.js';
 import { withRelayAudioSource } from '../../db/gatewayUsageEvents.js';
 import { groupGatewayRequests, gatewayRequestTotals, gatewayTokenTotals } from '../../db/gatewayUsageAggregation.js';
 import { reportedCoatcardAppVersion } from '../../gateway/reportedAppVersion.js';
+import { config } from '../../config.js';
+import { coverageShadowSnapshot, evaluateOpsShadow } from '../../gateway/opsShadowPlaybook.js';
 
 const PRODUCTS = new Set(['web', 'flow', 'interview', 'dictation', 'coatcard', 'api']);
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
@@ -225,6 +227,14 @@ export async function adminGatewayUsageRoutes(fastify) {
         from: from.toISOString(),
         to: to.toISOString(),
         totals,
+        ...(config.gatewayDecisionShadowEnabled && q.include_shadow === '1' && canViewReportedVersion && !filter.account_email && {
+          shadow_coverage: (() => {
+            const snapshot = coverageShadowSnapshot(totals, to.getTime());
+            if (!snapshot) return { status: 'insufficient_evidence' };
+            const { status, baseline } = evaluateOpsShadow(snapshot);
+            return { status, ...(baseline && { baseline }) };
+          })(),
+        }),
         ...((!q.product || q.product === 'coatcard') && { product_coverage: await coatcardCoverage(db, filter, from, to) }),
         by_product: byProductRaw.map(r => ({
           product: r._id,

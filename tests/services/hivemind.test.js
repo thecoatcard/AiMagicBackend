@@ -73,6 +73,22 @@ describe('hivemind service', () => {
   });
 
   describe('retrieveContext()', () => {
+    it('reports verified hit and miss but not Redis errors or corrupt context', async () => {
+      const retrievalShadow = { observe: vi.fn() };
+      mockScan.mockResolvedValueOnce(['0', []]);
+      await expect(retrieveContext('user@test.com', [1, 0], { retrievalShadow })).resolves.toEqual([]);
+      mockScan.mockResolvedValueOnce(['0', ['test-key']]);
+      mockMget.mockResolvedValueOnce([JSON.stringify({ t: 'fixture-hit', v: [1, 0] })]);
+      await expect(retrieveContext('user@test.com', [1, 0], { retrievalShadow })).resolves.toEqual(['fixture-hit']);
+      mockScan.mockResolvedValueOnce(['0', ['test-key']]);
+      mockMget.mockResolvedValueOnce(['invalid json']);
+      await expect(retrieveContext('user@test.com', [1, 0], { retrievalShadow })).resolves.toEqual([]);
+      mockScan.mockRejectedValueOnce(new Error('Redis unavailable'));
+      await expect(retrieveContext('user@test.com', [1, 0], { retrievalShadow })).resolves.toEqual([]);
+      expect(retrievalShadow.observe.mock.calls).toEqual([['retrieval_miss'], ['retrieval_hit']]);
+    });
+
+
     it('should return empty array when no entries exist', async () => {
       mockScan.mockResolvedValueOnce(['0', []]);
       const result = await retrieveContext('user@test.com', [0.1, 0.2]);

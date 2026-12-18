@@ -28,21 +28,32 @@ function assertTransition(result) {
 export async function dispatchWithSignal(dispatch, context) {
   const signal = context.signal;
   let onAbort;
+  let observedUsage = null;
+  let acceptingUsage = true;
+  const observeUsage = (sample) => {
+    if (!acceptingUsage || signal.aborted || sample?.source !== 'observed') return;
+    try {
+      const normalized = normalizeGatewayUsage(sample);
+      observedUsage = Object.fromEntries(Object.entries(normalized).map(([key, value]) =>
+        [key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()), value]));
+    } catch { /* Invalid partial telemetry does not change the provider outcome. */ }
+  };
   const interrupted = new Promise((_, reject) => {
     onAbort = () => reject(new Error('Gateway dispatch interrupted'));
     signal.addEventListener('abort', onAbort, { once: true });
   });
   try {
     if (signal.aborted) return { status: STATE.CANCELLED };
-    const invoke = async () => dispatch(context);
+    const invoke = async () => dispatch({ ...context, observeUsage });
     const outcome = await Promise.race([invoke(), interrupted]);
     if (outcome?.status === STATE.SUCCEEDED || outcome?.status === STATE.FAILED) return outcome;
   } catch {
     // Once dispatched, transport, adapter and cancellation errors are ambiguous.
   } finally {
+    acceptingUsage = false;
     signal.removeEventListener('abort', onAbort);
   }
-  return { status: STATE.UNRESOLVED };
+  return { status: STATE.UNRESOLVED, ...(observedUsage && { usage: observedUsage }) };
 }
 
 async function persistOutcome({ admission, attempt, attemptNumber, credentialId, outcome, latencyMs, retryPlanned }) {
@@ -89,7 +100,7 @@ export async function flushGatewayReleases() {
  * Unknown outcomes stay fenced so the provider is never replayed blindly.
  */
 export async function executeGatewayRequest({
-  request, reservation, credentialId, maxProviderMs, signal, dispatch, retry, releaseConcurrencyOnDisconnect = false,
+  request, reservation, credentialId, maxProviderMs, signal, dispatch, retry, credentialExcludeIds = [], releaseConcurrencyOnDisconnect = false,
 }) {
   const { credential_id: normalizedCredential } = gatewayUsageScope({ ...request, credentialId });
   if (!Number.isInteger(maxProviderMs) || maxProviderMs < 1 || maxProviderMs > 2_147_483_647) {
@@ -156,11 +167,12 @@ export async function executeGatewayRequest({
     lease = { ...scope, leaseToken };
     // The first key lease does not depend on the admission state write, so it is taken
     // while that write runs. One database round trip less before the provider call.
-    const takeLease = credentialId => sharedProviderPool.acquire({
+    const takeLease = (credentialId, excludeIds = []) => sharedProviderPool.acquire({
       credentialId, product: admission.product, ttlMs: maxProviderMs,
+      ...(excludeIds.length && { excludeIds }),
     });
     const firstWanted = gatewayUsageScope({ ...request, credentialId: normalizedCredential }).credential_id;
-    const firstLease = takeLease(firstWanted);
+    const firstLease = takeLease(firstWanted, credentialExcludeIds);
     try {
       // One write records the reservation and claims dispatch: one round trip, not two.
       assertTransition(await claimAdmissionReservationAndDispatch({ requestId, leaseToken }));
@@ -175,7 +187,7 @@ export async function executeGatewayRequest({
       timing.attempts = attemptNumber;
       mark = performance.now();
       const wantedCredential = gatewayUsageScope({ ...request, credentialId: candidate.credentialId }).credential_id;
-      credentialLease = attemptNumber === 1 ? await firstLease : await takeLease(wantedCredential);
+      credentialLease = attemptNumber === 1 ? await firstLease : await takeLease(wantedCredential, candidate.credentialExcludeIds);
       if (!credentialLease) {
         const finalState = attemptNumber === 1 ? STATE.CANCELLED : STATE.FAILED;
         assertTransition(await transitionAdmission({ requestId, from: STATE.DISPATCHING, to: finalState }));
@@ -219,6 +231,7 @@ export async function executeGatewayRequest({
           next = await retry({
             attemptNumber, providerStatus: outcome.providerStatus, providerErrorClass: outcome.providerErrorClass,
             providerRateScope: outcome.providerRateScope, credentialId: candidateCredential,
+            ...(outcome.retryReason && { retryReason: outcome.retryReason }),
           });
         }
         catch { next = null; }
@@ -240,7 +253,8 @@ export async function executeGatewayRequest({
         releaseConcurrencyOnDisconnect && signal?.aborted === true;
       if (outcome.status === STATE.SUCCEEDED) {
         const usage = normalizeGatewayUsage(outcome.usage);
-        return { status: 'succeeded', requestId, value: outcome.value, ...(usage && { usage }) };
+        return { status: 'succeeded', requestId, value: outcome.value, ...(usage && { usage }),
+          ...(outcome.finishReason === 'MAX_TOKENS' && { finishReason: 'MAX_TOKENS' }) };
       }
       return { status: outcome.status.toLowerCase(), requestId };
     }
