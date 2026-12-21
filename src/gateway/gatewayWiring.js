@@ -9,7 +9,7 @@ import { createGeminiTextDispatch } from './geminiTextAdapter.js';
 import { isMappedTool } from './geminiRequestOptions.js';
 import { PROVIDER_ERROR_CLASS as ERROR_CLASS } from './providerErrors.js';
 import {
-  coolingKeyIds, coolingModelCount, isKeyCooling, isModelDemoted, markEmptyModelReply, markModelFailed, markRateLimited, orderModels,
+  coolingKeyIds, coolingModelCount, isKeyCooling, isModelDemoted, markEmptyModelReply, markStreamFailure, markModelFailed, markRateLimited, orderModels,
 } from './providerHealth.js';
 import { providerModelFamily, rememberRejectedModel, selectTextModels } from './textModelSelection.js';
 import { decodedBase64Bytes } from './requestContract.js';
@@ -198,7 +198,7 @@ export function createGatewayWiring({
       return id && !exclusions.includes(id) ? id : null;
     };
     function candidate(model, id, exclusions, attemptKind = 'primary', observedCooling) {
-      const result = { ...build(model, id), ...(exclusions.length && { credentialExcludeIds: exclusions }) };
+      const result = { ...build(model, id, weakScope), ...(exclusions.length && { credentialExcludeIds: exclusions }) };
       if (!shadow) return result;
       const wantsStructured = context.responseFormat === 'json';
       const documentClass = documentSizeClass(context);
@@ -309,6 +309,7 @@ export function createGatewayWiring({
           serverRetried = true;
           rotate = true;
         }
+        if (retryReason === 'stream_error') rotate = false;
         if (rotate && tried.size < MAX_KEYS_PER_MODEL) {
           const exclusions = avoid(models[modelIndex], [...tried]);
           const nextId = await approvedPick(exclusions);
@@ -413,7 +414,8 @@ export function createGatewayWiring({
       const { maxEvents, maxEventBytes, maxStreamBytes, drainTimeoutMs, maxUpstreamBytes, maxLineBytes } = profile.stream;
       const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
         fastPathEnabled, signal,
-        build: (providerModel, credentialId) => ({ credentialId, createDispatch: createGeminiStreamDispatch({
+        build: (providerModel, credentialId, scope) => ({ credentialId, createDispatch: createGeminiStreamDispatch({
+          onStreamFailure: input.operation === 'flow_chat' ? () => markStreamFailure(providerModel, scope) : undefined,
           providerModel,
           text: input.input.text,
           maxOutputTokens: profile.maxOutputTokens,

@@ -101,6 +101,11 @@ export function coolingModelCount(keyId, now = Date.now()) {
 
 const weakKey = (model, scope) => JSON.stringify([model, scope]);
 
+export function markStreamFailure(model, scope, now = Date.now()) {
+  weakReplies.set(weakKey(model, scope), now + 5 * MINUTE_COOLDOWN_MS);
+  prune(weakReplies, now);
+}
+
 export function markEmptyModelReply(model, scope, now = Date.now()) {
   const key = weakKey(model, scope);
   if (live(emptyOnce, key, now)) {

@@ -361,3 +361,22 @@ describe('createGeminiStreamDispatch()', () => {
     await expect(run(sink)).rejects.toThrow('did not confirm');
   });
 });
+
+it.each([
+  [503, false, true, true],
+  [503, true, true, false],
+  [400, false, false, false],
+])('handles Flow stream error %i after visible text %s', async (code, visible, cool, retry) => {
+  const onStreamFailure = vi.fn();
+  const log = { warn: vi.fn() };
+  const sink = makeSink();
+  const bodyStream = upstreamWith(visible ? line(['partial']) : '', 'data: ' + JSON.stringify({ error: { code, message: secret } }) + '\n\n');
+  stores.stream.mockResolvedValue({ status: 200, bodyStream });
+  const outcome = await createGeminiStreamDispatch({ ...settings, onStreamFailure, log })(sink)({
+    requestId, credentialId, signal: new AbortController().signal,
+  });
+  expect(outcome).toMatchObject({ status: 'FAILED', providerStatus: code });
+  expect(Boolean(outcome.retryable)).toBe(retry);
+  expect(onStreamFailure).toHaveBeenCalledTimes(Number(cool));
+  expect(JSON.stringify(log.warn.mock.calls)).not.toContain(secret);
+});

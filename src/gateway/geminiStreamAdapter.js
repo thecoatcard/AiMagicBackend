@@ -48,7 +48,7 @@ function positive(value, name, max) {
  * Only first-candidate visible text and bounded usage counters leave the adapter.
  */
 export function createGeminiStreamDispatch({
-  providerModel, text, maxOutputTokens, maxUpstreamBytes, maxLineBytes, request, useCachedCredential = false, log = console,
+  providerModel, text, maxOutputTokens, maxUpstreamBytes, maxLineBytes, request, onStreamFailure, useCachedCredential = false, log = console,
 }) {
   if (typeof providerModel !== 'string' || !MODEL_ID.test(providerModel)) {
     throw new TypeError('providerModel must be a Gemini model identifier');
@@ -165,7 +165,11 @@ export function createGeminiStreamDispatch({
           usage = { ...usage, ...newUsage };
           context.observeUsage?.(usage);
         }
-        if (chunk?.error != null) throw Object.assign(new Error('Provider ended the stream with an error'), { code: 'PROVIDER_STREAM_ERROR' });
+        if (chunk?.error != null) {
+          const status = chunk.error.code;
+          const providerStatus = Number.isInteger(status) && status >= 400 && status <= 599 ? status : undefined;
+          throw Object.assign(new Error('Provider ended the stream with an error'), { code: 'PROVIDER_STREAM_ERROR', providerStatus });
+        }
         const candidate = Array.isArray(chunk?.candidates) ? chunk.candidates[0] : null;
         const block = chunk?.promptFeedback?.blockReason;
         if (typeof block === 'string' && block && block !== 'BLOCK_REASON_UNSPECIFIED') {
@@ -258,6 +262,17 @@ export function createGeminiStreamDispatch({
         await finishEvent(); // Preserve compatibility with a complete final JSON event at clean EOF.
       } catch (error) {
         if (error !== trailingDeadline || (!finished && !refused) || signal.aborted) {
+          if (error?.code === 'PROVIDER_STREAM_ERROR' && onStreamFailure) {
+            const { providerStatus } = error;
+            // Never replay visible output or log provider messages that may contain prompt text.
+            log.warn('[gateway] stream failed: provider_stream_error', {
+              requestId: context.requestId, model: providerModel, providerStatus, hasVisibleText, received,
+            });
+            const transient = providerStatus === undefined || [500, 502, 503, 504].includes(providerStatus);
+            if (transient) onStreamFailure();
+            return { status: 'FAILED', usage, providerStatus,
+              ...(transient && !hasVisibleText && !usage && { retryable: true, retryReason: 'stream_error' }) };
+          }
           // Our own bounds stop the upstream request and are a known failure.
           if (OWN_STOPS.has(error?.code)) {
             log.warn(`[gateway] stream failed: ${error.code.toLowerCase()}`, { requestId: context.requestId, model: providerModel });
