@@ -22,7 +22,7 @@ const PENDING = new Set(['ADMITTED', 'RESERVED', 'DISPATCHING']);
 const TERMINAL = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED']);
 const QUOTA_REASONS = new Set(['requests', 'tokens', 'concurrent', 'recovering']);
 
-function parseBody(body, kind) {
+function parseBody(body, kind, product) {
   if (!body || typeof body !== 'object' || Array.isArray(body) ||
       Object.keys(body).some(key => !BODY_FIELDS.has(key))) return null;
   const { operation, model, input, tools = [] } = body;
@@ -42,7 +42,7 @@ function parseBody(body, kind) {
         text.trim().length === 0 || text.length > MAX_SPEAK_CHARS) return null;
     return { operation, model, input: { text } };
   }
-  const parsedInput = parseGenerateInput(input);
+  const parsedInput = parseGenerateInput(input, { providerContext: product === 'flow' });
   if (!parsedInput || !Array.isArray(tools) || tools.length > 16 ||
       !Array.from(tools).every(tool => typeof tool === 'string' && LABEL.test(tool)) ||
       new Set(tools).size !== tools.length) return null;
@@ -142,7 +142,7 @@ function admitRequest(request, reply, kind, profiles, prepare) {
     return null;
   }
   const idempotencyKey = request.headers['idempotency-key'];
-  const input = parseBody(request.body, kind);
+  const input = parseBody(request.body, kind, user.product);
   if (typeof idempotencyKey !== 'string' || !IDEMPOTENCY_KEY.test(idempotencyKey) || !input) {
     sendProblem(reply, 400, 'INVALID_REQUEST', 'A valid request body and Idempotency-Key header are required');
     return null;

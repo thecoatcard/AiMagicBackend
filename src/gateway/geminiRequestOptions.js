@@ -28,7 +28,7 @@ function providerTools(names) {
 export function buildProviderOptions({ maxOutputTokens, request = {} }) {
   const { systemInstruction, history, images, files, temperature, thinkingBudget, responseFormat, tools } = request;
   return {
-    maxOutputTokens,
+    ...(maxOutputTokens !== null && { maxOutputTokens }),
     ...(systemInstruction !== undefined && { systemInstruction }),
     ...(history?.length > 0 && { history: history.map(({ role, text }) => ({ role, text })) }),
     ...(images?.length > 0 && { images: images.map(({ mimeType, data }) => ({ type: 'base64', mimeType, data })) }),

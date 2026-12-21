@@ -46,7 +46,7 @@ const MIN_FILE_TOKENS = 2048;
  *   files  = text/plain: ceil(decoded bytes / 3), like text. PDF: ceil(decoded
  *            bytes / 64), at least 2048 (a PDF page is about 258 tokens and
  *            rarely under 16 KiB, so this over-counts).
- *   output = the profile's maxOutputTokens (the client cannot ask for more).
+ *   output = profile cap or reservation estimate for provider-managed output.
  * Embeddings have no output tokens. Observed provider usage is stored later;
  * this number only decides whether a request fits the window.
  */
@@ -55,7 +55,7 @@ export function estimateTokens(profile, input) {
   if (input.systemInstruction) texts.push(input.systemInstruction);
   for (const turn of input.history ?? []) texts.push(turn.text);
   const bytes = texts.reduce((sum, text) => sum + Buffer.byteLength(text, 'utf8'), 0);
-  const output = profile.kind === 'embed' ? 0 : profile.maxOutputTokens;
+  const output = profile.kind === 'embed' ? 0 : (profile.maxOutputTokens ?? profile.outputReservationTokens);
   const images = (input.images?.length ?? 0) * IMAGE_TOKENS;
   let files = 0;
   for (const file of input.files ?? []) {

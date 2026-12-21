@@ -54,7 +54,7 @@ export function createGeminiStreamDispatch({
     throw new TypeError('providerModel must be a Gemini model identifier');
   }
   if (typeof text !== 'string' || text.trim().length === 0) throw new TypeError('text is required');
-  positive(maxOutputTokens, 'maxOutputTokens', MAX_OBSERVED_TOKEN_COUNT);
+  if (maxOutputTokens !== null) positive(maxOutputTokens, 'maxOutputTokens', MAX_OBSERVED_TOKEN_COUNT);
   positive(maxUpstreamBytes, 'maxUpstreamBytes', 64 * 1024 * 1024);
   positive(maxLineBytes, 'maxLineBytes', 4 * 1024 * 1024);
 

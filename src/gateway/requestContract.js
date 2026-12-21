@@ -8,7 +8,7 @@ export const GENERATE_INPUT_FIELDS = new Set([
   'text', 'systemInstruction', 'history', 'images', 'files', 'temperature', 'thinkingBudget', 'responseFormat',
 ]);
 
-// Hard caps that no profile may exceed. Profiles set lower values.
+// Default parser bounds. Flow text uses the HTTP body bound for context.
 export const CONTRACT_CAPS = Object.freeze({
   systemInstructionBytes: 16 * KIB,
   historyTurns: 100,
@@ -63,8 +63,8 @@ function parseAttachments(list, allowedMimeTypes) {
   return items;
 }
 
-function parseHistory(list) {
-  if (!Array.isArray(list) || list.length === 0 || list.length > CONTRACT_CAPS.historyTurns) return null;
+function parseHistory(list, providerContext) {
+  if (!Array.isArray(list) || list.length === 0 || (!providerContext && list.length > CONTRACT_CAPS.historyTurns)) return null;
   const turns = [];
   for (const turn of list) {
     if (!isPlainObject(turn) || !hasOnlyKeys(turn, ['role', 'text']) ||
@@ -78,17 +78,17 @@ function parseHistory(list) {
  * Validates and copies the generate/stream `input`. Returns null for anything
  * unknown or malformed. Only listed fields are copied (nothing is passed through).
  */
-export function parseGenerateInput(input) {
+export function parseGenerateInput(input, { providerContext = false } = {}) {
   if (!isPlainObject(input) || !Object.keys(input).every(key => GENERATE_INPUT_FIELDS.has(key))) return null;
   if (!hasText(input.text)) return null;
   const parsed = { text: input.text };
 
   if (Object.hasOwn(input, 'systemInstruction')) {
-    if (!systemInstructionFits(input.systemInstruction)) return null;
+    if (providerContext ? !hasText(input.systemInstruction) : !systemInstructionFits(input.systemInstruction)) return null;
     parsed.systemInstruction = input.systemInstruction;
   }
   if (Object.hasOwn(input, 'history')) {
-    const history = parseHistory(input.history);
+    const history = parseHistory(input.history, providerContext);
     if (!history) return null;
     parsed.history = history;
   }

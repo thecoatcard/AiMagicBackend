@@ -57,8 +57,8 @@ describe('createLiveCleanup', () => {
     await cleanup.run({ handle, system: 'é'.repeat(4097), transcript: 'ok' });
     await cleanup.run({ handle, system: 'Fix.', transcript: 'x'.repeat(16384) });
     await cleanup.run({ handle, system: 'Fix.', transcript: 'ok', signal: AbortSignal.abort() });
-    expect(prepare).not.toHaveBeenCalled();
+    expect(prepare).toHaveBeenCalledTimes(2);
     await cleanup.run({ handle, system: 'é'.repeat(4096), transcript: 'ok' });
-    expect(prepare).toHaveBeenCalledOnce();
+    expect(prepare).toHaveBeenCalledTimes(3);
   });
 });

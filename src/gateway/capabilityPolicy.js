@@ -119,6 +119,26 @@ function operation(className, tools = []) {
   };
 }
 
+// Flow text length is bounded by the HTTP envelope and provider context.
+function flowText(className, tools) {
+  const profile = operation(className, tools);
+  profile.outputReservationTokens = profile.maxOutputTokens;
+  profile.maxOutputTokens = null;
+  profile.maxInputBytes = Number.MAX_SAFE_INTEGER;
+  Object.assign(profile.context, {
+    maxHistoryTurns: Number.MAX_SAFE_INTEGER, maxHistoryBytes: Number.MAX_SAFE_INTEGER,
+    maxSystemBytes: Number.MAX_SAFE_INTEGER,
+  });
+  profile.maxProviderMs = 600_000;
+  profile.leaseTtlSeconds = profile.maxProviderMs / 1000 + 10;
+  profile.maxResponseBytes = 2 * MIB;
+  if (profile.stream) Object.assign(profile.stream, {
+    maxEvents: Number.MAX_SAFE_INTEGER, maxEventBytes: 4 * MIB,
+    maxStreamBytes: Number.MAX_SAFE_INTEGER, maxUpstreamBytes: 64 * MIB, maxLineBytes: 4 * MIB,
+  });
+  return profile;
+}
+
 function deepFreeze(value) {
   if (value && typeof value === 'object') {
     Object.values(value).forEach(deepFreeze);
@@ -140,11 +160,11 @@ export const GATEWAY_CAPABILITY_PROFILES = deepFreeze({
     web_embed: operation('embed'),
   },
   flow: {
-    flow_chat: operation('stream', [TOOL_SEARCH]),
-    flow_solve: operation('long'),
-    flow_ask: operation('long', [TOOL_SEARCH]),
-    flow_cleanup: operation('short'),
-    flow_command: operation('short'),
+    flow_chat: flowText('stream', [TOOL_SEARCH]),
+    flow_solve: flowText('long'),
+    flow_ask: flowText('long', [TOOL_SEARCH]),
+    flow_cleanup: flowText('short'),
+    flow_command: flowText('short'),
     flow_speak: operation('speak'),
   },
   interview: {
@@ -187,7 +207,11 @@ export function assertValidGatewayProfiles(profiles) {
       if (!profile.models.length || profile.models.some(alias => typeof profile.providerModels[alias] !== 'string')) {
         throw new Error(`${where}: every alias needs a provider model`);
       }
-      for (const field of PROFILE_NUMBERS) if (!positiveInt(profile[field])) throw new Error(`${where}: ${field}`);
+      for (const field of PROFILE_NUMBERS) {
+        if (product === 'flow' && field === 'maxOutputTokens' && profile[field] === null &&
+            positiveInt(profile.outputReservationTokens)) continue;
+        if (!positiveInt(profile[field])) throw new Error(`${where}: ${field}`);
+      }
       for (const field of ['requests', 'tokens', 'concurrent']) {
         if (!positiveInt(profile.limits[field])) throw new Error(`${where}: limits.${field}`);
       }

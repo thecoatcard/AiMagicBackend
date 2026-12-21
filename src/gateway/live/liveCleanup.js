@@ -28,7 +28,7 @@ export function createLiveCleanup({ prepare, profiles = GATEWAY_CAPABILITY_PROFI
       const operation = CLEANUP_OPERATION[handle.operation];
       if (!operation || signal?.aborted) return null;
       const text = `${TRANSCRIPT_OPEN}\n${transcript.split(TRANSCRIPT_CLOSE).join('')}\n${TRANSCRIPT_CLOSE}`;
-      const parsed = parseGenerateInput({ text, systemInstruction: system, temperature: 0 });
+      const parsed = parseGenerateInput({ text, systemInstruction: system, temperature: 0 }, { providerContext: handle.product === 'flow' });
       if (!parsed) return null;
       const user = { email: handle.accountEmail, installationId: handle.installationId, product: handle.product };
       const input = { operation, model: MODEL, input: parsed, tools: [] };

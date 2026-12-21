@@ -230,7 +230,7 @@ describe('gateway wiring', () => {
       maxProviderMs: profile.maxProviderMs,
       reservation: {
         limits: profile.limits,
-        units: { requests: 1, tokens: 2 + profile.maxOutputTokens, concurrent: 1 },
+        units: { requests: 1, tokens: 2 + profile.outputReservationTokens, concurrent: 1 },
         quotaTtlSeconds: 3600,
         leaseTtlSeconds: profile.leaseTtlSeconds,
       },
@@ -504,10 +504,10 @@ describe('gateway wiring', () => {
     expect(selectCredential).not.toHaveBeenCalled();
   });
 
-  it('estimates tokens conservatively from bytes and the output cap', () => {
+  it('estimates tokens from bytes and the Flow output reservation', () => {
     const generate = profiles.flow.flow_cleanup;
-    expect(estimateTokens(generate, { text: 'a'.repeat(300) })).toBe(100 + generate.maxOutputTokens);
-    expect(estimateTokens(generate, { text: '€'.repeat(10) })).toBe(10 + generate.maxOutputTokens);
+    expect(estimateTokens(generate, { text: 'a'.repeat(300) })).toBe(100 + generate.outputReservationTokens);
+    expect(estimateTokens(generate, { text: '€'.repeat(10) })).toBe(10 + generate.outputReservationTokens);
     expect(estimateTokens(profiles.web.web_embed, { texts: ['abc', 'def'] })).toBe(2);
   });
 });
