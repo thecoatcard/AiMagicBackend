@@ -66,7 +66,7 @@ export function previewSchedule(instruction, timezone, now=new Date()){
   const [,action,whenRaw]=match,when=whenRaw.toLowerCase();
   let schedule;
   if(/^(daily|every (?:day|morning|evening|night))$/.test(when)){
-    if((when.endsWith('morning')&&hour>=12)||(when.endsWith('evening')&&(hour<17||hour>23)))throw invalid('The time conflicts with the requested part of day.');
+    if((when.endsWith('morning')&&hour>=12)||(when.endsWith('evening')&&(hour<17||hour>23))||(when.endsWith('night')&&hour>=6&&hour<20))throw invalid('The time conflicts with the requested part of day.');
     schedule={kind:'daily',time};
   }else{
     const weekday=WEEKDAYS.findIndex(day=>when.endsWith(day));

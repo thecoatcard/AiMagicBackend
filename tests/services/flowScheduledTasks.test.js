@@ -63,7 +63,7 @@ describe('schedule parser',()=>{
     expect(previewSchedule("Summarize today's India news every day at 08:00",'UTC',t).scope).toEqual({kind:'cloud_read',app:'web',operation:'india_daily_news',region:'IN',period:'today',limit:6});
     expect(()=>previewSchedule('Find news about any stocks every day at 08:00','UTC',t)).toThrow();
     expect(()=>previewSchedule('On my PC, delete files every evening at 8 PM','UTC',t)).toThrow();
-    for(const text of ['Send an email every evening at 8 PM','Check my job application emails every evening at 8','Check my job application emails at 8 PM','Check my job application emails every evening at 8 AM','Remind me to read on 2026-02-31 at 09:30'])expect(()=>previewSchedule(text,'UTC',t)).toThrow();
+    for(const text of ['Send an email every evening at 8 PM','Check my job application emails every evening at 8','Check my job application emails at 8 PM','Check my job application emails every evening at 8 AM','Check my job application emails every night at 8 AM','Remind me to read on 2026-02-31 at 09:30'])expect(()=>previewSchedule(text,'UTC',t)).toThrow();
   });
   it('spring gap moves to first valid time; fall fold executes earliest once',()=>{
     const s={kind:'daily',time:'02:30'};
@@ -83,6 +83,26 @@ describe('durable scheduler',()=>{
     await expect(h.store.history(other.accountId,t.id)).rejects.toMatchObject({statusCode:404});
     await expect(h.store.pause(other.accountId,t.id)).rejects.toMatchObject({statusCode:404});
     expect(h.db.collection('flow_scheduled_tasks').docs.get(t.id).connectionId).toBe('owned-private');
+  });
+  it('rejects a stale displayed occurrence, while exact idempotent replay works after it passes',async()=>{
+    const h=fixture(),instruction='Check my job application emails every evening at 8 PM';
+    const expectedNextRunAt=previewSchedule(instruction,'Asia/Kolkata',h.clock.get()).nextRunAt;
+    const input={instruction,timezone:'Asia/Kolkata',confirmed:true,clientRequestId:'preview-confirm',expectedNextRunAt};
+    const t=await h.store.create(owner,input);
+    expect(t.nextRunAt).toBe(expectedNextRunAt);
+    h.clock.advance(24*60*60_000);
+    expect((await h.store.create(owner,input)).id).toBe(t.id);
+    await expect(h.store.create(owner,{...input,clientRequestId:'new-stale'})).rejects.toMatchObject({code:'TASK_PREVIEW_CHANGED'});
+    expect((await h.store.list(owner.accountId))).toHaveLength(1);
+    await expect(h.store.create(owner,{...input,clientRequestId:'wrong-date',expectedNextRunAt:'2026-12-31T14:30:00.000Z'})).rejects.toMatchObject({code:'TASK_PREVIEW_CHANGED'});
+    expect(h.verify).toHaveBeenCalledTimes(1);
+  });
+  it('rejects tomorrow preview that crosses local midnight before confirmation',async()=>{
+    const h=fixture(),instruction='Remind me to review notes tomorrow at 9 AM';
+    const expectedNextRunAt=previewSchedule(instruction,'Asia/Kolkata',h.clock.get()).nextRunAt;
+    h.clock.advance(6*3600_000);
+    await expect(h.store.create(owner,{instruction,timezone:'Asia/Kolkata',confirmed:true,clientRequestId:'relative',expectedNextRunAt},{resolveDevice:async()=> 'device-a'})).rejects.toMatchObject({code:'TASK_PREVIEW_CHANGED'});
+    expect(await h.store.list(owner.accountId)).toEqual([]);
   });
   it('public India news is a bounded cloud read without a private connection',async()=>{
      const h=fixture(),t=await h.create(owner,"Summarize today's India news every evening at 8 PM");

@@ -56,9 +56,12 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     ]);
   }
   async function create(owner,input,{resolveDevice}={}){
-    const {tasks}=await coll();const {instruction,timezone,clientRequestId,confirmed}=input??{};
+    const {tasks}=await coll();const {instruction,timezone,clientRequestId,confirmed,expectedNextRunAt}=input??{};
     if(confirmed!==true||typeof clientRequestId!=='string'||! /^[A-Za-z0-9._:-]{1,100}$/.test(clientRequestId))throw invalid('Confirm the task preview and use a valid request ID.');
-    const payloadHash=hash(instruction,timezone);
+    // New clients confirm the exact displayed occurrence, not just relative words.
+    // Keep legacy request hashes stable for retries from previous app versions.
+    if(expectedNextRunAt!==undefined&&(typeof expectedNextRunAt!=='string'||!Number.isFinite(Date.parse(expectedNextRunAt))||new Date(expectedNextRunAt).toISOString()!==expectedNextRunAt))throw invalid('Preview the schedule before confirming.');
+    const payloadHash=expectedNextRunAt===undefined?hash(instruction,timezone):hash(instruction,timezone,expectedNextRunAt);
     async function deviceBinding(){
       const id=await resolveDevice?.();
       if(typeof id!=='string'||!id||id.length>100)throw err(401,'VERIFIED_DEVICE_REQUIRED','Create device tasks from a signed-in Flow installation.');
@@ -71,7 +74,11 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     }
     let existing=await tasks.findOne({accountId:owner.accountId,clientRequestId},read);
     if(existing)return replay(existing);
-    const p=previewSchedule(instruction,timezone,now()),id=randomUUID();
+    const previewChanged=()=>err(409,'TASK_PREVIEW_CHANGED','The next run time changed. Preview the schedule again before confirming.');
+    const createTime=now();
+    if(expectedNextRunAt!==undefined&&new Date(expectedNextRunAt)<=createTime)throw previewChanged();
+    const p=previewSchedule(instruction,timezone,createTime),id=randomUUID();
+    if(expectedNextRunAt!==undefined&&p.nextRunAt!==expectedNextRunAt)throw previewChanged();
     let connectionId,deviceInstallationId;
     if(p.scope.kind==='device')deviceInstallationId=await deviceBinding();
     if(p.scope.kind==='cloud_read'&&p.scope.app==='gmail'){
