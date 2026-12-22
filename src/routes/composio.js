@@ -269,8 +269,9 @@ function accountIsPrivate(matches, item) {
   return typeof id === 'string' && matches.get(item?.slug)?.has(id) === true;
 }
 
-async function exactToolkit(session, toolkit) {
-  const signal = AbortSignal.timeout(5_000);
+async function exactToolkit(session, toolkit, { signal: outerSignal } = {}) {
+  const deadline = AbortSignal.timeout(5_000);
+  const signal = outerSignal ? AbortSignal.any([outerSignal, deadline]) : deadline;
   const seen = new Set();
   let cursor, match;
   for (let index = 0; index < 3; index++) {
@@ -732,3 +733,6 @@ export async function composioRoutes(fastify, { client: injectedClient,
     });
   });
 }
+
+// Internal, reusable broker policy checks. They expose no HTTP endpoint.
+export { composio, assertPrivateSession, exactToolkit, toolkitConnectionState, useExplicitLegacyExecution, readOnlyMetadata, composioStatus };
