@@ -19,7 +19,7 @@ const cleanRun=r=>({id:r.id,taskId:r.taskId,scheduledAt:ISO(r.scheduledAt),statu
   createdAt:ISO(r.createdAt),finishedAt:ISO(r.finishedAt),unread:r.unread===true});
 const cleanTask=(t,unreadCount=0)=>({id:t.id,title:t.title,instruction:t.instruction,timezone:t.timezone,schedule:t.schedule,scope:t.scope,status:t.status,
   nextRunAt:ISO(t.nextRunAt),createdAt:ISO(t.createdAt),updatedAt:ISO(t.updatedAt),unreadCount,
-  ...(t.scope.kind==='device'&&{deviceBound:typeof t.deviceInstallationId==='string',deviceAssignment:'creator'})});
+  ...(t.scope?.kind==='device'&&{deviceBound:typeof t.deviceInstallationId==='string',deviceAssignment:'creator'})});
 function finishRun(r,outcome,now){
   const status=TERMINAL.has(outcome?.status)?outcome.status:'unknown';
   return {...r,status,summary:safeText(outcome?.summary)||'No confirmed result.',error:safeText(outcome?.error,500)||null,

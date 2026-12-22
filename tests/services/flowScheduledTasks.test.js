@@ -125,6 +125,14 @@ describe('durable scheduler',()=>{
     const locked=await h.store.lock(queued[0]);
     expect(locked).not.toBeNull();
   });
+  it('missing saved scope is paused and readable in task history instead of crashing the dashboard',async()=>{
+    const h=fixture(),t=await h.create();
+    h.db.collection('flow_scheduled_tasks').docs.get(t.id).scope=null;
+    h.clock.advance(90*60_000);
+    expect(await h.store.reconcile()).toEqual([]);
+    expect((await h.store.list(owner.accountId))[0]).toMatchObject({id:t.id,status:'paused',scope:null});
+    expect((await h.store.history(owner.accountId,t.id))[0].status).toBe('failed');
+  });
   it('public India news is a bounded cloud read without a private connection',async()=>{
      const h=fixture(),t=await h.create(owner,"Summarize today's India news every evening at 8 PM");
      expect(h.verify).not.toHaveBeenCalled();
