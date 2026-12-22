@@ -107,7 +107,7 @@ export function markStreamFailure(model, scope, now = Date.now()) {
   prune(weakReplies, now);
 }
 
-/** A confirmed server first-output deadline after substantial upstream wait.
+/** An observed slow first visible output after substantial upstream wait.
  * Reorder, never remove, the model for this request shape. A second stall
  * extends the short cooldown; no global or credential quarantine. */
 export function markSlowFirstOutput(model, scope, now = Date.now()) {

@@ -247,7 +247,7 @@ export async function executeFastRequest({
         ? { status: 'succeeded', requestId, value: outcome.value,
             ...(safeUsage(outcome.usage) && { usage: safeUsage(outcome.usage) }),
             ...(outcome.finishReason === 'MAX_TOKENS' && { finishReason: 'MAX_TOKENS' }) }
-        : { status: outcome.preparationDeadline ? 'unavailable' : outcome.status.toLowerCase(), requestId };
+        : { status: outcome.preparationDeadline ? 'unavailable' : outcome.status.toLowerCase(), requestId, ...(outcome.status === STATE.FAILED && outcome.partialProviderFailure === true && { partialProviderFailure: true }) };
     }
     return result ?? { status: 'failed', requestId };
   } catch {

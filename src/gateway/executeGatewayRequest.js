@@ -298,7 +298,7 @@ export async function executeGatewayRequest({
         return { status: 'succeeded', requestId, value: outcome.value, ...(usage && { usage }),
           ...(outcome.finishReason === 'MAX_TOKENS' && { finishReason: 'MAX_TOKENS' }) };
       }
-      return { status: outcome.preparationDeadline ? 'unavailable' : outcome.status.toLowerCase(), requestId };
+      return { status: outcome.preparationDeadline ? 'unavailable' : outcome.status.toLowerCase(), requestId, ...(outcome.status === STATE.FAILED && outcome.partialProviderFailure === true && { partialProviderFailure: true }) };
     }
   } catch {
     // Keep a claimed request fenced if a write may have failed after dispatch.

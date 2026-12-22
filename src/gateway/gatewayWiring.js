@@ -528,7 +528,10 @@ export function createGatewayWiring({
       const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
         routing, decisionStart, estimatedInputTokens: Math.max(0, base.reservation.units.tokens - (profile.maxOutputTokens ?? profile.outputReservationTokens ?? 0)), fastPathEnabled, signal,
         build: (providerModel, credentialId, scope) => ({ credentialId, createDispatch: createGeminiStreamDispatch({
-          onStreamFailure: input.operation === 'flow_chat' ? () => markStreamFailure(providerModel, scope) : undefined,
+          onStreamFailure: input.operation === 'flow_chat' ? status => {
+            markStreamFailure(providerModel, scope);
+            if ([500, 502, 503, 504].includes(status)) markModelFailed(providerModel);
+          } : undefined,
           onSlowFirstOutput: input.operation === 'flow_chat' ? () => markSlowFirstOutput(providerModel, scope) : undefined,
           providerModel,
           text: input.input.text,

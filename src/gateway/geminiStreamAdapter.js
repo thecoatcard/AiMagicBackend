@@ -74,6 +74,11 @@ export function createGeminiStreamDispatch({
     let providerStarted = null;
     let hasVisibleText = false;
     let finishReason = null;
+    function observeSlowOutput() {
+      if (providerStarted !== null && performance.now() - providerStarted >= 8_000) {
+        try { onSlowFirstOutput?.(); } catch { /* Advisory only. */ }
+      }
+    }
     try {
       const { credentialId, credentialLease, signal } = context;
       if (typeof credentialId !== 'string' || !UUID.test(credentialId) || !(signal instanceof AbortSignal)) {
@@ -155,6 +160,7 @@ export function createGeminiStreamDispatch({
         const signature = part.thoughtSignature;
         // A tool call is visible output. Start the stream lazily, like the first text delta, and never replay after it.
         if (!hasVisibleText) {
+          observeSlowOutput();
           try { context.observeFirstText?.(performance.now() - providerStarted); } catch { /* Advisory instrumentation only. */ }
           await sink.start(context.requestId, providerModel);
           hasVisibleText = true;
@@ -242,7 +248,8 @@ export function createGeminiStreamDispatch({
               }
               continue;
             }
-            try { context.observeFirstText?.(performance.now() - providerStarted); } catch { /* Advisory instrumentation only. */ }
+            observeSlowOutput();
+          try { context.observeFirstText?.(performance.now() - providerStarted); } catch { /* Advisory instrumentation only. */ }
             await sink.start(context.requestId, providerModel);
             hasVisibleText = true;
             if (leadingWhitespace) {
@@ -312,8 +319,9 @@ export function createGeminiStreamDispatch({
               requestId: context.requestId, model: providerModel, providerStatus, hasVisibleText, received,
             });
             const transient = providerStatus === undefined || [500, 502, 503, 504].includes(providerStatus);
-            if (transient) onStreamFailure();
+            if (transient) onStreamFailure(providerStatus);
             return { status: 'FAILED', usage, providerStatus,
+              ...(hasVisibleText && [500, 502, 503, 504].includes(providerStatus) && { partialProviderFailure: true }),
               ...(transient && !hasVisibleText && !usage && { retryable: true, retryReason: 'stream_error' }) };
           }
           // Our own bounds stop the upstream request and are a known failure.
@@ -340,12 +348,6 @@ export function createGeminiStreamDispatch({
       return { status: 'SUCCEEDED', value: null, usage,
         ...(finishReason === 'MAX_TOKENS' && { finishReason }) };
     } catch (error) {
-      // Only a server-enforced pre-output cutoff after real upstream wait is
-      // model latency evidence; user cancellation or queue delay is not.
-      if (providerRequestSent && !hasVisibleText && providerStarted !== null &&
-          context.signal?.reason?.code === 'FLOW_FIRST_OUTPUT_TIMEOUT' && performance.now() - providerStarted >= 8_000) {
-        try { onSlowFirstOutput?.(); } catch { /* Advisory health only. */ }
-      }
       try { if (providerRequestSent && isObservedProviderTimeout(error, context.signal)) context.observeDocumentTimeout?.(); }
       catch { /* Advisory instrumentation only. */ }
       // Never sent, or failed while connecting (no response yet): a retry is safe.

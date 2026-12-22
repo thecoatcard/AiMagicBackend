@@ -13,11 +13,6 @@ vi.mock('../../src/gateway/sharedAccountQuota.js', async importOriginal => ({
   getSharedAccountQuota: async () => null,
 }));
 
-vi.mock('../../src/gateway/flowStreamDeadline.js', async importOriginal => {
-  const actual = await importOriginal();
-  return { ...actual, flowStreamStartBudgetMs: vi.fn(actual.flowStreamStartBudgetMs) };
-});
-import { flowStreamStartBudgetMs } from '../../src/gateway/flowStreamDeadline.js';
 import { gatewayInferenceRoutes } from '../../src/routes/gatewayInference.js';
 
 const proposal = { action: { kind: 'click', targetRef: 'e1' }, risk: 'write', reason: 'Open it' };
@@ -169,54 +164,22 @@ describe('normal gateway admission latency', () => {
   });
 });
 
-describe('Flow chat first-output latency over HTTP', () => {
-  const payload = { operation: 'flow_chat', model: 'text_fast', input: { text: 'hi' } };
-  const streamLimits = { maxEvents: 8, maxEventBytes: 2048, maxStreamBytes: 4096, drainTimeoutMs: 100 };
-  it('returns a bounded 504 on stalled read-only preparation and never dispatches', async () => {
-    flowStreamStartBudgetMs.mockReturnValueOnce(25);
-    const { fastify } = await app(vi.fn(() => new Promise(() => {})));
-    try {
-      const res = await post(fastify, '/v1/ai/stream', payload);
-      expect(res.statusCode).toBe(504);
-      expect(res.json().code).toBe('GATEWAY_START_TIMEOUT');
-      expect(mocks.execute).not.toHaveBeenCalled();
-    } finally { await fastify.close(); }
-  });
-  it('preserves an ambiguous provider receipt when no output arrives before the deadline', async () => {
-    flowStreamStartBudgetMs.mockReturnValueOnce(30);
+describe('Flow chat provider interruptions over HTTP', () => {
+  it('distinguishes a confirmed transient provider failure after visible output', async () => {
     const { fastify } = await app(vi.fn(async () => ({
-      credentialId: 'c', limits: streamLimits, createDispatch: () => async () => {},
+      credentialId:'c', limits:{maxEvents:8,maxEventBytes:2048,maxStreamBytes:4096,drainTimeoutMs:100},
+      createDispatch: sink => async () => {await sink.start('r1','fixture');await sink.delta('partial');},
     })));
-    mocks.execute.mockImplementation(({ signal, releaseConcurrencyOnDisconnect }) => new Promise(resolve => {
-      expect(releaseConcurrencyOnDisconnect).toBe(true);
-      signal.addEventListener('abort', () => resolve({status:'unresolved',requestId:'r1'}), {once:true});
-    }));
-    try {
-      const res = await post(fastify, '/v1/ai/stream', payload);
-      expect(res.statusCode).toBe(409);
-      expect(res.json()).toMatchObject({code:'OUTCOME_UNKNOWN',request_id:'r1'});
-      expect(mocks.execute).toHaveBeenCalledTimes(1);
-    } finally { await fastify.close(); }
-  });
-  it('does not stop a visible stream merely because the first-output deadline passes', async () => {
-    flowStreamStartBudgetMs.mockReturnValueOnce(100);
-    const { fastify } = await app(vi.fn(async () => ({
-      credentialId:'c', limits:streamLimits,
-      createDispatch: sink => async () => {
-        await sink.start('r1','fixture'); await sink.delta('one');
-        await new Promise(resolve => setTimeout(resolve, 130)); await sink.delta('two');
-      },
-    })));
-    mocks.execute.mockImplementation(async ({dispatch,signal}) => {
+    mocks.execute.mockImplementation(async ({dispatch}) => {
       await dispatch();
-      expect(signal.aborted).toBe(false);
-      return {status:'succeeded',requestId:'r1'};
+      return {status:'failed', requestId:'r1', partialProviderFailure:true};
     });
     try {
-      const res = await post(fastify, '/v1/ai/stream', payload);
+      const res=await post(fastify,'/v1/ai/stream',{operation:'flow_chat',model:'text_fast',input:{text:'question'}});
       expect(res.statusCode).toBe(200);
-      expect(res.body).toContain('event: completed');
-      expect(res.body).toContain('two');
-    } finally { await fastify.close(); }
+      expect(res.body).toContain('partial');
+      expect(res.body).toContain('PROVIDER_INTERRUPTED');
+      expect(res.body).not.toContain('event: completed');
+    } finally {await fastify.close();}
   });
 });
