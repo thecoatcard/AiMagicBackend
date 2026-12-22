@@ -65,6 +65,15 @@ describe('schedule parser',()=>{
     expect(()=>previewSchedule('On my PC, delete files every evening at 8 PM','UTC',t)).toThrow();
     for(const text of ['Send an email every evening at 8 PM','Check my job application emails every evening at 8','Check my job application emails at 8 PM','Check my job application emails every evening at 8 AM','Check my job application emails every night at 8 AM','Remind me to read on 2026-02-31 at 09:30'])expect(()=>previewSchedule(text,'UTC',t)).toThrow();
   });
+  it('resolves half-hour gaps and repeated times, and non-hour offsets',()=>{
+    const time=new Date('2026-01-01T00:00:00Z');
+    for(const [date,clock,zone,utc] of [
+      ['2026-10-04','02:15','Australia/Lord_Howe','2026-10-03T15:30:00.000Z'],
+      ['2026-04-05','01:45','Australia/Lord_Howe','2026-04-04T14:45:00.000Z'],
+      ['2026-12-31','09:00','Pacific/Chatham','2026-12-30T19:15:00.000Z'],
+      ['2026-12-31','09:00','Asia/Kathmandu','2026-12-31T03:15:00.000Z']
+    ]) expect(previewSchedule('Remind me to review notes on '+date+' at '+clock,zone,time).nextRunAt).toBe(utc);
+  });
   it('spring gap moves to first valid time; fall fold executes earliest once',()=>{
     const s={kind:'daily',time:'02:30'};
     expect(nextOccurrence(s,'America/New_York',new Date('2026-03-08T00:00Z')).toISOString()).toBe('2026-03-08T07:00:00.000Z');
@@ -103,6 +112,18 @@ describe('durable scheduler',()=>{
     h.clock.advance(6*3600_000);
     await expect(h.store.create(owner,{instruction,timezone:'Asia/Kolkata',confirmed:true,clientRequestId:'relative',expectedNextRunAt},{resolveDevice:async()=> 'device-a'})).rejects.toMatchObject({code:'TASK_PREVIEW_CHANGED'});
     expect(await h.store.list(owner.accountId)).toEqual([]);
+  });
+  it('pauses a corrupted saved recurrence without starving other due work',async()=>{
+    const h=fixture(),bad=await h.create(owner,instruction,'bad-schedule'),good=await h.create(owner,instruction,'good-schedule');
+    h.db.collection('flow_scheduled_tasks').docs.get(bad.id).timezone='Invalid/Zone';
+    h.clock.advance(90*60_000);
+    const queued=await h.store.reconcile();
+    expect(queued).toHaveLength(1);
+    expect(queued[0].taskId).toBe(good.id);
+    expect((await h.store.list(owner.accountId)).find(t=>t.id===bad.id).status).toBe('paused');
+    expect((await h.store.history(owner.accountId,bad.id))[0]).toMatchObject({status:'failed',unread:true});
+    const locked=await h.store.lock(queued[0]);
+    expect(locked).not.toBeNull();
   });
   it('public India news is a bounded cloud read without a private connection',async()=>{
      const h=fixture(),t=await h.create(owner,"Summarize today's India news every evening at 8 PM");

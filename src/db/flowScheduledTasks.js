@@ -96,7 +96,7 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
   async function history(accountId,id){
     const t=await owned(accountId,id),{runs}=await coll();const items=await runs.find({accountId,taskId:id},read).sort({createdAt:-1}).limit(100).toArray();
     if(t.activeRun&&!items.some(r=>r.id===t.activeRun.id))items.unshift(t.activeRun);
-    return items.map(cleanRun);
+    return items.slice(0,100).map(cleanRun);
   }
   async function markRead(accountId,id,runId){
     await owned(accountId,id);const {runs}=await coll();
@@ -151,9 +151,22 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     for(let t of rows){
       if(t.activeRun&&TERMINAL.has(t.activeRun.status)){t=await archive(t);if(t.activeRun)continue;}
       if(!t.activeRun&&t.status==='active'&&t.nextRunAt&&t.nextRunAt<=time){
-        const when=t.nextRunAt, r=makeRun(t,'schedule:'+when.toISOString(),when,time);
+        const when=t.nextRunAt;
+        // A malformed persisted recurrence must not repeatedly prevent the
+        // queue sweep from reaching other valid tasks. Pause only that task
+        // and persist a truthful failed occurrence for the owner to review.
+        let nextRunAt;
+        try {
+          if(!(when instanceof Date)||!Number.isFinite(+when)||!t.scope||
+             !(t.scope.kind==='cloud_read'&&SAFE_OPS.has(t.scope.operation)||t.scope.kind==='device'&&['review_reminder','review_handoff'].includes(t.scope.operation)))throw invalid('Stored task could not be verified.');
+          nextRunAt=nextOccurrence(t.schedule,t.timezone,time);
+        }catch{
+          const failed=makeRun({...t,scope:t.scope??{kind:'cloud_read'}},'invalid-schedule:'+String(when),time,time);
+          await replace(t,{status:'paused',nextRunAt:null,activeRun:finishRun(failed,{status:'failed',summary:'This saved schedule is invalid. It was paused without running.',error:'Review the schedule before enabling it again.'},time)});
+          continue;
+        }
+        const r=makeRun(t,'schedule:'+when.toISOString(),when,time);
         // Coalesce downtime: one missed occurrence, skip all intervening local slots.
-        const nextRunAt=nextOccurrence(t.schedule,t.timezone,time);
         t=await replace(t,{activeRun:r,nextRunAt})||null;if(!t)continue;
       }
       if(!t.activeRun)continue;
