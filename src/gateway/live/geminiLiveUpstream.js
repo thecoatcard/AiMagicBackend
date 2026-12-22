@@ -34,6 +34,7 @@ function buildSetup({ providerModel, config }) {
     model: `models/${providerModel}`,
     generationConfig: { responseModalities: [...config.responseModalities] },
   };
+  if (config.speechConfig && config.responseModalities.includes('AUDIO')) setup.generationConfig.speechConfig = structuredClone(config.speechConfig);
   if (config.systemInstruction) setup.systemInstruction = { parts: [{ text: config.systemInstruction }] };
   if (config.inputTranscription) setup.inputAudioTranscription = {};
   if (config.outputTranscription) setup.outputAudioTranscription = {};

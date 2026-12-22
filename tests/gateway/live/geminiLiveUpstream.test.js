@@ -22,6 +22,17 @@ async function startMockProvider(onConnection) {
 }
 
 describe('geminiLiveUpstream', () => {
+  it.each(['AUDIO','TEXT'])('maps server-owned speech config only for %s output', async modality=>{
+    let setup;
+    const url=await startMockProvider(ws=>ws.on('message',raw=>{setup=JSON.parse(raw.toString()).setup;ws.send(JSON.stringify({setupComplete:{}}));}));
+    const speechConfig={voiceConfig:{prebuiltVoiceConfig:{voiceName:'Kore'}}};
+    const upstream=createGeminiLiveUpstream({url,credentialId:'fixture',getMaterial:async()=>SECRET,providerModel:'fixture',config:{responseModalities:[modality],speechConfig}});
+    try{
+      await upstream.connect();
+      expect(setup.generationConfig.speechConfig).toEqual(modality==='AUDIO'?speechConfig:undefined);
+    }finally{await upstream.close();}
+  });
+
   it('preserves explicit transcript completion, including a standalone provider marker', () => {
     for (const text of [undefined, 'final']) {
       const frames = mapProviderMessage({ serverContent: { inputTranscription: { text, finished: true } } });

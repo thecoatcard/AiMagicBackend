@@ -155,6 +155,9 @@ describe('flow_voice live profile', () => {
     expect(voice.live.config.toolDeclarations.map(tool => tool.name)).toEqual(['flow_delegate']);
     expect(voice.live.config.toolDeclarations[0].parameters.required).toEqual(['request']);
     expect(voice.live.config.systemInstruction).toMatch(/untrusted/);
+    expect(voice.live.config.systemInstruction).toMatch(/naturally acknowledge/);
+    expect(voice.live.config.systemInstruction).toMatch(/before a confirmed result/);
+    expect(voice.live.config.speechConfig).toEqual({voiceConfig:{prebuiltVoiceConfig:{voiceName:'Kore'}}});
     expect(voice.limits.concurrent).toBeLessThanOrEqual(4);
   });
 
@@ -174,6 +177,7 @@ describe('flow_voice live profile', () => {
     expect(live.tools).toEqual([]);
     expect(live.live.config.responseModalities).toEqual(['TEXT']);
     expect(live.live.config.toolDeclarations).toEqual([]);
+    expect(live.live.config.speechConfig).toBeUndefined();
   });
 
   it('prepares a session and gives the upstream the delegation tool only when it was requested', async () => {
@@ -191,5 +195,6 @@ describe('flow_voice live profile', () => {
     wiring.createUpstream({ handle: { ...handle, tools: [] } });
     expect(createUpstreamImpl.mock.calls[1][0].config.toolDeclarations).toEqual([]);
     expect(createUpstreamImpl.mock.calls[1][0].config.responseModalities).toEqual(['AUDIO']);
+    expect(createUpstreamImpl.mock.calls[1][0].config.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe('Kore');
   });
 });
