@@ -1,4 +1,4 @@
-import { listAllModels, getModelStats, resetModelStats } from '../redis/modelHealth.js';
+import { listAllModels, listKnownModelNames, getModelStats, resetModelStats } from '../redis/modelHealth.js';
 import {
   getModelConfig,
   updateModelConfig,
@@ -13,9 +13,79 @@ import {
 import { requireOwner } from '../auth/roles.js';
 import { modelRouting } from '../gateway/modelRouting.js';
 import { getGeminiCatalog } from '../services/geminiCatalog.js';
+import { config } from '../config.js';
+import { DECISION_MODEL, modelDecisionRanker } from '../gateway/modelDecisionRouting.js';
 
-export async function modelsRoutes(fastify, { routing = modelRouting, catalog = getGeminiCatalog } = {}) {
+const DECISION_COUNTERS = Object.freeze([
+  'eligible','cacheHits','misses','backgroundAttempts','accepted','abstained','failed',
+  'reordered','appliedReorders','cacheEntries','inFlight','backoffMs',
+]);
+
+function defaultDecisionStatus() {
+  return {
+    gatewayHttpEnabled: config.gatewayHttpEnabled === true,
+    routingEnabled: config.gatewayDecisionRoutingEnabled === true,
+    shadowEnabled: config.gatewayDecisionShadowEnabled === true,
+    counters: modelDecisionRanker.snapshot?.() ?? modelDecisionRanker.status?.() ?? null,
+  };
+}
+
+
+export async function modelsRoutes(fastify, {
+  routing = modelRouting, catalog = getGeminiCatalog, decisionStatus = defaultDecisionStatus,
+  knownModelNames = listKnownModelNames, activeFallbacks = getActiveFallbackModels, now = Date.now,
+} = {}) {
+  // Only display names discovered through health records, never configuration,
+  // credential capacity, permissions, availability decisions or health values.
+  const namesTtlMs = 5000;
+  let namesSnapshot = null, namesInFlight = null;
+  async function catalogNames() {
+    const age = namesSnapshot ? now() - namesSnapshot.at : -1;
+    if (age >= 0 && age < namesTtlMs) return namesSnapshot.values;
+    if (!namesInFlight) {
+      namesInFlight = Promise.resolve().then(knownModelNames).then(values => {
+        if (!Array.isArray(values)) throw new Error('Model catalogue unavailable');
+        const copy = [...values];
+        namesSnapshot = { at:now(), values:copy };
+        return copy;
+      }).finally(() => { namesInFlight = null; });
+    }
+    return namesInFlight;
+  }
   const owner = { preHandler: [requireOwner] };
+  // A read-only view of active settings and aggregate ranker behavior, not
+  // provider output or user content. Shadow recommendations never switch models.
+  fastify.get('/v1/models/gateway-routing/decision-status', {
+    preHandler: async (request, reply) => {
+      if (request.user?.impersonated || request.user?.supportSession)
+        return reply.code(403).send({ error: 'Forbidden: Owner only', code:'FORBIDDEN' });
+      return requireOwner(request, reply);
+    },
+  }, async (_request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      const status = await decisionStatus();
+      const gatewayHttp = status?.gatewayHttpEnabled === true;
+      const routing = status?.routingEnabled === true;
+      const shadow = status?.shadowEnabled === true;
+      const counters = Object.fromEntries(DECISION_COUNTERS.flatMap(key => {
+        const value = status?.counters?.[key];
+        return Number.isSafeInteger(value) && value >= 0 ? [[key,value]] : [];
+      }));
+      return {
+        decision_model: DECISION_MODEL,
+        gateway_http_enabled: gatewayHttp,
+        routing_enabled: routing,
+        shadow_enabled: shadow,
+        effective_mode: !gatewayHttp ? 'gateway_disabled' : routing ? 'active_advisory' : shadow ? 'shadow_only' : 'deterministic',
+        stats_scope: 'current_process_since_startup',
+        counters: Object.keys(counters).length ? counters : null,
+        counters_are_not_actual_model_served: true,
+      };
+    } catch {
+      return reply.code(503).send({ error:'Decision routing status temporarily unavailable' });
+    }
+  });
   fastify.get('/v1/models/gateway-routing', owner, async (_request, reply) => {
     reply.header('Cache-Control', 'no-store');
     try { return await routing.getRouting(); }
@@ -37,14 +107,15 @@ export async function modelsRoutes(fastify, { routing = modelRouting, catalog = 
 
   // GET /v1/models/available — returns flat array of model names for dropdowns
   fastify.get('/v1/models/available', async () => {
-    const [stats, configModels] = await Promise.all([
-      listAllModels(),
-      getActiveFallbackModels()
+    const [names, configModels] = await Promise.all([
+      catalogNames(),
+      activeFallbacks(),
     ]);
-    
-    // Combine models with health data + models in admin config chain + all supported models
+
+    // Only the known-name display snapshot is reused. Resolve the current
+    // configured model chain individually, as before.
     const allModels = new Set([
-      ...stats.map(s => s.model),
+      ...names,
       ...configModels,
       ...ALL_SUPPORTED_MODELS
     ]);

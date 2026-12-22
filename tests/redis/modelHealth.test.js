@@ -9,6 +9,7 @@ import {
   recordFailure,
   getModelStats,
   listAllModels,
+  listKnownModelNames,
   getBestModel,
   resetModelStats,
   invalidateBestModelCache,
@@ -213,5 +214,20 @@ describe('resetModelStats()', () => {
   it('should delete the lifetime model health key', async () => {
     await resetModelStats('model-a');
     expect(mockRedis.del).toHaveBeenCalledWith('model_health:model-a');
+  });
+});
+
+
+describe('display-only model names', () => {
+  it('deduplicates Redis SCAN results without fetching any health hashes', async () => {
+    const redis={
+      scan:vi.fn().mockResolvedValueOnce(['7',['model_health:one','model_health:two']])
+        .mockResolvedValueOnce(['0',['model_health:two','model_health:three','model_health:']]),
+      pipeline:vi.fn(), hgetall:vi.fn(),
+    };
+    expect(await listKnownModelNames(redis)).toEqual(['one','two','three']);
+    expect(redis.scan).toHaveBeenCalledTimes(2);
+    expect(redis.pipeline).not.toHaveBeenCalled();
+    expect(redis.hgetall).not.toHaveBeenCalled();
   });
 });

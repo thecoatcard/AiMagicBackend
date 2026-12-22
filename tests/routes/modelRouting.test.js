@@ -163,3 +163,73 @@ describe('owner Gemini catalog and routing', () => {
     } finally { await app.close(); }
   });
 });
+
+
+describe('Decision routing status', () => {
+  it('reports runtime flags and numeric process counters only to a non-impersonating owner', async () => {
+    const app = Fastify();
+    const decisionStatus = vi.fn().mockReturnValue({
+      gatewayHttpEnabled:true, routingEnabled:false, shadowEnabled:true,
+      counters:{eligible:10,cacheHits:6,appliedReorders:2,cacheEntries:4,account:'private',prompt:'private',failed:-1,misses:NaN}
+    });
+    app.addHook('onRequest', async req => {
+      req.user={role:req.headers.role,impersonated:req.headers.impersonated==='yes',supportSession:req.headers.support==='yes'};
+    });
+    app.register(modelsRoutes,{routing:fixture().store,decisionStatus});
+    const url='/v1/models/gateway-routing/decision-status';
+    try {
+      for(const headers of [{role:'user'},{role:'admin'},{role:'owner',impersonated:'yes'},{role:'owner',support:'yes'}])
+        expect((await app.inject({url,headers})).statusCode).toBe(403);
+      expect(decisionStatus).not.toHaveBeenCalled();
+      const response=await app.inject({url,headers:{role:'owner'}});
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.json()).toEqual({
+        decision_model:'gemini-decision-2',gateway_http_enabled:true,routing_enabled:false,shadow_enabled:true,
+        effective_mode:'shadow_only',stats_scope:'current_process_since_startup',
+        counters:{eligible:10,cacheHits:6,appliedReorders:2,cacheEntries:4},counters_are_not_actual_model_served:true,
+      });
+      expect(response.body).not.toContain('private');
+      decisionStatus.mockReturnValue({gatewayHttpEnabled:true,routingEnabled:true,shadowEnabled:true,counters:{}});
+      expect((await app.inject({url,headers:{role:'owner'}})).json()).toMatchObject({effective_mode:'active_advisory',counters:null});
+      decisionStatus.mockReturnValue({gatewayHttpEnabled:true,routingEnabled:false,shadowEnabled:false});
+      expect((await app.inject({url,headers:{role:'owner'}})).json()).toMatchObject({effective_mode:'deterministic'});
+      decisionStatus.mockReturnValue({gatewayHttpEnabled:false,routingEnabled:true,shadowEnabled:true});
+      expect((await app.inject({url,headers:{role:'owner'}})).json()).toMatchObject({effective_mode:'gateway_disabled'});
+      decisionStatus.mockRejectedValue(new Error('sensitive fixture details'));
+      const error=await app.inject({url,headers:{role:'owner'}});
+      expect(error.statusCode).toBe(503);
+      expect(error.body).not.toContain('sensitive');
+    } finally {await app.close();}
+  });
+});
+
+
+describe('model display catalogue hot path',()=>{
+  it('coalesces name-only reads and keeps fallback configuration fresh across cache hits',async()=>{
+    const app=Fastify();
+    let clock=1000, chain=['configured-old'];
+    const gate=Promise.withResolvers();
+    const known=vi.fn().mockReturnValueOnce(gate.promise).mockResolvedValue(['observed-new']);
+    const fallback=vi.fn(async()=>chain);
+    app.register(modelsRoutes,{knownModelNames:known,activeFallbacks:fallback,now:()=>clock});
+    try {
+      const a=app.inject({url:'/v1/models/available'});
+      const b=app.inject({url:'/v1/models/available'});
+      gate.resolve(['observed-old','configured-old']);
+      expect((await a).json().models).toContain('observed-old');
+      expect((await b).json().models).toContain('configured-old');
+      expect(known).toHaveBeenCalledTimes(1);
+      expect(fallback).toHaveBeenCalledTimes(2);
+      chain=['configured-new'];
+      expect((await app.inject({url:'/v1/models/available'})).json().models).toContain('configured-new');
+      expect(known).toHaveBeenCalledTimes(1);
+      clock+=5001;
+      const models=(await app.inject({url:'/v1/models/available'})).json().models;
+      expect(models).toContain('observed-new');
+      expect(models).not.toContain('observed-old');
+      expect(known).toHaveBeenCalledTimes(2);
+      expect(fallback).toHaveBeenCalledTimes(4);
+    } finally {await app.close();}
+  });
+});

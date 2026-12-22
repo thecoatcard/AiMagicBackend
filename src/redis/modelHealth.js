@@ -92,16 +92,25 @@ export async function getModelStats(model) {
  * List stats for all known models.
  * Uses SCAN instead of KEYS to avoid blocking Redis on large keyspaces.
  */
-export async function listAllModels(redis = getRedis()) {
-  const keys = [];
-
+async function scanModelHealthKeys(redis) {
+  const keys = new Set();
   let cursor = '0';
   do {
     const [nextCursor, batch] = await redis.scan(cursor, 'MATCH', `${PREFIX}*`, 'COUNT', 100);
     cursor = nextCursor;
-    keys.push(...batch);
+    for (const key of batch) if (typeof key === 'string' && key.startsWith(PREFIX) && key.length > PREFIX.length) keys.add(key);
   } while (cursor !== '0');
+  return [...keys];
+}
 
+// Dropdowns require names, not HGETALL or health statistics for each model.
+// Keep authorization, fallback configuration and owner diagnostics separate.
+export async function listKnownModelNames(redis = getRedis()) {
+  return (await scanModelHealthKeys(redis)).map(key => key.slice(PREFIX.length));
+}
+
+export async function listAllModels(redis = getRedis()) {
+  const keys = await scanModelHealthKeys(redis);
   if (keys.length === 0) return [];
 
   const pipeline = redis.pipeline();

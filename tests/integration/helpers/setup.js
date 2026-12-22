@@ -412,6 +412,7 @@ vi.mock('../../../src/redis/keyPool.js', async (importOriginal) => ({
 
 vi.mock('../../../src/redis/modelHealth.js', () => ({
   listAllModels: vi.fn(async () => [{ model: 'test-model', success: 10, failure: 0 }]),
+  listKnownModelNames: vi.fn(async () => ['test-model']),
   getModelStats: vi.fn(async () => ({ model: 'test-model', success: 10, failure: 0, last_updated: Date.now() })),
   resetModelStats: vi.fn(),
   recordSuccess: vi.fn(),
