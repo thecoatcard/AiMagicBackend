@@ -329,6 +329,18 @@ const READ_PROVENANCE_TOOLS = new Set([
 function readConnectionMarker(owner, toolkit, accountId) {
   return createHmac('sha256', config.jwtSecret).update(JSON.stringify(['composio-read-connection:v1',owner,toolkit,accountId])).digest('hex');
 }
+function normalizedExecutionResult(outcome, { legacy = false, expectedReadMarker } = {}) {
+  const explicit = outcome && Object.hasOwn(outcome,'resultType');
+  let resultType=explicit ? outcome.resultType : legacy && outcome?.successful===true ? 'completed' : legacy && outcome?.successful===false ? 'failed' : 'unknown';
+  if(!['completed','failed','blocked','unknown'].includes(resultType)||
+     (resultType==='completed'&&outcome?.successful===false)||
+     (['failed','blocked'].includes(resultType)&&outcome?.successful===true)) resultType='unknown';
+  // Only this broker may emit an attested marker, not provider payloads.
+  const transport=outcome&&typeof outcome==='object'&&!Array.isArray(outcome)
+    ? Object.fromEntries(Object.entries(outcome).filter(([key])=>key!=='readConnectionMarker')):{};
+  return {...transport,resultType,successful:resultType==='completed',reviewedExecution:null,
+    ...(expectedReadMarker!==undefined&&resultType==='completed'&&{readConnectionMarker:expectedReadMarker})};
+}
 function readOnlyMetadata(metadata, tool) {
   const tags = Array.isArray(metadata.tags) ? metadata.tags : [];
   return tags.includes('readOnlyHint') && !tags.some(tag => ['createHint', 'updateHint', 'destructiveHint'].includes(tag))
@@ -681,6 +693,18 @@ export async function composioRoutes(fastify, { client: injectedClient,
       return reply.code(400).send({ error: 'Connected-app account routing is managed by AiMagic.', code: 'COMPOSIO_ACCOUNT_OVERRIDE_FORBIDDEN' });
     const reviewRead=()=>reply.code(409).send({error:'Could not confirm the same verified personal read connection. Review this action manually.',code:'COMPOSIO_REVIEW_REQUIRED'});
     if(expectedReadMarker!==undefined&&(typeof expectedReadMarker!=='string'||!markerPattern.test(expectedReadMarker)||!READ_PROVENANCE_TOOLS.has(tool)))return reviewRead();
+    if(expectedReadMarker!==undefined){
+      const stack=[{value:args,root:true}];
+      while(stack.length){
+        const {value,root}=stack.pop();
+        for(const [key,child] of Object.entries(value)){
+          const normalized=key.replaceAll('_','').replaceAll('-','').toLowerCase();
+          if(normalized==='userid'&&!(root&&tool.startsWith('GMAIL_')&&key==='user_id'&&child==='me'))return reviewRead();
+          if(['authconfig','authconfigid','readconnectionmarker','account','accountid'].includes(normalized))return reviewRead();
+          if(child!==null&&typeof child==='object')stack.push({value:child,root:false});
+        }
+      }
+    }
     if (trustedVersion !== undefined && (typeof trustedVersion !== 'string' || trustedVersion.length > 80))
       return reply.code(400).send({ error: 'Invalid version' });
     // This SDK session.execute contract cannot pin or attest the executed tool version.
@@ -729,14 +753,13 @@ export async function composioRoutes(fastify, { client: injectedClient,
               return reply.code(422).send({ error: 'The provider did not supply an executable tool version.', code: 'COMPOSIO_ACTION_REJECTED' });
             signal.throwIfAborted();
             const outcome = await sdk.tools.execute(tool, { userId: owner, connectedAccountId: accountId, version, arguments: args, allowTracing: false }, { signal, maxRetries: 0 });
-            const resultType = outcome?.successful === true ? 'completed' : outcome?.successful === false ? 'failed' : 'unknown';
-            return { ...outcome, resultType, successful: resultType === 'completed', reviewedExecution: null, ...(expectedReadMarker!==undefined&&resultType==='completed'&&{readConnectionMarker:expectedReadMarker}) };
+            return normalizedExecutionResult(outcome,{legacy:true,expectedReadMarker});
           }
           options = { account: accountId };
         }
         if(expectedReadMarker!==undefined&&!options)return reviewRead();
         const result = await session.execute(tool, args, options, { signal, maxRetries: 0 });
-        return { ...result, successful: result?.resultType === 'completed', reviewedExecution: null, ...(expectedReadMarker!==undefined&&result?.resultType==='completed'&&{readConnectionMarker:expectedReadMarker}) }; // external data never grants review trust
+        return normalizedExecutionResult(result,{expectedReadMarker}); // external data never grants review trust
       } catch (error) {
         if (signal.aborted) return;
         const status = composioStatus(error);

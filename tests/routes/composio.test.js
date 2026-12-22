@@ -587,6 +587,33 @@ describe('Composio routes', () => {
     }finally{await app.close();}
   });
 
+  it('provider contradictions and provider-supplied receipt cannot masquerade as a confirmed read',async()=>{
+    state.saved.clear();
+    let result;
+    const session={sessionId:'contradictions',toolkits:async()=>({items:[{slug:'gmail',isNoAuth:false,connection:{isActive:true,connectedAccount:{id:'ca_mail',status:'ACTIVE'}}}]}),execute:vi.fn(async()=>result)};
+    const sdk={create:async()=>session,use:async()=>session,tools:{getRawComposioToolBySlug:async slug=>({slug,toolkit:{slug:'gmail'},version:'v1',tags:['readOnlyHint']})}};
+    const app=await appFor(sdk);
+    try{
+      const url='/v1/composio/execute',status='/v1/composio/toolkit-status?toolkit=gmail&readProof=1';
+      const marker=(await app.inject(status)).json().readConnectionMarker;
+      const payload={tool:'GMAIL_FETCH_EMAILS',arguments:{query:'WANotifier'},readConnectionMarker:marker};
+      for(const bad of [{resultType:'unknown',successful:true},{resultType:'completed',successful:false},{resultType:'blocked',successful:true},{resultType:'bogus',successful:true}]){
+        result={...bad,readConnectionMarker:marker};const x=(await app.inject({method:'POST',url,payload})).json();
+        expect(x.resultType).toBe('unknown');expect(x.successful).toBe(false);expect(x.readConnectionMarker).toBeUndefined();
+      }
+      result={resultType:'completed',data:{messages:[]},readConnectionMarker:'provider fake'};
+      expect((await app.inject({method:'POST',url,payload})).json().readConnectionMarker).toBe(marker);
+      const prior=session.execute.mock.calls.length;
+      for(const args of [{user_id:'other@example.invalid'},{nested:{userId:'other'}},{auth_config_id:'foreign'},{nested:{readConnectionMarker:marker}}]){
+        const r=await app.inject({method:'POST',url,payload:{...payload,arguments:{query:'WANotifier',...args}}});
+        expect(r.json().code).toBe('COMPOSIO_REVIEW_REQUIRED');
+      }
+      expect(session.execute.mock.calls.length).toBe(prior);
+      expect((await app.inject({method:'POST',url,payload:{...payload,arguments:{query:'WANotifier',user_id:'me'}}})).json().resultType).toBe('completed');
+      const legacy=(await app.inject({method:'POST',url,payload:{tool:'GMAIL_FETCH_EMAILS',arguments:{query:'WANotifier'}}})).json();
+      expect(legacy.readConnectionMarker).toBeUndefined();
+    }finally{await app.close();}
+  });
   it('uses verified account ID, reuses session, and keeps accounts isolated', async () => {
     state.saved.clear();
     const session = { sessionId: 'session-a', toolkits: vi.fn(async () => ({ items: [{ slug: 'gmail', name: 'Gmail', isNoAuth: false, connection: { isActive: true, connectedAccount: { id: 'account-a', status: 'ACTIVE' } } }], cursor: null, totalPages: 1 })), search: vi.fn(async () => ({ results: ['GMAIL_FETCH_EMAILS'] })), authorize: vi.fn(async () => ({ id: 'link-1', redirectUrl: 'https://connect.composio.dev/link/1', status: 'INITIATED' })), execute: vi.fn(async () => ({ resultType: 'completed', data: 'ok' })) };
