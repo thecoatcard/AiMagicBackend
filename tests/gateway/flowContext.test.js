@@ -11,7 +11,8 @@ it('allows long Flow context while preserving other products and role validation
   expect(parseGenerateInput({ text: 'test', history })).toBeNull();
   expect(parseGenerateInput({ text: 'test', history: [{ role: 'admin', text: 'a' }] }, { providerContext: true })).toBeNull();
   for (const [operation, profile] of Object.entries(profiles.flow)) {
-    if (!['stream', 'generate'].includes(profile.kind)) continue;
+    // flow_control is a bounded proposal call: no history, no long context.
+    if (!['stream', 'generate'].includes(profile.kind) || operation === 'flow_control') continue;
     expect(authorizeGatewayCapability({ product: 'flow', operation, model: profile.models[0], input }).allowed).toBe(true);
     expect(buildProviderOptions(profile)).not.toHaveProperty('maxOutputTokens');
   }

@@ -255,12 +255,14 @@ Common rules:
 | web | `web_generate` | generate | `text_fast` | none |
 | web | `web_embed` | embed | `embed_default` | none |
 | web | `web_live` | live | `live_voice` | none |
-| flow | `flow_chat` | stream | `text_fast` | `google_search` |
+| flow | `flow_chat` | stream | `text_fast` | `google_search`, plus `toolProfile` for structured tool calls |
 | flow | `flow_solve` | generate | `text_fast` | none |
 | flow | `flow_ask` | generate | `text_fast` | `google_search` |
 | flow | `flow_cleanup` | generate | `text_fast` | none |
 | flow | `flow_command` | generate | `text_fast` | none |
+| flow | `flow_control` | generate | `text_fast` | none |
 | flow | `flow_live` | live | `live_stt` | none |
+| flow | `flow_voice` | live | `live_voice` | `flow_delegate` (optional) |
 | interview | `interview_chat` | stream | `text_fast` | none |
 | interview | `interview_answer` | generate | `text_fast` | none |
 | interview | `interview_agent` | generate | `text_fast` | `google_search` |
@@ -289,7 +291,7 @@ Response `200`:
 
 ```json
 {
-  "policy_version": "2026-11-30.2",
+  "policy_version": "2026-12-22.1",
   "product": "flow",
   "operations": [
     {
@@ -317,7 +319,7 @@ Limits keys by kind: live gives `max_session_ms`, `max_audio_frame_bytes`, `max_
 Response `200`:
 
 ```json
-{ "status": "available", "policy_version": "2026-11-30.2", "product": "flow", "capabilities": { "http": true, "live": true } }
+{ "status": "available", "policy_version": "2026-12-22.1", "product": "flow", "capabilities": { "http": true, "live": true } }
 ```
 
 `status` is `available` or `unavailable`.
@@ -349,6 +351,12 @@ Body (no other top level fields allowed):
 | `temperature` | number | 0 to 2 |
 | `thinkingBudget` | integer | 0 to 24576 |
 | `responseFormat` | string | Only `"json"` |
+| `toolProfile` | string | Optional, with `functionDeclarations`. `flow_apps` or `flow_control`. Only `flow_chat` accepts it. Not allowed with named `tools` or `responseFormat` |
+| `functionDeclarations` | array of `{ name, description, parameters }` | 1 to 16. `name` matches `^[A-Za-z_][A-Za-z0-9_]{0,63}$`. `parameters` is a JSON schema object, max 8 KiB |
+
+Structured tool calls: a `history` turn may also carry `toolCalls` (model turn, `{ id, name, args, thoughtSignature? }`) or `toolResults` (user turn, `{ id, name, result }`), up to 16 each, with optional `text`. History tool turns without `toolProfile` and `functionDeclarations` are denied. When the model calls a declared function, a `flow_chat` stream emits a `tool_call` event (`{ id, name, args, thought_signature? }`) and then ends normally. Echo `thoughtSignature` back in the next history turn.
+
+`flow_control` returns one JSON computer-use proposal as `text`. It takes one image, no files and no history. Output that does not match the proposal shape gets `502 INVALID_PROVIDER_RESPONSE`.
 
 Example:
 
@@ -538,9 +546,9 @@ Headers: `Authorization`, `Idempotency-Key`. Body (max 4 KB, no other fields):
 
 | Field | Type | Required |
 |---|---|---|
-| `operation` | string | yes. A live operation: `web_live`, `flow_live`, `interview_live`, `dictation_live` |
+| `operation` | string | yes. A live operation: `web_live`, `flow_live`, `flow_voice`, `interview_live`, `dictation_live` |
 | `model` | string | yes. `live_voice` or `live_stt` as listed by `/v1/ai/models` |
-| `tools` | string[] | Optional. `interview_live` accepts `report_question`. `coatcard_live` accepts `maya_chat`. |
+| `tools` | string[] | Optional. `interview_live` accepts `report_question`. `coatcard_live` accepts `maya_chat`. `flow_voice` accepts `flow_delegate`. |
 
 Response `201`:
 

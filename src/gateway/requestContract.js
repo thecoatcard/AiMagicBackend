@@ -6,7 +6,23 @@ const MIB = 1024 * KIB;
 
 export const GENERATE_INPUT_FIELDS = new Set([
   'text', 'systemInstruction', 'history', 'images', 'files', 'temperature', 'thinkingBudget', 'responseFormat',
+  'toolProfile', 'functionDeclarations',
 ]);
+
+// Structured tool calls (opt-in). Which operations accept them is decided in capabilityPolicy.js.
+export const TOOL_PROFILES = Object.freeze(['flow_apps', 'flow_control']);
+export const TOOL_LIMITS = Object.freeze({
+  maxDeclarations: 16,
+  maxSchemaBytes: 8 * KIB,
+  maxDescriptionBytes: KIB,
+  maxCallsPerTurn: 16,
+  maxArgsBytes: 16 * KIB,
+  maxResultBytes: 16 * KIB,
+  maxIdLength: 128,
+  maxSignatureLength: 4 * KIB,
+  maxSchemaDepth: 12,
+});
+export const FUNCTION_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
 // Default parser bounds. Flow text uses the HTTP body bound for context.
 export const CONTRACT_CAPS = Object.freeze({
@@ -63,15 +79,109 @@ function parseAttachments(list, allowedMimeTypes) {
   return items;
 }
 
+// JSON size in bytes, or -1 when the value is not plain JSON (functions, cycles, undefined, too deep).
+function jsonBytes(value, maxDepth = TOOL_LIMITS.maxSchemaDepth) {
+  const seen = new Set();
+  function plain(item, depth) {
+    if (item === null || typeof item === 'string' || typeof item === 'boolean') return true;
+    if (typeof item === 'number') return Number.isFinite(item);
+    if (typeof item !== 'object' || depth > maxDepth || seen.has(item)) return false;
+    seen.add(item);
+    const ok = Array.isArray(item) ? item.every(entry => plain(entry, depth + 1))
+      : (Object.getPrototypeOf(item) === Object.prototype || Object.getPrototypeOf(item) === null) &&
+        Object.values(item).every(entry => plain(entry, depth + 1));
+    seen.delete(item);
+    return ok;
+  }
+  return plain(value, 0) ? Buffer.byteLength(JSON.stringify(value), 'utf8') : -1;
+}
+
+function parseToolCalls(list) {
+  if (!Array.isArray(list) || list.length === 0 || list.length > TOOL_LIMITS.maxCallsPerTurn) return null;
+  const calls = [];
+  for (const call of list) {
+    if (!isPlainObject(call) || !hasOnlyKeys(call, ['id', 'name', 'args', 'thoughtSignature']) ||
+        !hasId(call.id) || typeof call.name !== 'string' || !FUNCTION_NAME.test(call.name) ||
+        !isPlainObject(call.args)) return null;
+    const bytes = jsonBytes(call.args);
+    if (bytes < 0 || bytes > TOOL_LIMITS.maxArgsBytes) return null;
+    const parsed = { id: call.id, name: call.name, args: call.args };
+    if (Object.hasOwn(call, 'thoughtSignature')) {
+      if (typeof call.thoughtSignature !== 'string' || call.thoughtSignature.length === 0 ||
+          call.thoughtSignature.length > TOOL_LIMITS.maxSignatureLength) return null;
+      parsed.thoughtSignature = call.thoughtSignature;
+    }
+    calls.push(parsed);
+  }
+  return calls;
+}
+
+function parseToolResults(list) {
+  if (!Array.isArray(list) || list.length === 0 || list.length > TOOL_LIMITS.maxCallsPerTurn) return null;
+  const results = [];
+  for (const entry of list) {
+    if (!isPlainObject(entry) || !hasOnlyKeys(entry, ['id', 'name', 'result']) || !Object.hasOwn(entry, 'result') ||
+        !hasId(entry.id) || typeof entry.name !== 'string' || !FUNCTION_NAME.test(entry.name)) return null;
+    const bytes = jsonBytes(entry.result);
+    if (bytes < 0 || bytes > TOOL_LIMITS.maxResultBytes) return null;
+    results.push({ id: entry.id, name: entry.name, result: entry.result });
+  }
+  return results;
+}
+
+function hasId(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= TOOL_LIMITS.maxIdLength;
+}
+
 function parseHistory(list, providerContext) {
   if (!Array.isArray(list) || list.length === 0 || (!providerContext && list.length > CONTRACT_CAPS.historyTurns)) return null;
   const turns = [];
   for (const turn of list) {
-    if (!isPlainObject(turn) || !hasOnlyKeys(turn, ['role', 'text']) ||
-        !HISTORY_ROLES.has(turn.role) || !hasText(turn.text)) return null;
-    turns.push({ role: turn.role, text: turn.text });
+    if (!isPlainObject(turn) || !hasOnlyKeys(turn, ['role', 'text', 'toolCalls', 'toolResults']) ||
+        !HISTORY_ROLES.has(turn.role)) return null;
+    const hasCalls = Object.hasOwn(turn, 'toolCalls');
+    const hasResults = Object.hasOwn(turn, 'toolResults');
+    if (!hasCalls && !hasResults) {
+      if (!hasText(turn.text)) return null;
+      turns.push({ role: turn.role, text: turn.text });
+      continue;
+    }
+    // Tool turns: calls belong to a model turn, results to a user turn, never both. Text is optional.
+    if ((hasCalls && hasResults) || (hasCalls && turn.role !== 'model') || (hasResults && turn.role !== 'user')) return null;
+    if (Object.hasOwn(turn, 'text') && typeof turn.text !== 'string') return null;
+    const parsed = { role: turn.role, text: turn.text ?? '' };
+    if (hasCalls) {
+      const calls = parseToolCalls(turn.toolCalls);
+      if (!calls) return null;
+      parsed.toolCalls = calls;
+    } else {
+      const results = parseToolResults(turn.toolResults);
+      if (!results) return null;
+      parsed.toolResults = results;
+    }
+    turns.push(parsed);
   }
   return turns;
+}
+
+function parseFunctionDeclarations(list) {
+  if (!Array.isArray(list) || list.length === 0 || list.length > TOOL_LIMITS.maxDeclarations) return null;
+  const names = new Set();
+  const declarations = [];
+  for (const declaration of list) {
+    if (!isPlainObject(declaration) || !hasOnlyKeys(declaration, ['name', 'description', 'parameters']) ||
+        typeof declaration.name !== 'string' || !FUNCTION_NAME.test(declaration.name) || names.has(declaration.name) ||
+        typeof declaration.description !== 'string' ||
+        Buffer.byteLength(declaration.description, 'utf8') > TOOL_LIMITS.maxDescriptionBytes ||
+        !isPlainObject(declaration.parameters)) return null;
+    const bytes = jsonBytes(declaration.parameters);
+    if (bytes < 0 || bytes > TOOL_LIMITS.maxSchemaBytes) return null;
+    names.add(declaration.name);
+    declarations.push({
+      name: declaration.name, description: declaration.description, parameters: structuredClone(declaration.parameters),
+    });
+  }
+  return declarations;
 }
 
 /**
@@ -115,6 +225,19 @@ export function parseGenerateInput(input, { providerContext = false } = {}) {
   if (Object.hasOwn(input, 'responseFormat')) {
     if (input.responseFormat !== 'json') return null;
     parsed.responseFormat = 'json';
+  }
+  // The profile and the declarations only make sense together. History tool turns need both.
+  const hasProfile = Object.hasOwn(input, 'toolProfile');
+  const hasDeclarations = Object.hasOwn(input, 'functionDeclarations');
+  if (hasProfile !== hasDeclarations) return null;
+  if (hasProfile) {
+    if (!TOOL_PROFILES.includes(input.toolProfile)) return null;
+    const declarations = parseFunctionDeclarations(input.functionDeclarations);
+    if (!declarations) return null;
+    parsed.toolProfile = input.toolProfile;
+    parsed.functionDeclarations = declarations;
+  } else if (parsed.history?.some(turn => turn.toolCalls || turn.toolResults)) {
+    return null;
   }
   return parsed;
 }

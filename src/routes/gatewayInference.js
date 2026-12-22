@@ -3,6 +3,7 @@ import { config } from '../config.js';
 import { executeGatewayRequest } from '../gateway/executeGatewayRequest.js';
 import { executeFastRequest } from '../gateway/fast/executeFastRequest.js';
 import { createSseStream } from '../gateway/sseStream.js';
+import { parseControlProposal } from '../gateway/controlAction.js';
 import { parseGenerateInput } from '../gateway/requestContract.js';
 import { getSharedAccountQuota } from '../gateway/sharedAccountQuota.js';
 import { findGatewayAdmissionReplay } from '../db/admissions.js';
@@ -54,9 +55,14 @@ function profileAllowsKind(profile, kind) {
   return configured ? configured.value === kind : kind === 'generate';
 }
 
-function outputFields(kind, payload, value) {
+function outputFields(kind, payload, value, profile) {
   // A stream success is delivered as events, never as a JSON body.
   if (kind === 'stream') return null;
+  if (kind === 'generate' && profile?.outputSchema === 'control_action') {
+    // Control proposals are checked for shape and size. The text stays the validated JSON.
+    const proposal = typeof value === 'string' ? parseControlProposal(value) : null;
+    return proposal ? { text: JSON.stringify(proposal) } : null;
+  }
   if (kind === 'generate') return typeof value === 'string' ? { text: value } : null;
   if (kind === 'speak') {
     const { audio, mimeType, sampleRate } = value ?? {};
@@ -76,11 +82,11 @@ function sendProblem(reply, status, code, error, requestId) {
   return reply.code(status).send({ code, error, ...(requestId && { request_id: requestId }) });
 }
 
-function serializeResult(reply, result, kind, payload) {
+function serializeResult(reply, result, kind, payload, profile) {
   const requestId = result.requestId;
   switch (result.status) {
     case 'succeeded': {
-      const output = outputFields(kind, payload, result.value);
+      const output = outputFields(kind, payload, result.value, profile);
       if (output) return { request_id: requestId, model_used: payload.model, ...output, ...(result.usage && { usage: result.usage }),
         ...(result.finishReason === 'MAX_TOKENS' && { truncated: true }) };
       console.warn(`[gateway] ${kind} failed: invalid_provider_response`, { requestId });
@@ -252,7 +258,7 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
         }
         return await sse.finish('error', streamErrorEvent(result));
       }
-      if (!reply.raw.destroyed) return serializeResult(reply, result, kind, admissionRequest.payload);
+      if (!reply.raw.destroyed) return serializeResult(reply, result, kind, admissionRequest.payload, profile);
     } catch {
       if (sse?.started) return await sse.finish('error', streamErrorEvent({}));
       if (!reply.raw.destroyed) {
