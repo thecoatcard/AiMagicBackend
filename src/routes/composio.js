@@ -434,11 +434,16 @@ export async function composioRoutes(fastify, { client: injectedClient,
       const unknown = { toolkit, connectionState: 'unknown' };
       const match = await exactToolkit(session, toolkit);
       if (!match) return unknown;
+      const connectionState = toolkitConnectionState(match.isNoAuth, match.connection);
       if (match.connection?.connectedAccount != null) {
-        const owned = await privateAccountMatches(injectedClient ?? composio(), owner, [match]);
+        // A connected result is also used as the desktop's fresh personal
+        // read-approval proof. Require the same explicit active, non-disabled
+        // account evidence as execution, not merely a catalogue status.
+        const owned = await privateAccountMatches(injectedClient ?? composio(), owner, [match], {
+          activeOnly: connectionState === 'connected',
+        });
         if (!accountIsPrivate(owned, match)) return unknown;
       }
-      const connectionState = toolkitConnectionState(match.isNoAuth, match.connection);
       try { connectShadow?.status({ owner, toolkit, state: connectionState, accountId: match.connection?.connectedAccount?.id }); }
       catch { /* A status read must not depend on shadow reporting. */ }
       return { toolkit, connectionState };

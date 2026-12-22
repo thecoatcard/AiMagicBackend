@@ -409,6 +409,24 @@ describe('Composio routes', () => {
     } finally { await app.close(); }
   });
 
+  it('Gmail connected proof confirms exactly the active non-disabled personal mailbox before WANotifier reads', async () => {
+    state.saved.clear();
+    const account='ca_gmail_owned';
+    const session={sessionId:'gmail-status',config:{user_id:'aimagic_user-a',instant:false},toolkits:vi.fn(async()=>({items:[{slug:'gmail',isNoAuth:false,connection:{isActive:true,connectedAccount:{id:account,status:'ACTIVE'}}}],cursor:null}))};
+    let providerAccount={id:account,toolkit:{slug:'gmail'},status:'ACTIVE',isDisabled:false,experimental:{accountType:'PRIVATE'}};
+    const sdk={create:vi.fn(async()=>session),use:vi.fn(async()=>session),connectedAccounts:{list:vi.fn(async()=>({items:[providerAccount]}))}};
+    const app=await appFor(sdk);
+    try{
+      const path='/v1/composio/toolkit-status?toolkit=gmail';
+      expect((await app.inject(path)).json()).toEqual({toolkit:'gmail',connectionState:'connected'});
+      expect(sdk.connectedAccounts.list.mock.calls[0][0]).toMatchObject({userIds:['aimagic_user-a'],accountType:'PRIVATE',toolkitSlugs:['gmail'],statuses:['ACTIVE']});
+      for(const changes of [{status:'EXPIRED'},{isDisabled:true},{isDisabled:undefined},{id:'foreign'},{experimental:{accountType:'SHARED'}}]){
+        providerAccount={id:account,toolkit:{slug:'gmail'},status:'ACTIVE',isDisabled:false,experimental:{accountType:'PRIVATE'},...changes};
+        expect((await app.inject(path)).json()).toEqual({toolkit:'gmail',connectionState:'unknown'});
+      }
+    }finally{await app.close();}
+  });
+
   it('CA02 keeps an expired exact lookup unknown even after a late positive result', async () => {
     state.saved.clear();
     const timeout = new AbortController();
