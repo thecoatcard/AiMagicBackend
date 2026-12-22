@@ -90,6 +90,22 @@ async function prepareSavedPrivateSession(session, owner, expectedId, sdk) {
   return assertPrivateSession(verified, owner, expectedId);
 }
 
+// Older projects reject explicit account selection in Tool Router (provider 4300).
+// Use the direct account-bound API only for independently verified, unrestricted
+// single-account sessions. Anything with hooks, tool/approval policies or unknown
+// config stays on the router; don't bypass provider policies or retry a write.
+function useExplicitLegacyExecution(session) {
+  const c = session?.config;
+  if (c?.multi_account?.enable !== false) return false;
+  const allowed = new Set(['user_id','instant','manage_connections','workbench','multi_account','preload','search','execute','connected_accounts','toolkits','tools','hooks','auth_configs']);
+  if (Object.keys(c).some(k => !allowed.has(k))) return false;
+  const empty = value => value === undefined || (value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 0);
+  if (![c.toolkits,c.tools,c.auth_configs].every(empty) || (c.hooks !== undefined && (!Array.isArray(c.hooks) || c.hooks.length))) return false;
+  if (c.search?.enable === false || Object.keys(c.execute ?? {}).some(k => k !== 'enable_multi_execute')) return false;
+  if (c.multi_account.require_explicit_selection === true) return false;
+  return true;
+}
+
 function composioStatus(error) {
   for (const value of [error?.status, error?.statusCode, error?.response?.status]) {
     const status = typeof value === 'string' && /^\d{3}$/.test(value) ? Number(value) : value;
@@ -119,7 +135,7 @@ async function sessionFor(userId, sessions, sdk, handles) {
     handles.delete(userId);
     if (saved?.sessionId) {
       try {
-        const session = await sdk.use(saved.sessionId);
+        const session = await sdk.use(saved.sessionId, undefined, { signal: AbortSignal.timeout(SETUP_TIMEOUT_MS), maxRetries: 0 });
         return keepSession(handles, userId, await prepareSavedPrivateSession(session, userId, saved.sessionId, sdk));
       }
       catch (err) { if (composioStatus(err) !== 404) throw err; }
@@ -236,6 +252,7 @@ async function privateAccountMatches(sdk, owner, items, { activeOnly = false } =
       const accountType = account?.experimental?.accountType;
       if (!wanted.get(toolkit)?.has(account?.id) ||
           (accountType !== undefined && accountType !== 'PRIVATE') ||
+          account.isDisabled === true ||
           (activeOnly && (account.status !== 'ACTIVE' || account.isDisabled !== false))) continue;
       if (!matches.has(toolkit)) matches.set(toolkit, new Set());
       matches.get(toolkit).add(account.id);
@@ -378,16 +395,21 @@ export async function composioRoutes(fastify, { client: injectedClient,
     reply.header('Cache-Control', 'private, no-store');
     const search = String(request.query?.search ?? '').slice(0, 100);
     const cursor = request.query?.cursor;
+    const rawSlugs = request.query?.slugs;
+    const slugs = typeof rawSlugs === 'string' ? rawSlugs.split(',') : [];
+    if (rawSlugs !== undefined && (!slugs.length || slugs.length > 12 || new Set(slugs).size !== slugs.length || slugs.some(s => !exactSlug.test(s)) || search || cursor))
+      return reply.code(400).send({ error: 'Invalid toolkit filter', code: 'INVALID_TOOLKIT_FILTER' });
     if (cursor !== undefined && cursor !== '' && !validToolkitCursor(cursor)) {
       return reply.code(400).send({ error: 'Invalid toolkit catalogue cursor', code: 'INVALID_CURSOR' });
     }
     return withSession(request, reply, async (session, owner) => {
-      const page = await session.toolkits({ limit: 50, ...(search && { search }), ...(cursor && { cursor }) });
+      const page = await session.toolkits({ limit: 50, ...(search && { search }), ...(cursor && { cursor }), ...(slugs.length && { toolkits: slugs }) }, { signal: AbortSignal.timeout(10000), maxRetries: 0 });
+      const items = slugs.length ? page.items.filter(item => slugs.includes(item.slug)) : page.items;
       if (page.cursor != null && page.cursor !== '' && !validToolkitCursor(page.cursor)) {
         return reply.code(502).send({ error: 'Composio returned an invalid catalogue page', code: 'COMPOSIO_ERROR' });
       }
-      const owned = await privateAccountMatches(injectedClient ?? composio(), owner, page.items);
-      return { items: page.items.map(item => {
+      const owned = await privateAccountMatches(injectedClient ?? composio(), owner, items);
+      return { items: items.map(item => {
         const { slug, name, logo, isNoAuth, connection } = item;
         const hasAccount = connection?.connectedAccount != null;
         const verified = hasAccount ? accountIsPrivate(owned, item) : !connection?.isActive;
@@ -425,7 +447,8 @@ export async function composioRoutes(fastify, { client: injectedClient,
   fastify.get('/v1/composio/search', async (request, reply) => {
     const query = String(request.query?.q ?? '').trim().slice(0, 200);
     if (!query) return reply.code(400).send({ error: 'Search query required' });
-    const compact = request.query?.view === 'compact';
+    const flowView = request.query?.view === 'flow';
+    const compact = request.query?.view === 'compact' || flowView;
     if (compact) reply.header('Cache-Control', 'private, no-store');
     const signal = watchStreamDisconnect(reply.raw, () => {});
     return withSession(request, reply, async (session, owner) => {
@@ -435,7 +458,13 @@ export async function composioRoutes(fastify, { client: injectedClient,
         if (signal.aborted) return;
         if (!compact) return result;
         const catalogue = compactComposioSearch(result);
-        return { ...catalogue, items: catalogue.items.map(item => ({ ...item, schemaProof: schemaProof(owner, item.tool) })) };
+        return { ...catalogue, items: catalogue.items.map(item => {
+          const base = { ...item, schemaProof: schemaProof(owner, item.tool) };
+          if (!flowView) return base;
+          const cached = result?.toolSchemas?.[item.tool];
+          const schema = exactComposioSchema(item.tool, { slug: cached?.toolSlug, inputParameters: cached?.inputSchema });
+          return schema.schemaStatus === 'available' ? { ...base, inputSchema: schema.inputSchema } : base;
+        }) };
       } catch (error) { if (!signal.aborted) throw error; }
     });
   });
@@ -489,8 +518,8 @@ export async function composioRoutes(fastify, { client: injectedClient,
     if (typeof tool !== 'string' || !toolSlug.test(tool) || tool.startsWith('COMPOSIO_'))
       return reply.code(400).send({ error: 'Invalid tool' });
     return withSession(request, reply, async () => {
-      const metadata = await (injectedClient ?? composio()).tools.getRawComposioToolBySlug(tool);
-      return { tool, version: metadata.version ?? null, readOnly: readOnlyMetadata(metadata, tool) };
+      const metadata = await (injectedClient ?? composio()).tools.getRawComposioToolBySlug(tool, undefined, { signal: AbortSignal.timeout(10000), maxRetries: 0 });
+      return { tool, version: metadata.version ?? null, versionPinning: false, readOnly: readOnlyMetadata(metadata, tool), ...exactComposioSchema(tool, metadata) };
     }, { metadataOnly: true });
   });
 
@@ -500,7 +529,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
     return withSession(request, reply, async (session, owner) => {
       let link;
       // Never allow a caller or default policy to make a shared integration.
-      try { link = await session.authorize(toolkit, { experimental: { accountType: 'PRIVATE' } }); }
+      try { link = await session.authorize(toolkit, { experimental: { accountType: 'PRIVATE' } }, { signal: AbortSignal.timeout(10000), maxRetries: 0 }); }
       catch (error) {
         try {
           const status = composioStatus(error);
@@ -663,17 +692,39 @@ export async function composioRoutes(fastify, { client: injectedClient,
           if (!accountIsPrivate(owned, selected)) return connectionRequired();
           // The installed SDK accepts a verified account identifier here and
           // enforces membership of the session, including single-account mode.
-          options = { account: selected.connection.connectedAccount.id };
+          const accountId = selected.connection.connectedAccount.id;
+          // Explicit router account selection is unsupported for this project's
+          // single-account sessions. The direct API accepts both the stable owner
+          // and the exact independently verified private connected account, plus a
+          // concrete toolkit version. It never guesses a default account.
+          if (useExplicitLegacyExecution(session)) {
+            const version = metadata.version;
+            if (typeof version !== 'string' || !/^[A-Za-z0-9._:-]{1,80}$/.test(version) || version.toLowerCase() === 'latest' || typeof sdk.tools.execute !== 'function')
+              return reply.code(422).send({ error: 'The provider did not supply an executable tool version.', code: 'COMPOSIO_ACTION_REJECTED' });
+            signal.throwIfAborted();
+            const outcome = await sdk.tools.execute(tool, { userId: owner, connectedAccountId: accountId, version, arguments: args, allowTracing: false }, { signal, maxRetries: 0 });
+            const resultType = outcome?.successful === true ? 'completed' : outcome?.successful === false ? 'failed' : 'unknown';
+            return { ...outcome, resultType, successful: resultType === 'completed', reviewedExecution: null };
+          }
+          options = { account: accountId };
         }
         const result = await session.execute(tool, args, options, { signal, maxRetries: 0 });
-        return { ...result, reviewedExecution: null }; // external data never grants review trust
+        return { ...result, successful: result?.resultType === 'completed', reviewedExecution: null }; // external data never grants review trust
       } catch (error) {
         if (signal.aborted) return;
         const status = composioStatus(error);
         if ((status === 400 || status === 422) && error?.name === 'ComposioToolExecutionError') {
           // A provider rejection isn't an unavailable gateway. Never forward raw provider
           // messages or arguments, and never retry the action here.
-          request.log.warn({ status, tool }, 'Composio rejected action');
+          // Retain only bounded numeric metadata and a closed diagnostic category.
+          // Never log the provider message, tool arguments, provider account ID, or credentials.
+          const apiErrorCode = Number.isSafeInteger(error?.apiErrorCode) ? error.apiErrorCode : null;
+          const detail = typeof error?.cause?.details?.message === 'string' ? error.cause.details.message.slice(0, 2000) : '';
+          const rejectedReason = /(?:account|connection|connected_account)/i.test(detail) ? 'account_selection'
+            : /(?:argument|parameter|schema|validation|field)/i.test(detail) ? 'input_validation'
+            : /(?:permission|scope|unauthorized|forbidden)/i.test(detail) ? 'provider_permission'
+            : /(?:tool|version|not supported)/i.test(detail) ? 'tool_configuration' : 'unclassified';
+          request.log.warn({ status, tool, apiErrorCode, rejectedReason }, 'Composio rejected action');
           return reply.code(422).send({ error: 'Composio rejected this action', code: 'COMPOSIO_ACTION_REJECTED' });
         }
         throw error;
