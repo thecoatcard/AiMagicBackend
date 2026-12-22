@@ -1,5 +1,9 @@
 # Shared gateway pool and hourly account caps
 
+## Scope on 14 December 2026 · `4639a0e`
+
+Coatcard voice uses `coatcard_live` with `live_voice` and no tools. Its availability check creates no lease. Exclude that probe, Live sessions and legacy generation from shared HTTP admission comparisons. Use a Flow HTTP request and a Developer API request on the same account to test cross-product accounting. Confirm the active mode on each instance before interpreting counters.
+
 The first rollout covers Developer API chat and embeddings and standard app inference on `/v1/ai`. Live voice and legacy inference keep their current routes and quota policies for this rollout.
 
 ## Modes
@@ -49,3 +53,17 @@ npx vitest run tests/integration/sharedGatewayHttp.integration.test.js
 ```
 
 The test clears fixture Redis database 9 and drops its randomly named MongoDB database. It exercises the app and API HTTP handlers with real quota counters, durable admissions, encrypted test credentials, and a simulated provider response. Use the production pilot to verify actual provider responses after the shadow window.
+
+### Admin gateway usage: account pages
+
+`GET /v1/admin/ai/usage` keeps `limit` for recent attempt events. `user_limit` sets the independent `by_user` page size (1–100, default 100). Accounts are ordered by logical request count descending, then by email ascending; the existing unattributed group is retained. The `by_user_page` object reports the total grouped rows in the selected scope, `has_more`, and the opaque `next_cursor` (null at the end). To continue, send `user_cursor` with the previous response's `from` and `to` and the same product/email filters. An invalid or mismatched cursor returns 400. The half-open time window is fixed across pages, but not a database snapshot: late arrivals may change counts and ordering.
+
+Recent attempt rows navigate independently: event page size still uses the existing `limit` (default 50, max 200), and `recent_events_page` returns `has_more` and an opaque nullable `next_cursor`. Send it as `event_cursor` with the same explicit dates and filters. You may also retain `user_cursor` without moving the account page. Attempt order is newest occurrence first, then descending event id for ties. Each event page probes at most one row beyond its requested size; it does not provide a separate total.
+
+### Owner gateway health signal
+
+For owners, `GET /v1/admin/health` reports `gateway_failure_rate` with a `durably_recorded` source. This is the number of failed logical requests recorded in the gateway ledger during the last rolling five minutes, not a count of provider retries. It can lag unflushed fast or live writes and excludes requests that did not reach the ledger. Zero means the read found no qualifying failures; null means the probe was unavailable. This signal and the legacy failure count are each compared with the existing threshold rather than added. It does not change scheduled failure-alert emails.
+
+### Coatcard native Live enrollment
+
+Coatcard Live stays off unless both `GATEWAY_LIVE_ENABLED=true` and `GATEWAY_COATCARD_LIVE_ENABLED=true` are set in the deployment. An existing eligible credential must already be scoped to Coatcard. The authenticated `/auth/v2/coatcard/live/availability` endpoint returns a readiness boolean without acquiring a lease or creating an installation. Enrollment with `product: coatcard` and `purpose: coatcard_live` repeats that check before replacing an installation. A check does not reserve capacity or guarantee a future provider session. `maya_chat` is declared only for Coatcard sessions that explicitly request it; desktop permissions remain in charge of actions.

@@ -2,11 +2,11 @@
 
 /** True only while the installation and the account are both still active. */
 export async function isInstallationAuthorized({ accountEmail, installationId, product }) {
-  const [{ getActiveInstallation }, { getUser }] = await Promise.all([
+  const [{ getActiveInstallation }, { getUserForLogin }] = await Promise.all([
     import('../../db/installations.js'),
     import('../../db/users.js'),
   ]);
-  const [installation, user] = await Promise.all([getActiveInstallation(installationId), getUser(accountEmail)]);
+  const [installation, user] = await Promise.all([getActiveInstallation(installationId), getUserForLogin(accountEmail)]);
   return Boolean(installation && installation.account_email === accountEmail &&
     installation.product === product && user && user.status === 'active');
 }

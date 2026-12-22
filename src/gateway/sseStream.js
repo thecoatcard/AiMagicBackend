@@ -79,6 +79,11 @@ export function createSseStream({ reply, signal, limits }) {
       return emit('delta', { text }, false);
     },
 
+    /** One structured tool call: { id, name, args, thoughtSignature? }. The stream then ends normally. */
+    toolCall({ id, name, args, thoughtSignature }) {
+      return emit('tool_call', { id, name, args, ...(thoughtSignature && { thought_signature: thoughtSignature }) }, false);
+    },
+
     /** Writes the terminal event and closes. A slow or gone client is destroyed. */
     async finish(type, data) {
       if (!started) return;

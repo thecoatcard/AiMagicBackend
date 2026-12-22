@@ -1,5 +1,15 @@
 # Aimagic Backend - Detailed Implementation Plan
 
+## Deployment review · 14 December 2026
+
+The backend now registers legacy inference, the application gateway, Live voice and the Developer API together. Use the API reference for the implemented routes and authentication requirements.
+
+See the [deployed API reference](docs.md) and [remaining checks](docs/REMAINING_WORK.md) for Render revision `4639a0e`.
+
+## Historical record
+
+The following findings, estimates and task states apply to the original review.
+
 > **Status**: Planning only — no implementation started  
 > **Based on**: Full codebase audit of `src/`, `docs.md`, `package.json`  
 > **Date**: 2026-12-08

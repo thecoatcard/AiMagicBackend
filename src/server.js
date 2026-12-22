@@ -19,6 +19,7 @@ import { createGatewayWiring } from './gateway/gatewayWiring.js';
 import { resolveAdminTextModels } from './gateway/adminTextModel.js';
 import { getAssignedModel, getApiAssignedModel } from './gateway/modelRouting.js';
 import { createGatewayLiveWiring } from './gateway/gatewayLiveWiring.js';
+import { authorizeGatewayCapability } from './gateway/capabilityPolicy.js';
 import { systemRoutes } from './routes/system.js';
 import { keysRoutes } from './routes/keys.js';
 import { modelsRoutes } from './routes/models.js';
@@ -50,7 +51,7 @@ import { adminAnnouncementsRoutes } from './routes/admin/announcements.js';
 import { announcementsRoutes } from './routes/announcements.js';
 import { referralRoutes } from './routes/referrals.js';
 import { config } from './config.js';
-import { getGatewayTokenLimits } from './redis/systemConfig.js';
+import { getGatewayTokenLimits, isMaintenanceMode } from './redis/systemConfig.js';
 import { serializeRequestForLog } from './logging/requestSerializer.js';
 import { buildLoggerOptions } from './logging/loggerOptions.js';
 import { composioRoutes } from './routes/composio.js';
@@ -125,7 +126,32 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
 
   // Public routes — no auth required
   fastify.register(healthRoutes);
-  fastify.register(authRoutes);
+  const coatcardLiveEnabled = config.gatewayLiveEnabled === true && config.gatewayCoatcardLiveEnabled === true;
+  const wiredLive = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring({ getAssignedModel, coatcardLiveEnabled }) : {});
+  // Keep the gate consistent for capabilities, admission, and enrollment, including injected wiring.
+  const liveGateway = !coatcardLiveEnabled && wiredLive.profiles?.coatcard?.coatcard_live
+    ? { ...wiredLive, profiles: { ...wiredLive.profiles,
+      coatcard: Object.fromEntries(Object.entries(wiredLive.profiles.coatcard).filter(([name]) => name !== 'coatcard_live')),
+    } } : wiredLive;
+  let liveRelay;
+  const coatcardCanServe = () => coatcardLiveEnabled && liveRelay && !liveRelay.isDraining() && (!isReady || isReady());
+  async function checkCoatcardLive(user) {
+    try {
+      if (!coatcardCanServe()) return false;
+      if (user.role !== 'admin' && user.role !== 'owner' && await isMaintenanceMode()) return false;
+      const input = { operation: 'coatcard_live', model: 'live_voice', tools: ['maya_chat'] };
+      const profile = liveGateway.profiles?.coatcard?.coatcard_live;
+      if (profile?.kind !== 'live' || profile.tools?.length !== 1) return false;
+      const policy = authorizeGatewayCapability({ ...input, product: 'coatcard' }, liveGateway.profiles);
+      if (!policy.allowed || !coatcardCanServe()) return false;
+      // Prepare only checks model policy and an eligible credential; it creates no lease, session or provider connection.
+      const prepared = await liveGateway.prepareLive({ user: { ...user, product: 'coatcard' }, profile: policy.profile, input });
+      return Boolean(prepared?.credentialId && coatcardCanServe());
+    } catch {
+      return false;
+    }
+  }
+  fastify.register(authRoutes, { checkCoatcardLive });
   fastify.register(developerOpenApiRoutes, { prefix: '/api/v1' });
   const apiGateway = developerApi?.gateway ?? createGatewayWiring({
     getAssignedModel: getApiAssignedModel,
@@ -159,7 +185,6 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
     // generate, stream, batch — rate-limited per user (via route-level preHandler)
     instance.register(generateRoutes);
     const httpGateway = gateway ?? (config.gatewayHttpEnabled ? createGatewayWiring({ getAssignedModel, resolveTextModels: resolveAdminTextModels, getTokenLimitOverrides: getGatewayTokenLimits }) : {});
-    const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring({ getAssignedModel }) : {});
     instance.register(gatewayInferenceRoutes, httpGateway);
     instance.register(gatewayCapabilitiesRoutes, {
       ...(liveGateway.profiles && { profiles: liveGateway.profiles }),
@@ -169,7 +194,14 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
     instance.register(gatewayStatusRoutes);
     instance.register(gatewayUsageRoutes);
     // Live stays unavailable until GATEWAY_LIVE_ENABLED=true or the server supplies prepareLive and createUpstream.
-    instance.register(gatewayLiveRoutes, { ...liveGateway, cleanup: liveGateway.cleanup ?? createLiveCleanup({ prepare: httpGateway.prepare }) });
+    instance.register(gatewayLiveRoutes, {
+      ...liveGateway,
+      cleanup: liveGateway.cleanup ?? createLiveCleanup({ prepare: httpGateway.prepare }),
+      onRelay(relay) {
+        liveRelay = relay;
+        liveGateway.onRelay?.(relay);
+      },
+    });
     instance.register(streamRoutes);
     instance.register(batchRoutes);
     instance.register(batchStatusRoutes);

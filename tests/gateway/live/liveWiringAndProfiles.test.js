@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   authorizeGatewayCapability,
   GATEWAY_CAPABILITY_PROFILES,
+  GATEWAY_POLICY_VERSION,
 } from '../../../src/gateway/capabilityPolicy.js';
 import { LIVE_CAPABILITY_PROFILES, mergeLiveProfiles } from '../../../src/gateway/liveProfiles.js';
 import { createGatewayLiveWiring } from '../../../src/gateway/gatewayLiveWiring.js';
@@ -77,6 +78,27 @@ describe('live profiles and gatewayLiveWiring', () => {
     })).toBeNull();
   });
 
+
+  it('requires independent opt-in and declares Maya chat only for a session that selected it', () => {
+    const createUpstreamImpl = vi.fn();
+    const disabled = createGatewayLiveWiring({ createUpstreamImpl });
+    const voiceBase = { product: 'coatcard', operation: 'coatcard_live', model: 'live_voice' };
+    expect(authorizeGatewayCapability({ ...voiceBase, tools: ['maya_chat'] }, disabled.profiles).allowed).toBe(false);
+
+    const enabled = createGatewayLiveWiring({ createUpstreamImpl, coatcardLiveEnabled: true });
+    const profile = enabled.profiles.coatcard.coatcard_live;
+    expect(authorizeGatewayCapability({ ...voiceBase, tools: ['maya_chat'] }, enabled.profiles).allowed).toBe(true);
+    expect(authorizeGatewayCapability({ ...voiceBase, tools: [] }, enabled.profiles).allowed).toBe(true);
+    const lease = { ...voiceBase, credentialId, credentialLease: { leaseToken: 'fixture' }, limits: profile.live.limits };
+    enabled.createUpstream({ handle: { ...lease, tools: [] } });
+    enabled.createUpstream({ handle: { ...lease, tools: ['maya_chat'] } });
+    expect(createUpstreamImpl.mock.calls[0][0].config).toBe(LIVE_CAPABILITY_PROFILES.web.web_live.live.config);
+    expect(createUpstreamImpl.mock.calls[1][0].config.toolDeclarations).toEqual([
+      expect.objectContaining({ name: 'maya_chat', parameters: expect.objectContaining({ required: ['request'] }) }),
+    ]);
+    expect(createUpstreamImpl.mock.calls[1][0].config.systemInstruction).toContain('Use desktop approval cards for consent');
+  });
+
   it('constructs an upstream with provider model, live config, and credential lease', () => {
     const createUpstreamImpl = vi.fn().mockReturnValue({ connect: vi.fn(), sendFrame: vi.fn(), onFrame: vi.fn(), close: vi.fn(), abort: vi.fn() });
     const wiring = createGatewayLiveWiring({ createUpstreamImpl });
@@ -101,5 +123,56 @@ describe('live profiles and gatewayLiveWiring', () => {
       config: profile.live.config,
       closeTimeoutMs: profile.live.limits.upstreamCloseTimeoutMs,
     });
+  });
+});
+
+describe('flow_voice live profile', () => {
+  const merged = mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES, LIVE_CAPABILITY_PROFILES);
+  const voice = LIVE_CAPABILITY_PROFILES.flow.flow_voice;
+
+  it('is a live audio profile with only the flow_delegate tool and the shared policy version', () => {
+    expect(voice.kind).toBe('live');
+    expect(voice.version).toBe(GATEWAY_POLICY_VERSION);
+    expect(voice.tools).toEqual(['flow_delegate']);
+    expect(voice.live.config.responseModalities).toEqual(['AUDIO']);
+    expect(voice.live.config.toolDeclarations.map(tool => tool.name)).toEqual(['flow_delegate']);
+    expect(voice.live.config.toolDeclarations[0].parameters.required).toEqual(['request']);
+    expect(voice.live.config.systemInstruction).toMatch(/untrusted/);
+    expect(voice.limits.concurrent).toBeLessThanOrEqual(4);
+  });
+
+  it('is authorized for flow only, with the voice alias and only its tool', () => {
+    const base = { product: 'flow', operation: 'flow_voice', model: 'live_voice' };
+    expect(authorizeGatewayCapability({ ...base, tools: ['flow_delegate'] }, merged).allowed).toBe(true);
+    expect(authorizeGatewayCapability({ ...base, tools: [] }, merged).allowed).toBe(true);
+    expect(authorizeGatewayCapability({ ...base, tools: ['report_question'] }, merged).allowed).toBe(false);
+    expect(authorizeGatewayCapability({ ...base, tools: ['google_search'] }, merged).allowed).toBe(false);
+    expect(authorizeGatewayCapability({ ...base, model: 'live_stt', tools: [] }, merged).allowed).toBe(false);
+    expect(authorizeGatewayCapability({ ...base, product: 'dictation', tools: ['flow_delegate'] }, merged).allowed).toBe(false);
+    expect(authorizeGatewayCapability({ ...base, product: 'web', tools: ['flow_delegate'] }, merged).allowed).toBe(false);
+  });
+
+  it('leaves flow_live unchanged for transcription', () => {
+    const live = LIVE_CAPABILITY_PROFILES.flow.flow_live;
+    expect(live.tools).toEqual([]);
+    expect(live.live.config.responseModalities).toEqual(['TEXT']);
+    expect(live.live.config.toolDeclarations).toEqual([]);
+  });
+
+  it('prepares a session and gives the upstream the delegation tool only when it was requested', async () => {
+    const createUpstreamImpl = vi.fn();
+    const wiring = createGatewayLiveWiring({ selectCredential: vi.fn().mockResolvedValue(credentialId), createUpstreamImpl });
+    const profile = wiring.profiles.flow.flow_voice;
+    const prepared = await wiring.prepareLive({
+      user: { product: 'flow', email: 'u@test.com', installationId: 'i-1' }, profile, input: { operation: 'flow_voice', model: 'live_voice' },
+    });
+    expect(prepared.providerModel).toMatch(/live/);
+    expect(prepared.reservation.units.tokens).toBe(profile.estimatedTokens);
+    const handle = { product: 'flow', operation: 'flow_voice', model: 'live_voice', credentialId, limits: profile.live.limits, ...prepared };
+    wiring.createUpstream({ handle: { ...handle, tools: ['flow_delegate'] } });
+    expect(createUpstreamImpl.mock.calls[0][0].config.toolDeclarations.map(tool => tool.name)).toEqual(['flow_delegate']);
+    wiring.createUpstream({ handle: { ...handle, tools: [] } });
+    expect(createUpstreamImpl.mock.calls[1][0].config.toolDeclarations).toEqual([]);
+    expect(createUpstreamImpl.mock.calls[1][0].config.responseModalities).toEqual(['AUDIO']);
   });
 });

@@ -5,19 +5,23 @@ import { expect, it, vi } from 'vitest';
 import { buildTestServer, makeToken } from './helpers/setup.js';
 import { config } from '../../src/config.js';
 import { logRequest } from '../../src/db/logger.js';
-import { recordFailure } from '../../src/redis/modelHealth.js';
+import { recordFailure, recordSuccess } from '../../src/redis/modelHealth.js';
+import { requestsTotal } from '../../src/metrics/index.js';
 import { returnKey } from '../../src/redis/keyPool.js';
 import { streamGenerateContent } from '../../src/services/gemini.js';
 
-it('cancels an idle upstream when the legacy SSE client disconnects', async () => {
+it('cancels an idle upstream when the legacy SSE client disconnects and retains genuine usage', async () => {
   const app = await buildTestServer();
   const upstream = new PassThrough();
+  vi.mocked(logRequest).mockClear();
+  vi.mocked(requestsTotal.inc).mockClear();
+  vi.mocked(recordSuccess).mockClear();
   const originalIdleTimeout = config.streamIdleTimeoutMs;
   let client;
 
   try {
     // Keep the provider idle timer longer than the test deadline so it cannot
-    // cause a false pass. The provider stub never writes or ends the stream.
+    // cause a false pass. The provider remains open once it sends its usage frame.
     config.streamIdleTimeoutMs = 30_000;
     vi.mocked(streamGenerateContent).mockResolvedValueOnce({ status: 200, bodyStream: upstream });
 
@@ -42,11 +46,21 @@ it('cancels an idle upstream when the legacy SSE client disconnects', async () =
     expect(upstream.destroyed).toBe(false);
 
     const upstreamError = once(upstream, 'error', { signal });
+    let body = '';
+    response.on('data', chunk => { body += chunk.toString(); });
+    upstream.write('data: {"usageMetadata":{"totalTokenCount":7,"private":"do not store"}}\n\n');
+    upstream.write('data: {"usageMetadata":{"totalTokenCount":99}');
+    await vi.waitFor(() => expect(body).toContain('totalTokenCount":99'));
     response.destroy();
 
     const [error] = await upstreamError;
     expect(error).toMatchObject({ code: 'CLIENT_DISCONNECTED' });
     expect(upstream.destroyed).toBe(true);
+    await vi.waitFor(() => expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: 'cancelled', operation: 'generation', usage_metadata: { totalTokenCount: 7 },
+    })));
+    expect(requestsTotal.inc).toHaveBeenCalledExactlyOnceWith({ model: 'test-model', status: 'cancelled' });
+    expect(recordSuccess).not.toHaveBeenCalled();
   } finally {
     config.streamIdleTimeoutMs = originalIdleTimeout;
     client?.destroy();
@@ -103,6 +117,7 @@ it('aborts the in-flight provider request before legacy SSE headers and returns 
     await vi.waitFor(() => expect(logRequest).toHaveBeenCalledWith(expect.objectContaining({ status: 'cancelled' })));
     await expect(upstreamAborted).resolves.toMatchObject({ code: 'CLIENT_DISCONNECTED' });
     expect(provider).toHaveBeenCalledOnce();
+    expect(vi.mocked(logRequest).mock.calls[0][0]).not.toHaveProperty('usage_metadata');
     expect(returnKey).toHaveBeenCalledExactlyOnceWith('test-key');
     expect(recordFailure).not.toHaveBeenCalled();
   } finally {

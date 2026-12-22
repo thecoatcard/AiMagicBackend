@@ -1,5 +1,15 @@
 # Backend audit
 
+## Deployment review · 14 December 2026
+
+The current server registers batch status separately from owner queue controls. Installation logout resolves the token binding and refresh checks the installation before rotation. Reproduce older findings on the pinned revision before reopening them.
+
+See the [deployed API reference](../docs.md) and [remaining checks](../docs/REMAINING_WORK.md) for Render revision `4639a0e`.
+
+## Historical record
+
+The following findings, estimates and task states apply to the original review.
+
 Fastify registers public health and authentication routes, authenticated user routes, and nested admin and owner routes. MongoDB stores durable state and GridFS objects. Redis handles session state, limits, configuration and credential rotation. BullMQ dispatches queued work. Gemini handles generation, embeddings, streams and live sessions. Email delivery uses the frontend service.
 
 ## Method and scope

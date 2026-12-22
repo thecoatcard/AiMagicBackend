@@ -1,7 +1,18 @@
 import { runGenerate, runEmbed } from '../services/orchestrator.js';
 import { checkUserRateLimit, refundQuota } from '../middleware/rateLimiter.js';
+import { decrementUserUsage } from '../db/users.js';
 import { parseFileToContent } from '../services/fileParsers.js';
 import { ALL_SUPPORTED_MODELS, getActiveFallbackModels } from '../redis/modelConfig.js';
+
+const MAX_LEGACY_EMBED_TEXTS = 32;
+// The legacy endpoint accepts provider embedding model IDs, not typed gateway aliases.
+const LEGACY_EMBED_MODELS = new Set(['gemini-embedding-2-preview', 'gemini-embedding-2', 'gemini-embedding-001']);
+
+async function validateLegacyEmbedModel(request, reply) {
+  if (request.body.model !== undefined && !LEGACY_EMBED_MODELS.has(request.body.model)) {
+    return reply.code(400).send({ error: 'Unsupported embedding model', code: 'INVALID_MODEL' });
+  }
+}
 
 // Accepted image MIME types
 const IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
@@ -72,14 +83,44 @@ const historySchema = {
 
 export { imagesSchema, historySchema, filesSchema };
 
+async function validateLegacyGenerateInput(request, reply) {
+  const { prompt, images, files, parts } = request.body;
+  if (!prompt && !images?.length && !files?.length && !parts?.length) {
+    return reply.code(400).send({ error: 'Either prompt, images, files, or parts must be provided', code: 'BAD_REQUEST' });
+  }
+  for (const image of images ?? []) {
+    const type = image.type ?? 'base64';
+    if (type === 'base64' && !image.data) {
+      return reply.code(400).send({ error: 'Images of type "base64" must include a "data" field', code: 'BAD_REQUEST' });
+    }
+    if (type === 'url' && !image.url) {
+      return reply.code(400).send({ error: 'Images of type "url" must include a "url" field', code: 'BAD_REQUEST' });
+    }
+    if (type === 'url' && !image.url.startsWith('https://')) {
+      return reply.code(400).send({ error: 'Image URLs must use HTTPS', code: 'BAD_REQUEST' });
+    }
+  }
+}
+
+// Only called by the sync handler after checkUserRateLimit accepted the request.
+// Privileged requests are counted in Mongo, not in the Redis rate-limit buckets.
+function creditLocalGenerateRejection(user) {
+  if (!user?.email) return;
+  if (user.role === 'admin' || user.role === 'owner') {
+    decrementUserUsage(user.email, 1);
+    return;
+  }
+  refundQuota(user.email, 1).catch(() => {});
+}
+
 export async function generateRoutes(fastify) {
   fastify.post('/v1/generate', {
     bodyLimit: 20 * 1024 * 1024, // base64 images and files
-    preHandler: checkUserRateLimit,
+    preHandler: [validateLegacyGenerateInput, checkUserRateLimit],
     schema: {
       body: {
         type: 'object',
-        // prompt OR images (or both) must be present — enforced in handler
+        // At least one content part is required by the route preHandler.
         properties: {
           prompt:            { type: 'string', minLength: 1 },
           images:            imagesSchema,
@@ -106,42 +147,19 @@ export async function generateRoutes(fastify) {
     if (model && !ALL_SUPPORTED_MODELS.includes(model)) {
       const fallbackModels = await getActiveFallbackModels();
       if (!fallbackModels.includes(model)) {
+        creditLocalGenerateRejection(request.user);
         reply.status(400);
         return { error: `Model '${model}' is not supported`, code: 'INVALID_MODEL' };
       }
     }
 
-    // Must have at least one content part
-    if (!prompt && (!images || images.length === 0) && (!files || files.length === 0) && (!parts || parts.length === 0)) {
-      reply.status(400);
-      return { error: 'Either prompt, images, files, or parts must be provided', code: 'BAD_REQUEST' };
-    }
- 
-    // Validate: base64 images must have data; url images must have url
-    if (images) {
-      for (const img of images) {
-        const t = img.type ?? 'base64';
-        if (t === 'base64' && !img.data) {
-          reply.status(400);
-          return { error: 'Images of type "base64" must include a "data" field', code: 'BAD_REQUEST' };
-        }
-        if (t === 'url' && !img.url) {
-          reply.status(400);
-          return { error: 'Images of type "url" must include a "url" field', code: 'BAD_REQUEST' };
-        }
-        if (t === 'url' && !img.url.startsWith('https://')) {
-          reply.status(400);
-          return { error: 'Image URLs must use HTTPS', code: 'BAD_REQUEST' };
-        }
-      }
-    }
- 
     // Parse files (PDF → inline binary part, Excel/CSV → extracted text)
     let parsedFiles;
     if (files?.length) {
       try {
         parsedFiles = files.map(f => parseFileToContent(f));
       } catch (err) {
+        creditLocalGenerateRejection(request.user);
         reply.status(400);
         return { error: err.message, code: 'BAD_REQUEST' };
       }
@@ -174,7 +192,7 @@ export async function generateRoutes(fastify) {
   });
 
   fastify.post('/v1/embeddings', {
-    preHandler: checkUserRateLimit,
+    preHandler: [validateLegacyEmbedModel, checkUserRateLimit],
     schema: {
       body: {
         type: 'object',
@@ -183,7 +201,7 @@ export async function generateRoutes(fastify) {
           text: { 
             anyOf: [
               { type: 'string', minLength: 1 },
-              { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 }
+              { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1, maxItems: MAX_LEGACY_EMBED_TEXTS }
             ]
           },
           model: { type: 'string' },

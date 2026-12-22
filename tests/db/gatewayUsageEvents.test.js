@@ -59,7 +59,7 @@ describe('gateway usage event ledger', () => {
       usage: { ...input.usage, rawProviderPayload: { text: 'provider response' } },
     })).resolves.toEqual({ status: 'created', eventId });
 
-    expect(store.collection).toHaveBeenCalledWith('gateway_usage_events');
+    expect(store.collection).toHaveBeenCalledExactlyOnceWith('gateway_usage_events');
     expect(store.insertOne).toHaveBeenCalledWith({
       _id: eventId,
       attempt_id: input.attemptId,

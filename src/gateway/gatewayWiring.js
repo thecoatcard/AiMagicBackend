@@ -35,7 +35,7 @@ const MIN_FILE_TOKENS = 2048;
  *   files  = text/plain: ceil(decoded bytes / 3), like text. PDF: ceil(decoded
  *            bytes / 64), at least 2048 (a PDF page is about 258 tokens and
  *            rarely under 16 KiB, so this over-counts).
- *   output = the profile's maxOutputTokens (the client cannot ask for more).
+ *   output = profile cap or reservation estimate for provider-managed output.
  * Embeddings have no output tokens. Observed provider usage is stored later;
  * this number only decides whether a request fits the window.
  */
@@ -43,8 +43,14 @@ export function estimateTokens(profile, input) {
   const texts = Object.hasOwn(input, 'texts') ? [...input.texts] : [input.text];
   if (input.systemInstruction) texts.push(input.systemInstruction);
   for (const turn of input.history ?? []) texts.push(turn.text);
+  // Tool schemas, calls and results are sent to the provider too. Absent fields add nothing.
+  for (const declaration of input.functionDeclarations ?? []) texts.push(JSON.stringify(declaration));
+  for (const turn of input.history ?? []) {
+    if (turn.toolCalls) texts.push(JSON.stringify(turn.toolCalls));
+    if (turn.toolResults) texts.push(JSON.stringify(turn.toolResults));
+  }
   const bytes = texts.reduce((sum, text) => sum + Buffer.byteLength(text, 'utf8'), 0);
-  const output = profile.kind === 'embed' ? 0 : profile.maxOutputTokens;
+  const output = profile.kind === 'embed' ? 0 : (profile.maxOutputTokens ?? profile.outputReservationTokens);
   const images = (input.images?.length ?? 0) * IMAGE_TOKENS;
   let files = 0;
   for (const file of input.files ?? []) {
@@ -55,9 +61,10 @@ export function estimateTokens(profile, input) {
 }
 
 // Extended contract fields (everything but `text`) plus the named tools.
-function requestExtras(input) {
+function requestExtras(input, profile) {
   const { text, ...extras } = input.input;
-  return { ...extras, tools: input.tools ?? [] };
+  // A JSON-only profile (flow_control) always asks the provider for JSON, whatever the client sent.
+  return { ...extras, ...(profile?.jsonOnly === true && { responseFormat: 'json' }), tools: input.tools ?? [] };
 }
 
 /**
@@ -197,7 +204,7 @@ export function createGatewayWiring({
           text: input.input.text,
           maxOutputTokens: profile.maxOutputTokens,
           maxResponseBytes: profile.maxResponseBytes,
-          request: requestExtras(input),
+          request: requestExtras(input, profile),
           useCachedCredential: user.product === 'api',
           log: providerLog,
         }) }),
@@ -255,7 +262,7 @@ export function createGatewayWiring({
           maxOutputTokens: profile.maxOutputTokens,
           maxUpstreamBytes,
           maxLineBytes,
-          request: requestExtras(input),
+          request: requestExtras(input, profile),
           useCachedCredential: user.product === 'api',
           log: providerLog,
         }) }),

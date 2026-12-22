@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import { getDb } from './client.js';
+import { TICKET_STATUSES } from './ticketStatuses.js';
 
 /**
  * Create compound indexes for fast ticket lookups.
@@ -96,9 +98,10 @@ export async function getTicketById(id) {
 /**
  * List tickets with optional filters, text search, date range, and pagination.
  *
- * @param {{ userEmail?, status?, priority?, search?, from?, to?, limit?, skip? }} opts
+ * @param {{ userEmail?, status?, priority?, search?, from?, to?, limit?, skip?, includeStatusCounts? }} opts
  */
-export async function listTickets({ userEmail, status, priority, search, from, to, limit = 50, skip = 0 } = {}) {
+export async function listTickets({ userEmail, status, priority, search, from, to, limit = 50, skip = 0, includeStatusCounts = false } = {}) {
+  if (includeStatusCounts && !userEmail) throw new TypeError('Account scope required for ticket status counts');
   const db = await getDb();
   const filter = {};
   if (userEmail) filter.user_email = userEmail;
@@ -112,33 +115,66 @@ export async function listTickets({ userEmail, status, priority, search, from, t
   }
 
   const col = db.collection('tickets');
-  const [docs, total] = await Promise.all([
+  const [docs, counts] = await Promise.all([
     col.find(filter).sort({ created_at: -1 }).skip(skip).limit(limit).toArray(),
-    col.countDocuments(filter),
+    includeStatusCounts ? countTicketStatuses(col, filter) : col.countDocuments(filter),
   ]);
-  return { tickets: docs.map(serialize), total };
+  return { tickets: docs.map(serialize), ...(includeStatusCounts ? counts : { total: counts }) };
+}
+
+async function countTicketStatuses(collection, filter) {
+  const rows = await collection.aggregate([
+    { $match: filter },
+    { $group: { _id: { $cond: [{ $in: ['$status', TICKET_STATUSES] }, '$status', 'unknown'] }, count: { $sum: 1 } } },
+  ], { maxTimeMS: 3000 }).toArray();
+  const by_status = Object.fromEntries([...TICKET_STATUSES, 'unknown'].map(status => [status, 0]));
+  let total = 0;
+  for (const { _id, count } of rows) {
+    by_status[_id] = count;
+    total += count;
+  }
+  return { total, by_status };
 }
 
 /**
  * Update a ticket status or priority.
  */
-export async function updateTicket(id, { status, priority, admin_notes } = {}) {
+export async function updateTicket(id, changes = {}) {
+  if (!ObjectId.isValid(id)) return null;
   const db = await getDb();
-  const set = { updated_at: new Date() };
-  if (status         !== undefined) set.status         = status;
-  if (priority       !== undefined) set.priority       = priority;
-  if (admin_notes    !== undefined) set.admin_notes    = admin_notes;
+  const doc = await db.collection('tickets').findOneAndUpdate(
+    { _id: new ObjectId(id) },
+    { $set: ticketUpdateFields(changes) },
+    { returnDocument: 'after' },
+  );
+  return serialize(doc);
+}
 
-  try {
-    const doc = await db.collection('tickets').findOneAndUpdate(
-      { _id: new ObjectId(id) },
-      { $set: set },
-      { returnDocument: 'after' }
-    );
-    return serialize(doc);
-  } catch {
-    return null;
+function ticketUpdateFields({ status, priority, admin_notes }) {
+  const set = { updated_at: new Date() };
+  if (status !== undefined) set.status = status;
+  if (priority !== undefined) set.priority = priority;
+  if (admin_notes !== undefined) {
+    set.admin_notes = admin_notes;
+    // Legacy writers must invalidate the version a current editor opened.
+    set.admin_notes_version = randomUUID();
   }
+  return set;
+}
+
+export async function updateTicketWithNotesVersion(id, changes, expectedVersion) {
+  if (!ObjectId.isValid(id)) return { status: 'missing' };
+  const db = await getDb();
+  const collection = db.collection('tickets');
+  const _id = new ObjectId(id);
+  const doc = await collection.findOneAndUpdate(
+    { _id, admin_notes_version: expectedVersion },
+    { $set: ticketUpdateFields(changes) },
+    { returnDocument: 'after' },
+  );
+  if (doc) return { status: 'saved', ticket: serialize(doc) };
+  const existing = await collection.findOne({ _id }, { projection: { _id: 1 } });
+  return { status: existing ? 'conflict' : 'missing' };
 }
 
 /**
@@ -237,6 +273,7 @@ function serialize(doc) {
       created_at:    m.created_at,
     })),
     admin_notes:    doc.admin_notes ?? null,
+    admin_notes_version: doc.admin_notes_version ?? null,
     created_at:     doc.created_at,
     updated_at:     doc.updated_at,
   };

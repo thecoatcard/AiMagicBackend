@@ -19,6 +19,7 @@ function fireAndForget(promise) {
  *
  * @param {object} entry
  * @param {string} entry.request_id
+ * @param {'generation'|'embedding'} [entry.operation] Server-owned legacy operation tag.
  * @param {string} entry.model
  * @param {string} entry.api_key_masked
  * @param {number} entry.latency_ms

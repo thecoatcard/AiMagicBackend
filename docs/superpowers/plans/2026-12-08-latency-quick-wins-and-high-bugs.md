@@ -1,5 +1,15 @@
 # Latency Quick Wins and High-Severity Bug Fixes Implementation Plan
 
+## Deployment review · 14 December 2026
+
+The deployed server includes fast-path Developer API dispatch and configurable shared quotas. Validate recovery with the deployed pool mode and current Redis tests before applying any of the original patches.
+
+See the [deployed API reference](../../../docs.md) and [remaining checks](../../../docs/REMAINING_WORK.md) for Render revision `4639a0e`.
+
+## Historical record
+
+The following findings, estimates and task states apply to the original review.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Fix the four high-severity bugs (A1, A2, A6, A7) and land the low-risk latency wins from Phase 2 of the optimization plan, without touching the auth and rate-limiter work that is uncommitted in the main checkout.

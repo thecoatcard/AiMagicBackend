@@ -1,5 +1,15 @@
 # Developer API Phase 1 (Private Beta) Implementation Plan
 
+## Deployment review · 14 December 2026
+
+Phase 1 routes are deployed under /api/v1. Console key management lives under /v1/developer. Use the current guide for integration. The checkboxes below record the original implementation sequence.
+
+See the [deployed API reference](../../../docs.md) and [remaining checks](../../../docs/REMAINING_WORK.md) for Render revision `4639a0e`.
+
+## Historical record
+
+The following findings, estimates and task states apply to the original review.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Premium users can create AiMagic API keys, call an OpenAI-compatible API at `/api/v1` (chat completions with streaming, embeddings, models), and read or download the API docs. Everything ships behind a flag for a private beta.

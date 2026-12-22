@@ -1,5 +1,15 @@
 # AiMagic Backend: Latency and Rate Limit Plan
 
+## Deployment review · 14 December 2026
+
+Coatcard availability checks credential eligibility without taking a lease or calling the provider. Measure preflight, enrollment, session creation and first audio separately. Shared HTTP pool metrics exclude Live.
+
+See the [deployed API reference](../docs.md) and [remaining checks](../docs/REMAINING_WORK.md) for Render revision `4639a0e`.
+
+## Historical record
+
+The following findings, estimates and task states apply to the original review.
+
 Status: PROPOSED, waiting for approval. No backend code was changed for this plan.
 
 Goal:

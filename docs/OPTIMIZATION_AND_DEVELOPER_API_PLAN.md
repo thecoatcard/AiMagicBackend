@@ -1,5 +1,15 @@
 # AiMagic Backend: Bugs, Architecture, Latency Plan v2 and Developer API Plan
 
+## Deployment review · 14 December 2026
+
+Chat completions, embeddings, model discovery, key management and OpenAPI downloads are implemented. Access depends on runtime settings and account eligibility. Shared hourly caps can be observed in shadow mode before enforcement.
+
+See the [deployed API reference](../docs.md) and [remaining checks](../docs/REMAINING_WORK.md) for Render revision `4639a0e`.
+
+## Historical record
+
+The following findings, estimates and task states apply to the original review.
+
 Status: PROPOSED. No code was changed for this document.
 Date: 2026-12-08. Code read at commit `09defd0`.
 

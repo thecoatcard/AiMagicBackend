@@ -5,7 +5,8 @@ import { getDb } from '../../src/db/client.js';
 const mocks = vi.hoisted(() => ({
   createInstallationSession: vi.fn(),
   rotateInstallationSession: vi.fn(),
-  revokeRefreshToken: vi.fn(),
+  findActiveRefreshToken: vi.fn(),
+  revokeRefreshTokensForInstallation: vi.fn(),
   revokeInstallation: vi.fn(),
 }));
 
@@ -16,10 +17,12 @@ vi.mock('../../src/auth/v2Session.js', async importOriginal => ({
 }));
 vi.mock('../../src/db/refreshTokens.js', async importOriginal => ({
   ...await importOriginal(),
-  revokeRefreshToken: mocks.revokeRefreshToken,
+  findActiveRefreshToken: mocks.findActiveRefreshToken,
+  revokeRefreshTokensForInstallation: mocks.revokeRefreshTokensForInstallation,
 }));
 vi.mock('../../src/db/installations.js', async importOriginal => ({
   ...await importOriginal(),
+  getActiveInstallation: async id => ({ installation_id: id, account_email: 'user@test.com', product: 'flow' }),
   revokeInstallation: mocks.revokeInstallation,
 }));
 
@@ -38,7 +41,8 @@ afterAll(async () => {
 beforeEach(() => {
   mocks.createInstallationSession.mockReset();
   mocks.rotateInstallationSession.mockReset();
-  mocks.revokeRefreshToken.mockReset().mockResolvedValue(undefined);
+  mocks.findActiveRefreshToken.mockReset().mockResolvedValue({ installation_id: 'inst-flow-1', account_email: 'user@test.com' });
+  mocks.revokeRefreshTokensForInstallation.mockReset().mockResolvedValue(1);
   mocks.revokeInstallation.mockReset().mockResolvedValue(undefined);
 });
 
@@ -104,6 +108,17 @@ describe('Native installation auth & admin gateway usage analytics', () => {
     expect(out.statusCode).toBe(200);
     expect(out.json()).toEqual({ logged_out: true });
     expect(mocks.revokeInstallation).toHaveBeenCalledWith('inst-flow-1', 'logout');
+    expect(mocks.revokeRefreshTokensForInstallation).toHaveBeenCalledWith('inst-flow-1', 'logout');
+  });
+
+  it('ignores an unrelated client-supplied device ID without revoking either device', async () => {
+    const response = await app.inject({
+      method: 'POST', url: '/auth/v2/installations/logout',
+      payload: { refresh_token: 'x'.repeat(48), installation_id: 'inst-another-device' },
+    });
+    expect(response.json()).toEqual({ logged_out: true });
+    expect(mocks.revokeInstallation).not.toHaveBeenCalled();
+    expect(mocks.revokeRefreshTokensForInstallation).not.toHaveBeenCalled();
   });
 
   it('serves GET /v1/admin/ai/usage to admins and blocks regular users', async () => {
@@ -114,10 +129,17 @@ describe('Native installation auth & admin gateway usage analytics', () => {
     });
     expect(userRes.statusCode).toBe(403);
 
+    const blockedCursor = await app.inject({
+      method: 'GET',
+      url: '/v1/admin/ai/usage?event_cursor=synthetic',
+      headers: { authorization: 'Bearer ' + makeToken({ role: 'user' }) },
+    });
+    expect(blockedCursor.statusCode).toBe(403);
+
     const now = new Date('2026-12-01T00:00:00.000Z');
     const aggregateResults = [
       [{ _id: 'flow', requests: 12, succeeded: 11, failed: 1, cancelled: 0, unresolved: 0, observed_tokens: 5000, estimated_tokens: 0 }],
-      [{ _id: 'alice@test.com', requests: 12, succeeded: 11, failed: 1, products: ['flow', 'dictation'], observed_tokens: 5000, estimated_tokens: 0, last_active: now }],
+      [{ counts: [{ total: 1 }], rows: [{ _id: 'alice@test.com', requests: 12, succeeded: 11, failed: 1, products: ['flow', 'dictation'], observed_tokens: 5000, estimated_tokens: 0, last_active: now }] }],
     ];
     let aggIdx = 0;
     vi.mocked(getDb).mockResolvedValue({
@@ -153,6 +175,7 @@ describe('Native installation auth & admin gateway usage analytics', () => {
     expect(adminRes.json()).toMatchObject({
       totals: { total_requests: 12, succeeded: 11, failed: 1, observed_tokens: 5000 },
       by_product: [{ product: 'flow', requests: 12 }],
+      by_user_page: { total: 1, has_more: false, next_cursor: null },
       by_user: [{ email: 'alice@test.com', requests: 12, products: ['dictation', 'flow'] }],
       recent_events: [{ email: 'alice@test.com', product: 'flow', operation: 'flow_chat' }],
     });

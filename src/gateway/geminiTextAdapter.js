@@ -52,7 +52,7 @@ export function createGeminiTextDispatch({
     throw new TypeError('providerModel must be a Gemini model identifier');
   }
   if (typeof text !== 'string' || text.trim().length === 0) throw new TypeError('text is required');
-  if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1) {
+  if (maxOutputTokens !== null && (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1)) {
     throw new TypeError('maxOutputTokens must be a positive safe integer');
   }
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1 || maxResponseBytes > MAX_RESPONSE_BYTES) {

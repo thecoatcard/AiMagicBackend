@@ -32,10 +32,10 @@ function gatewayHttpEnabled() {
   return value === 'true';
 }
 
-function gatewayLiveEnabled() {
-  const value = process.env.GATEWAY_LIVE_ENABLED || 'false';
+function gatewayLiveEnabled(name = 'GATEWAY_LIVE_ENABLED') {
+  const value = process.env[name] || 'false';
   if (value !== 'true' && value !== 'false') {
-    throw new Error('GATEWAY_LIVE_ENABLED must be "true" or "false"');
+    throw new Error(name + ' must be "true" or "false"');
   }
   return value === 'true';
 }
@@ -94,6 +94,7 @@ export const config = {
   gatewaySharedPoolMode: process.env.GATEWAY_SHARED_POOL_MODE || 'off',
   // Turns on the new /v1/ai/live/sessions and /v1/ai/live/connect WSS relay. Off by default.
   gatewayLiveEnabled: gatewayLiveEnabled(),
+  gatewayCoatcardLiveEnabled: gatewayLiveEnabled('GATEWAY_COATCARD_LIVE_ENABLED'),
   // null follows the environment default. true or false is the owner's choice from the admin system page.
   fastPathOverride: null,
   // True when the queue based fast path serves this account. See docs/LATENCY_AND_KEY_SWITCHING_PLAN.md.

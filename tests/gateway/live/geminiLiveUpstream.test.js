@@ -22,6 +22,35 @@ async function startMockProvider(onConnection) {
 }
 
 describe('geminiLiveUpstream', () => {
+  it('preserves explicit transcript completion, including a standalone provider marker', () => {
+    for (const text of [undefined, 'final']) {
+      const frames = mapProviderMessage({ serverContent: { inputTranscription: { text, finished: true } } });
+      expect(frames).toEqual([{ type: 'transcript', role: 'input', text: text ?? '', final: true, finished: true }]);
+    }
+  });
+
+  it.each(['setup', 'audio'])('fails promptly on structured provider errors during %s without exposing provider text', async phase => {
+    const url = await startMockProvider(ws => {
+      ws.on('message', raw => {
+        const setup = JSON.parse(raw.toString()).setup;
+        ws.send(JSON.stringify(setup && phase === 'audio' ? { setupComplete: {} } : { error: { message: SECRET } }));
+      });
+    });
+    const upstream = createGeminiLiveUpstream({
+      url, credentialId: 'test', getMaterial: async () => SECRET, providerModel: 'test',
+      config: { responseModalities: ['TEXT'] }, connectTimeoutMs: 1000,
+    });
+    if (phase === 'setup') {
+      await expect(upstream.connect()).rejects.toThrow(/^Provider connect failed$/);
+    } else {
+      const ended = new Promise(resolve => upstream.onFrame(resolve));
+      await upstream.connect();
+      await upstream.sendFrame({ type: 'audio', data: Buffer.alloc(1024) });
+      expect(await ended).toEqual({ type: 'end', clean: false });
+    }
+    await upstream.close();
+  });
+
   it('connects with x-goog-api-key header, sends setup, exchanges frames, and closes cleanly', async () => {
     const received = [];
     let authHeader = null;

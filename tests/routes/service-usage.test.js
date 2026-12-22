@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
+import { aggregate } from '../helpers/gatewayUsageFixture.js';
 
 vi.mock('../../src/db/client.js', () => ({ getDb: vi.fn() }));
 vi.mock('../../src/db/users.js', () => ({ getUser: vi.fn() }));
@@ -105,7 +106,7 @@ describe('GET /v1/usage/services', () => {
     expect(body.daily_limit).toBe(25);
     expect(body.total_requests_today).toBe(19);
     expect(body.total_requests_window).toBe(44);
-    expect(body.services.map(s => s.service)).toEqual(['flow', 'legacy', 'web', 'dictation', 'interview']);
+    expect(body.services.map(s => s.service)).toEqual(['flow', 'legacy', 'web', 'dictation', 'interview', 'coatcard']);
 
     const flow = body.services[0];
     expect(flow).toMatchObject({
@@ -124,6 +125,235 @@ describe('GET /v1/usage/services', () => {
       { operation: 'flow_cleanup', requests: 12, requests_today: 4 },
     ]);
     expect(flow.hourly_limit).toEqual({ min_requests: 120, max_requests: 600, tokens: 400000 });
+  });
+
+  it('classifies legacy cancellation separately without changing scoped requests, tokens, or gateway retry totals', async () => {
+    const at = new Date(Date.now() - 1_000);
+    const legacy = ['success', 'cancelled', 'error', 'empty', 'deadline_exceeded'].map((status, i) => ({
+      request_id: 'legacy-' + i, user_email: 'user@example.com', created_at: at, status,
+      ...(status === 'success' && { usage_metadata: { totalTokenCount: 7 } }),
+    }));
+    legacy.push({ ...legacy[1], user_email: 'other@example.com' },
+      { ...legacy[1], created_at: new Date(Date.now() - 40 * 86_400_000) });
+    const base = { account_email: 'user@example.com', product: 'flow', operation: 'flow_live', occurred_at: at };
+    const gateway = [
+      { ...base, request_id: 'retried', status: 'FAILED', retry_planned: true, usage: { source: 'observed', total_tokens: 2 } },
+      { ...base, request_id: 'retried', status: 'SUCCEEDED', usage: { source: 'observed', total_tokens: 3 } },
+      { ...base, request_id: 'cancelled', status: 'CANCELLED' },
+    ];
+    requestsAggregate.mockImplementationOnce(pipeline => ({ toArray: async () => aggregate(legacy, pipeline) }));
+    gatewayAggregate.mockImplementationOnce(pipeline => ({ toArray: async () => aggregate(gateway, pipeline) }));
+    const response = await app.inject('/v1/usage/services');
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(body.services.find(row => row.service === 'legacy')).toMatchObject({
+      requests_window: 5, requests_last_hour: 5, succeeded: 1, failed: 3, cancelled: 1, observed_tokens: 7,
+    });
+    expect(body.services.find(row => row.service === 'flow')).toMatchObject({
+      requests_window: 2, attempts: 3, succeeded: 1, failed: 0, cancelled: 1, observed_tokens: 5,
+    });
+    expect(body.total_requests_window).toBe(7);
+  });
+
+
+  it('separates last-24h logical outcomes from their attempts and tokens across the cutoff', async () => {
+    const now = Date.parse('2026-11-30T15:10:00.000Z');
+    const cutoff = now - 24 * 60 * 60 * 1000;
+    const base = { account_email: 'user@example.com', product: 'flow', operation: 'flow_live' };
+    const attempt = (request_id, at, status, source, total_tokens, other = {}) => ({
+      ...base, request_id, occurred_at: new Date(at), status, usage: { source, total_tokens }, ...other,
+    });
+    const gateway = [
+      attempt('crossing', cutoff - 1, 'FAILED', 'observed', 11, { retry_planned: true }),
+      attempt('crossing', cutoff, 'SUCCEEDED', 'observed', 7),
+      attempt('older', cutoff - 1, 'SUCCEEDED', 'observed', 100),
+      attempt('cancelled', cutoff + 1, 'CANCELLED', 'estimated', 13),
+      attempt('failed', now - 1, 'FAILED', 'observed', 5),
+      attempt('pending', now - 1, 'FAILED', 'estimated', 3, { retry_planned: true }),
+      attempt('exact-upper-bound', now, 'SUCCEEDED', 'observed', 500),
+      attempt('later-than-upper-bound', now + 1, 'SUCCEEDED', 'observed', 600),
+      attempt('foreign', now - 1, 'SUCCEEDED', 'observed', 900, { account_email: 'other@example.com' }),
+    ];
+    const log = (at, status, totalTokenCount, user_email = 'user@example.com') => ({
+      created_at: new Date(at), user_email, status, usage_metadata: { totalTokenCount },
+    });
+    const legacy = [
+      log(cutoff - 1, 'success', 50), log(cutoff, 'success', 2), log(now - 1, 'error', 3),
+      log(now - 1, 'cancelled', 4), log(now, 'error', 500), log(now - 1, 'success', 600, 'other@example.com'),
+    ];
+
+    gatewayAggregate.mockImplementationOnce(pipeline => ({ toArray: async () => aggregate(gateway, pipeline) }));
+    requestsAggregate.mockImplementationOnce(pipeline => ({ toArray: async () => aggregate(legacy, pipeline) }));
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    let response;
+    try {
+      response = await app.inject('/v1/usage/services?days=30');
+    } finally {
+      clock.mockRestore();
+    }
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(body.total_requests_today).toBe(7);
+    expect(body.total_requests_window).toBe(9);
+    const modern = body.services.find(s => s.service === 'flow');
+    expect(modern).toMatchObject({
+      requests_today: 4, requests_window: 5, attempts: 6, succeeded: 2, failed: 1,
+      cancelled: 1, unresolved: 1, observed_tokens: 123, estimated_tokens: 16,
+    });
+    expect(modern.today).toEqual({
+      attempts: 4, succeeded: 1, failed: 1, cancelled: 1, unresolved: 1, observed_tokens: 12, estimated_tokens: 16,
+    });
+    const older = body.services.find(s => s.service === 'legacy');
+    expect(older).toMatchObject({
+      requests_today: 3, requests_window: 4, succeeded: 2, failed: 1, cancelled: 1, observed_tokens: 59,
+    });
+    expect(older.today).toEqual({ succeeded: 1, failed: 1, cancelled: 1, observed_tokens: 9, estimated_tokens: 0 });
+    expect(gatewayAggregate).toHaveBeenCalledTimes(1);
+    expect(requestsAggregate).toHaveBeenCalledTimes(1);
+  });
+
+
+
+  it('ranks the current Flow operations independently for Today and the longer window', async () => {
+    const counts = [
+      ['flow_chat', 8, 1], ['flow_solve', 7, 1], ['flow_ask', 6, 1],
+      ['flow_cleanup', 5, 1], ['flow_command', 4, 1], ['flow_speak', 3, 1],
+      ['flow_live', 2, 2],
+    ];
+    const now = Date.now();
+    const events = counts.flatMap(([operation, windowCount, todayCount]) =>
+      Array.from({ length: windowCount }, (_, i) => ({
+        request_id: operation + '-' + i, operation, product: 'flow', account_email: 'user@example.com',
+        occurred_at: new Date(now - (i < todayCount ? 3_600_000 : 172_800_000)),
+        status: 'SUCCEEDED',
+      })));
+    // A known service with recorded use before Today has an empty Today ranking.
+    events.push({ ...events[0], request_id: 'web-older', operation: 'web_chat', product: 'web', occurred_at: new Date(now - 172_800_000) });
+    gatewayAggregate.mockImplementationOnce(pipeline => ({ toArray: async () => aggregate(events, pipeline) }));
+    const response = await app.inject('/v1/usage/services?days=30');
+    expect(response.statusCode).toBe(200);
+    const services = response.json().services;
+    const flow = services.find(s => s.service === 'flow');
+    expect(flow.operations.map(row => row.operation)).toEqual(counts.slice(0, 6).map(([operation]) => operation));
+    expect(flow.operations_today).toEqual([
+      { operation: 'flow_live', requests_today: 2, requests: 2 },
+      { operation: 'flow_ask', requests_today: 1, requests: 6 },
+      { operation: 'flow_chat', requests_today: 1, requests: 8 },
+      { operation: 'flow_cleanup', requests_today: 1, requests: 5 },
+      { operation: 'flow_command', requests_today: 1, requests: 4 },
+      { operation: 'flow_solve', requests_today: 1, requests: 7 },
+    ]);
+    const web = services.find(s => s.service === 'web');
+    expect(web.operations).toHaveLength(1);
+    expect(web.operations_today).toEqual([]);
+    expect(services.find(s => s.service === 'legacy').operations_today).toEqual([]);
+    expect(gatewayAggregate).toHaveBeenCalledTimes(1);
+    expect(requestsAggregate).toHaveBeenCalledTimes(1);
+  });
+
+
+  it('separates only server-tagged legacy operations while preserving totals, statuses, and windows', async () => {
+    const now = Date.parse('2026-11-30T15:10:00.000Z');
+    const hr = 60 * 60 * 1000;
+    const entry = (age, status, totalTokenCount, extra) => ({
+      model: 'gemini-embedding-001', user_email: 'user@example.com', created_at: new Date(now - age),
+      usage_metadata: { totalTokenCount }, status, ...extra,
+    });
+    const today = [
+      entry(1, 'success', 2, { operation: 'embedding' }),
+      entry(hr + 1, 'error', 3, { operation: 'embedding' }),
+      entry(2, 'cancelled', 5, { operation: 'generation' }),
+      entry(3, 'success', 7, { operation: 'client-invented-label' }),
+    ];
+    const old = [
+      entry(48 * hr, 'success', 11, { operation: 'embedding' }),
+      entry(48 * hr, 'success', 13, { operation: 'generation' }),
+      entry(48 * hr, 'success', 17),
+      entry(48 * hr, 'error', 19),
+      entry(48 * hr, 'success', 23),
+    ];
+    const excluded = [
+      entry(0, 'success', 100, { operation: 'embedding' }),
+      entry(31 * 24 * hr, 'success', 100, { operation: 'generation' }),
+      entry(1, 'success', 100, { operation: 'embedding', user_email: 'other@example.com' }),
+      entry(2, 'success', 100, { operation: 'embedding', user_email: undefined }),
+    ];
+    requestsAggregate.mockImplementationOnce(pipeline => ({ toArray: async () => aggregate([...today, ...old, ...excluded], pipeline) }));
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    let response;
+    try {
+      response = await app.inject('/v1/usage/services?days=30');
+    } finally {
+      clock.mockRestore();
+    }
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(body).toMatchObject({ total_requests_today: 4, total_requests_window: 9, daily_used: 7, daily_limit: 25 });
+    const legacy = body.services.find(s => s.service === 'legacy');
+    expect(legacy).toMatchObject({
+      requests_today: 4, requests_last_hour: 3, requests_window: 9,
+      succeeded: 6, failed: 2, cancelled: 1, observed_tokens: 100, estimated_tokens: 0,
+      last_used: new Date(now - 1).toISOString(),
+      today: { succeeded: 2, failed: 1, cancelled: 1, observed_tokens: 17, estimated_tokens: 0 },
+    });
+    expect(legacy.today).not.toHaveProperty('attempts');
+    expect(legacy.today).not.toHaveProperty('unresolved');
+    const embedding = { operation: 'embedding', requests: 3, requests_today: 2 };
+    const generation = { operation: 'generation', requests: 2, requests_today: 1 };
+    const unknown = { operation: 'unknown', requests: 4, requests_today: 1 };
+    expect(legacy.operations).toEqual([unknown, embedding, generation]);
+    expect(legacy.operations_today).toEqual([embedding, generation, unknown]);
+    expect(requestsAggregate).toHaveBeenCalledTimes(1);
+    expect(gatewayAggregate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['gateway', 'legacy'])('returns a sanitized 503 when %s usage aggregation fails', async (source) => {
+    const target = source === 'gateway' ? gatewayAggregate : requestsAggregate;
+    target.mockReturnValueOnce({ toArray: async () => { throw new Error('internal collection failure'); } });
+    const response = await app.inject('/v1/usage/services');
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ error: 'Database unavailable', code: 'DB_UNAVAILABLE' });
+    expect(response.body).not.toContain('internal collection failure');
+  });
+
+  it('returns a normal zero-usage summary when both queries succeed with no rows', async () => {
+    const response = await app.inject('/v1/usage/services');
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ total_requests_today: 0, total_requests_window: 0 });
+    const { services } = response.json();
+    expect(services.map(service => service.service)).toEqual(['web', 'flow', 'dictation', 'interview', 'legacy', 'coatcard']);
+    expect(services.map(service => service.requests_window)).toEqual([0, 0, 0, 0, 0, 0]);
+    expect(services.find(service => service.service === 'coatcard')).toEqual({
+      service: 'coatcard', label: 'Coatcard AI', quota_scope: 'gateway_hourly',
+      requests_today: 0, requests_last_hour: 0, requests_window: 0, attempts: 0,
+      succeeded: 0, failed: 0, cancelled: 0, unresolved: 0, observed_tokens: 0, estimated_tokens: 0,
+      today: { succeeded: 0, failed: 0, cancelled: 0, observed_tokens: 0, estimated_tokens: 0, attempts: 0, unresolved: 0 },
+      last_used: null, hourly_limit: null, operations: [], operations_today: [],
+    });
+  });
+
+  it('merges real Coatcard-code usage into one friendly row without overriding its caps or other services', async () => {
+    const at = new Date(Date.now() - 1_000);
+    const base = { account_email: 'user@example.com', product: 'coatcard', operation: 'coatcard_ask', occurred_at: at };
+    const events = [
+      { ...base, request_id: 'retry', status: 'FAILED', retry_planned: true, usage: { source: 'observed', total_tokens: 2 } },
+      { ...base, request_id: 'retry', status: 'SUCCEEDED', usage: { source: 'observed', total_tokens: 5 } },
+      { ...base, request_id: 'another-account', account_email: 'other@example.com', status: 'SUCCEEDED' },
+    ];
+    gatewayAggregate.mockImplementationOnce(pipeline => ({ toArray: async () => aggregate(events, pipeline) }));
+    const response = await app.inject('/v1/usage/services');
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(body.services.map(service => service.service)).toEqual(['coatcard', 'web', 'flow', 'dictation', 'interview', 'legacy']);
+    expect(body.services.filter(service => service.service === 'coatcard')).toEqual([expect.objectContaining({
+      label: 'Coatcard AI', quota_scope: 'gateway_hourly', requests_window: 1, requests_last_hour: 1,
+      attempts: 2, succeeded: 1, failed: 0, cancelled: 0, unresolved: 0, observed_tokens: 7, estimated_tokens: 0,
+      last_used: at.toISOString(), hourly_limit: null,
+      operations: [{ operation: 'coatcard_ask', requests: 1, requests_today: expect.any(Number) }],
+    })]);
+    expect(body.total_requests_window).toBe(1);
+    expect(body.services.find(service => service.service === 'flow').hourly_limit)
+      .toEqual({ min_requests: 120, max_requests: 600, tokens: 400000 });
   });
 
   it('returns 503 when database is unavailable', async () => {

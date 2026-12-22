@@ -1,4 +1,7 @@
+import { groupGatewayRequests, gatewayRequestTotals, gatewayTodayTotals, gatewayTokenTotals } from '../db/gatewayUsageAggregation.js';
 import { getDb } from '../db/client.js';
+import { LEGACY_REQUEST_OPERATIONS } from '../db/legacyRequestOperations.js';
+import { MAX_PORTFOLIO_DAYS, PORTFOLIO_READ_OPTIONS, portfolioCoverage, portfolioWindow, readPortfolioGatewayOutcomes, readPortfolioTraffic } from '../db/portfolioAnalytics.js';
 import { getUser } from '../db/users.js';
 import { requireAdmin, requireOwner } from '../auth/roles.js';
 import { getDailyUsage } from '../middleware/rateLimiter.js';
@@ -9,15 +12,38 @@ import { getSharedAccountUsage } from '../gateway/sharedAccountQuota.js';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
+const REQUEST_LOG_FILTER_SCHEMA = {
+  model: { type: 'string' },
+  status: { type: 'string', enum: ['success', 'error', 'exhausted', 'empty', 'deadline_exceeded', 'cancelled'] },
+};
+
+function requestLogFilter({ model, status }) {
+  const filter = {};
+  if (model) filter.model = model;
+  if (status) filter.status = status;
+  return filter;
+}
 const SERVICE_LABELS = {
   web: 'Web App',
   flow: 'AiMagic Flow',
   dictation: 'Dictation',
   interview: 'Interview',
+  coatcard: 'Coatcard AI',
   api: 'Developer API',
   legacy: 'Legacy Web API',
 };
-const SERVICE_ORDER = ['web', 'flow', 'dictation', 'interview', 'api', 'legacy'];
+const SERVICE_ORDER = ['web', 'flow', 'dictation', 'interview', 'api', 'legacy', 'coatcard'];
+const TODAY_BASE_FIELDS = ['succeeded', 'failed', 'cancelled', 'observed_tokens', 'estimated_tokens'];
+const TODAY_GATEWAY_FIELDS = [...TODAY_BASE_FIELDS, 'attempts', 'unresolved'];
+const KNOWN_LEGACY_OPERATIONS = Object.values(LEGACY_REQUEST_OPERATIONS);
+const LEGACY_TOTAL_FIELDS = [
+  'requests_today', 'requests_last_hour', 'requests_window', 'succeeded', 'failed', 'cancelled', 'observed_tokens',
+  ...TODAY_BASE_FIELDS.map(field => 'today_' + field),
+];
+
+function todaySummary(fields, row) {
+  return Object.fromEntries(fields.map(field => [field, row?.['today_' + field] ?? 0]));
+}
 
 async function policyCeilingForProduct(product, overrides) {
   const ops = GATEWAY_CAPABILITY_PROFILES[product];
@@ -44,17 +70,14 @@ export async function analyticsRoutes(fastify) {
         properties: {
           limit:  { type: 'integer', minimum: 1, maximum: MAX_LIMIT, default: DEFAULT_LIMIT },
           skip:   { type: 'integer', minimum: 0, default: 0 },
-          model:  { type: 'string' },
-          status: { type: 'string', enum: ['success', 'error', 'exhausted'] },
+          ...REQUEST_LOG_FILTER_SCHEMA,
           user_email: { type: 'string', format: 'email' },
         },
       },
     },
   }, async (request, reply) => {
-    const { limit, skip, model, status, user_email } = request.query;
-    const filter = {};
-    if (model)  filter.model  = model;
-    if (status) filter.status = status;
+    const { limit, skip, user_email } = request.query;
+    const filter = requestLogFilter(request.query);
     // Privileged users (admin/owner) can filter by user_email; others see only their own
     const isPrivileged = request.user.role === 'owner' || request.user.role === 'admin';
     if (isPrivileged && user_email) {
@@ -188,17 +211,29 @@ export async function analyticsRoutes(fastify) {
         type: 'object',
         properties: {
           interval: { type: 'string', enum: ['hour', 'day'], default: 'day' },
+          scope:    { type: 'string', enum: ['legacy', 'portfolio'] },
           days:     { type: 'integer', minimum: 1, maximum: 90, default: 7 },
         },
       },
     },
   }, async (request, reply) => {
+    const { interval, days, scope } = request.query;
+    if (scope === 'portfolio') {
+      if (days > MAX_PORTFOLIO_DAYS) return reply.code(400).send({ code: 'INVALID_REQUEST', error: 'Portfolio window exceeds 31 days' });
+      reply.header('Cache-Control', 'no-store');
+      const window = portfolioWindow(days);
+      try {
+        const buckets = await readPortfolioTraffic(await getDb(), interval, window);
+        return { interval, days, scope, coverage: portfolioCoverage(window), buckets };
+      } catch {
+        return reply.code(503).send({ error: 'Database unavailable', code: 'DB_UNAVAILABLE' });
+      }
+    }
     let db;
     try { db = await getDb(); } catch {
       reply.status(503); return { error: 'Database unavailable', code: 'DB_UNAVAILABLE' };
     }
 
-    const { interval, days } = request.query;
     const since = new Date(Date.now() - days * 86400 * 1000);
 
     const groupId = interval === 'hour'
@@ -270,39 +305,54 @@ export async function analyticsRoutes(fastify) {
         type: 'object',
         properties: {
           days: { type: 'integer', minimum: 1, maximum: 90, default: 7 },
+          scope: { type: 'string', enum: ['legacy', 'portfolio'] },
         },
       },
     },
   }, async (request, reply) => {
+    const { days, scope } = request.query;
+    const portfolio = scope === 'portfolio';
+    if (portfolio && days > MAX_PORTFOLIO_DAYS) {
+      return reply.code(400).send({ code: 'INVALID_REQUEST', error: 'Portfolio window exceeds 31 days' });
+    }
+    if (portfolio) reply.header('Cache-Control', 'no-store');
     let db;
     try { db = await getDb(); } catch {
       reply.status(503); return { error: 'Database unavailable', code: 'DB_UNAVAILABLE' };
     }
 
-    const since = new Date(Date.now() - request.query.days * 86400 * 1000);
-
-    const [byType, byModel, recent] = await Promise.all([
-      db.collection('errors').aggregate([
-        { $match: { timestamp: { $gte: since } } },
-        { $group: { _id: '$type', count: { $sum: 1 } } },
-        { $sort: { count: -1 } },
-      ]).toArray(),
-      db.collection('errors').aggregate([
-        { $match: { timestamp: { $gte: since } } },
-        { $group: { _id: '$model', count: { $sum: 1 } } },
-        { $sort: { count: -1 } },
-      ]).toArray(),
-      db.collection('errors')
-        .find({ timestamp: { $gte: since } }, { projection: { _id: 0 } })
-        .sort({ timestamp: -1 }).limit(10).toArray(),
-    ]);
-
-    return {
-      days:      request.query.days,
-      by_type:   Object.fromEntries(byType.map(r  => [r._id, r.count])),
-      by_model:  Object.fromEntries(byModel.map(r => [r._id, r.count])),
-      recent,
-    };
+    const window = portfolio ? portfolioWindow(days) : null;
+    const since = window?.legacyFrom ?? new Date(Date.now() - days * 86400 * 1000);
+    const match = { timestamp: { $gte: since, ...(window && { $lt: window.to }) } };
+    const readOptions = window ? [PORTFOLIO_READ_OPTIONS] : [];
+    try {
+      const [byType, byModel, recent, gateway] = await Promise.all([
+        db.collection('errors').aggregate([
+          { $match: match },
+          { $group: { _id: '$type', count: { $sum: 1 } } },
+          { $sort: { count: -1 } },
+        ], ...readOptions).toArray(),
+        db.collection('errors').aggregate([
+          { $match: match },
+          { $group: { _id: '$model', count: { $sum: 1 } } },
+          { $sort: { count: -1 } },
+        ], ...readOptions).toArray(),
+        db.collection('errors')
+          .find(match, { ...(window && PORTFOLIO_READ_OPTIONS), projection: { _id: 0 } })
+          .sort({ timestamp: -1 }).limit(10).toArray(),
+        window ? readPortfolioGatewayOutcomes(db, window) : undefined,
+      ]);
+      return {
+        days,
+        by_type: Object.fromEntries(byType.map(r => [r._id, r.count])),
+        by_model: Object.fromEntries(byModel.map(r => [r._id, r.count])),
+        recent,
+        ...(window && { scope, coverage: portfolioCoverage(window), gateway }),
+      };
+    } catch (error) {
+      if (!window) throw error;
+      return reply.code(503).send({ error: 'Database unavailable', code: 'DB_UNAVAILABLE' });
+    }
   });
 
   // DELETE /v1/logs — purge request logs older than N days (admin only)
@@ -327,7 +377,7 @@ export async function analyticsRoutes(fastify) {
     return { deleted: result.deletedCount, cutoff };
   });
 
-  // GET /v1/logs/export — CSV export of request logs (admin only)
+  // GET /v1/logs/export — CSV export of request logs (owner only)
   fastify.get('/v1/logs/export', {
     preHandler: requireOwner,
     schema: {
@@ -336,6 +386,7 @@ export async function analyticsRoutes(fastify) {
         properties: {
           days:  { type: 'integer', minimum: 1, maximum: 90, default: 7 },
           limit: { type: 'integer', minimum: 1, maximum: 10000, default: 5000 },
+          ...REQUEST_LOG_FILTER_SCHEMA,
         },
       },
     },
@@ -345,12 +396,14 @@ export async function analyticsRoutes(fastify) {
       reply.status(503); return { error: 'Database unavailable', code: 'DB_UNAVAILABLE' };
     }
 
-    const since = new Date(Date.now() - request.query.days * 86400 * 1000);
-    const docs = await db.collection('requests')
-      .find({ created_at: { $gte: since } }, { projection: { _id: 0 } })
+    const { days, limit } = request.query;
+    const since = new Date(Date.now() - days * 86400 * 1000);
+    const matches = await db.collection('requests')
+      .find({ ...requestLogFilter(request.query), created_at: { $gte: since } }, { projection: { _id: 0 } })
       .sort({ created_at: -1 })
-      .limit(request.query.limit)
+      .limit(limit + 1)
       .toArray();
+    const docs = matches.slice(0, limit);
 
     const headers = ['request_id', 'user_email', 'model', 'status', 'latency_ms', 'retries', 'created_at'];
     const rows = docs.map(d =>
@@ -360,6 +413,8 @@ export async function analyticsRoutes(fastify) {
       }).join(',')
     );
 
+    reply.header('X-Export-Truncated', String(matches.length > limit));
+    reply.header('X-Export-Row-Limit', String(limit));
     reply.header('Content-Type', 'text/csv');
     reply.header('Content-Disposition', `attachment; filename="requests-${request.query.days}d.csv"`);
     return [headers.join(','), ...rows].join('\n');
@@ -421,56 +476,70 @@ export async function analyticsRoutes(fastify) {
     const isPrivileged = request.user.role === 'admin' || request.user.role === 'owner';
     const now = Date.now();
     const windowSince = new Date(now - days * 24 * 60 * 60 * 1000);
+    const windowUntil = new Date(now);
     const todaySince = new Date(now - 24 * 60 * 60 * 1000);
+    const legacyToday = { $gte: ['$created_at', todaySince] };
+    const legacySucceeded = { $eq: ['$status', 'success'] };
+    const legacyCancelled = { $eq: ['$status', 'cancelled'] };
+    const legacyFailed = { $and: [{ $ne: ['$status', 'success'] }, { $ne: ['$status', 'cancelled'] }] };
+    const legacyTokens = { $ifNull: ['$usage_metadata.totalTokenCount', 0] };
+    const legacyTodaySum = (value, extra) => ({ $sum: { $cond: [
+      extra ? { $and: [legacyToday, extra] } : legacyToday, value, 0,
+    ] } });
     const hourSince = new Date(now - 60 * 60 * 1000);
 
-    const [user, dailyUsage, gatewayRows, legacyRows, tokenOverrides] = await Promise.all([
-      isPrivileged ? Promise.resolve(null) : getUser(email).catch(() => null),
-      isPrivileged ? Promise.resolve({ used: 0, reset_in_seconds: null }) : getDailyUsage(email).catch(() => ({ used: 0, reset_in_seconds: null })),
-      db.collection('gateway_usage_events').aggregate([
-        { $match: { account_email: normalizedEmail, occurred_at: { $gte: windowSince } } },
-        {
-          $group: {
-            _id: { product: '$product', operation: '$operation' },
-            requests_window: { $sum: 1 },
-            requests_today: { $sum: { $cond: [{ $gte: ['$occurred_at', todaySince] }, 1, 0] } },
-            requests_last_hour: { $sum: { $cond: [{ $gte: ['$occurred_at', hourSince] }, 1, 0] } },
-            succeeded: { $sum: { $cond: [{ $eq: ['$status', 'SUCCEEDED'] }, 1, 0] } },
-            failed: { $sum: { $cond: [{ $eq: ['$status', 'FAILED'] }, 1, 0] } },
-            cancelled: { $sum: { $cond: [{ $eq: ['$status', 'CANCELLED'] }, 1, 0] } },
-            observed_tokens: {
-              $sum: { $cond: [{ $eq: ['$usage.source', 'observed'] }, { $ifNull: ['$usage.total_tokens', 0] }, 0] },
+    let usage;
+    try {
+      usage = await Promise.all([
+        isPrivileged ? Promise.resolve(null) : getUser(email).catch(() => null),
+        isPrivileged ? Promise.resolve({ used: 0, reset_in_seconds: null }) : getDailyUsage(email).catch(() => ({ used: 0, reset_in_seconds: null })),
+        db.collection('gateway_usage_events').aggregate([
+          { $match: { account_email: normalizedEmail, occurred_at: { $gte: windowSince, $lt: windowUntil } } },
+          ...groupGatewayRequests({ attemptsSince: todaySince }),
+          {
+            $group: {
+              _id: { product: '$product', operation: '$operation' },
+              requests_window: { $sum: 1 },
+              ...gatewayTodayTotals(todaySince),
+              requests_last_hour: { $sum: { $cond: [{ $gte: ['$occurred_at', hourSince] }, 1, 0] } },
+              ...gatewayRequestTotals(),
+              ...gatewayTokenTotals(),
+              last_used: { $max: '$occurred_at' },
             },
-            estimated_tokens: {
-              $sum: { $cond: [{ $eq: ['$usage.source', 'estimated'] }, { $ifNull: ['$usage.total_tokens', 0] }, 0] },
+          },
+        ], { maxTimeMS: 3000 }).toArray(),
+        db.collection('requests').aggregate([
+          { $match: { user_email: email, created_at: { $gte: windowSince, $lt: windowUntil } } },
+          {
+            $group: {
+              _id: { $cond: [{ $in: ['$operation', KNOWN_LEGACY_OPERATIONS] }, '$operation', 'unknown'] },
+              requests_window: { $sum: 1 },
+              requests_today: legacyTodaySum(1),
+              today_succeeded: legacyTodaySum(1, legacySucceeded),
+              today_failed: legacyTodaySum(1, legacyFailed),
+              today_cancelled: legacyTodaySum(1, legacyCancelled),
+              today_observed_tokens: legacyTodaySum(legacyTokens),
+              requests_last_hour: { $sum: { $cond: [{ $gte: ['$created_at', hourSince] }, 1, 0] } },
+              succeeded: { $sum: { $cond: [legacySucceeded, 1, 0] } },
+              failed: { $sum: { $cond: [legacyFailed, 1, 0] } },
+              cancelled: { $sum: { $cond: [legacyCancelled, 1, 0] } },
+              observed_tokens: { $sum: legacyTokens },
+              last_used: { $max: '$created_at' },
             },
-            last_used: { $max: '$occurred_at' },
           },
-        },
-      ], { maxTimeMS: 3000 }).toArray().catch(() => []),
-      db.collection('requests').aggregate([
-        { $match: { user_email: email, created_at: { $gte: windowSince } } },
-        {
-          $group: {
-            _id: null,
-            requests_window: { $sum: 1 },
-            requests_today: { $sum: { $cond: [{ $gte: ['$created_at', todaySince] }, 1, 0] } },
-            requests_last_hour: { $sum: { $cond: [{ $gte: ['$created_at', hourSince] }, 1, 0] } },
-            succeeded: { $sum: { $cond: [{ $eq: ['$status', 'success'] }, 1, 0] } },
-            failed: { $sum: { $cond: [{ $ne: ['$status', 'success'] }, 1, 0] } },
-            observed_tokens: { $sum: { $ifNull: ['$usage_metadata.totalTokenCount', 0] } },
-            last_used: { $max: '$created_at' },
-          },
-        },
-      ], { maxTimeMS: 3000 }).toArray().catch(() => []),
-      getGatewayTokenLimits(),
-    ]);
+        ], { maxTimeMS: 3000 }).toArray(),
+        getGatewayTokenLimits(),
+      ]);
+    } catch {
+      return reply.code(503).send({ error: 'Database unavailable', code: 'DB_UNAVAILABLE' });
+    }
+    const [user, dailyUsage, gatewayRows, legacyRows, tokenOverrides] = usage;
 
     const plan = isPrivileged ? request.user.role : (user?.plan ?? 'free');
     const dailyLimit = isPrivileged ? null : (user?.limits?.max_requests_per_day ?? await getPlanDailyLimit(plan).catch(() => null));
 
     const byService = new Map();
-    for (const service of ['web', 'flow', 'dictation', 'interview']) {
+    for (const service of ['web', 'flow', 'dictation', 'interview', 'coatcard']) {
       byService.set(service, {
         service,
         label: SERVICE_LABELS[service],
@@ -478,12 +547,15 @@ export async function analyticsRoutes(fastify) {
         requests_today: 0,
         requests_last_hour: 0,
         requests_window: 0,
+        attempts: 0,
         succeeded: 0,
         failed: 0,
         cancelled: 0,
+        unresolved: 0,
         observed_tokens: 0,
         estimated_tokens: 0,
         last_used: null,
+        today: todaySummary(TODAY_GATEWAY_FIELDS),
         hourly_limit: await policyCeilingForProduct(service, tokenOverrides),
         operations: [],
       });
@@ -501,12 +573,15 @@ export async function analyticsRoutes(fastify) {
           requests_today: 0,
           requests_last_hour: 0,
           requests_window: 0,
+          attempts: 0,
           succeeded: 0,
           failed: 0,
           cancelled: 0,
+          unresolved: 0,
           observed_tokens: 0,
           estimated_tokens: 0,
           last_used: null,
+          today: todaySummary(TODAY_GATEWAY_FIELDS),
           hourly_limit: await policyCeilingForProduct(product, tokenOverrides),
           operations: [],
         });
@@ -515,11 +590,14 @@ export async function analyticsRoutes(fastify) {
       entry.requests_today += row.requests_today ?? 0;
       entry.requests_last_hour += row.requests_last_hour ?? 0;
       entry.requests_window += row.requests_window ?? 0;
+      entry.attempts += row.attempts ?? 0;
       entry.succeeded += row.succeeded ?? 0;
       entry.failed += row.failed ?? 0;
       entry.cancelled += row.cancelled ?? 0;
+      entry.unresolved += row.unresolved ?? 0;
       entry.observed_tokens += row.observed_tokens ?? 0;
       entry.estimated_tokens += row.estimated_tokens ?? 0;
+      for (const field of TODAY_GATEWAY_FIELDS) entry.today[field] += row['today_' + field] ?? 0;
       if (row.last_used) {
         const iso = row.last_used instanceof Date ? row.last_used.toISOString() : String(row.last_used);
         if (!entry.last_used || iso > entry.last_used) entry.last_used = iso;
@@ -533,7 +611,17 @@ export async function analyticsRoutes(fastify) {
       }
     }
 
-    const legacy = legacyRows[0];
+    const legacy = { last_used: null, operations: [] };
+    for (const row of legacyRows) {
+      for (const field of LEGACY_TOTAL_FIELDS) legacy[field] = (legacy[field] ?? 0) + (row[field] ?? 0);
+      const lastUsed = row.last_used instanceof Date ? row.last_used.toISOString() : row.last_used;
+      if (lastUsed && (!legacy.last_used || lastUsed > legacy.last_used)) legacy.last_used = lastUsed;
+      if (row.requests_window > 0) legacy.operations.push({
+        operation: KNOWN_LEGACY_OPERATIONS.includes(row._id) ? row._id : 'unknown',
+        requests: row.requests_window,
+        requests_today: row.requests_today ?? 0,
+      });
+    }
     byService.set('legacy', {
       service: 'legacy',
       label: SERVICE_LABELS.legacy,
@@ -543,16 +631,20 @@ export async function analyticsRoutes(fastify) {
       requests_window: legacy?.requests_window ?? 0,
       succeeded: legacy?.succeeded ?? 0,
       failed: legacy?.failed ?? 0,
-      cancelled: 0,
+      cancelled: legacy?.cancelled ?? 0,
       observed_tokens: legacy?.observed_tokens ?? 0,
       estimated_tokens: 0,
-      last_used: legacy?.last_used instanceof Date ? legacy.last_used.toISOString() : (legacy?.last_used ?? null),
+      last_used: legacy.last_used,
+      today: todaySummary(TODAY_BASE_FIELDS, legacy),
       hourly_limit: null,
-      operations: [],
+      operations: legacy.operations,
     });
 
     const services = [...byService.values()].map(svc => ({
       ...svc,
+      operations_today: svc.operations.filter(row => row.requests_today > 0)
+        .sort((a, b) => (b.requests_today - a.requests_today) || (a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0))
+        .slice(0, 6),
       operations: svc.operations.sort((a, b) => b.requests - a.requests).slice(0, 6),
     })).sort((a, b) => {
       if (b.requests_today !== a.requests_today) return b.requests_today - a.requests_today;

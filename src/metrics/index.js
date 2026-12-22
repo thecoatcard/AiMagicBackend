@@ -81,6 +81,13 @@ export const gatewayPersistBacklogGauge = new Gauge({
   registers: [registry],
 });
 
+export function setGatewayPersistBacklogMetrics(backlog) {
+  for (const kind of ['length', 'pending']) {
+    if (backlog[kind] === null) gatewayPersistBacklogGauge.remove({ kind });
+    else gatewayPersistBacklogGauge.set({ kind }, backlog[kind]);
+  }
+}
+
 export const workerActiveGauge = new Gauge({
   name: 'gemini_worker_active_jobs',
   help: 'Number of jobs currently being processed by workers',

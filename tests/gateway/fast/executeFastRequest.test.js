@@ -82,6 +82,54 @@ describe('executeFastRequest', () => {
     });
   });
 
+  it('reserves bounded publication capacity before admission and recovers each failed job when Redis recovers', async () => {
+    const cap = 1_000;
+    const first = await deps.admit();
+    deps.admit.mockClear();
+    let admit;
+    const admitted = new Promise(resolve => { admit = resolve; });
+    deps.admit.mockResolvedValue({ status: 'replayed', requestId, state: 'SUCCEEDED' });
+    const replay = await execute();
+    expect(replay.status).toBe('replayed');
+    deps.admit.mockClear();
+    deps.admit.mockReturnValue(admitted);
+    deps.finish.mockRejectedValue(new Error('synthetic Redis unavailability'));
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    let recover;
+    try {
+      const active = Array.from({ length: cap }, () => execute());
+      await expect(execute()).resolves.toEqual({ status: 'unavailable' });
+      expect(deps.admit).toHaveBeenCalledTimes(cap);
+      expect(dispatch).not.toHaveBeenCalled();
+      admit(first);
+      expect((await Promise.all(active)).every(result => result.status === 'succeeded')).toBe(true);
+      await vi.waitFor(() => expect(deps.finish).toHaveBeenCalledTimes(cap));
+      await expect(execute()).resolves.toEqual({ status: 'unavailable' });
+      expect(dispatch).toHaveBeenCalledTimes(cap);
+
+      const recoveringWrite = new Promise(resolve => { recover = resolve; });
+      deps.finish.mockResolvedValue(undefined).mockReturnValueOnce(recoveringWrite);
+      const flush = flushFastFinishes();
+      await vi.waitFor(() => expect(deps.finish).toHaveBeenCalledTimes(cap + 1));
+      await expect(execute()).resolves.toEqual({ status: 'unavailable' });
+      expect(deps.admit).toHaveBeenCalledTimes(cap);
+      recover();
+      await flush;
+      expect(deps.finish).toHaveBeenCalledTimes(cap * 2);
+      const originalJobs = deps.finish.mock.calls.slice(0, cap).map(([args]) => args.job);
+      const retriedJobs = deps.finish.mock.calls.slice(cap).map(([args]) => args.job);
+      expect(retriedJobs).toEqual(originalJobs);
+      await expect(execute()).resolves.toMatchObject({ status: 'succeeded' });
+      await flushFastFinishes();
+    } finally {
+      admit(first);
+      recover?.();
+      deps.finish.mockResolvedValue(undefined);
+      await flushFastFinishes();
+      log.mockRestore();
+    }
+  });
+
   it('does not wait for the finish write before returning', async () => {
     let release;
     deps.finish.mockReturnValue(new Promise(resolve => { release = resolve; }));
@@ -117,6 +165,35 @@ describe('executeFastRequest', () => {
     const { job } = deps.finish.mock.calls[0][0];
     expect(job.attempts.map(item => [item.credential_id, item.status, item.retry_planned ?? false]))
       .toEqual([[credentialA, 'FAILED', true], [credentialB, 'SUCCEEDED', false]]);
+  });
+
+  it('timestamps each attempt before retry selection, even across UTC midnight', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-03T23:59:59.700Z'));
+      deps.admit.mockResolvedValue({ ...await deps.admit(), createdMs: Date.now() });
+      dispatch.mockImplementationOnce(async () => {
+        vi.setSystemTime(new Date('2026-12-03T23:59:59.900Z'));
+        return { status: 'FAILED', retryable: true };
+      });
+      const retry = async () => {
+        vi.setSystemTime(new Date('2026-12-04T00:00:00.100Z'));
+        return { credentialId: credentialB, dispatch: async () => {
+          vi.setSystemTime(new Date('2026-12-04T00:00:00.300Z'));
+          return { status: 'SUCCEEDED', value: 'second' };
+        } };
+      };
+      await expect(execute({ retry })).resolves.toMatchObject({ status: 'succeeded' });
+      await flushFastFinishes();
+      const { job } = deps.finish.mock.calls[0][0];
+      expect(job.attempts.map(({ started_at, finished_at }) => [started_at, finished_at])).toEqual([
+        ['2026-12-03T23:59:59.700Z', '2026-12-03T23:59:59.900Z'],
+        ['2026-12-04T00:00:00.100Z', '2026-12-04T00:00:00.300Z'],
+      ]);
+      expect(job.finished_at).toBe('2026-12-04T00:00:00.300Z');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps an unknown outcome fenced and does not release its quota lease', async () => {

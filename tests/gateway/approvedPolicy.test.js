@@ -65,8 +65,8 @@ describe('approved gateway policy table', () => {
   });
 
   it('denies input over the byte limit and counts UTF-8 bytes', () => {
-    const profile = profiles.flow.flow_cleanup;
-    const request = { product: 'flow', operation: 'flow_cleanup', model: 'text_fast' };
+    const profile = profiles.dictation.dictation_cleanup;
+    const request = { product: 'dictation', operation: 'dictation_cleanup', model: 'text_fast' };
     expect(authorizeGatewayCapability({ ...request, input: { text: 'a'.repeat(profile.maxInputBytes) } }, profiles).allowed).toBe(true);
     expect(authorizeGatewayCapability({ ...request, input: { text: 'a'.repeat(profile.maxInputBytes + 1) } }, profiles).reason).toBe('input_too_large');
     // The euro sign is 3 bytes.
@@ -78,7 +78,8 @@ describe('approved gateway policy table', () => {
   it('keeps numeric limits bounded and consistent', () => {
     for (const { profile } of entries) {
       expect(profile.leaseTtlSeconds * 1000).toBeGreaterThan(profile.maxProviderMs);
-      expect(profile.maxInputBytes).toBeLessThanOrEqual(48 * 1024);
+      if (profile.maxOutputTokens === null) expect(profile.maxInputBytes).toBe(Number.MAX_SAFE_INTEGER);
+      else expect(profile.maxInputBytes).toBeLessThanOrEqual(48 * 1024);
       expect(profile.limits.concurrent).toBeLessThanOrEqual(4);
       expect(profile.quotaTtlSeconds).toBe(3600);
       if (profile.kind === 'stream') expect(profile.stream.maxEvents).toBeGreaterThanOrEqual(3);

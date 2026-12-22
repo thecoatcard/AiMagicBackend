@@ -1,6 +1,6 @@
 import { selectGatewayCredentialId } from '../db/credentials.js';
 import { GATEWAY_CAPABILITY_PROFILES } from './capabilityPolicy.js';
-import { LIVE_CAPABILITY_PROFILES, mergeLiveProfiles } from './liveProfiles.js';
+import { COATCARD_LIVE_PROFILE, LIVE_CAPABILITY_PROFILES, mergeLiveProfiles } from './liveProfiles.js';
 import { createGeminiLiveUpstream } from './live/geminiLiveUpstream.js';
 
 /**
@@ -12,7 +12,10 @@ import { createGeminiLiveUpstream } from './live/geminiLiveUpstream.js';
 export function createGatewayLiveWiring({
   selectCredential = selectGatewayCredentialId,
   getAssignedModel = async () => null,
-  profiles = mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES, LIVE_CAPABILITY_PROFILES),
+  coatcardLiveEnabled = false,
+  profiles = mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES, coatcardLiveEnabled
+    ? { ...LIVE_CAPABILITY_PROFILES, coatcard: COATCARD_LIVE_PROFILE }
+    : LIVE_CAPABILITY_PROFILES),
   createUpstreamImpl = createGeminiLiveUpstream,
 } = {}) {
   return {
@@ -53,7 +56,12 @@ export function createGatewayLiveWiring({
         credentialId: handle.credentialId,
         credentialLease: handle.credentialLease,
         providerModel,
-        config: profile.live.config,
+        config: handle.product === 'coatcard' && handle.operation === 'coatcard_live' && !handle.tools?.includes('maya_chat')
+          ? LIVE_CAPABILITY_PROFILES.web.web_live.live.config
+          // A voice session that did not ask for flow_delegate runs with no tools declared.
+          : handle.operation === 'flow_voice' && !handle.tools?.includes('flow_delegate')
+            ? { ...profile.live.config, toolDeclarations: [] }
+            : profile.live.config,
         closeTimeoutMs: handle.limits.upstreamCloseTimeoutMs,
       });
     },

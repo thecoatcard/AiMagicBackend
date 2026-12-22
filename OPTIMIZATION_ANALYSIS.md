@@ -1,5 +1,15 @@
 # Aimagic Backend - Comprehensive Optimization Analysis & Plan
 
+## Deployment review · 14 December 2026
+
+The Developer API uses /api/v1 and publishes OpenAPI JSON and YAML. Shared gateway enforcement is configurable. The latency projections below require fresh measurements.
+
+See the [deployed API reference](docs.md) and [remaining checks](docs/REMAINING_WORK.md) for Render revision `4639a0e`.
+
+## Historical record
+
+The following findings, estimates and task states apply to the original review.
+
 ## Executive Summary
 
 This document analyzes the current Aimagic backend architecture, identifies real bugs and architectural issues, and provides a concrete plan to:

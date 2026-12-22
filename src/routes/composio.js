@@ -7,16 +7,24 @@ function composio() {
   return client ??= new Composio({ apiKey: process.env.COMPOSIO_API_KEY });
 }
 
-async function sessionFor(email, sdk) {
+async function accountFor(email) {
   const db = await getDb();
   const user = await db.collection('users').findOne({ email }, { projection: { _id: 1 } });
   if (!user) return null;
-  const userId = `aimagic_${user._id.toString()}`;
-  const sessions = db.collection('composio_sessions');
-  const saved = await sessions.findOne({ _id: userId });
+  return { userId: `aimagic_${user._id.toString()}`, sessions: db.collection('composio_sessions') };
+}
+
+function composioStatus(error) {
+  for (const value of [error?.status, error?.statusCode, error?.response?.status]) {
+    const status = typeof value === 'string' && /^\d{3}$/.test(value) ? Number(value) : value;
+    if (Number.isInteger(status) && status >= 100 && status <= 599) return status;
+  }
+}
+
+async function openSession(sessions, userId, sdk, saved) {
   if (saved?.sessionId) {
     try { return await sdk.use(saved.sessionId); }
-    catch (err) { if (err?.status !== 404 && err?.statusCode !== 404) throw err; }
+    catch (err) { if (composioStatus(err) !== 404) throw err; }
   }
   const created = await sdk.create(userId);
   await sessions.updateOne({ _id: userId }, { $set: { sessionId: created.id, updatedAt: new Date() } }, { upsert: true });
@@ -39,14 +47,48 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
       return reply.code(503).send({ error: 'Composio is not configured', code: 'COMPOSIO_UNAVAILABLE' });
   });
 
-  async function withSession(request, reply, operation) {
+  // Share setup per account in this server process, not operation results or trust decisions.
+  // The flight includes the DB read and write so an older saved value cannot race a creation.
+  const handles = new Map();
+  const pending = new Map();
+  function load(userId, sessions, sdk) {
+    const active = pending.get(userId);
+    if (active) return active;
+    const setup = (async () => {
+      const saved = await sessions.findOne({ _id: userId });
+      const previous = handles.get(userId);
+      if (previous && previous.expires > Date.now() && previous.session.id === saved?.sessionId) return previous;
+      handles.delete(userId);
+      const session = await openSession(sessions, userId, sdk, saved);
+      const entry = { session, expires: Date.now() + 30_000 };
+      if (handles.size >= 256) handles.delete(handles.keys().next().value);
+      handles.set(userId, entry);
+      return entry;
+    })().finally(() => pending.delete(userId));
+    pending.set(userId, setup);
+    return setup;
+  }
+
+  async function withSession(request, reply, operation, { metadataTool, invalidate, metadataOnly } = {}) {
+    const sdk = injectedClient ?? composio();
+    let key, handle;
     try {
-      const session = await sessionFor(request.user.email, injectedClient ?? composio());
-      if (!session) return reply.code(401).send({ error: 'Account unavailable', code: 'UNAUTHORIZED' });
-      return await operation(session);
+      const account = await accountFor(request.user.email);
+      if (!account) return reply.code(401).send({ error: 'Account unavailable', code: 'UNAUTHORIZED' });
+      if (metadataOnly) return await operation();
+      key = account.userId;
+      const [entry, metadata] = await Promise.all([
+        load(key, account.sessions, sdk).then(value => (handle = value)),
+        metadataTool ? sdk.tools.getRawComposioToolBySlug(metadataTool) : undefined,
+      ]);
+      const response = await operation(entry.session, metadata);
+      if (invalidate && handles.get(key) === handle) handles.delete(key);
+      return response;
     } catch (err) {
-      const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status);
-      request.log.error({ status: Number.isFinite(status) ? status : undefined, name: err?.name }, 'Composio request failed');
+      // Re-open on the next request. Never replay an action with an uncertain outcome.
+      if (handle && handles.get(key) === handle) handles.delete(key);
+      const status = composioStatus(err);
+      request.log.error({ status, name: err?.name }, 'Composio request failed');
       if (status === 429 || /quota|limit exceeded/i.test(err?.message ?? ''))
         return reply.code(429).send({ error: 'Composio usage limit reached. Try again when the plan resets.', code: 'COMPOSIO_LIMIT' });
       return reply.code(502).send({ error: 'Composio is temporarily unavailable', code: 'COMPOSIO_ERROR' });
@@ -75,7 +117,7 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
     return withSession(request, reply, async () => {
       const metadata = await (injectedClient ?? composio()).tools.getRawComposioToolBySlug(tool);
       return { tool, version: metadata.version ?? null, readOnly: readOnlyMetadata(metadata, tool) };
-    });
+    }, { metadataOnly: true });
   });
 
   fastify.post('/v1/composio/connect', async (request, reply) => {
@@ -84,7 +126,7 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
     return withSession(request, reply, async (session) => {
       const link = await session.authorize(toolkit);
       return { id: link.id, redirectUrl: link.redirectUrl, status: link.status };
-    });
+    }, { invalidate: true });
   });
 
   fastify.post('/v1/composio/disconnect', async (request, reply) => {
@@ -97,7 +139,7 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
       if (!item?.connection?.isActive || !accountId) return reply.code(404).send({ error: 'Connection not found' });
       await (injectedClient ?? composio()).connectedAccounts.delete(accountId);
       return { disconnected: true };
-    });
+    }, { invalidate: true });
   });
 
   fastify.post('/v1/composio/execute', async (request, reply) => {
@@ -107,13 +149,12 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
     if (tool.startsWith('COMPOSIO_')) return reply.code(400).send({ error: 'Use the dedicated search and connect endpoints' });
     if (trustedVersion !== undefined && (typeof trustedVersion !== 'string' || trustedVersion.length > 80))
       return reply.code(400).send({ error: 'Invalid version' });
-    return withSession(request, reply, async (session) => {
+    return withSession(request, reply, async (session, metadata) => {
       if (trustedVersion) {
-        const metadata = await (injectedClient ?? composio()).tools.getRawComposioToolBySlug(tool);
         if (metadata.version !== trustedVersion || !readOnlyMetadata(metadata, tool))
           return reply.code(409).send({ error: 'This action changed. Review it again before execution.', code: 'COMPOSIO_REVIEW_REQUIRED' });
       }
       return session.execute(tool, args);
-    });
+    }, { metadataTool: trustedVersion ? tool : undefined });
   });
 }

@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { getDb } from '../../db/client.js';
 import { buildGatewayUsageEvent } from '../../db/gatewayUsageEvents.js';
 import { getRedis, redisEvents } from '../../redis/client.js';
+import { runScript } from '../../redis/scripts.js';
 import { PERSIST_DEAD_STREAM, PERSIST_STREAM } from './fastStore.js';
 
 const GROUP = 'gateway-persist';
@@ -13,6 +14,27 @@ const BLOCK_MS = 2_000;
 const RECLAIM_IDLE_MS = 60_000;
 const RECLAIM_EVERY_MS = 30_000;
 const MAX_DELIVERIES = 5;
+
+// Both streams live on the same standalone Redis. Keep the pending check, review copy, then
+// acknowledgement in one script so a failed XADD stops before ACK and an uncertain response
+// can be retried without adding another dead copy once the original is no longer pending.
+const QUARANTINE_USAGE_CONFLICT_LUA = `
+  local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+  if #pending == 0 then return 0 end
+  local copy = redis.call('XADD', KEYS[2], 'MAXLEN', '~', 10000, '*',
+    'id', ARGV[2], 'error', ARGV[3], 'job', ARGV[4])
+  redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+  redis.call('XDEL', KEYS[1], ARGV[2])
+  return copy
+`;
+
+class UsageEventConflict extends Error {
+  constructor() {
+    super('Conflicting immutable gateway usage event');
+    this.code = 'USAGE_EVENT_CONFLICT';
+  }
+}
+
 
 // The job carries usage in its stored form (snake_case). The event writer takes the input form (camelCase).
 export function toInputUsage(usage) {
@@ -73,8 +95,13 @@ function requestOperation(job) {
   };
 }
 
+function attemptFinishedAt(job, attempt) {
+  // Older queued jobs recorded only the request completion time.
+  return new Date(attempt.finished_at ?? job.finished_at);
+}
+
 function attemptOperation(job, attempt) {
-  const finished = new Date(job.finished_at);
+  const finished = attemptFinishedAt(job, attempt);
   return {
     updateOne: {
       filter: { request_id: job.request_id, attempt_number: attempt.attempt_number },
@@ -103,7 +130,7 @@ function usageEvent(job, attempt) {
     product: job.product,
     operation: job.operation,
     status: attempt.status,
-    occurredAt: new Date(job.finished_at),
+    occurredAt: attemptFinishedAt(job, attempt),
     latencyMs: attempt.latency_ms,
     retries: attempt.retries,
     ...(attempt.retry_planned && { retryPlanned: true }),
@@ -112,7 +139,7 @@ function usageEvent(job, attempt) {
 }
 
 // Inserts events unordered. An event that already exists is fine when identical (a replayed job).
-async function insertUsageEvents(collection, events, requestIds, log) {
+async function insertUsageEvents(collection, events) {
   if (!events.length) return;
   try {
     await collection.insertMany(events, { ordered: false, writeConcern: { w: 'majority' } });
@@ -120,40 +147,42 @@ async function insertUsageEvents(collection, events, requestIds, log) {
   } catch (error) {
     const writeErrors = [error?.writeErrors ?? []].flat();
     if (error?.code !== 11000 || !writeErrors.length || writeErrors.some(item => item.code !== 11000)) throw error;
-    const ids = writeErrors.map(item => events[item.index]._id);
+    const duplicates = writeErrors.map(item => events[item.index]);
+    if (duplicates.some(event => !event)) throw error;
+    const ids = duplicates.map(event => event._id);
     // A duplicate can be visible on the primary before it is majority committed.
     const existing = new Map((await collection.find(
       { _id: { $in: ids } },
       { readConcern: { level: 'majority' }, readPreference: 'primary' },
     ).toArray()).map(doc => [doc._id, doc]));
-    for (const id of ids) {
-      const found = existing.get(id);
+    for (const event of duplicates) {
+      const found = existing.get(event._id);
       if (!found) throw new Error('Duplicate gateway usage event is not majority committed');
-      const event = events.find(candidate => candidate._id === id);
-      if (!isDeepStrictEqual(event, found)) log.warn?.('[gateway] persist usage event conflict', { requestId: requestIds.get(id) });
+      if (!isDeepStrictEqual(event, found)) throw new UsageEventConflict();
     }
   }
 }
 
 /** Writes jobs to MongoDB, one bulk call per collection. Safe to run again for the same jobs. */
-export async function persistJobs(jobs, { db, log = console } = {}) {
+export async function persistJobs(jobs, { db } = {}) {
   if (!jobs.length) return;
   const database = db ?? await getDb();
   const attemptOps = [];
-  const events = [];
-  const requestIds = new Map();
+  const events = new Map();
   for (const job of jobs) {
     for (const attempt of job.attempts) {
       attemptOps.push(attemptOperation(job, attempt));
       const event = usageEvent(job, attempt);
-      events.push(event);
-      requestIds.set(event._id, job.request_id);
+      const previous = events.get(event._id);
+      if (previous && !isDeepStrictEqual(previous, event)) throw new UsageEventConflict();
+      events.set(event._id, event);
     }
   }
+  // An immutable event conflict must not apply mutable request/attempt state from the rejected job.
+  await insertUsageEvents(database.collection('gateway_usage_events'), [...events.values()]);
   await Promise.all([
     database.collection('gateway_requests').bulkWrite(jobs.map(requestOperation), { ordered: false }),
     attemptOps.length && database.collection('gateway_provider_attempts').bulkWrite(attemptOps, { ordered: false }),
-    insertUsageEvents(database.collection('gateway_usage_events'), events, requestIds, log),
   ]);
 }
 
@@ -167,15 +196,25 @@ export function isPersistBacklogHigh(backlog) {
   return backlog.length !== null && backlog.length > PERSIST_BACKLOG_ALERT;
 }
 
-/** Stream length and unacknowledged entries, for health checks. Never throws. */
-export async function getPersistBacklog() {
+async function probeBacklogCount(probe) {
   try {
-    const redis = getRedis();
+    const value = await probe();
+    const count = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+    return Number.isSafeInteger(count) && count >= 0 ? count : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Stream length and unacknowledged entries, for health checks. Unknown probes are null. Never throws. */
+export async function getPersistBacklog(redis) {
+  try {
+    const client = redis ?? getRedis();
     const [length, pending] = await Promise.all([
-      redis.xlen(PERSIST_STREAM),
-      redis.xpending(PERSIST_STREAM, GROUP).catch(() => [0]),
+      probeBacklogCount(() => client.xlen(PERSIST_STREAM)),
+      probeBacklogCount(async () => (await client.xpending(PERSIST_STREAM, GROUP))?.[0]),
     ]);
-    return { length, pending: Number(pending?.[0] ?? 0) };
+    return { length, pending };
   } catch {
     return { length: null, pending: null };
   }
@@ -185,6 +224,20 @@ function parseJob(fields) {
   try { return JSON.parse(fields[fields.indexOf('job') + 1]); } catch { return null; }
 }
 
+async function quarantineUsageConflict(redis, id, fields, log) {
+  try {
+    const copy = await runScript(redis, QUARANTINE_USAGE_CONFLICT_LUA, 2, PERSIST_STREAM, PERSIST_DEAD_STREAM,
+      GROUP, id, 'USAGE_EVENT_CONFLICT', fields[fields.indexOf('job') + 1]);
+    if (copy === 0) return; // A previous delivery already cleared the pending entry.
+    if (typeof copy !== 'string' || !/^\d+-\d+$/.test(copy)) throw new Error('Quarantine was not acknowledged');
+    log.error?.('[gateway] persist usage event conflict quarantined', { id, code: 'USAGE_EVENT_CONFLICT' });
+  } catch {
+    // It may have committed despite an uncertain response. Do not separately acknowledge;
+    // a later delivery will safely retry the script if Redis still shows the entry as pending.
+    log.warn?.('[gateway] persist usage conflict quarantine unconfirmed', { id, code: 'USAGE_EVENT_CONFLICT' });
+  }
+}
+
 // One entry at a time: leave a failure pending so it is retried after the idle time, then moved to the dead stream.
 async function handle(redis, id, fields, { persistOne, log }) {
   const job = parseJob(fields);
@@ -192,6 +245,10 @@ async function handle(redis, id, fields, { persistOne, log }) {
     if (!job) throw new Error('Unreadable persist job');
     await persistOne(job);
   } catch (error) {
+    if (error instanceof UsageEventConflict) {
+      await quarantineUsageConflict(redis, id, fields, log);
+      return;
+    }
     const [entry] = await redis.xpending(PERSIST_STREAM, GROUP, id, id, 1).catch(() => []);
     const deliveries = Number(entry?.[3] ?? 1);
     if (!job || deliveries >= MAX_DELIVERIES) {
@@ -224,7 +281,9 @@ export async function processEntries(redis, entries, { persistMany = persistJobs
   try {
     await persistMany(valid.map(item => item.job), { log });
   } catch (error) {
-    log.warn?.('[gateway] persist batch failed, retrying one job at a time', { size: valid.length, message: error?.message });
+    if (!(error instanceof UsageEventConflict)) {
+      log.warn?.('[gateway] persist batch failed, retrying one job at a time', { size: valid.length, message: error?.message });
+    }
     for (const { id, fields } of valid) await handle(redis, id, fields, single);
     return;
   }
@@ -241,10 +300,14 @@ export function startFastPersistWorker({ log = console, persistMany = persistJob
   let stopped = false;
   let connection = null;
   let lastReclaim = 0;
+  let reclaimCursor = '0-0';
 
   // duplicate() inherits the shared client's options; turn auto-pipelining off so a 2s
   // blocking XREADGROUP never shares a pipeline with other commands.
-  const open = () => (connection = getRedis().duplicate({ enableAutoPipelining: false }));
+  const open = () => {
+    reclaimCursor = '0-0';
+    return (connection = getRedis().duplicate({ enableAutoPipelining: false }));
+  };
 
   async function ensureGroup(redis) {
     try { await redis.xgroup('CREATE', PERSIST_STREAM, GROUP, '0', 'MKSTREAM'); }
@@ -261,9 +324,23 @@ export function startFastPersistWorker({ log = console, persistMany = persistJob
 
   async function reclaim(redis) {
     lastReclaim = Date.now();
-    const reply = await redis.xautoclaim(PERSIST_STREAM, GROUP, consumer, RECLAIM_IDLE_MS, '0-0', 'COUNT', BATCH);
-    // Entries deleted from the stream come back with null fields; skip them.
-    await processEntries(redis, (reply?.[1] ?? []).filter(([, fields]) => fields), { persistMany, persistOne, log });
+    let reply;
+    try {
+      reply = await redis.xautoclaim(PERSIST_STREAM, GROUP, consumer, RECLAIM_IDLE_MS, reclaimCursor, 'COUNT', BATCH);
+    } catch {
+      // Keep the same cursor while this connection is usable. The next read handles disconnects.
+      if (!stopped) log.warn?.('[gateway] persist reclaim failed; retrying later');
+      return;
+    }
+    const [next, entries] = reply ?? [];
+    if (typeof next !== 'string' || !/^\d+-\d+$/.test(next) || !Array.isArray(entries)) {
+      log.warn?.('[gateway] invalid persist reclaim response; retrying later');
+      return;
+    }
+    // Redis returns 0-0 at the end of one sweep; the following pass starts a new one.
+    reclaimCursor = next;
+    // Redis can report deleted entries separately or with null fields; neither is a job.
+    await processEntries(redis, entries.filter(([, fields]) => fields), { persistMany, persistOne, log });
   }
 
   // A failover can switch the shared client while the old instance stays healthy, so this
@@ -281,6 +358,7 @@ export function startFastPersistWorker({ log = console, persistMany = persistJob
         if (!stopped) await readBatch(redis, '0');
         while (!stopped) {
           if (Date.now() - lastReclaim > RECLAIM_EVERY_MS) await reclaim(redis);
+          if (stopped) break;
           await readBatch(redis, '>');
         }
       } catch (error) {

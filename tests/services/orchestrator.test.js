@@ -81,9 +81,11 @@ vi.mock('../../src/metrics/index.js', () => ({
 }));
 
 import { runGenerate, maskKey } from '../../src/services/orchestrator.js';
-import { generateContent, embedContent, generateImage } from '../../src/services/gemini.js';
+import { generateContent, embedContent, batchEmbedContents, generateImage } from '../../src/services/gemini.js';
 import { getKey, returnKey, cooldownKey, evictUnavailableKey } from '../../src/redis/keyPool.js';
-import { recordFailure } from '../../src/redis/modelHealth.js';
+import { recordFailure, recordSuccess } from '../../src/redis/modelHealth.js';
+import { logRequest } from '../../src/db/logger.js';
+import { requestsTotal } from '../../src/metrics/index.js';
 import { recordFailureRateTick } from '../../src/redis/systemConfig.js';
 import { runEmbed, runImageGeneration } from '../../src/services/orchestrator.js';
 
@@ -271,5 +273,99 @@ describe('credential failures in the legacy retry loops', () => {
     generateContent.mockRejectedValueOnce(new Error('socket hang up'));
     expect(await calls.generate()).toMatchObject({ code: 'UPSTREAM_ERROR', httpStatus: 502 });
     expect(recordFailure).toHaveBeenCalledWith('gemini-2.5-flash', 'other');
+  });
+});
+
+describe('runEmbed provider response validation', () => {
+  const requestId = 'synthetic-embedding-request';
+  const userEmail = 'embedding@example.test';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockConfig.maxRetryWallMs = 60_000;
+  });
+
+  it('keeps the legacy preview default when no embedding model is supplied', async () => {
+    embedContent.mockResolvedValueOnce({ status: 200, data: { embedding: { values: [1] } }, latencyMs: 7 });
+    expect(await runEmbed({ text: 'starter' })).toMatchObject({ model: 'gemini-embedding-2-preview' });
+    expect(embedContent.mock.calls[0].slice(1, 3)).toEqual(['gemini-embedding-2-preview', 'starter']);
+  });
+
+  it.each([
+    ['single', 'one', { embedding: { values: [0, -0.5] } }],
+    ['batch', ['one', 'two'], { embeddings: [{ values: [0, 1] }, { values: [-2, 3] }] }],
+  ])('preserves valid %s vectors and provider metadata', async (_case, text, payload) => {
+    const provider = Array.isArray(text) ? batchEmbedContents : embedContent;
+    const data = { ...payload, usageMetadata: { promptTokenCount: 3 } };
+    provider.mockResolvedValueOnce({ status: 200, data, latencyMs: 7 });
+    expect(await runEmbed({ text, model: 'test-embed', requestId, userEmail })).toEqual({
+      ...data, model: 'test-embed', request_id: requestId, retries: 0, latency_ms: 7,
+    });
+    expect(provider.mock.calls[0][2]).toEqual(text);
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      request_id: requestId, user_email: userEmail, status: 'success', operation: 'embedding',
+    }));
+    expect(recordSuccess).toHaveBeenCalledExactlyOnceWith('test-embed', 7);
+  });
+
+  it.each([
+    ['missing single embedding', 'one', {}],
+    ['empty single vector', 'one', { embedding: { values: [] } }],
+    ['string instead of number', 'one', { embedding: { values: ['1'] } }],
+    ['nonfinite single number', 'one', { embedding: { values: [Infinity] } }],
+    ['missing batch item', ['one', 'two'], { embeddings: [{ values: [1] }] }],
+    ['empty batch', ['one'], { embeddings: [] }],
+    ['invalid batch vector', ['one', 'two'], { embeddings: [{ values: [1] }, { values: [NaN] }] }],
+    ['different batch dimensions', ['one', 'two'], { embeddings: [{ values: [1] }, { values: [1, 2] }] }],
+  ])('rejects %s with one sanitized terminal failure', async (_case, text, payload) => {
+    const provider = Array.isArray(text) ? batchEmbedContents : embedContent;
+    provider.mockResolvedValueOnce({ status: 200, data: { ...payload, raw_detail: 'private diagnostic' }, latencyMs: 7 });
+    expect(await runEmbed({ text, model: 'test-embed', requestId, userEmail })).toEqual({
+      error: 'Provider returned no usable embeddings', code: 'EMPTY_RESPONSE', request_id: requestId, httpStatus: 502,
+    });
+    expect(provider).toHaveBeenCalledOnce();
+    expect(returnKey).toHaveBeenCalledOnce();
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      request_id: requestId, user_email: userEmail, status: 'empty', operation: 'embedding', latency_ms: 7, retries: 0,
+    }));
+    expect(recordSuccess).not.toHaveBeenCalled();
+    expect(requestsTotal.inc).toHaveBeenCalledExactlyOnceWith({ model: 'test-embed', status: 'empty' });
+  });
+});
+
+describe('runEmbed terminal failure logging', () => {
+  const input = { text: 'embed me', model: 'test-embed', requestId: 'terminal-embed', userEmail: 'embedding@example.test' };
+  beforeEach(() => {
+    vi.clearAllMocks();
+    embedContent.mockReset();
+    mockConfig.maxRetryWallMs = 60_000;
+  });
+
+  it.each([
+    ['credential outage', 'PROVIDER_CREDENTIALS_UNAVAILABLE', 503,
+      () => embedContent.mockRejectedValueOnce(Object.assign(new Error('internal credential details'), { code: 'CREDENTIAL_KMS_UNAVAILABLE' }))],
+    ['nonretryable transport error', 'UPSTREAM_ERROR', 502,
+      () => embedContent.mockRejectedValueOnce(new Error('synthetic transport error'))],
+    ['nonretryable provider HTTP result', 405, 405,
+      () => embedContent.mockResolvedValueOnce({ status: 405, data: { error: { message: 'Method not allowed' } }, latencyMs: 8 })],
+  ])('logs exactly one terminal request for a %s', async (_case, code, httpStatus, setup) => {
+    setup();
+    expect(await runEmbed(input)).toMatchObject({ code, httpStatus, request_id: 'terminal-embed' });
+    expect(embedContent).toHaveBeenCalledOnce();
+    expect(returnKey).toHaveBeenCalledOnce();
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      request_id: 'terminal-embed', user_email: input.userEmail, status: 'error', operation: 'embedding', retries: 0,
+    }));
+  });
+
+  it('does not log a retryable upstream failure as another terminal request', async () => {
+    embedContent.mockResolvedValueOnce({ status: 503, latencyMs: 5 }).mockResolvedValueOnce({
+      status: 405, data: { error: { message: 'Method not allowed' } }, latencyMs: 8,
+    });
+    expect(await runEmbed(input)).toMatchObject({ code: 405, httpStatus: 405 });
+    expect(embedContent).toHaveBeenCalledTimes(2);
+    expect(logRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      request_id: 'terminal-embed', user_email: input.userEmail, status: 'error', operation: 'embedding', retries: 1, latency_ms: 8,
+    }));
   });
 });

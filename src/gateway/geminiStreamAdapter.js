@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { getActiveCredentialMaterial } from '../db/credentials.js';
 import { streamGenerateContent } from '../services/gemini.js';
 import { buildProviderOptions } from './geminiRequestOptions.js';
+import { TOOL_LIMITS } from './requestContract.js';
 import { classifyProviderError, isConnectPhaseError, rateLimitScope, readErrorBody } from './providerErrors.js';
 
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
@@ -51,12 +53,14 @@ export function createGeminiStreamDispatch({
     throw new TypeError('providerModel must be a Gemini model identifier');
   }
   if (typeof text !== 'string' || text.trim().length === 0) throw new TypeError('text is required');
-  positive(maxOutputTokens, 'maxOutputTokens', MAX_OBSERVED_TOKEN_COUNT);
+  if (maxOutputTokens !== null) positive(maxOutputTokens, 'maxOutputTokens', MAX_OBSERVED_TOKEN_COUNT);
   positive(maxUpstreamBytes, 'maxUpstreamBytes', 64 * 1024 * 1024);
   positive(maxLineBytes, 'maxLineBytes', 4 * 1024 * 1024);
 
   // Built once, so an unknown tool name fails at preparation, never mid-stream.
   const providerOptions = buildProviderOptions({ maxOutputTokens, request });
+  // Function calls are only accepted for names the request declared. Without declarations, none are.
+  const declaredFunctions = new Set((request?.functionDeclarations ?? []).map(declaration => declaration.name));
 
   return sink => async context => {
     let body;
@@ -125,6 +129,22 @@ export function createGeminiStreamDispatch({
       let pending = '';
       let received = 0;
 
+      // Never logged: the arguments are user data. An undeclared name or an oversize call fails the stream.
+      async function emitToolCall(part) {
+        const { name, args, id } = part.functionCall;
+        if (typeof name !== 'string' || !declaredFunctions.has(name)) throw new Error('Unexpected stream part');
+        const callArgs = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
+        if (Buffer.byteLength(JSON.stringify(callArgs), 'utf8') > TOOL_LIMITS.maxArgsBytes) throw new Error('Unexpected stream part');
+        const signature = part.thoughtSignature;
+        await sink.toolCall({
+          id: typeof id === 'string' && id.length > 0 && id.length <= TOOL_LIMITS.maxIdLength ? id : `call_${randomUUID()}`,
+          name,
+          args: callArgs,
+          ...(typeof signature === 'string' && signature.length > 0 && signature.length <= TOOL_LIMITS.maxSignatureLength &&
+            { thoughtSignature: signature }),
+        });
+      }
+
       async function handleLine(line) {
         if (!line.startsWith('data:')) return;
         const chunk = JSON.parse(line.slice(5));
@@ -132,6 +152,10 @@ export function createGeminiStreamDispatch({
         const candidate = Array.isArray(chunk?.candidates) ? chunk.candidates[0] : null;
         for (const part of candidate?.content?.parts ?? []) {
           if (part?.thought === true) continue;
+          if (part?.functionCall !== undefined && declaredFunctions.size > 0) {
+            await emitToolCall(part);
+            continue;
+          }
           if (typeof part?.text !== 'string') throw new Error('Unexpected stream part');
           if (part.text.length === 0) continue;
           if (part.text.includes(key)) throw new Error('Invalid Gemini stream');

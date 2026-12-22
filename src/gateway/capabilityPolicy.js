@@ -1,5 +1,5 @@
 import { ACCOUNT_LIMITS } from '../developer/limits.js';
-import { decodedBase64Bytes } from './requestContract.js';
+import { decodedBase64Bytes, TOOL_LIMITS, TOOL_PROFILES } from './requestContract.js';
 
 function isPlainObject(value) {
   if (value === null || typeof value !== 'object') return false;
@@ -27,7 +27,7 @@ function nameSet(list) {
   return names;
 }
 
-export const GATEWAY_POLICY_VERSION = '2026-12-05.1';
+export const GATEWAY_POLICY_VERSION = '2026-12-22.1';
 
 // Server alias -> provider model ID. Clients only ever send the alias.
 const MODEL_IDS = { text_fast: 'gemini-3.5-flash-lite', embed_default: 'gemini-embedding-2', tts_default: 'gemini-3.1-flash-tts-preview' };
@@ -84,6 +84,17 @@ const CLASSES = {
     maxInputBytes: 32 * KIB, maxOutputTokens: 1, maxProviderMs: 30_000, maxResponseBytes: 1024 * KIB,
     embed: { dimensions: 768, maxTexts: 32 },
   },
+  // Computer-use proposals. One JSON action per call, from a bounded observation and at most one image.
+  // History and files are not accepted. Own limits: a control task runs many short calls.
+  control: {
+    kind: 'generate', model: 'text_fast',
+    limits: { requests: 600, tokens: 400_000, concurrent: 2 },
+    maxInputBytes: 48 * KIB, maxOutputTokens: 1024, maxProviderMs: 30_000, maxResponseBytes: 64 * KIB,
+    context: {
+      maxHistoryTurns: 0, maxHistoryBytes: 0, maxSystemBytes: 16 * KIB,
+      maxAttachments: 1, maxAttachmentBytes: 2 * MIB, maxTotalAttachmentBytes: 2 * MIB,
+    },
+  },
   // Read-aloud audio. Text is capped at maxChars, the reply is one WAV clip.
   speak: {
     kind: 'speak', model: 'tts_default',
@@ -106,7 +117,7 @@ CLASSES.apiStream = { ...CLASSES.stream, limits: ACCOUNT_LIMITS };
 CLASSES.apiLong = { ...CLASSES.long, maxOutputTokens: CLASSES.apiStream.maxOutputTokens, limits: ACCOUNT_LIMITS };
 CLASSES.apiEmbed = { ...CLASSES.embed, limits: ACCOUNT_LIMITS };
 
-function operation(className, tools = []) {
+function operation(className, tools = [], toolProfiles = []) {
   const { model, ...rest } = structuredClone(CLASSES[className]);
   return {
     version: GATEWAY_POLICY_VERSION,
@@ -114,9 +125,30 @@ function operation(className, tools = []) {
     models: [model],
     providerModels: { [model]: MODEL_IDS[model] },
     tools: [...tools],
+    toolProfiles: [...toolProfiles],
     quotaTtlSeconds: QUOTA_WINDOW_SECONDS,
     leaseTtlSeconds: Math.ceil(rest.maxProviderMs / 1000) + 10,
   };
+}
+
+// Flow text length is bounded by the HTTP envelope and provider context.
+function flowText(className, tools, toolProfiles) {
+  const profile = operation(className, tools, toolProfiles);
+  profile.outputReservationTokens = profile.maxOutputTokens;
+  profile.maxOutputTokens = null;
+  profile.maxInputBytes = Number.MAX_SAFE_INTEGER;
+  Object.assign(profile.context, {
+    maxHistoryTurns: Number.MAX_SAFE_INTEGER, maxHistoryBytes: Number.MAX_SAFE_INTEGER,
+    maxSystemBytes: Number.MAX_SAFE_INTEGER,
+  });
+  profile.maxProviderMs = 600_000;
+  profile.leaseTtlSeconds = profile.maxProviderMs / 1000 + 10;
+  profile.maxResponseBytes = 2 * MIB;
+  if (profile.stream) Object.assign(profile.stream, {
+    maxEvents: Number.MAX_SAFE_INTEGER, maxEventBytes: 4 * MIB,
+    maxStreamBytes: Number.MAX_SAFE_INTEGER, maxUpstreamBytes: 64 * MIB, maxLineBytes: 4 * MIB,
+  });
+  return profile;
 }
 
 function deepFreeze(value) {
@@ -140,12 +172,13 @@ export const GATEWAY_CAPABILITY_PROFILES = deepFreeze({
     web_embed: operation('embed'),
   },
   flow: {
-    flow_chat: operation('stream', [TOOL_SEARCH]),
-    flow_solve: operation('long'),
-    flow_ask: operation('long', [TOOL_SEARCH]),
-    flow_cleanup: operation('short'),
-    flow_command: operation('short'),
+    flow_chat: flowText('stream', [TOOL_SEARCH], ['flow_apps', 'flow_control']),
+    flow_solve: flowText('long'),
+    flow_ask: flowText('long', [TOOL_SEARCH]),
+    flow_cleanup: flowText('short'),
+    flow_command: flowText('short'),
     flow_speak: operation('speak'),
+    flow_control: Object.assign(operation('control'), { imagesOnly: true, jsonOnly: true, outputSchema: 'control_action' }),
   },
   interview: {
     interview_chat: operation('interviewStream'),
@@ -187,7 +220,11 @@ export function assertValidGatewayProfiles(profiles) {
       if (!profile.models.length || profile.models.some(alias => typeof profile.providerModels[alias] !== 'string')) {
         throw new Error(`${where}: every alias needs a provider model`);
       }
-      for (const field of PROFILE_NUMBERS) if (!positiveInt(profile[field])) throw new Error(`${where}: ${field}`);
+      for (const field of PROFILE_NUMBERS) {
+        if (product === 'flow' && field === 'maxOutputTokens' && profile[field] === null &&
+            positiveInt(profile.outputReservationTokens)) continue;
+        if (!positiveInt(profile[field])) throw new Error(`${where}: ${field}`);
+      }
       for (const field of ['requests', 'tokens', 'concurrent']) {
         if (!positiveInt(profile.limits[field])) throw new Error(`${where}: limits.${field}`);
       }
@@ -238,6 +275,11 @@ function contextDenial(input, profile) {
       const text = isPlainObject(turn) ? ownValue(turn, 'text') : undefined;
       if (typeof text !== 'string') return 'history_too_long';
       bytes += Buffer.byteLength(text, 'utf8');
+      // Tool calls and results count toward the same history budget. Absent fields add nothing.
+      for (const field of ['toolCalls', 'toolResults']) {
+        const payload = ownValue(turn, field);
+        if (payload !== undefined) bytes += Buffer.byteLength(JSON.stringify(payload) ?? '', 'utf8');
+      }
     }
     if (bytes > limit('maxHistoryBytes')) return 'history_too_long';
   }
@@ -245,6 +287,7 @@ function contextDenial(input, profile) {
       (typeof system !== 'string' || Buffer.byteLength(system, 'utf8') > limit('maxSystemBytes'))) {
     return 'input_too_large';
   }
+  if (ownValue(profile, 'imagesOnly') === true && ownValue(input, 'files') !== undefined) return 'attachment_not_allowed';
   const items = [];
   for (const name of ['images', 'files']) {
     const list = ownValue(input, name);
@@ -260,6 +303,30 @@ function contextDenial(input, profile) {
     total += bytes;
   }
   return total > limit('maxTotalAttachmentBytes') ? 'attachment_not_allowed' : null;
+}
+
+// Structured tool calls are opt-in and fail closed: the profile must list the tool profile, the
+// declarations must come with it, and named provider tools or JSON mode cannot be mixed in.
+function toolProfileDenial(input, namedTools, profile) {
+  if (!isPlainObject(input)) return null;
+  const toolProfile = ownValue(input, 'toolProfile');
+  const declarations = ownValue(input, 'functionDeclarations');
+  if (toolProfile === undefined && declarations === undefined) {
+    const history = ownValue(input, 'history');
+    const hasToolTurn = Array.isArray(history) && history.some(turn =>
+      isPlainObject(turn) && (ownValue(turn, 'toolCalls') !== undefined || ownValue(turn, 'toolResults') !== undefined));
+    return hasToolTurn ? 'tool_not_allowed' : null;
+  }
+  const allowed = nameSet(ownValue(profile, 'toolProfiles') ?? []);
+  if (!allowed || typeof toolProfile !== 'string' || !TOOL_PROFILES.includes(toolProfile) || !allowed.has(toolProfile)) {
+    return 'tool_not_allowed';
+  }
+  if (!Array.isArray(declarations) || declarations.length === 0 || declarations.length > TOOL_LIMITS.maxDeclarations) {
+    return 'tool_not_allowed';
+  }
+  if (Array.isArray(namedTools) && namedTools.length > 0) return 'tool_not_allowed';
+  if (ownValue(input, 'responseFormat') !== undefined) return 'tool_not_allowed';
+  return null;
 }
 
 function profileFor(product, operation, profiles) {
@@ -297,6 +364,8 @@ export function authorizeGatewayCapability(input, profiles = GATEWAY_CAPABILITY_
   if (inputBytes(ownValue(input, 'input')) > (ownValue(profile, 'maxInputBytes') ?? Infinity)) {
     return { allowed: false, reason: 'input_too_large' };
   }
+  const toolDenied = toolProfileDenial(ownValue(input, 'input'), toolsProperty?.value, profile);
+  if (toolDenied) return { allowed: false, reason: toolDenied };
   const denied = contextDenial(ownValue(input, 'input'), profile);
   if (denied) return { allowed: false, reason: denied };
   return { allowed: true, profile };

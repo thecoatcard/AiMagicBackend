@@ -1,5 +1,15 @@
 # Backend production-readiness assessment
 
+## Deployment review · 14 December 2026
+
+The release includes scoped OTP sessions, installation refresh recovery and Coatcard voice enrollment. The original readiness verdict predates these changes. Runtime capacity and failover still require operational evidence.
+
+See the [deployed API reference](../docs.md) and [remaining checks](../docs/REMAINING_WORK.md) for Render revision `4639a0e`.
+
+## Historical record
+
+The following findings, estimates and task states apply to the original review.
+
 **Assessment: ready for deployment within the verified scope, subject to the deployment requirements and residual risks below.** All 990 automated tests passed. One configured credential completed real inference and six more passed the catalog check. Sixteen environment entries returned HTTP 401. MongoDB stores eligibility separately from lifecycle state. All sixteen have `quarantined: true`, which excludes them from gateway selection even though their lifecycle state is active. The primary legacy Redis pool contained seven slots, with zero matches for the sixteen rejected entries.
 
 ## Scope and statistics

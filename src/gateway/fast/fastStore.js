@@ -150,8 +150,16 @@ export function fastFinish({ lease, requestId, state, usage, job, releaseLease }
   // so the stream length is the unpersisted backlog (watched by the persist backlog alert).
   pipeline.xadd(PERSIST_STREAM, '*', 'job', JSON.stringify(job));
   return pipeline.exec().then(async results => {
-    const failed = results?.find(([error]) => error);
+    if (!Array.isArray(results) || results.length !== (releaseLease ? 3 : 2) ||
+        results.some(result => !Array.isArray(result) || result.length !== 2)) {
+      throw new Error('Redis did not acknowledge the gateway finish');
+    }
+    const failed = results.find(([error]) => error);
     if (failed) throw failed[0];
+    const [, streamId] = results.at(-1);
+    if (typeof streamId !== 'string' || !/^\d+-\d+$/.test(streamId)) {
+      throw new Error('Redis did not acknowledge the gateway persist job');
+    }
     if (releaseLease) {
       // The Redis finish already committed. A failed journal release can expire
       // naturally, and must not replay the persist job.

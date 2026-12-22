@@ -1,6 +1,6 @@
 import { config } from '../config.js';
 
-export async function invalidateDeveloperAccounts(emails, log = console) {
+export async function invalidateDeveloperAccounts(emails, log = console, { confirm = false } = {}) {
   if (!config.developerApiEnabled || emails.length === 0) return;
 
   const accounts = new Set(emails.filter(email => typeof email === 'string' && email).map(email => email.toLowerCase()));
@@ -11,7 +11,8 @@ export async function invalidateDeveloperAccounts(emails, log = console) {
     try {
       const { invalidateAccount } = await keyCache;
       await invalidateAccount(email);
-    } catch {
+    } catch (error) {
+      if (confirm) throw error;
       log.warn('[Developer API] Account key cache invalidation failed');
     }
   }));

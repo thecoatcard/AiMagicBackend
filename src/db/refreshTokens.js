@@ -119,6 +119,12 @@ export async function revokeRefreshTokensForInstallation(installationId, reason 
   return result.modifiedCount;
 }
 
+export async function findActiveRefreshToken(token) {
+  return (await getDb()).collection(COLLECTION).findOne({
+    token_hash: hashRefreshToken(token), revoked_at: null, expires_at: { $gt: new Date() },
+  });
+}
+
 export async function revokeRefreshToken(token, reason = 'logout') {
   const tokenHash = hashRefreshToken(token);
   const record = await (await getDb()).collection(COLLECTION).findOne({ token_hash: tokenHash });

@@ -1,5 +1,15 @@
 # Backend bug tracker
 
+## Deployment review · 14 December 2026
+
+Use the table as an audit log. Verified refers to the original review. For new regressions, check refresh replay inside and outside 30 seconds, mismatched installation logout, and unavailable Coatcard enrollment before creating an installation.
+
+See the [deployed API reference](../docs.md) and [remaining checks](../docs/REMAINING_WORK.md) for Render revision `4639a0e`.
+
+## Historical record
+
+The following findings, estimates and task states apply to the original review.
+
 | ID | Severity | Module | Observed behavior and root cause | Expected behavior and verification | Status |
 |---|---|---|---|---|---|
 | AUD-01 | High | src/index.js bootstrap | Trace a failed mandatory database index operation. The catch logs and continues to markReady. | Abort bootstrap and keep the startup gate closed. Test a rejected mandatory operation. | Verified |

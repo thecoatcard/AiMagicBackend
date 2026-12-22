@@ -1,10 +1,16 @@
 # AiMagic Backend API Reference
 
-Every HTTP endpoint of the AiMagic backend (Fastify), with inputs, outputs and errors. Use it to build web apps, desktop apps, bots or scripts on top of the API.
+Render production · 14 December 2026 · [02e83c1](https://github.com/thecoatcard/AiMagicBackend/commit/02e83c12e1e6a3976f0adc097a1120d03924a7c4) · https://aimagicbackend.onrender.com
+
+See also the [Developer API guide](docs/api/GUIDE.md), [shared quota rollout](docs/SHARED_GATEWAY_ROLLOUT.md) and [release checks](docs/REMAINING_WORK.md).
 
 All paths are relative to the server base URL, for example `https://your-host`. All bodies are JSON (`Content-Type: application/json`) unless an endpoint says multipart.
 
+Local development uses port 3001 for Fastify and 3000 for Next. `PORT` overrides the Fastify default. Production and the Docker container listen on 3000 by default. Compose publishes the API on `AIMAGIC_HOST_PORT` (3001) and Grafana on `GRAFANA_HOST_PORT` (3002). Set both variables to retain a different host mapping. Set `FRONTEND_URL` to the Next origin for the mail callback and `CORS_ORIGINS` to any extra browser origins. Next uses `BACKEND_API_URL` for private HTTP and `NEXT_PUBLIC_API_BASE_URL` for the public Live origin. Match the backend's `WEB_BFF_SHARED_SECRET` to Next's server-only `BACKEND_WEB_BFF_SECRET`, and set `EMAIL_API_SECRET` on both servers.
+
 ## Contents
+
+[Developer API and integrations](#15-developer-api-and-integrations)
 
 1. [Conventions](#1-conventions)
 2. [Authentication](#2-authentication)
@@ -108,7 +114,7 @@ There are three token kinds.
 | Token | Obtained from | Used for |
 |---|---|---|
 | Session JWT | `POST /auth/verify` | Legacy API, admin panel, users, tickets, tools |
-| Installation access token (v2) | `POST /auth/v2/installations/session` | `/v1/ai/*` for the apps `flow`, `interview`, `dictation` |
+| Installation access token (v2) | `POST /auth/v2/installations/session` | `/v1/ai/*` for the apps `flow`, `interview`, `dictation`, `coatcard` |
 | Web session token (v2) | `POST /auth/v2/web/session` (called by the web BFF) | `/v1/ai/*` for product `web` |
 
 ### 2.1 Email OTP login (session JWT)
@@ -116,6 +122,8 @@ There are three token kinds.
 #### `POST /auth/login`
 
 Send a 6 digit OTP to the email. Access: public. Throttled: 5 per minute per IP, 3 per 10 minutes per email.
+
+For a per-app session, send the same optional `client` on login and verification. The accepted values are `web`, `flow`, `dictation`, `interview`, `extension`, `cli`, `coatcard` and `admin-mobile`. Login echoes the accepted client as `session_client`. Staff mobile sign-in requires a staff account and uses its own OTP. Omitting the client selects the legacy shared session.
 
 Body:
 
@@ -161,15 +169,27 @@ Access: any. Response `200`: `{ "email": "a@b.com", "role": "user" }`
 
 ### 2.2 Installation sessions (desktop and mobile apps)
 
+#### `GET /auth/v2/coatcard/live/availability`
+
+With the original session JWT, check for `{"available":true}` before enrolling for voice. The response is uncached. Support, impersonated, admin-mobile and v2 sessions are ineligible. The check requires a working relay and an eligible credential. It neither reserves capacity nor calls the provider.
+
+When available, send the following body to the installation session endpoint with the same JWT.
+
+```json
+{"product":"coatcard","purpose":"coatcard_live","platform":"windows","version":"1.0"}
+```
+
+The optional purpose triggers a second availability check before enrollment. Another product gets 400 INVALID_REQUEST, an ineligible session gets 403 FORBIDDEN and unavailable voice gets 503 GATEWAY_UNAVAILABLE. On success use the installation access token for section 4.
+
 #### `POST /auth/v2/installations/session`
 
-Exchange a session JWT for an installation token pair. Access: any (session JWT). Support sessions get `403`.
+Exchange a session JWT for an installation token pair. Support and staff mobile sessions receive `403`.
 
 Body:
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `product` | string | yes | `flow`, `interview`, `dictation` |
+| `product` | string | yes | `flow`, `interview`, `dictation`, `coatcard`. Coatcard uses legacy HTTP inference and gateway Live voice. Check `/v1/ai/models` for available operations. |
 | `platform` | string | yes | `windows`, `macos`, `linux`, `android` |
 | `version` | string | yes | App version, 1 to 100 chars |
 | `public_key` | string | no | 16 to 4096 chars |
@@ -188,7 +208,7 @@ Response `200`:
 }
 ```
 
-Errors: `403 ACCOUNT_UNAVAILABLE`, `403 FORBIDDEN`.
+Errors include `403 ACCOUNT_UNAVAILABLE`, `403 FORBIDDEN`, `409 SESSION_SUPERSEDED` on a competing login and `503 UNAVAILABLE` on a temporary storage failure.
 
 #### `POST /auth/v2/installations/refresh`
 
@@ -196,13 +216,15 @@ Rotate the refresh token. Access: public (the refresh token is the credential).
 
 Body: `{ "refresh_token": "<32-256 chars>", "installation_id": "<8-128 chars>" }` (both required).
 
-Response `200`: same shape as the session endpoint above. The old refresh token stops working. Reusing an old one returns `401` and revokes the family.
+Response `200` returns the rotated token pair, installation ID, product and user. A 30-second retry window permits recovery from a lost response. Later reuse revokes the family. A mismatched installation ID is rejected before rotation.
 
 Errors: `401 UNAUTHORIZED` (`Invalid refresh token` or `Refresh token replayed`), `403 FORBIDDEN` (installation mismatch).
 
 #### `POST /auth/v2/installations/logout`
 
 Body: `{ "refresh_token": "...", "installation_id": "..." }` (`refresh_token` required, `installation_id` optional). Access: public. Response `200`: `{ "logged_out": true }`
+
+Logout resolves the installation from the refresh token. An unknown token or a mismatched ID leaves other installations untouched. Web logout uses the same binding with the server-only BFF header. A v2 access token sent to `POST /auth/logout` signs out its own installation.
 
 ### 2.3 Web sessions (BFF only)
 
@@ -232,7 +254,7 @@ Grants are created with `POST /v1/users/:email/impersonation-grant` (owner).
 
 ## 3. Gateway AI (`/v1/ai/*`)
 
-The modern AI API. It uses installation tokens (section 2.2) or the web session token. The product is fixed by the token (`web`, `flow`, `interview`, `dictation`), and each product has fixed operations.
+The modern AI API. It uses installation tokens (section 2.2) or the web session token. The product is fixed by the token (`web`, `flow`, `interview`, `dictation`, `coatcard`), and each product has fixed operations.
 
 Common rules:
 
@@ -254,6 +276,7 @@ Common rules:
 | flow | `flow_ask` | generate | `text_fast` | `google_search` |
 | flow | `flow_cleanup` | generate | `text_fast` | none |
 | flow | `flow_command` | generate | `text_fast` | none |
+| flow | `flow_speak` | speak | `tts_default` | none |
 | flow | `flow_live` | live | `live_stt` | none |
 | interview | `interview_chat` | stream | `text_fast` | none |
 | interview | `interview_answer` | generate | `text_fast` | none |
@@ -262,9 +285,11 @@ Common rules:
 | dictation | `dictation_cleanup` | generate | `text_fast` | none |
 | dictation | `dictation_ask` | generate | `text_fast` | `google_search` |
 | dictation | `dictation_command` | generate | `text_fast` | none |
+| coatcard | `coatcard_live` | live | `live_voice` | `maya_chat` (optional) |
+| dictation | `dictation_speak` | speak | `tts_default` | none |
 | dictation | `dictation_live` | live | `live_stt` | none |
 
-Always call `GET /v1/ai/models` for the live truth; the table can change with the policy version (currently `2026-11-30.2`).
+Always call `GET /v1/ai/models` for the live truth; the table can change with the policy version (currently `2026-12-22.1`).
 
 Per class limits (current policy):
 
@@ -275,6 +300,8 @@ Per class limits (current policy):
 | short | cleanup, command | 16 KiB text | 2048 | 600 | 300,000 | 4 | 0 | 0 |
 | embed | `web_embed` | 32 KiB | n/a | 120 | 200,000 | 2 | n/a | n/a |
 
+Interview overrides the standard HTTP quotas with 600 requests, 2,000,000 tokens and four concurrent requests. Short operations allow 8 KiB of system instructions. Long and streaming operations allow 16 KiB. In shared enforce mode standard HTTP requests use account-wide hourly caps. Live keeps its own policy.
+
 ### 3.2 `GET /v1/ai/models`
 
 Capability discovery for the caller's product.
@@ -283,7 +310,7 @@ Response `200`:
 
 ```json
 {
-  "policy_version": "2026-11-30.2",
+  "policy_version": "2026-12-22.1",
   "product": "flow",
   "operations": [
     {
@@ -311,7 +338,7 @@ Limits keys by kind: live gives `max_session_ms`, `max_audio_frame_bytes`, `max_
 Response `200`:
 
 ```json
-{ "status": "available", "policy_version": "2026-11-30.2", "product": "flow", "capabilities": { "http": true, "live": true } }
+{ "status": "available", "policy_version": "2026-12-22.1", "product": "flow", "capabilities": { "http": true, "live": true } }
 ```
 
 `status` is `available` or `unavailable`.
@@ -479,12 +506,12 @@ Response `200`:
   "from": "2026-12-01T00:00:00.000Z",
   "to": "2026-12-04T00:00:00.000Z",
   "observed":  { "event_count": 40, "counters": { "input_tokens": 1200, "output_tokens": 800, "total_tokens": 2000 } },
-  "estimated": { "event_count": 3,  "counters": { "audio_input_bytes": 960000, "audio_input_duration_ms": 30000 } },
+  "estimated": { "event_count": 3, "audio_event_count": 5, "counters": { "audio_input_bytes": 960000, "audio_input_duration_ms": 30000 } },
   "missing":   { "event_count": 1 }
 }
 ```
 
-Possible counter names: `input_tokens`, `output_tokens`, `total_tokens`, `cached_input_tokens`, `reasoning_tokens`, `audio_input_bytes`, `audio_output_bytes`, `audio_input_duration_ms`, `audio_output_duration_ms`. A counter appears only when at least one event reported it. Errors: `400 INVALID_REQUEST`, `503 GATEWAY_UNAVAILABLE`.
+Possible counter names: `input_tokens`, `output_tokens`, `total_tokens`, `cached_input_tokens`, `reasoning_tokens`, `audio_input_bytes`, `audio_output_bytes`, `audio_input_duration_ms`, `audio_output_duration_ms`. A counter appears only when at least one event reported it. Relay PCM byte and duration counters always appear under `estimated`, even when the same event has observed provider tokens. The optional `estimated.audio_event_count` counts all events with relay audio counters; the primary `event_count` buckets remain exclusive. Recent event usage and live usage checkpoints include `audio_source: "estimated"` when relay audio counters are present. Errors: `400 INVALID_REQUEST`, `503 GATEWAY_UNAVAILABLE`.
 
 ### 3.9 `GET /v1/ai/usage/events`
 
@@ -516,9 +543,25 @@ Response `200`:
 
 ---
 
+### 3.10 POST /v1/ai/speak
+
+Use the installation bearer token and a fresh Idempotency-Key. For Dictation substitute `dictation_speak` in this Flow example.
+
+```json
+{"operation":"flow_speak","model":"tts_default","input":{"text":"Your notes are ready."}}
+```
+
+Supply only nonblank text in input, up to 1,200 UTF-16 code units and 4,800 UTF-8 bytes. Omit tools. The result includes `audio`, `mime_type` and `sample_rate`.
+
 ## 4. Live voice (WebSocket)
 
 Real-time audio sessions (speech to text, voice chat, interview agent). Create a session over HTTP, then connect with the one-use ticket.
+
+### Coatcard desktop chat
+
+Start with `{"operation":"coatcard_live","model":"live_voice","tools":["maya_chat"]}` using a Coatcard installation token. Omitting tools keeps the voice-only setup. The gateway supplies Maya’s voice instructions and advertises a single desktop function for opted-in sessions.
+
+A `maya_chat` call carries `args.request`, a natural-language request for the desktop agent. Route it through chat with the active workspace, mode and permission prompts. Return a `tool_result` with the matching call ID and name, plus a response object containing the result or an error. Cancel pending work on `tool_cancel` or disconnect. A tool request never grants approval.
 
 ### 4.1 `POST /v1/ai/live/sessions`
 
@@ -526,15 +569,16 @@ Headers: `Authorization`, `Idempotency-Key`. Body (max 4 KB, no other fields):
 
 | Field | Type | Required |
 |---|---|---|
-| `operation` | string | yes. A live operation: `web_live`, `flow_live`, `interview_live`, `dictation_live` |
+| `operation` | string | yes. A live operation: `web_live`, `flow_live`, `interview_live`, `dictation_live`, `coatcard_live` |
 | `model` | string | yes. `live_voice` or `live_stt` as listed by `/v1/ai/models` |
-| `tools` | string[] | no. For `interview_live` only `report_question` |
+| `tools` | string[] | Optional. `interview_live` accepts `report_question`. `coatcard_live` accepts `maya_chat`. |
 
 Response `201`:
 
 ```json
 {
   "session_id": "uuid",
+  "installation_id": "uuid",
   "ticket": "<one-use string>",
   "ticket_expires_at": "2026-12-04T10:00:30.000Z",
   "connect_path": "/v1/ai/live/connect",
@@ -543,7 +587,7 @@ Response `201`:
 }
 ```
 
-The ticket lives 30 seconds. If unused, the session is cancelled. Replay with the same `Idempotency-Key` returns `200 { session_id, state }`.
+Send both returned IDs in the first WebSocket `hello`. The ticket lives 30 seconds. If unused, the session is cancelled. Replay with the same `Idempotency-Key` returns `200 { session_id, state }`.
 
 Errors: `400 INVALID_REQUEST`, `401 UNAUTHORIZED`, `403 CAPABILITY_DENIED`, `409 IDEMPOTENCY_CONFLICT`, `429 QUOTA_EXCEEDED`, `503 GATEWAY_UNAVAILABLE`.
 
@@ -644,7 +688,7 @@ Body:
 | `model` | string | Must be a supported model or in the active fallback chain, else `400 INVALID_MODEL`. Default: the configured primary model with fallbacks |
 | `temperature` | number 0 to 2 | |
 | `maxOutputTokens` | integer >= 1 | |
-| `systemInstruction` | string 1 to 8192 chars | |
+| `systemInstruction` | string 1 to 32768 chars | Legacy generation and streaming only. Gateway profiles have separate UTF-8 byte caps. |
 | `history` | array (max 200) | `{ role: "user"\|"model"\|"function", text?, parts? }` |
 | `thinkingBudget` | integer 0 to 24576 | |
 | `responseModalities` | string[] | For example `["AUDIO"]` |
@@ -669,15 +713,21 @@ Response `200`:
 }
 ```
 
+For audio responses, a single provider part is returned as base64 `audio` and its `mimeType`. Multiple raw PCM parts with identical declared MIME types are combined into one `audio` buffer. If parts cannot safely share a raw stream (such as WAV containers or mixed MIME formats), `audio` and `mimeType` still refer to the first part, and `audioParts` contains the ordered `{ data, mimeType }` parts for clients that support them.
+
 The server retries across keys and models automatically. Errors: `400 BAD_REQUEST`, `400 INVALID_MODEL`, `429` (limits above), `502 UPSTREAM_ERROR`, `502 EMPTY_RESPONSE`, `503 NO_MODELS`, `503 POOL_EXHAUSTED`, `503 NO_KEYS`, `503 DEADLINE_EXCEEDED`, `503 RETRIES_EXHAUSTED`. Provider HTTP errors pass the provider status as `code`.
+
+Basic input validation runs before charging. If the service rejects a model or file during validation after the quota gate, it credits the charge.
 
 ### 5.2 `POST /v1/generate/stream`
 
 Same body as `/v1/generate`. Response is `text/event-stream` forwarding the provider stream: each `data:` line is a JSON chunk in Gemini format (`candidates[0].content.parts[0].text`). On failure mid stream the server writes `data: {"error":"Stream interrupted: ...","code":"STREAM_ERROR"}` (or `STREAM_IDLE_TIMEOUT`) and ends. Failures before the first byte return JSON: `400`, `429`, `502`, `503 DEADLINE_EXCEEDED`, `503 RETRIES_EXHAUSTED`.
 
+Legacy stream accounting records only the latest valid provider token snapshot from SSE `usageMetadata`; cumulative snapshots are not added together. Missing token metadata stays absent. Server accounting records success only after a successful provider finish reason or a valid done marker following provider output; an early EOF does not rewrite the forwarded SSE body.
+
 ### 5.3 `POST /v1/embeddings`
 
-Body: `{ "text": string | string[] (required), "model"?: string }`. Response `200`: the provider embedding result plus `model`, `request_id`, `retries`, `latency_ms` (single text: `embedding.values`; array: `embeddings`). Errors as in 5.1.
+Body: `{ "text": string | string[] (required), "model"?: string }`. Batches contain 1–32 texts. If omitted, `model` defaults to `gemini-embedding-2-preview`. Also supported: `gemini-embedding-2` and `gemini-embedding-001`. Other model IDs (including unknown configured Coatcard variants) return 400 INVALID_MODEL before quota or provider calls. Response `200`: the provider embedding result plus `model`, `request_id`, `retries`, `latency_ms` (single text: `embedding.values`; array: `embeddings`). Errors as in 5.1.
 
 ### 5.4 `POST /v1/generate/batch`
 
@@ -744,7 +794,7 @@ Legacy request statistics. Normal users see their own, admin and owner see every
 
 ### `GET /v1/usage/services`
 
-Per product breakdown (Web App, AiMagic Flow, Dictation, Interview, Legacy Web API) for the caller.
+Per product breakdown (Web App, AiMagic Flow, Dictation, Interview, Coatcard AI, Legacy Web API) for the caller. Coatcard AI is returned as a zero-usage row even when no usage has been recorded.
 
 Query: `days` (1 to 30, default 30). Response `200`:
 
@@ -756,7 +806,7 @@ Query: `days` (1 to 30, default 30). Response `200`:
 }
 ```
 
-Each service row also carries labels and token counts (such as `label`, tokens and limit ceilings).
+Each service row also carries labels and token counts (such as `label`, tokens and limit ceilings). Outcome counts distinguish `succeeded`, `failed`, and `cancelled`; a cancelled legacy stream contributes to request totals but not to failures.
 
 ### `GET /v1/logs`
 
@@ -774,6 +824,15 @@ Query: `limit` (1-MAX, default set by server), `skip`, `model`, `status` (`succe
 | `GET /v1/errors` | owner | `limit`, `skip`, `type`, `model` | `{ total, limit, skip, errors: [...] }` |
 | `GET /v1/logs/export` | owner | `days` 1-90 (7), `limit` 1-10000 (5000) | CSV file (`text/csv`) with columns `request_id,user_email,model,status,latency_ms,retries,created_at` |
 | `DELETE /v1/logs` | owner | `older_than_days` >= 1 (30) | `{ deleted: n, cutoff: "ISO" }` |
+
+For owner web traffic and instability, `scope=portfolio` opts in on time series and error summary only (up to 31 days).
+The default remains legacy-only. Portfolio uses bounded, half-open UTC windows and separately sourced legacy request logs and gateway usage events.
+The API reports coverage: `from`, `to`, and `legacy_from` (legacy logs have a 15-day retention policy).
+Older buckets are gateway-only, not evidence of no historical legacy traffic. The gateway counts only attributable, persisted events; unpublished or in-flight activity is not included.
+
+Traffic volume is logical requests, with gateway attempts shown separately in the corresponding request bucket. A retry does not add another gateway request.
+Failed, cancelled and unresolved are separate outcomes. The reported average latency uses legacy measurements only and is null without such samples.
+Instability adds grouped gateway outcomes separately from legacy error diagnostics; neither source invents per-model gateway failure reasons. Legacy detail records and the users endpoint are unchanged.
 
 All analytics endpoints can return `503 { error: "Database unavailable", code: "DB_UNAVAILABLE" }`.
 
@@ -1050,7 +1109,7 @@ Errors: `400 INVALID_FILE_TYPE`, `MISSING_FILE`, `MISSING_FIELDS`, `INVALID_TAGS
 
 ### 13.6 Audit log
 
-`GET /v1/admin/audit-log`. Query: `actor_email`, `action`, `target_email`, `from`, `to`, `limit` (1-500, default 100), `skip`. Response: paged list of audit entries (actor, action, target, meta, timestamp). `503 DB_UNAVAILABLE`.
+`GET /v1/admin/audit-log`. Query: `actor_email`, `action`, `target_email`, `from`, `to`, `limit` (1-500, default 100), `skip`. Bounds use YYYY-MM-DD (UTC midnight) or an ISO timestamp with a timezone, and are inclusive. For a whole end date, pass its final millisecond (e.g. 2024-02-29T23:59:59.999Z). Invalid or reversed bounds return 400 INVALID_REQUEST. Response: paged list of audit entries (actor, action, target, meta, timestamp). `503 DB_UNAVAILABLE`.
 
 ### 13.7 Provider key management
 
@@ -1138,6 +1197,12 @@ Legacy fallback chain:
 
 ---
 
+### Gateway retention maintenance (CLI only)
+
+The retention script requires an explicit `MONGODB_URI` and a `--database` matching `MONGODB_NAME`. It is a dry run unless `--apply` is supplied. `--page-size` (default 500) and `--max-pages` (default 10) bound reads per collection per invocation.
+
+Start with `node scripts/purge-gateway-records.js --database <configured-db> --resume start`. Pass the JSON report's `resumeToken` as `--resume <token>` on the next invocation against the same database in the same mode. A null token means the sweep finished. Start a new sweep with `--resume start` to revisit records that were previously protected by open attempts or missing usage records. The script does not schedule work or apply changes automatically.
+
 ## 14. Error code index
 
 | Code | Status | Meaning |
@@ -1174,3 +1239,23 @@ Legacy fallback chain:
 | `OPERATOR_PROVISIONING_REQUIRED` | 410 | Endpoint retired, use the bulk-add flow |
 | `NOT_FOUND`, `FILE_NOT_FOUND`, `QR_NOT_FOUND` | 404 | Resource missing |
 | `ALREADY_EXISTS`, `DUPLICATE_NAME` | 409 | Duplicate |
+
+## 15. Developer API and integrations
+
+| Access | Routes |
+| --- | --- |
+| Developer key | GET /api/v1/models, POST /api/v1/chat/completions, POST /api/v1/embeddings |
+| Public downloads | GET /api/v1/openapi.json, /api/v1/openapi.yaml or /api/v1/guide.md |
+| Account console | GET /v1/developer/status, GET or POST /v1/developer/keys, POST /v1/developer/keys/:id/rotate, DELETE /v1/developer/keys/:id, GET /v1/developer/usage |
+| Owner | GET /v1/admin/developer/keys, DELETE /v1/admin/developer/keys/:id, PUT /v1/admin/developer/access/:email |
+| Owner | POST /v1/models/gateway-routing/recommend |
+
+### Composio
+
+Use an authenticated account session. Impersonated and admin-mobile sessions receive 403. An unconfigured integration returns 503 COMPOSIO_UNAVAILABLE.
+
+Concurrent session setup for the same account is coalesced within one server process. The persisted session ID is shared, but separate server replicas are not coordinated during a simultaneous creation or replacement.
+
+1. Browse GET /v1/composio/toolkits with search and cursor. Search tools with GET /v1/composio/search?q=... and inspect GET /v1/composio/tool-meta?tool=...
+2. POST /v1/composio/connect or /v1/composio/disconnect with a toolkit field.
+3. POST /v1/composio/execute with tool and arguments. If you supply trustedVersion, the server checks that the current version matches and the metadata identifies a read-only tool.

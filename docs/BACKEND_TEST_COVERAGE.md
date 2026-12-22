@@ -1,5 +1,15 @@
 # Backend test coverage
 
+## Deployment review · 14 December 2026
+
+The release contains 156 files matching *.test.js under tests. On 14 December, 22 tests passed across gateway-capabilities.integration.test.js, liveWiringAndProfiles.test.js and openapi.test.js. They cover product discovery, Coatcard enrollment, Live profiles and public schema downloads. This focused run gives no full-suite coverage percentage.
+
+See the [deployed API reference](../docs.md) and [remaining checks](../docs/REMAINING_WORK.md) for Render revision `4639a0e`.
+
+## Historical record
+
+The following findings, estimates and task states apply to the original review.
+
 Baseline with local dotenv disabled: 931 passed and 24 pending. Integration tests under tests/integration build Fastify and replace external I/O. Separate persistence and failover suites require dedicated fixtures. No lint, typecheck or build scripts are defined.
 
 ## Registered operations

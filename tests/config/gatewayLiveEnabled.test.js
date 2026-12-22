@@ -12,6 +12,7 @@ async function load(value) {
 afterEach(() => {
   delete process.env.GATEWAY_LIVE_ENABLED;
   delete process.env.LEGACY_QUERY_TOKEN_DISABLED;
+  delete process.env.GATEWAY_COATCARD_LIVE_ENABLED;
 });
 
 describe('GATEWAY_LIVE_ENABLED', () => {
@@ -26,6 +27,22 @@ describe('GATEWAY_LIVE_ENABLED', () => {
 
   it.each(['1', 'yes', 'TRUE', ' true'])('fails fast on %j', async value => {
     await expect(load(value)).rejects.toThrow('GATEWAY_LIVE_ENABLED');
+  });
+});
+
+
+describe('GATEWAY_COATCARD_LIVE_ENABLED', () => {
+  it('stays off when only the global Live flag is enabled', async () => {
+    expect((await load('true')).config.gatewayCoatcardLiveEnabled).toBe(false);
+  });
+
+  it('accepts only an explicit true/false flag', async () => {
+    process.env.GATEWAY_COATCARD_LIVE_ENABLED = 'true';
+    expect((await load('true')).config.gatewayCoatcardLiveEnabled).toBe(true);
+    process.env.GATEWAY_COATCARD_LIVE_ENABLED = 'false';
+    expect((await load('true')).config.gatewayCoatcardLiveEnabled).toBe(false);
+    process.env.GATEWAY_COATCARD_LIVE_ENABLED = 'yes';
+    await expect(load('true')).rejects.toThrow('GATEWAY_COATCARD_LIVE_ENABLED');
   });
 });
 

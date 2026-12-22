@@ -50,6 +50,24 @@ export async function gatewayLiveRoutes(fastify, {
 } = {}) {
   const enabled = typeof prepareLive === 'function' && typeof createUpstream === 'function';
   let relay = null;
+  // The relay sees only upgraded connections. A cancelled handshake can also
+  // release an unclaimed ticket on the creating instance, before its TTL.
+  const pendingTickets = new Map();
+
+  function forgetTicket(sessionId) {
+    clearTimeout(pendingTickets.get(sessionId)?.sweep);
+    pendingTickets.delete(sessionId);
+  }
+
+  async function cancelPending(sessionId, reason) {
+    const entry = pendingTickets.get(sessionId);
+    if (!entry) return false;
+    const unused = await ticketStore.discard(entry.ticketId);
+    forgetTicket(sessionId);
+    if (!unused) return false;
+    await durability.finalize(unused.handle, { status: 'CANCELLED', reason, usage: null });
+    return true;
+  }
 
   if (enabled) {
     const auth = await import('../gateway/live/liveAuth.js');
@@ -62,9 +80,13 @@ export async function gatewayLiveRoutes(fastify, {
     log ??= (event, fields) => fastify.log.warn({ event, ...fields }, 'live gateway');
     relay = attachLiveRelay({
       server: fastify.server, ticketStore, durability, createUpstream, log, drainGraceMs,
-      deps: { now, checkAuthorization, validateAccessToken, ...(cleanup && { cleanup }) },
+      deps: { now, checkAuthorization, validateAccessToken, onConsumed: forgetTicket, ...(cleanup && { cleanup }) },
     });
-    fastify.addHook('onClose', async () => { await relay.close(); });
+    // Node's server.close waits for upgraded sockets. Drain them before that wait.
+    fastify.addHook('preClose', async () => {
+      await relay.close();
+      await Promise.allSettled([...pendingTickets.keys()].map(id => cancelPending(id, 'drained')));
+    });
     onRelay?.(relay);
   }
 
@@ -86,10 +108,20 @@ export async function gatewayLiveRoutes(fastify, {
 
     let handle;
     let stored;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+    const disconnected = () => {
+      if (reply.raw.writableFinished) return;
+      controller.abort();
+      if (stored) void cancelPending(handle.sessionId, 'client_disconnected').catch(() => {});
+    };
+    reply.raw.once('close', disconnected);
     try {
       const expiresAt = await authExpiryMs(request);
       if (!Number.isFinite(expiresAt) || expiresAt <= now()) return problem(reply, 401, 'UNAUTHORIZED', 'Installation session required');
-      const prepared = await prepareLive({ user, profile: policy.profile, input: { operation: input.operation, model: input.model }, signal: AbortSignal.timeout(10_000) });
+      if (reply.raw.destroyed) return;
+      const prepared = await prepareLive({ user, profile: policy.profile, input: { operation: input.operation, model: input.model }, signal });
+      signal.throwIfAborted();
       if (!prepared) return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
       const limits = normalizeLiveLimits(prepared.limits);
 
@@ -110,22 +142,35 @@ export async function gatewayLiveRoutes(fastify, {
           return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', result.requestId);
       }
       handle = result.handle;
+      if (signal.aborted || reply.raw.destroyed || relay.isDraining()) {
+        await durability.finalize(handle, { status: 'CANCELLED', reason: 'admission_aborted', usage: null });
+        if (reply.raw.destroyed) return;
+        return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', handle.sessionId);
+      }
 
       const ticketExpiresAt = now() + limits.ticketTtlMs;
       stored = await ticketStore.issue(
         { handle, authExpiresAt: expiresAt, ticketExpiresAt },
         limits.ticketTtlMs + TICKET_STORE_GRACE_MS,
       );
-      // If nobody connects, whoever removes the ticket first finalizes the session.
-      const sweep = setTimeout(async () => {
-        const unused = await ticketStore.discard(stored.ticketId).catch(() => null);
-        if (unused) await durability.finalize(handle, { status: 'CANCELLED', reason: 'ticket_expired', usage: null }).catch(() => {});
+      // Keep only the hash. DELETE, upgrade and the expiry sweep compete
+      // for the same atomic take, so exactly one path owns finalization.
+      const { ticketId } = stored;
+      const sweep = setTimeout(() => {
+        void cancelPending(handle.sessionId, 'ticket_expired').catch(() => forgetTicket(handle.sessionId));
       }, limits.ticketTtlMs + CREATOR_SWEEP_MS);
       sweep.unref();
+      pendingTickets.set(handle.sessionId, { ticketId, sweep });
+      if (signal.aborted || reply.raw.destroyed || relay.isDraining()) {
+        await cancelPending(handle.sessionId, 'admission_aborted');
+        if (reply.raw.destroyed) return;
+        return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', handle.sessionId);
+      }
 
       reply.header('Cache-Control', 'no-store');
       return reply.code(201).send({
         session_id: handle.sessionId,
+        installation_id: handle.installationId,
         ticket: stored.ticket,
         ticket_expires_at: new Date(ticketExpiresAt).toISOString(),
         connect_path: LIVE_CONNECT_PATH,
@@ -135,6 +180,7 @@ export async function gatewayLiveRoutes(fastify, {
           max_audio_frame_bytes: limits.maxAudioFrameBytes,
           max_message_bytes: limits.maxMessageBytes,
           max_frames_per_second: limits.maxFramesPerSecond,
+          max_bytes_per_second: limits.maxBytesPerSecond,
         },
       });
     } catch {
@@ -142,7 +188,7 @@ export async function gatewayLiveRoutes(fastify, {
       if (handle && !stored) {
         await durability.finalize(handle, { status: 'CANCELLED', reason: 'ticket_issue_failed', usage: null }).catch(() => {});
       }
-      return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', handle?.sessionId);
+      if (!reply.raw.destroyed) return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', handle?.sessionId);
     }
   });
 
@@ -162,13 +208,15 @@ export async function gatewayLiveRoutes(fastify, {
     try {
       const local = await relay.terminateSession(id, owner);
       if (local.status === 'closed') {
-        return reply.code(200).send({ session_id: id, state: 'CANCELLED' });
+        return reply.code(200).send({ session_id: id, state: local.state });
       }
       const record = await getLiveSession({ sessionId: id, ...owner });
       if (!record) return problem(reply, 404, 'NOT_FOUND', 'Session not found');
       if (record.state !== 'OPEN') {
         return reply.code(200).send({ session_id: id, state: record.state });
       }
+      // getLiveSession above verified the account, product and installation.
+      if (await cancelPending(id, 'client_cancelled')) return reply.code(200).send({ session_id: id, state: 'CANCELLED' });
       return reply.code(202).send({ session_id: id, state: 'OPEN' });
     } catch {
       return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', id);

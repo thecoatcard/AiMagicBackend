@@ -1,5 +1,11 @@
 # AiMagic Developer API v1
 
+## Account access
+
+As of 14 December 2026, an active account needs current Premium access or an admin or owner role. During private access the account also needs beta approval. Check `GET /v1/developer/status` in your signed-in console before creating a key. The service can be paused independently.
+
+Use a Developer API key for this guide. App voice sessions, including Coatcard Live, use installation tokens on a separate gateway. The machine-readable schema is available at [openapi.json](https://aimagicbackend.onrender.com/api/v1/openapi.json).
+
 The Developer API supports the OpenAI Chat Completions, Embeddings, and Models request and response formats. Its base URL is your AiMagic backend origin followed by `/api/v1`.
 
 ## Quickstart

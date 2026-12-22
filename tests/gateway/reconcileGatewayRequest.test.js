@@ -88,7 +88,8 @@ beforeEach(() => {
 describe('reconcileGatewayRequest', () => {
   it('repairs both MongoDB writes from the final event, then releases the exact lease', async () => {
     await expect(reconcileGatewayRequest(requestId)).resolves.toEqual({
-      status: 'reconciled', requestId, state: 'SUCCEEDED', leaseReleased: true,
+      status: 'reconciled', requestId, state: 'SUCCEEDED',
+      reservationReleased: true, credentialReleased: true, leaseReleased: true,
     });
     expect(mocks.readRequest).toHaveBeenCalledWith({ request_id: requestId }, durableRead);
     expect(mocks.readAttempt).toHaveBeenCalledWith({ request_id: requestId }, { ...durableRead, sort: { attempt_number: -1 } });
@@ -137,7 +138,8 @@ describe('reconcileGatewayRequest', () => {
     mocks.finalizeGatewayReservation.mockResolvedValue(false);
 
     await expect(reconcileGatewayRequest(requestId)).resolves.toEqual({
-      status: 'reconciled', requestId, state: 'SUCCEEDED', leaseReleased: false,
+      status: 'reconciled', requestId, state: 'SUCCEEDED',
+      reservationReleased: false, credentialReleased: true, leaseReleased: false,
     });
     expect(mocks.readAttempt).toHaveBeenCalledTimes(2);
     expect(mocks.readRequest).toHaveBeenCalledTimes(2);
@@ -150,7 +152,8 @@ describe('reconcileGatewayRequest', () => {
     mocks.finalizeGatewayReservation.mockRejectedValue(new Error('redis offline'));
 
     await expect(reconcileGatewayRequest(requestId)).resolves.toEqual({
-      status: 'reconciled', requestId, state: 'FAILED', leaseReleased: false,
+      status: 'reconciled', requestId, state: 'FAILED',
+      reservationReleased: false, credentialReleased: true, leaseReleased: false,
     });
     expect(mocks.finishProviderAttempt).not.toHaveBeenCalled();
     expect(mocks.transitionAdmission).not.toHaveBeenCalled();
@@ -161,7 +164,21 @@ describe('reconcileGatewayRequest', () => {
     mocks.releaseGatewayCredential.mockRejectedValue(new Error('mongo offline'));
 
     await expect(reconcileGatewayRequest(requestId)).resolves.toEqual({
-      status: 'reconciled', requestId, state: 'SUCCEEDED', leaseReleased: true,
+      status: 'reconciled', requestId, state: 'SUCCEEDED',
+      reservationReleased: true, credentialReleased: false, leaseReleased: false,
+    });
+    expect(mocks.finalizeGatewayReservation).toHaveBeenCalledOnce();
+  });
+
+  it('does not claim Mongo released a lease if the matching token updated no record', async () => {
+    mocks.releaseGatewayCredential.mockResolvedValue(false);
+
+    await expect(reconcileGatewayRequest(requestId)).resolves.toEqual({
+      status: 'reconciled', requestId, state: 'SUCCEEDED',
+      reservationReleased: true, credentialReleased: false, leaseReleased: false,
+    });
+    expect(mocks.releaseGatewayCredential).toHaveBeenCalledExactlyOnceWith({
+      credentialId, leaseToken: credentialLeaseToken, product: request.product,
     });
     expect(mocks.finalizeGatewayReservation).toHaveBeenCalledOnce();
   });
@@ -174,7 +191,8 @@ describe('reconcileGatewayRequest', () => {
     });
 
     await expect(reconcileGatewayRequest(requestId)).resolves.toEqual({
-      status: 'reconciled', requestId, state: 'SUCCEEDED', leaseReleased: true,
+      status: 'reconciled', requestId, state: 'SUCCEEDED',
+      reservationReleased: true, credentialReleased: false, leaseReleased: false,
     });
     expect(mocks.releaseGatewayCredential).not.toHaveBeenCalled();
   });
@@ -183,7 +201,8 @@ describe('reconcileGatewayRequest', () => {
     mocks.readEvent.mockResolvedValue({ ...event, status: 'UNRESOLVED' });
 
     await expect(reconcileGatewayRequest(requestId)).resolves.toEqual({
-      status: 'reconciled', requestId, state: 'UNRESOLVED', leaseReleased: false,
+      status: 'reconciled', requestId, state: 'UNRESOLVED',
+      reservationReleased: false, credentialReleased: false, leaseReleased: false,
     });
     expect(mocks.finishProviderAttempt).toHaveBeenCalledWith({ requestId, attemptNumber: 1, state: 'UNRESOLVED' });
     expect(mocks.transitionAdmission).toHaveBeenCalledWith({ requestId, from: 'DISPATCHING', to: 'UNRESOLVED' });
