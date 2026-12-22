@@ -115,6 +115,25 @@ describe('durable scheduler',()=>{
     await h.store.markRead(owner.accountId,t.id,history[0].id);
     expect((await h.store.list(owner.accountId))[0].unreadCount).toBe(0);
   });
+  it('claims the same run when queue publication wins the first revision CAS',async()=>{
+    const h=fixture(),t=await h.create();
+    await h.store.runNow(owner.accountId,t.id,'race');
+    const candidate=(await h.store.reconcile())[0];
+    const collection=h.db.collection('flow_scheduled_tasks');
+    const original=collection.replaceOne.bind(collection);
+    let raced=false;
+    collection.replaceOne=async(q,r)=>{
+      if(!raced&&r.activeRun?.status==='running'){
+        raced=true;
+        await h.second.markQueued(candidate);
+      }
+      return original(q,r);
+    };
+    const result=await h.store.lock(candidate);
+    expect(raced).toBe(true);
+    expect(result.run.status).toBe('running');
+    expect(await h.second.lock(candidate)).toBeNull();
+  });
   it('manual idempotency, overlap guard, pause/resume and capped safe retries',async()=>{
     const h=fixture(),t=await h.create();
     const r=await h.store.runNow(owner.accountId,t.id,'click-1');

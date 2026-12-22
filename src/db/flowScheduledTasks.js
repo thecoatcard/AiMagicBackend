@@ -168,10 +168,16 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     if(r?.id===candidate.runId&&r.epoch===candidate.epoch&&['pending','queued'].includes(r.status))await replace(t,{activeRun:{...r,status:'queued',publishAfter:new Date(+now()+30_000)}});
   }
   async function lock(candidate){
-    const {tasks}=await coll();const t=await tasks.findOne({_id:candidate.taskId},read),r=t?.activeRun,time=now();
-    if(!r||t.status!=='active'||t.scope.kind!=='cloud_read'||!SAFE_OPS.has(t.scope.operation)||r.id!==candidate.runId||r.epoch!==candidate.epoch||!['pending','queued'].includes(r.status)||r.availableAt>time||r.attempt>=MAX_ATTEMPTS)return null;
-    const changed=await replace(t,{activeRun:{...r,status:'running',attempt:r.attempt+1,epoch:r.epoch+1,leaseToken:randomUUID(),leaseUntil:new Date(+time+LEASE_MS)}});
-    return changed?{task:changed,run:changed.activeRun}:null;
+    const {tasks}=await coll();
+    // Publication can update the revision before the worker claims the same run.
+    // Retry that CAS conflict, but never claim a different run or epoch.
+    for(let i=0;i<8;i++){
+      const t=await tasks.findOne({_id:candidate.taskId},read),r=t?.activeRun,time=now();
+      if(!r||t.status!=='active'||t.scope.kind!=='cloud_read'||!SAFE_OPS.has(t.scope.operation)||r.id!==candidate.runId||r.epoch!==candidate.epoch||!['pending','queued'].includes(r.status)||r.availableAt>time||r.attempt>=MAX_ATTEMPTS)return null;
+      const changed=await replace(t,{activeRun:{...r,status:'running',attempt:r.attempt+1,epoch:r.epoch+1,leaseToken:randomUUID(),leaseUntil:new Date(+time+LEASE_MS)}});
+      if(changed)return {task:changed,run:changed.activeRun};
+    }
+    return null;
   }
   async function complete(task,run,outcome){
     let done=false;
