@@ -50,7 +50,7 @@ function positive(value, name, max) {
  * Only first-candidate visible text and bounded usage counters leave the adapter.
  */
 export function createGeminiStreamDispatch({
-  providerModel, text, maxOutputTokens, maxUpstreamBytes, maxLineBytes, request, onStreamFailure, useCachedCredential = false, log = console,
+  providerModel, text, maxOutputTokens, maxUpstreamBytes, maxLineBytes, request, onStreamFailure, onSlowFirstOutput, useCachedCredential = false, log = console,
 }) {
   if (typeof providerModel !== 'string' || !MODEL_ID.test(providerModel)) {
     throw new TypeError('providerModel must be a Gemini model identifier');
@@ -71,6 +71,8 @@ export function createGeminiStreamDispatch({
     // Failures before the provider request is sent are safe to retry on another key.
     let validContext = false;
     let providerRequestSent = false;
+    let providerStarted = null;
+    let hasVisibleText = false;
     let finishReason = null;
     try {
       const { credentialId, credentialLease, signal } = context;
@@ -95,7 +97,7 @@ export function createGeminiStreamDispatch({
 
       context.markProviderDispatched?.();
       providerRequestSent = true;
-      const providerStarted = performance.now();
+      providerStarted = performance.now();
       const result = await streamGenerateContent(key, providerModel, text, providerOptions, undefined, {
         signal,
         ...(useCachedCredential && { keyIsMaterial: true }),
@@ -134,7 +136,7 @@ export function createGeminiStreamDispatch({
       let refused = false;
       let trailingTimer;
       const trailingDeadline = new Error('Trailing provider usage deadline');
-      let hasVisibleText = false;
+      // hasVisibleText survives the abort handler for precise stall attribution.
       let leadingWhitespace = '';
       const structured = request?.responseFormat === 'json' && typeof context.observeStructuredOutput === 'function'
         ? createStructuredStreamObserver({ objectOnly: context.shadowJsonObject === true }) : null;
@@ -338,6 +340,12 @@ export function createGeminiStreamDispatch({
       return { status: 'SUCCEEDED', value: null, usage,
         ...(finishReason === 'MAX_TOKENS' && { finishReason }) };
     } catch (error) {
+      // Only a server-enforced pre-output cutoff after real upstream wait is
+      // model latency evidence; user cancellation or queue delay is not.
+      if (providerRequestSent && !hasVisibleText && providerStarted !== null &&
+          context.signal?.reason?.code === 'FLOW_FIRST_OUTPUT_TIMEOUT' && performance.now() - providerStarted >= 8_000) {
+        try { onSlowFirstOutput?.(); } catch { /* Advisory health only. */ }
+      }
       try { if (providerRequestSent && isObservedProviderTimeout(error, context.signal)) context.observeDocumentTimeout?.(); }
       catch { /* Advisory instrumentation only. */ }
       // Never sent, or failed while connecting (no response yet): a retry is safe.

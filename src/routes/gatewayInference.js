@@ -208,7 +208,10 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
     const clearStartDeadline = setFlowStreamStartDeadline({
       budgetMs: kind === 'stream' ? flowStreamStartBudgetMs({ product: user.product, operation: input.operation, input: input.input }) : null,
       started: () => sse?.started || controller.signal.aborted,
-      onTimeout: () => { startTimedOut = true; controller.abort(); },
+      onTimeout: () => {
+        startTimedOut = true;
+        controller.abort(Object.assign(new Error('Flow first-output deadline'), { code: 'FLOW_FIRST_OUTPUT_TIMEOUT' }));
+      },
     });
     // Read-only preparation can be abandoned safely. A dispatched provider
     // request continues through the executor's existing ambiguity accounting.

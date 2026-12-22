@@ -416,3 +416,27 @@ it.each([
   expect(onStreamFailure).toHaveBeenCalledTimes(Number(cool));
   expect(JSON.stringify(log.warn.mock.calls)).not.toContain(secret);
 });
+
+it.each([
+  ['FLOW_FIRST_OUTPUT_TIMEOUT', 9000, true],
+  ['FLOW_FIRST_OUTPUT_TIMEOUT', 1000, false],
+  ['USER_CANCELLED', 9000, false],
+])('attributes only substantial server-observed provider silence (%s, %dms)', async (code, elapsed, expected) => {
+  let clock=0, dispatched;
+  const timing=vi.spyOn(performance,'now').mockImplementation(()=>clock);
+  const ready=new Promise(resolve=>{dispatched=resolve;});
+  const controller=new AbortController(), onSlowFirstOutput=vi.fn();
+  stores.stream.mockImplementation((_k,_m,_t,_o,_timeout,{signal})=>new Promise((_,reject)=>{
+    dispatched();signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+  }));
+  const sink=makeSink();
+  try {
+    const result=createGeminiStreamDispatch({...settings,onSlowFirstOutput,log:{warn:vi.fn()}})(sink)({requestId,credentialId,signal:controller.signal});
+    const settled=expect(result).rejects.toThrow('did not confirm');
+    await ready; clock=elapsed;
+    controller.abort(Object.assign(Error('fixture cutoff'),{code}));
+    await settled;
+    expect(onSlowFirstOutput).toHaveBeenCalledTimes(Number(expected));
+    expect(sink.start).not.toHaveBeenCalled();
+  } finally { timing.mockRestore(); }
+});

@@ -9,7 +9,7 @@ import { createGeminiTextDispatch } from './geminiTextAdapter.js';
 import { isMappedTool } from './geminiRequestOptions.js';
 import { PROVIDER_ERROR_CLASS as ERROR_CLASS } from './providerErrors.js';
 import {
-  coolingKeyIds, coolingModelCount, isKeyCooling, isModelDemoted, markEmptyModelReply, markStreamFailure, markModelFailed, markRateLimited, orderModels,
+  coolingKeyIds, coolingModelCount, isKeyCooling, isModelDemoted, markEmptyModelReply, markStreamFailure, markSlowFirstOutput, markModelFailed, markRateLimited, orderModels,
 } from './providerHealth.js';
 import { providerModelFamily, rememberRejectedModel, selectTextModels, isRecentlyRejectedModel, modelAcceptsInstructionsAndTools } from './textModelSelection.js';
 import { decodedBase64Bytes } from './requestContract.js';
@@ -529,6 +529,7 @@ export function createGatewayWiring({
         routing, decisionStart, estimatedInputTokens: Math.max(0, base.reservation.units.tokens - (profile.maxOutputTokens ?? profile.outputReservationTokens ?? 0)), fastPathEnabled, signal,
         build: (providerModel, credentialId, scope) => ({ credentialId, createDispatch: createGeminiStreamDispatch({
           onStreamFailure: input.operation === 'flow_chat' ? () => markStreamFailure(providerModel, scope) : undefined,
+          onSlowFirstOutput: input.operation === 'flow_chat' ? () => markSlowFirstOutput(providerModel, scope) : undefined,
           providerModel,
           text: input.input.text,
           maxOutputTokens: profile.maxOutputTokens,

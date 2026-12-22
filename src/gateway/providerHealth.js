@@ -22,6 +22,7 @@ const demotionHistory = new Map(); // exact latest cooldown receipt, retained fo
 const SHADOW_RECOVERY_MS = 15 * 60_000;
 const emptyOnce = new Map(); // route + request shape + model -> recent verified empty reply
 const weakReplies = new Map(); // same scope, after repeated empty replies
+const firstOutputSlows = new Map(); // scoped observed provider silence, not queue or client cancellation
 
 function prune(map, now) {
   if (map.size <= MAX_ENTRIES) return;
@@ -106,6 +107,17 @@ export function markStreamFailure(model, scope, now = Date.now()) {
   prune(weakReplies, now);
 }
 
+/** A confirmed server first-output deadline after substantial upstream wait.
+ * Reorder, never remove, the model for this request shape. A second stall
+ * extends the short cooldown; no global or credential quarantine. */
+export function markSlowFirstOutput(model, scope, now = Date.now()) {
+  const key = weakKey(model, scope);
+  const repeat = live(firstOutputSlows, key, now);
+  firstOutputSlows.set(key, now + 2 * MINUTE_COOLDOWN_MS);
+  weakReplies.set(key, Math.max(weakReplies.get(key) ?? 0, now + (repeat ? 2 * MINUTE_COOLDOWN_MS : MODEL_DEMOTE_MS)));
+  prune(firstOutputSlows, now);
+  prune(weakReplies, now);
+}
 export function markEmptyModelReply(model, scope, now = Date.now()) {
   const key = weakKey(model, scope);
   if (live(emptyOnce, key, now)) {
@@ -137,4 +149,5 @@ export function resetProviderHealth() {
   demotionHistory.clear();
   emptyOnce.clear();
   weakReplies.clear();
+  firstOutputSlows.clear();
 }
