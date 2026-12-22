@@ -86,6 +86,7 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     // Final receipt is persisted before clearing the task. Mark active first,
     // then receipt; a concurrent archiver copies only the latest CAS value.
     const t=await change(accountId,id,t=>t.activeRun?.id===runId&&t.activeRun.unread?{activeRun:{...t.activeRun,unread:false}}:null);
+    if(t.activeRun?.id===runId&&TERMINAL.has(t.activeRun.status))await archive(t);
     const result=await runs.updateOne({_id:runId,accountId,taskId:id},{$set:{unread:false}},opts);
     if(!result.matchedCount&&t.activeRun?.id!==runId)throw err(404,'RUN_NOT_FOUND','Run not found.');
   }

@@ -11,6 +11,7 @@ export async function reconcileFlowTasks({store,publish}){
   return candidates.length;
 }
 export async function processFlowTask(candidate,{store,execute,signal}){
+  if(signal?.aborted)return false;
   const locked=await store.lock(candidate);if(!locked)return false;
   const {task,run}=locked;
   const limited=AbortSignal.timeout(60_000), active=signal?AbortSignal.any([signal,limited]):limited;
@@ -36,15 +37,18 @@ export function startFlowScheduledWorker({store,execute,log,intervalMs=15_000}){
     for(const c of old.slice(2))c?.disconnect();
   }
   function failover(){
+    if(closed)return;
     lifecycle=lifecycle.then(async()=>{await closeResources();start();}).catch(()=>log?.warn?.('[Flow tasks] queue reconnect failed'));
   }
   try{start();}catch{log?.warn?.('[Flow tasks] queue startup failed; outbox remains durable');}
   redisEvents.on('failover',failover);
   function tick(){
     if(closed||poll)return;
-    if(!q){failover();return;}
+    if(!q||!w)failover();
     const queue=q;
-    poll=reconcileFlowTasks({store,publish:c=>queue.add('run',c,{jobId:c.runId+'-'+c.epoch})})
+    // Mongo scheduling/terminalization (including devices) must continue
+    // even when the Redis client cannot be constructed or reconnected.
+    poll=reconcileFlowTasks({store,publish:c=>{if(!queue)throw Error('Queue unavailable');return queue.add('run',c,{jobId:c.runId+'-'+c.epoch});}})
       .catch(()=>log?.warn?.('[Flow tasks] reconciliation will retry')).finally(()=>{poll=null;});
   }
   const timer=setInterval(tick,intervalMs);timer.unref?.();tick();
