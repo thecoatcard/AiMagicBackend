@@ -318,6 +318,17 @@ function validSchemaProof(proof, owner, tool, now = Date.now()) {
 function disconnectMarker(owner, toolkit, accountId) {
   return createHmac('sha256', config.jwtSecret).update(JSON.stringify(['composio-disconnect:v1', owner, toolkit, accountId])).digest('hex');
 }
+// Separate domain from disconnect authorization. The marker proves only
+// this account's selected personal read connection, not general permission.
+const READ_PROVENANCE_TOOLS = new Set([
+  'GMAIL_FETCH_EMAILS','GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID','GMAIL_FETCH_MESSAGE_BY_THREAD_ID',
+  'GMAIL_FETCH_THREAD_BY_THREAD_ID','GMAIL_GET_MESSAGE','GMAIL_GET_EMAIL','GMAIL_GET_THREAD',
+  'NOTION_SEARCH','NOTION_SEARCH_NOTION_PAGE','NOTION_RETRIEVE_PAGE','NOTION_GET_PAGE','NOTION_GET_PAGE_MARKDOWN',
+  'NOTION_FETCH_BLOCK_CONTENTS','NOTION_LIST_BLOCK_CHILDREN','NOTION_FETCH_BLOCK_METADATA','NOTION_GET_BLOCK',
+]);
+function readConnectionMarker(owner, toolkit, accountId) {
+  return createHmac('sha256', config.jwtSecret).update(JSON.stringify(['composio-read-connection:v1',owner,toolkit,accountId])).digest('hex');
+}
 function readOnlyMetadata(metadata, tool) {
   const tags = Array.isArray(metadata.tags) ? metadata.tags : [];
   return tags.includes('readOnlyHint') && !tags.some(tag => ['createHint', 'updateHint', 'destructiveHint'].includes(tag))
@@ -446,7 +457,9 @@ export async function composioRoutes(fastify, { client: injectedClient,
       }
       try { connectShadow?.status({ owner, toolkit, state: connectionState, accountId: match.connection?.connectedAccount?.id }); }
       catch { /* A status read must not depend on shadow reporting. */ }
-      return { toolkit, connectionState };
+      return { toolkit, connectionState, ...(request.query?.readProof==='1'&&connectionState==='connected'&&['gmail','notion'].includes(toolkit)&&{
+        readConnectionMarker:readConnectionMarker(owner,toolkit,match.connection.connectedAccount.id),
+      }) };
     });
   });
 
@@ -659,13 +672,15 @@ export async function composioRoutes(fastify, { client: injectedClient,
   }
 
   fastify.post('/v1/composio/execute', async (request, reply) => {
-    const { tool, arguments: args, trustedVersion } = request.body ?? {};
+    const { tool, arguments: args, trustedVersion, readConnectionMarker:expectedReadMarker } = request.body ?? {};
     if (typeof tool !== 'string' || !toolSlug.test(tool) || !args || typeof args !== 'object' || Array.isArray(args))
       return reply.code(400).send({ error: 'Invalid tool request' });
     if (tool.startsWith('COMPOSIO_')) return reply.code(400).send({ error: 'Use the dedicated search and connect endpoints' });
     if (['account', 'accountId', 'account_id', 'connectedAccountId', 'connected_account_id', 'userId', 'user_id', 'sessionId', 'session_id']
         .some(key => Object.hasOwn(request.body, key)) || containsAccountOverride(args))
       return reply.code(400).send({ error: 'Connected-app account routing is managed by AiMagic.', code: 'COMPOSIO_ACCOUNT_OVERRIDE_FORBIDDEN' });
+    const reviewRead=()=>reply.code(409).send({error:'Could not confirm the same verified personal read connection. Review this action manually.',code:'COMPOSIO_REVIEW_REQUIRED'});
+    if(expectedReadMarker!==undefined&&(typeof expectedReadMarker!=='string'||!markerPattern.test(expectedReadMarker)||!READ_PROVENANCE_TOOLS.has(tool)))return reviewRead();
     if (trustedVersion !== undefined && (typeof trustedVersion !== 'string' || trustedVersion.length > 80))
       return reply.code(400).send({ error: 'Invalid version' });
     // This SDK session.execute contract cannot pin or attest the executed tool version.
@@ -685,6 +700,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
           code: 'COMPOSIO_CONNECTION_REQUIRED',
         });
         if (metadata?.slug !== tool || typeof toolkit !== 'string' || !exactSlug.test(toolkit)) return connectionRequired();
+        if(expectedReadMarker!==undefined&&(!['gmail','notion'].includes(toolkit)||!readOnlyMetadata(metadata,tool)))return reviewRead();
         const selected = await exactToolkit(session, toolkit);
         if (signal.aborted) return;
         if (!selected) return connectionRequired();
@@ -699,6 +715,10 @@ export async function composioRoutes(fastify, { client: injectedClient,
           // The installed SDK accepts a verified account identifier here and
           // enforces membership of the session, including single-account mode.
           const accountId = selected.connection.connectedAccount.id;
+          if(expectedReadMarker!==undefined){
+            const actual=readConnectionMarker(owner,toolkit,accountId);
+            if(!timingSafeEqual(Buffer.from(expectedReadMarker,'hex'),Buffer.from(actual,'hex')))return reviewRead();
+          }
           // Explicit router account selection is unsupported for this project's
           // single-account sessions. The direct API accepts both the stable owner
           // and the exact independently verified private connected account, plus a
@@ -710,12 +730,13 @@ export async function composioRoutes(fastify, { client: injectedClient,
             signal.throwIfAborted();
             const outcome = await sdk.tools.execute(tool, { userId: owner, connectedAccountId: accountId, version, arguments: args, allowTracing: false }, { signal, maxRetries: 0 });
             const resultType = outcome?.successful === true ? 'completed' : outcome?.successful === false ? 'failed' : 'unknown';
-            return { ...outcome, resultType, successful: resultType === 'completed', reviewedExecution: null };
+            return { ...outcome, resultType, successful: resultType === 'completed', reviewedExecution: null, ...(expectedReadMarker!==undefined&&resultType==='completed'&&{readConnectionMarker:expectedReadMarker}) };
           }
           options = { account: accountId };
         }
+        if(expectedReadMarker!==undefined&&!options)return reviewRead();
         const result = await session.execute(tool, args, options, { signal, maxRetries: 0 });
-        return { ...result, successful: result?.resultType === 'completed', reviewedExecution: null }; // external data never grants review trust
+        return { ...result, successful: result?.resultType === 'completed', reviewedExecution: null, ...(expectedReadMarker!==undefined&&result?.resultType==='completed'&&{readConnectionMarker:expectedReadMarker}) }; // external data never grants review trust
       } catch (error) {
         if (signal.aborted) return;
         const status = composioStatus(error);
