@@ -33,7 +33,13 @@ function composioSessionId(session) {
 // The Composio project API key can retrieve *any* session by ID. Treat the
 // provider's own config.user_id as an independent ownership proof before any
 // operation, in addition to our account-scoped Mongo record.
-function assertPrivateSession(session, owner, expectedId) {
+function scopeMismatch(reason) {
+  return Object.assign(new Error('Connected-app session ownership could not be verified'), {
+    code: 'COMPOSIO_ACCOUNT_SCOPE_MISMATCH', scopeReason: reason,
+  });
+}
+
+function assertPrivateSessionIdentity(session, owner, expectedId) {
   const id = composioSessionId(session);
   const config = session?.config;
   const pinned = config?.connected_accounts;
@@ -43,13 +49,45 @@ function assertPrivateSession(session, owner, expectedId) {
   // Composio SHARED integrations can be accessed only if explicitly pinned
   // into a session. Neither supported product pins accounts, so fail closed
   // on any pin rather than let an accidental shared account be selected.
-  if (!id || (expectedId !== undefined && id !== expectedId) ||
-      config?.user_id !== owner || !unpinned || (config?.instant !== undefined && config.instant !== false)) {
-    throw Object.assign(new Error('Connected-app session ownership could not be verified'), {
-      code: 'COMPOSIO_ACCOUNT_SCOPE_MISMATCH',
-    });
-  }
+  if (!id || (expectedId !== undefined && id !== expectedId)) throw scopeMismatch('session_id');
+  if (config?.user_id !== owner) throw scopeMismatch('provider_owner');
+  if (!unpinned) throw scopeMismatch('pinned_accounts');
   return session;
+}
+
+function assertPrivateSession(session, owner, expectedId) {
+  assertPrivateSessionIdentity(session, owner, expectedId);
+  if (session.config?.instant !== undefined && session.config.instant !== false)
+    throw scopeMismatch('instant_enabled');
+  return session;
+}
+
+// Sessions created before private ownership enforcement can have the provider's
+// default Instant policy enabled. Never make a foreign/pinned session usable.
+// For an independently verified and unpinned saved session, tighten only its
+// Instant policy in place, preserving all personal connections. Read back the
+// provider's actual new state before permitting any operation.
+async function prepareSavedPrivateSession(session, owner, expectedId, sdk) {
+  assertPrivateSessionIdentity(session, owner, expectedId);
+  const instant = session.config?.instant;
+  if (instant === false || instant === undefined) return assertPrivateSession(session, owner, expectedId);
+  if (!instant || typeof instant !== 'object' || Array.isArray(instant) || typeof session.update !== 'function')
+    throw scopeMismatch('instant_policy_unknown');
+  const version = session.configVersion;
+  try {
+    await session.update({ instant: false,
+      ...(Number.isInteger(version) && version > 0 ? { expectedConfigVersion: version } : {}),
+    }, { signal: AbortSignal.timeout(5_000), maxRetries: 0 });
+  } catch {
+    // The provider may have applied the restrictive change despite a conflict
+    // or a lost acknowledgement. Never replay it blindly or trust its result.
+  }
+  let verified;
+  try { verified = await sdk.use(expectedId, undefined, { signal: AbortSignal.timeout(5_000), maxRetries: 0 }); }
+  catch { throw scopeMismatch('legacy_policy_migration_unconfirmed'); }
+  assertPrivateSessionIdentity(verified, owner, expectedId);
+  if (verified.config?.instant !== false) throw scopeMismatch('legacy_policy_migration_unconfirmed');
+  return assertPrivateSession(verified, owner, expectedId);
 }
 
 function composioStatus(error) {
@@ -82,7 +120,7 @@ async function sessionFor(userId, sessions, sdk, handles) {
     if (saved?.sessionId) {
       try {
         const session = await sdk.use(saved.sessionId);
-        return keepSession(handles, userId, assertPrivateSession(session, userId, saved.sessionId));
+        return keepSession(handles, userId, await prepareSavedPrivateSession(session, userId, saved.sessionId, sdk));
       }
       catch (err) { if (composioStatus(err) !== 404) throw err; }
     }
@@ -285,7 +323,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
     try { return await operation(); }
     catch (err) {
       if (err?.code === 'COMPOSIO_ACCOUNT_SCOPE_MISMATCH') {
-        request.log.warn({ code: err.code }, 'Composio session scope mismatch');
+        request.log.warn({ code: err.code, reason: err.scopeReason ?? 'unknown' }, 'Composio session scope mismatch');
         return reply.code(403).send({ error: 'Connected-app session ownership could not be verified.', code: err.code });
       }
       if (err?.code === 'COMPOSIO_SESSION_PENDING') {

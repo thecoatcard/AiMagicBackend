@@ -721,6 +721,60 @@ describe('Composio ownership boundary across CoatCardAI and Flow', () => {
     } finally { await app.close(); }
   });
 
+  it('tightens a verified legacy Instant policy in place and rechecks before listing apps', async () => {
+    state.saved.clear();
+    state.saved.set(ownerA, { sessionId: 'legacy-instant' });
+    const oldConfig = { user_id: ownerA, instant: { toolkits: {}, return_instant_charge: true }, connected_accounts: {} };
+    const safeConfig = { ...oldConfig, instant: false };
+    const toolkits = vi.fn(async () => ({ items: [item(accountA)] }));
+    let current = oldConfig;
+    const update = vi.fn(async () => { current = safeConfig; return safeConfig; });
+    const sdk = { use: vi.fn(async () => ({ sessionId: 'legacy-instant', config: current, configVersion: 4, update, toolkits })),
+      create: vi.fn(), connectedAccounts: { list: vi.fn(async () => ({ items:[account(accountA)], nextCursor:null })) } };
+    const app = await appFor(sdk);
+    try {
+      const response = await app.inject({ url: route + 'toolkits', headers: auth(emailA) });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().items[0].connected).toBe(true);
+      expect(update).toHaveBeenCalledExactlyOnceWith({ instant: false, expectedConfigVersion: 4 }, expect.objectContaining({ maxRetries:0 }));
+      expect(sdk.use).toHaveBeenCalledTimes(2);
+      expect(toolkits).toHaveBeenCalledOnce();
+      expect(sdk.create).not.toHaveBeenCalled();
+      expect(state.saved.get(ownerA).sessionId).toBe('legacy-instant');
+    } finally { await app.close(); }
+  });
+
+  it('does not touch or execute a mismatched or pinned legacy session even if migration exists', async () => {
+    for (const config of [
+      { user_id: ownerB, instant: {}, connected_accounts: {} },
+      { user_id: ownerA, instant: {}, connected_accounts: { gmail: [accountB] } },
+    ]) {
+      state.saved.clear(); state.saved.set(ownerA, { sessionId:'suspect-legacy' });
+      const update=vi.fn(), toolkits=vi.fn();
+      const app=await appFor({ use:async()=>({sessionId:'suspect-legacy', config, configVersion:2, update, toolkits}) });
+      try {
+        expect((await app.inject({ url:route+'toolkits', headers:auth(emailA) })).statusCode).toBe(403);
+        expect(update).not.toHaveBeenCalled(); expect(toolkits).not.toHaveBeenCalled();
+      } finally { await app.close(); }
+    }
+  });
+
+  it('fails closed if the legacy policy update does not produce a confirmed private session', async () => {
+    state.saved.clear(); state.saved.set(ownerA, { sessionId:'unconfirmed-legacy' });
+    const config={user_id:ownerA, instant:{}, connected_accounts:{}};
+    const update=vi.fn(async()=>{throw new Error('Fixture conflict');}), toolkits=vi.fn();
+    const use=vi.fn(async()=>({sessionId:'unconfirmed-legacy',config,configVersion:3,update,toolkits}));
+    const app=await appFor({use});
+    try {
+      const response=await app.inject({url:route+'toolkits', headers:auth(emailA)});
+      expect(response.statusCode).toBe(403);
+      expect(response.json().code).toBe('COMPOSIO_ACCOUNT_SCOPE_MISMATCH');
+      expect(update).toHaveBeenCalledOnce();
+      expect(use).toHaveBeenCalledTimes(2);
+      expect(toolkits).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
   it('does not persist a newly returned session with foreign ownership', async () => {
     state.saved.clear();
     const session = { sessionId: 'foreign-session', config: { user_id: ownerB }, toolkits: vi.fn() };
