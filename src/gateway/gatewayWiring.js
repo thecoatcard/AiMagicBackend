@@ -189,8 +189,7 @@ export function createGatewayWiring({
   }
 
   async function decisionAllowed() {
-    if (!decisionRanker) return false;
-    try { return await isDecisionEnabled() === true; } catch { return false; }
+    try { return Boolean(decisionRanker) && decisionRanker.available?.() !== false && await isDecisionEnabled() === true; } catch { return false; }
   }
 
   async function textCandidates({ user, profile, input, credentialId, routing, estimatedInputTokens, decisionStart, build, fastPathEnabled, signal }) {
@@ -198,7 +197,13 @@ export function createGatewayWiring({
     const [owner, configSnapshot] = routing;
     const assigned = owner?.assigned ?? null;
     const fallbacks = Array.isArray(configSnapshot?.fallbacks) ? configSnapshot.fallbacks : [];
-    const configured = (assigned ? [assigned, ...fallbacks] : fallbacks).filter(model => providerModelFamily(model) === 'text');
+    const disabled = new Set(Array.isArray(configSnapshot?.disabled) ? configSnapshot.disabled : []);
+    const limitsFit = model => {
+      const bounds = owner?.importedLimits?.[model];
+      return (!bounds?.input || estimatedInputTokens <= bounds.input) &&
+        (!bounds?.output || profile.maxOutputTokens == null || profile.maxOutputTokens <= bounds.output);
+    };
+    const configured = (assigned ? [assigned, ...fallbacks] : fallbacks).filter(model => providerModelFamily(model) === 'text' && !disabled.has(model) && limitsFit(model));
     const context = input.input;
     // Native function declarations and history are provider tools as well.
     // A known incompatible model must not get the first connected-app turn.
@@ -214,18 +219,13 @@ export function createGatewayWiring({
       Boolean(context.images?.length), Boolean(context.files?.length), context.thinkingBudget !== undefined]
       .reduce((mask, flag, index) => mask | (Number(flag) << index), 0);
     const now = Date.now();
-    const baseline = orderModels(selectTextModels([...new Set(configured)], { needsInstructionOrTools, rejectionScope }).slice(0, MAX_BASELINE_MODELS), now, weakScope);
+    const configuredBaseline = orderModels(selectTextModels([...new Set(configured)], { needsInstructionOrTools, rejectionScope }).slice(0, MAX_BASELINE_MODELS), now, weakScope);
+    let baseline = [...configuredBaseline];
     let models = [...baseline];
     let decisionActive = decisionStart === true && await decisionAllowed();
     if (signal?.aborted) return null;
-    const decisionOnly = new Set();
-    if (decisionActive && configSnapshot?.confirmed === true && Array.isArray(configSnapshot.disabled) && Array.isArray(owner?.imported)) {
-      const disabled = new Set(configSnapshot.disabled);
-      const limitsFit = model => {
-        const bounds = owner.importedLimits?.[model];
-        return (!bounds?.input || estimatedInputTokens <= bounds.input) &&
-          (!bounds?.output || profile.maxOutputTokens == null || profile.maxOutputTokens <= bounds.output);
-      };
+    const importedRecovery = new Set();
+    if (configSnapshot?.confirmed === true && Array.isArray(configSnapshot.disabled) && Array.isArray(owner?.imported)) {
       const eligible = [...new Set(owner.imported)].filter(model => providerModelFamily(model) === 'text' && limitsFit(model) &&
         !baseline.includes(model) && model !== assigned && !disabled.has(model) &&
         (!needsInstructionOrTools || modelAcceptsInstructionsAndTools(model)) &&
@@ -233,8 +233,9 @@ export function createGatewayWiring({
       // Rotate after filtering: every healthy imported alternative may enter a bounded
       // shortlist; no additional retries or provider decision call per individual model.
       const offset = eligible.length > MAX_IMPORTED_MODELS ? (Math.floor(now / IMPORT_ROTATION_MS) * MAX_IMPORTED_MODELS) % eligible.length : 0;
-      for (let i = 0; i < Math.min(MAX_IMPORTED_MODELS, eligible.length); i++) decisionOnly.add(eligible[(offset + i) % eligible.length]);
-      models = orderModels([...baseline, ...decisionOnly], now, weakScope);
+      for (let i = 0; i < Math.min(MAX_IMPORTED_MODELS, eligible.length); i++) importedRecovery.add(eligible[(offset + i) % eligible.length]);
+      baseline = orderModels([...configuredBaseline, ...importedRecovery], now, weakScope);
+      models = [...baseline];
     }
     if (!models.length) return null;
     let appliedReorder = false;
@@ -243,7 +244,7 @@ export function createGatewayWiring({
       if (advisory.length > 1) {
         // A failed/invalid advisory service cannot stop deterministic routing.
         try {
-          const ranked = decisionRanker.rank({ product: user.product, operation: input.operation, kind: profile.kind, shape, contextSize: decisionContextSize(context) }, [...advisory], credentialId);
+          const ranked = decisionRanker.rank({ product: user.product, operation: input.operation, kind: profile.kind, shape, contextSize: decisionContextSize(context) }, [...advisory], owner?.importedLimits);
           // Only reorder the healthy, unpinned slots. The model cannot add or bypass a candidate.
           if (Array.isArray(ranked) && ranked.length === advisory.length && new Set(ranked).size === advisory.length &&
               ranked.every(model => advisory.includes(model))) {
@@ -271,15 +272,16 @@ export function createGatewayWiring({
     function candidate(model, id, exclusions, attemptKind = 'primary', observedCooling) {
       attemptedModels.add(model);
       const result = { ...build(model, id, weakScope), ...(exclusions.length && { credentialExcludeIds: exclusions }) };
-      // A newly disabled setting must not allow an imported-only provider dispatch,
-      // even if the request was prepared while the setting was still enabled.
+      // A ranking-only promotion must not survive a late toggle-off. Imported
+      // recovery is still policy-approved independently of the Decision switch.
       const guard = () => {
-        if (!decisionOnly.has(model)) return result;
+        if (!decisionActive || !appliedReorder || models[modelIndex] === baseline[modelIndex]) return result;
         const wrap = dispatch => async context => {
           context.beginProviderPreparation?.();
           const allowed = await decisionAllowed();
           context.signal?.throwIfAborted();
           if (allowed) return dispatch(context);
+          attemptedModels.delete(model); // no provider dispatch occurred
           return { status:'FAILED', usage:null, retryable:true, retryReason:'decision_disabled' };
         };
         if (result.dispatch) result.dispatch = wrap(result.dispatch);
@@ -289,6 +291,19 @@ export function createGatewayWiring({
         }
         return result;
       };
+      // Active routing evidence is collected even when the separate shadow flag
+      // is off. Record confirmed provider outcomes only, with no prompt or user ID.
+      const measured = dispatch => async call => {
+        const started = performance.now();
+        const reply = await dispatch(call);
+        try {
+          const outcome = !call.signal?.aborted && classifyShadowProviderOutcome(reply);
+          if (outcome) decisionRanker?.observe?.(cohort, { model, attemptKind, shape, outcome, elapsedMs: performance.now() - started });
+        } catch { /* Advisory observations must not affect serving. */ }
+        return reply;
+      };
+      if (result.dispatch) result.dispatch = measured(result.dispatch);
+      if (result.createDispatch) { const factory = result.createDispatch; result.createDispatch = sink => measured(factory(sink)); }
       if (!shadow) return guard();
       const documentClass = documentSizeClass(context);
       const jsonOptions = { objectOnly: user.product === 'api' };
@@ -392,16 +407,18 @@ export function createGatewayWiring({
       retry: async ({ providerStatus, providerErrorClass, providerRateScope, credentialId: failedId, retryReason,
         canReacquireLocalCredential, retrySignal }) => {
         if (signal?.aborted || retrySignal?.aborted) return null;
+        let restorePreferred = false;
         if (decisionActive && !await decisionAllowed()) {
           // Preserve the current failed attempt for health bookkeeping, then
           // restore the deterministic order without resending earlier models.
           const current = models[modelIndex];
-          models = [current, ...baseline.filter(model => model !== current && !attemptedModels.has(model))];
+          restorePreferred = baseline.find(model => model === current || !attemptedModels.has(model)) !== current;
+          models = [current, ...baseline.filter(model => model !== current && !attemptedModels.has(model)),
+            ...(retryReason === 'decision_disabled' && baseline.includes(current) ? [current] : [])];
           modelIndex = 0;
           decisionActive = false;
         }
         if (signal?.aborted || retrySignal?.aborted) return null;
-        const disabledDecisionCandidate = !decisionActive && decisionOnly.has(models[modelIndex]);
         const emptyText = retryReason === 'empty_text';
         if (emptyText && models[modelIndex] !== assigned) markEmptyModelReply(models[modelIndex], weakScope);
         if (emptyText && emptyRecovered) return null;
@@ -419,7 +436,7 @@ export function createGatewayWiring({
           serverRetried = true;
           rotate = true;
         }
-        if (retryReason === 'stream_error' || retryReason === 'decision_disabled' || disabledDecisionCandidate) rotate = false;
+        if (retryReason === 'stream_error' || retryReason === 'decision_disabled' || restorePreferred) rotate = false;
         if (rotate && tried.size < MAX_KEYS_PER_MODEL) {
           const exclusions = avoid(models[modelIndex], [...tried]);
           const nextId = await approvedPick(exclusions);
@@ -431,7 +448,6 @@ export function createGatewayWiring({
         }
         for (modelIndex++; modelIndex < models.length; modelIndex++) {
           const model = models[modelIndex];
-          if (!decisionActive && decisionOnly.has(model)) continue;
           const exclusions = avoid(model);
           const alternateId = await approvedPick(exclusions);
           if (signal?.aborted || retrySignal?.aborted) return null;

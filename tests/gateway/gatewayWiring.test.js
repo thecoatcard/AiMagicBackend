@@ -140,7 +140,7 @@ describe('gateway wiring', () => {
     }
     expect(vi.mocked(generateContent).mock.calls[0][1]).toBe('owner-model');
     expect(rank).toHaveBeenCalledExactlyOnceWith(
-      { product: 'flow', operation: 'flow_cleanup', kind: 'generate', shape:0, contextSize:'short' }, ['fast-model', 'accurate-model'], credentialId);
+      { product: 'flow', operation: 'flow_cleanup', kind: 'generate', shape:0, contextSize:'short' }, ['fast-model', 'accurate-model'], undefined);
     expect(recordAppliedReorder).toHaveBeenCalledOnce();
     rank.mockReturnValueOnce(['outside-model', 'fast-model']);
     const badRecommendation = await prepare();
@@ -213,7 +213,7 @@ describe('gateway wiring', () => {
     const prepared = await (request.profile.kind === 'stream' ? wiring.prepareStream(request) : wiring.prepare(request));
     expect(prepared).toBeTruthy();
     expect(rank).toHaveBeenCalledWith({product:'flow', operation, kind:request.profile.kind,shape,contextSize},
-      ['gemini-default','gemini-other'],credentialId);
+      ['gemini-default','gemini-other'],undefined);
   });
 
   it('uses the alternate first after repeated empty successes, only for that operation', async () => {

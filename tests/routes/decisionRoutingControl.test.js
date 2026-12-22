@@ -113,3 +113,20 @@ describe('owner Decision status route',()=>{
    }finally{await app.close();}
  });
 });
+
+it('reports saved owner intent distinctly from effective advisory availability with no isolated key',async()=>{
+  rev+=10;val=null;await resetProjection();
+  const original=config.gatewayHttpEnabled;config.gatewayHttpEnabled=true;
+  vi.stubEnv('GATEWAY_DECISION_ACTIVE_GEMINI_KEY','');
+  const app=Fastify();app.addHook('onRequest',async req=>{req.user={role:'owner'};});
+  await app.register(modelsRoutes);
+  try{
+    const url='/v1/models/gateway-routing/decision-status';
+    const missing=(await app.inject(url)).json();
+    expect(missing).toMatchObject({configured_enabled:true,routing_enabled:false,decision_transport_available:false});
+    vi.stubEnv('GATEWAY_DECISION_ACTIVE_GEMINI_KEY','isolated-fixture-only');
+    const configured=(await app.inject(url));
+    expect(configured.json()).toMatchObject({configured_enabled:true,routing_enabled:true,decision_transport_available:true,effective_mode:'active_advisory'});
+    expect(configured.body).not.toContain('isolated-fixture-only');
+  }finally{await app.close();vi.unstubAllEnvs();config.gatewayHttpEnabled=original;}
+});

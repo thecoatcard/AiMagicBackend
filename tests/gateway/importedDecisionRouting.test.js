@@ -67,7 +67,7 @@ describe('owner-approved Decision import pool',()=>{
   it('excludes a disabled import, returning only the confirmed active fallback',async()=>{
     const snapshot=await resolveAdminTextRouting(primary,{getSnapshot:async()=>({active:[primary,imported],disabled:[imported]})});
     expect(snapshot).toEqual({fallbacks:[primary],disabled:[imported],confirmed:true});
-    const wiring=make({resolveTextRouting:async()=>snapshot});
+    const wiring=make({resolveTextRouting:async()=>snapshot,getOwnerTextRouting:async()=>({assigned:imported,imported:[imported]})});
     const prepared=await wiring.prepare(context());
     await dispatch(prepared);
     expect(generated()).toEqual([primary]);
@@ -141,16 +141,18 @@ describe('owner-approved Decision import pool',()=>{
     } finally { clock.mockRestore(); }
   });
 
-  it('keeps imported-only models unavailable when Decision is off, but still honors explicit owner assignment',async()=>{
+  it('keeps imported deterministic recovery when Decision is off, but still honors explicit owner assignment',async()=>{
     const rank=vi.fn((_route,models)=>[...models].reverse());
     const wiring=make({decisionRanker:{rank},isDecisionEnabled:async()=>false});
     const prepared=await wiring.prepare(context());
     await dispatch(prepared);
     expect(generated()).toEqual([primary]);
-    expect(await prepared.retry({providerStatus:404,credentialId})).toBeNull();
+    const fallback=await prepared.retry({providerStatus:404,credentialId});
+    expect(fallback).toBeTruthy();
+    await dispatch(fallback);
     const pinned=make({getOwnerTextRouting:async()=>({assigned:imported,imported:[imported]}),isDecisionEnabled:async()=>false});
     await dispatch(await pinned.prepare(context()));
-    expect(generated()).toEqual([primary,imported]);
+    expect(generated()).toEqual([primary,imported,imported]);
     expect(rank).not.toHaveBeenCalled();
   });
 
@@ -183,7 +185,7 @@ describe('owner-approved Decision import pool',()=>{
     expect(generated()).toEqual([imported,primary]);
   });
 
-  it('blocks actual imported dispatch after toggle, then recovers on baseline without replaying imported candidate',async()=>{
+  it('blocks ranking-only promoted dispatch after toggle, then recovers with deterministic baseline',async()=>{
     let enabled=true;
     const wiring=make({decisionRanker:{rank:(_route,models)=>[...models].reverse()},isDecisionEnabled:async()=>enabled});
     const prepared=await wiring.prepare(context());
@@ -194,5 +196,28 @@ describe('owner-approved Decision import pool',()=>{
     const fallback=await prepared.retry({...declined,credentialId});
     await dispatch(fallback);
     expect(generated()).toEqual([primary]);
+    const importedRetry=await prepared.retry({providerStatus:404,credentialId});
+    await dispatch(importedRetry);
+    expect(generated()).toEqual([primary,imported]);
   });
+  it('bounds deterministic fallback to five configured models plus three approved imports and never ranks with key unavailable', async()=>{
+    const bases=Array.from({length:7},(_,i)=>'gemini-base-'+i);
+    const imports=Array.from({length:9},(_,i)=>'gemini-'+i+'-flash');
+    const rank=vi.fn(), isDecisionEnabled=vi.fn(async()=>true);
+    const wiring=make({ getOwnerTextRouting:async()=>({assigned:null, imported:imports}),
+      resolveTextRouting:async()=>({fallbacks:bases,disabled:[],confirmed:true}),
+      decisionRanker:{rank,available:()=>false},isDecisionEnabled });
+    const p=await wiring.prepare(context());
+    await dispatch(p);
+    for(let i=0;i<7;i++){
+      const next=await p.retry({providerStatus:404,credentialId});
+      expect(next).toBeTruthy(); await dispatch(next);
+    }
+    expect(await p.retry({providerStatus:404,credentialId})).toBeNull();
+    expect(generated().slice(0,5)).toEqual(bases.slice(0,5));
+    expect(generated().slice(5).every(model=>imports.includes(model))).toBe(true);
+    expect(new Set(generated()).size).toBe(8); expect(rank).not.toHaveBeenCalled();
+    expect(isDecisionEnabled).not.toHaveBeenCalled();
+  });
+
 });

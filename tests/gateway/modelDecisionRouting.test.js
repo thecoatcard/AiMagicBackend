@@ -5,14 +5,12 @@ import { markEmptyModelReply, MODEL_DEMOTE_MS, orderModels, resetProviderHealth 
 const route = { product: 'flow', operation: 'flow_cleanup', kind: 'generate', text: 'never send this' };
 const models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.1-pro'];
 const probabilities = { option_0: 0.15, option_1: 0.65, option_2: 0.2 };
-const lease = { credentialId: 'decision-only' };
 const response = (overrides = {}) => ({ status: 200, data: { answers: { model: {
   type: 'choice', choice: 'option_1', probabilities, confidence: 0.65, ...overrides,
 } } } });
 
 function fixture(now = Date.now) {
-  const deps = { acquire: vi.fn(async () => lease), material: vi.fn(async () => 'fixture'),
-    release: vi.fn(async () => {}), decide: vi.fn(async () => response()), poolMode: () => 'enforce', now };
+  const deps = { key: vi.fn(()=>'isolated-fixture-key'), decide: vi.fn(async () => response()), now };
   return { ...deps, ...createModelDecisionRanker(deps) };
 }
 
@@ -22,16 +20,14 @@ it('warms without blocking and coalesces requests; ranks primary and fallback by
   f.decide.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
   expect(f.rank(route, models, 'foreground')).toEqual(models);
   expect(f.rank(route, models, 'foreground')).toEqual(models);
-  expect(f.acquire).toHaveBeenCalledExactlyOnceWith({ product: 'shared', ttlMs: 20_000, excludeIds: ['foreground'] });
-  await Promise.resolve();
-  await Promise.resolve();
+  expect(f.decide).toHaveBeenCalledTimes(1);
+  expect(f.decide.mock.calls[0][0]).toBe('isolated-fixture-key');
   const [, payload, tuning] = f.decide.mock.calls[0];
   expect(payload.model).toBe(DECISION_MODEL);
   expect(JSON.parse(payload.input)).toEqual({ product: 'flow', operation: 'flow_cleanup', kind: 'generate' });
   expect(tuning.timeoutMs).toBe(2500);
   complete(response());
   await f.flush();
-  expect(f.release).toHaveBeenCalledExactlyOnceWith(lease);
   expect(f.rank(route, models)).toEqual([models[1], models[2], models[0]]);
   expect(f.rank(route, models.filter(m => m !== models[1]))).toEqual([models[0], models[2]]);
   await f.flush();
@@ -50,7 +46,6 @@ it.each([
   await f.flush();
   expect(f.rank(route, models)).toEqual(models);
   expect(f.decide).toHaveBeenCalledTimes(1);
-  expect(f.release).toHaveBeenCalledExactlyOnceWith(lease);
 });
 
 it('falls back and backs off after errors without changing another operation', async () => {
@@ -61,14 +56,13 @@ it('falls back and backs off after errors without changing another operation', a
   expect(f.rank(route, models)).toEqual(models);
   expect(f.rank({ ...route, operation: 'flow_command' }, models)).toEqual(models);
   expect(f.decide).toHaveBeenCalledTimes(1);
-  expect(f.release).toHaveBeenCalledExactlyOnceWith(lease);
 });
 
 it('skips single candidates and non-text operations', async () => {
   const f = fixture();
   expect(f.rank(route, models.slice(0, 1))).toEqual(models.slice(0, 1));
   expect(f.rank({ ...route, kind: 'speak' }, models)).toEqual(models);
-  expect(f.acquire).not.toHaveBeenCalled();
+  expect(f.decide).not.toHaveBeenCalled();
 });
 
 it('demotes repeated verified empty replies in just the same operation and request shape', () => {
@@ -115,8 +109,7 @@ it('separates coarse request features and context size without prompt/tool/accou
 
 it('counts abstentions, failures and bounded retry backoff without provider details', async () => {
   let clock = 1000;
-  const deps = { acquire: vi.fn(async () => lease), material:vi.fn(async () => 'fixture'),
-    release:vi.fn(async () => {}), decide:vi.fn(), poolMode:()=> 'off', now:()=>clock };
+  const deps = { key:()=> 'isolated-fixture-key', decide:vi.fn(), now:()=>clock };
   deps.decide.mockResolvedValueOnce(response({ confidence:0.1 })).mockRejectedValueOnce(new Error('secret fixture'));
   const f = createModelDecisionRanker(deps);
   f.rank(route, models); await f.flush();
@@ -140,4 +133,20 @@ it('accepts a bounded eight-model shortlist and refuses a weak forced choice', a
   expect(Object.keys(f.decide.mock.calls[0][1].questions.model.criteria)).toHaveLength(8);
   expect(f.rank(route,[...candidates,'gemini-9-flash'])).toHaveLength(9);
   expect(f.decide).toHaveBeenCalledOnce();
+});
+
+it('does not call provider at all without a separately configured Decision key', async()=>{
+  const decide=vi.fn(); const f=createModelDecisionRanker({key:()=>null,decide});
+  expect(f.rank(route,models)).toEqual(models); await f.flush();
+  expect(decide).not.toHaveBeenCalled(); expect(f.snapshot().backgroundAttempts).toBe(0);
+});
+it('includes coarse comparable measured evidence only above the minimum sample threshold', async()=>{
+  const f=fixture();
+  for(let i=0;i<30;i++) f.observe(route,{model:models[0],attemptKind:'primary',shape:0,outcome:i<27?'ok':'other',elapsedMs:480});
+  for(let i=0;i<29;i++) f.observe(route,{model:models[1],attemptKind:'primary',shape:0,outcome:'ok',elapsedMs:100});
+  f.rank({...route,shape:0},models,{[models[0]]:{input:1_000_000,output:8192,private:'never send this'}}); await f.flush();
+  const criteria=f.decide.mock.calls[0][1].questions.model.criteria;
+  expect(criteria.option_0).toContain('"input":1000000'); expect(criteria.option_0).toContain('"sampleBand":"30-99"'); expect(criteria.option_0).toContain('"successRateBand":90');
+  expect(criteria.option_0).toContain('"p95LatencyUpperMs":500'); expect(criteria.option_1).toContain('insufficient samples');
+  expect(JSON.stringify(criteria)).not.toContain('never send this');
 });

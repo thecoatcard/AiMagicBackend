@@ -1,9 +1,8 @@
 import { requireOwner } from '../auth/roles.js';
-import { acquireGatewayCredential, getActiveCredentialMaterial, releaseGatewayCredential } from '../db/credentials.js';
 import { modelRouting } from '../gateway/modelRouting.js';
 import { config } from '../config.js';
 import { credentialProductForPool, SHARED_PROVIDER_PRODUCTS } from '../gateway/sharedPoolProducts.js';
-import { DECISION_MODEL } from '../gateway/modelDecisionRouting.js';
+import { activeDecisionKey, DECISION_MODEL, validDecisionRanking } from '../gateway/modelDecisionRouting.js';
 import { routingShadow } from '../gateway/routingShadow.js';
 import { listOpsShadowCases } from '../gateway/opsShadowPlaybook.js';
 import { reviewOpsShadow } from '../gateway/opsShadowReview.js';
@@ -38,31 +37,21 @@ import { requestGeminiDecision } from '../services/gemini.js';
 
 // Only owner-approved task and catalog metadata reach the Decisions API.
 export async function recommendTaskModel(route, candidates, {
-  acquire = acquireGatewayCredential, material = getActiveCredentialMaterial,
-  release = releaseGatewayCredential, decide = requestGeminiDecision,
-  poolMode = () => config.gatewaySharedPoolMode,
+  key = activeDecisionKey, decide = requestGeminiDecision,
 } = {}) {
   const options = candidates.filter(candidate => candidate.kinds.includes(route.kind));
-  if (options.length <= 1) return options[0]?.id ?? null;
+  if (options.length <= 1) return null; // no genuine choice to recommend
   if (options.length > 255) throw new Error('Too many decision options');
-  const choices = new Map(options.map((model, index) => ['option_' + index, model]));
-  const lease = await acquire({ product: credentialProductForPool(route.product, poolMode()), ttlMs: 20_000 });
-  if (!lease) throw new Error('Decision unavailable');
-  try {
-    const key = await material(lease.credentialId, { lease });
-    if (!key) throw new Error('Decision unavailable');
-    const { status, data } = await decide(key, {
-      model: DECISION_MODEL,
-      input: JSON.stringify({ product: route.product, operation: route.operation, kind: route.kind }),
-      questions: { model: { type: 'choice',
-        instructions: 'Choose a model suitable for this task. Prioritize low latency for cleanup, commands, chat and live speech. For solving and complex answers, prioritize reasoning quality. Prefer stable models when comparable.',
-        criteria: Object.fromEntries(Array.from(choices, ([name, model]) => [name, model.id + ' (' + model.display_name + ')'])),
-      } },
-    });
-    const answer = data?.answers?.model;
-    if (status !== 200 || answer?.type !== 'choice' || !choices.has(answer.choice)) throw new Error('Decision unavailable');
-    return choices.get(answer.choice).id;
-  } finally { await release(lease); }
+  const credential = key();
+  if (!credential) throw new Error('Decision unavailable');
+  const criteria = Object.fromEntries(options.map((model,index)=>['option_'+index, model.id+' ('+route.kind+' compatible; performance not measured)']));
+  const {status,data}=await decide(credential,{
+    model:DECISION_MODEL,input:JSON.stringify({product:route.product,operation:route.operation,kind:route.kind}),
+    questions:{model:{type:'choice',criteria,instructions:'Choose a compatible model only if confident. No benchmark evidence is provided. Do not invent performance or capabilities; abstain with low confidence when uncertain.'}},
+  },{timeoutMs:2500});
+  const ranking=status===200?validDecisionRanking(data?.answers?.model,criteria):null;
+  if (!ranking) throw new Error('Decision unavailable');
+  return options[Number(ranking[0].slice(7))].id;
 }
 
 async function requireShadowOwner(request, reply) {
@@ -324,7 +313,7 @@ export async function modelRecommendationRoutes(app, { routing = modelRouting, r
       return reply.code(503).send({ error: 'Benchmark evaluation unavailable' });
     }
   });
-  app.post('/v1/models/gateway-routing/recommend', { preHandler: requireOwner, bodyLimit: 1024 }, async (request, reply) => {
+  app.post('/v1/models/gateway-routing/recommend', { preHandler: requireShadowOwner, bodyLimit: 1024 }, async (request, reply) => {
     const body = request.body;
     if (!body || Object.keys(body).length !== 2 || typeof body.product !== 'string' || typeof body.operation !== 'string') {
       return reply.code(400).send({ error: 'Provide product and operation' });

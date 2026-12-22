@@ -14,7 +14,7 @@ import { requireOwner } from '../auth/roles.js';
 import { modelRouting } from '../gateway/modelRouting.js';
 import { getGeminiCatalog } from '../services/geminiCatalog.js';
 import { config } from '../config.js';
-import { DECISION_MODEL, modelDecisionRanker } from '../gateway/modelDecisionRouting.js';
+import { activeDecisionKey, DECISION_MODEL, modelDecisionRanker } from '../gateway/modelDecisionRouting.js';
 import { getDecisionRoutingControl, setDecisionRoutingControl } from '../gateway/decisionRoutingControl.js';
 
 const DECISION_COUNTERS = Object.freeze([
@@ -26,7 +26,8 @@ async function defaultDecisionStatus() {
   const control=await getDecisionRoutingControl();
   return {
     gatewayHttpEnabled: config.gatewayHttpEnabled === true,
-    routingEnabled: control.enabled,
+    routingEnabled: control.enabled && Boolean(activeDecisionKey()),
+    decisionTransportAvailable: Boolean(activeDecisionKey()),
     configuredEnabled:control.configuredEnabled,
     deploymentAllowed:control.deploymentAllowed,
     defaultEnabled:control.defaultEnabled,
@@ -79,6 +80,7 @@ export async function modelsRoutes(fastify, {
         decision_model:DECISION_MODEL,
         gateway_http_enabled:gatewayHttp,
         routing_enabled:routing,
+        ...(typeof status?.decisionTransportAvailable==='boolean'&&{decision_transport_available:status.decisionTransportAvailable}),
         configured_enabled:typeof status?.configuredEnabled==='boolean'?status.configuredEnabled:null,
         deployment_allowed:status?.deploymentAllowed===true,
         default_enabled:status?.defaultEnabled===true,

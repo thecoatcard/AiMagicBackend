@@ -7,23 +7,23 @@ const models = ['gemini-embedding-2', 'gemini-3.5-flash-lite', 'gemini-3.1-pro']
   id, display_name: id, kinds: [i ? 'generate' : 'embed'],
 }));
 
-it('uses a typed decision over compatible options and releases the product lease', async () => {
-  const lease = { credentialId: 'fixture' };
-  const deps = { acquire: vi.fn(async () => lease), material: vi.fn(async () => 'key'), release: vi.fn(),
-    decide: vi.fn(async () => ({ status: 200, data: { answers: { model: { type: 'choice', choice: 'option_0' } } } })) };
-  expect(await recommendTaskModel(route, models, deps)).toBe(models[1].id);
-  const payload = deps.decide.mock.calls[0][1];
-  expect(payload.model).toBe('gemini-decision-2');
-  expect(JSON.parse(payload.input)).toEqual(route);
-  expect(Object.keys(payload.questions.model.criteria)).toEqual(['option_0', 'option_1']);
-  expect(deps.acquire).toHaveBeenCalledWith({ product: 'flow', ttlMs: 20_000 });
-  expect(deps.release).toHaveBeenCalledWith(lease);
-  deps.decide.mockResolvedValue({ status: 200, data: { answers: { model: { type: 'choice', choice: 'outside' } } } });
-  await expect(recommendTaskModel(route, models, deps)).rejects.toThrow('Decision unavailable');
-  expect(deps.release).toHaveBeenCalledTimes(2);
-  expect(await recommendTaskModel(route, models.slice(0, 1), deps)).toBeNull();
-  expect(await recommendTaskModel(route, models.slice(0, 2), deps)).toBe(models[1].id);
-  expect(deps.acquire).toHaveBeenCalledTimes(2);
+it('uses only the isolated key and requires a confident, coherent choice over compatible options', async () => {
+  const key=vi.fn(()=> 'isolated-fixture-key');
+  const valid={type:'choice',choice:'option_0',confidence:.8,probabilities:{option_0:.8,option_1:.2}};
+  const deps={key,decide:vi.fn(async()=>({status:200,data:{answers:{model:valid}}}))};
+  expect(await recommendTaskModel(route,models,deps)).toBe(models[1].id);
+  expect(deps.decide.mock.calls[0][0]).toBe('isolated-fixture-key');
+  const payload=deps.decide.mock.calls[0][1];
+  expect(payload.model).toBe('gemini-decision-2'); expect(JSON.parse(payload.input)).toEqual(route);
+  expect(Object.keys(payload.questions.model.criteria)).toEqual(['option_0','option_1']);
+  for (const bad of [{choice:'outside'},{confidence:.1},{probabilities:{option_0:.2,option_1:.8}},{probabilities:{option_0:.9,option_1:.9}}]){
+    deps.decide.mockResolvedValueOnce({status:200,data:{answers:{model:{...valid,...bad}}}});
+    await expect(recommendTaskModel(route,models,deps)).rejects.toThrow('Decision unavailable');
+  }
+  expect(await recommendTaskModel(route,models.slice(0,1),deps)).toBeNull();
+  expect(await recommendTaskModel(route,models.slice(0,2),deps)).toBeNull();
+  key.mockReturnValue(null); await expect(recommendTaskModel(route,models,deps)).rejects.toThrow('Decision unavailable');
+  expect(deps.decide).toHaveBeenCalledTimes(5);
 });
 
 it('requires owner, validates the task, and sanitizes upstream errors', async () => {
