@@ -163,8 +163,9 @@ describe('Composio routes', () => {
       .mockRejectedValueOnce(Object.assign(new Error('ambiguous connection'), { code: 'ECONNRESET' }));
     const reliabilityShadow = { observe: vi.fn() };
     const session = { sessionId: 'fixture-schema-signal', search: async () => ({ success: true, results: [{ primaryToolSlugs: [tool] }] }) };
+    let clock=0;
     const app = await appFor({ create: async () => session, use: async () => session,
-      tools: { getRawComposioToolBySlug: meta } }, { reliabilityShadow });
+      tools: { getRawComposioToolBySlug: meta } }, { reliabilityShadow, catalogueNow:()=>clock });
     const url = '/v1/composio/tool-schema?tool=' + tool;
     try {
       expect((await app.inject(url)).statusCode).toBe(428);
@@ -173,11 +174,47 @@ describe('Composio routes', () => {
       const headers = { 'x-composio-schema-proof': search.json().items[0].schemaProof };
       const status = async () => app.inject({ url, headers });
       expect((await status()).json().schemaStatus).toBe('available');
+      expect((await status()).json().schemaStatus).toBe('available'); // cache hit does not fake a new provider observation
+      clock+=20_001;
       expect((await status()).statusCode).toBe(502);
       expect((await status()).json().schemaStatus).toBe('unsupported');
       expect((await status()).statusCode).toBe(502);
       expect(reliabilityShadow.observe.mock.calls).toEqual([['GMAIL', 'observed'], ['GMAIL', 'timeout'], ['GMAIL', 'validation']]);
     } finally { await app.close(); }
+  });
+
+  it('scopes compact catalogue hits by owner/session/view, expires and invalidates, rechecks approval metadata every request',async()=>{
+    state.saved.clear();let clock=0,searchCalls=0,metadataCalls=0,readOnly=true;
+    const tool='GMAIL_FETCH_EMAILS',schema={type:'object',properties:{query:{type:'string'}}};
+    const sessionFor=owner=>({sessionId:'cached-'+owner,search:async()=>{searchCalls++;return {success:true,results:[{primaryToolSlugs:[tool]}],toolSchemas:{[tool]:{toolSlug:tool,inputSchema:schema}}};},authorize:async()=>({id:'link1',redirectUrl:'https://example.invalid/connect',status:'INITIATED'})});
+    const sdk={create:async owner=>sessionFor(owner),use:async sid=>sessionFor(sid.slice('cached-'.length)),tools:{getRawComposioToolBySlug:async slug=>{metadataCalls++;return {slug,version:'v1',tags:readOnly?['readOnlyHint']:['updateHint'],inputParameters:schema};}}};
+    const app=await appFor(sdk,{catalogueNow:()=>clock});
+    try{
+      const url='/v1/composio/search?q=fixture%20mail&view=flow',other={'x-test-user':'b@example.com'};
+      const results=await Promise.all(Array.from({length:8},()=>app.inject(url)));
+      expect(results.every(r=>r.statusCode===200)).toBe(true);expect(searchCalls).toBe(1);
+      for(let i=0;i<8;i++)expect((await app.inject(url)).json().items[0].tool).toBe(tool);
+      expect(searchCalls).toBe(1); // 16 identical provider catalogue requests -> 1
+      const proof=results[0].json().items[0].schemaProof;
+      const otherResult=await app.inject({url,headers:other});expect(searchCalls).toBe(2);
+      expect(otherResult.json().items[0].schemaProof).not.toBe(proof);
+      const schemaUrl='/v1/composio/tool-schema?tool='+tool,headers={'x-composio-schema-proof':proof};
+      await Promise.all(Array.from({length:4},()=>app.inject({url:schemaUrl,headers})));
+      expect(metadataCalls).toBe(1);
+      expect((await app.inject({url:schemaUrl,headers})).json().schemaStatus).toBe('available');expect(metadataCalls).toBe(1);
+      expect((await app.inject({url:schemaUrl,headers:{...headers,...other}})).statusCode).toBe(428);expect(metadataCalls).toBe(1);
+      const metaUrl='/v1/composio/tool-meta?tool='+tool;
+      expect((await app.inject(metaUrl)).json().readOnly).toBe(true);readOnly=false;
+      expect((await app.inject(metaUrl)).json().readOnly).toBe(false);expect(metadataCalls).toBe(3);
+      await app.inject(url.replace('view=flow','view=compact'));expect(searchCalls).toBe(3);
+      clock+=12_001;await app.inject(url);expect(searchCalls).toBe(4);
+      clock+=8000;await app.inject({url:schemaUrl,headers});expect(metadataCalls).toBe(4);
+      await app.inject({method:'POST',url:'/v1/composio/connect',payload:{toolkit:'gmail'}});
+      await app.inject(url);expect(searchCalls).toBe(5);
+      await app.inject({url:schemaUrl,headers});expect(metadataCalls).toBe(5);
+      // Legacy raw catalogue contract remains uncached.
+      await app.inject(url.replace('&view=flow',''));await app.inject(url.replace('&view=flow',''));expect(searchCalls).toBe(7);
+    }finally{await app.close();}
   });
 
   it('separates failed discovery from an empty result and keeps valid partial matches', async () => {
@@ -227,7 +264,8 @@ describe('Composio routes', () => {
     const session = { sessionId: 'fixture-schema', search: vi.fn(async () => ({ success: true, results: [{ primaryToolSlugs: [tool] }] })) };
     const create = vi.fn(async () => session);
     const use = vi.fn(async () => session);
-    const app = await appFor({ create, use, tools: { getRawComposioToolBySlug: metadata } });
+    let clock=0;
+    const app = await appFor({ create, use, tools: { getRawComposioToolBySlug: metadata } }, { catalogueNow:()=>clock });
     try {
       const url = `/v1/composio/tool-schema?tool=${tool}`;
       expect((await app.inject({ url, headers: { 'x-test-user': 'absent@example.com' } })).statusCode).toBe(401);
@@ -246,6 +284,7 @@ describe('Composio routes', () => {
       expect(exact.json()).toEqual({ tool, schemaStatus: 'available',
         inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string', minLength: 1 } } } });
       expect(metadata.mock.calls[0]).toEqual([tool, undefined, { signal: expect.any(AbortSignal), maxRetries: 0 }]);
+      clock+=20_001;
       expect((await app.inject({ url, headers })).json()).toEqual({ tool, schemaStatus: 'too_large' });
       expect((await app.inject({ url, headers })).json()).toEqual({ tool, schemaStatus: 'unsupported' });
       const expired = vi.spyOn(Date, 'now').mockReturnValue(Number(proof.split('.')[0]) + 1);

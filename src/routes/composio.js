@@ -6,6 +6,7 @@ import { watchStreamDisconnect } from './streamCancellation.js';
 import { compactComposioSearch, exactComposioSchema, isDiscoverableTool } from './composioDiscovery.js';
 import { classifyComposioSchemaSignal, composioReliabilityShadow, recognizedComposioToolkit } from '../gateway/composioReliabilityShadow.js';
 import { composioConnectShadow } from '../gateway/composioConnectShadow.js';
+import { createCatalogueCache } from './composioCatalogueCache.js';
 
 let client;
 function composio() {
@@ -349,7 +350,7 @@ function readOnlyMetadata(metadata, tool) {
 
 export async function composioRoutes(fastify, { client: injectedClient,
   reliabilityShadow = config.gatewayDecisionShadowEnabled ? composioReliabilityShadow : null,
-  connectShadow = config.gatewayDecisionShadowEnabled ? composioConnectShadow : null } = {}) {
+  connectShadow = config.gatewayDecisionShadowEnabled ? composioConnectShadow : null, catalogueNow=Date.now } = {}) {
   fastify.addHook('preHandler', async (request, reply) => {
     // Every response in this router is account-specific, including the
     // legacy raw tool search and errors. Do not allow cross-user HTTP caches.
@@ -389,13 +390,30 @@ export async function composioRoutes(fastify, { client: injectedClient,
 
   const handles = new Map();
   const pending = new Map();
+  // Only sanitized display catalogue data is retained. Approval metadata
+  // never reads completed cache entries; execution fetches provider metadata
+  // and ownership directly again. Connection status and connected-account
+  // lists remain fresh on every request.
+  const secret=config.jwtSecret;
+  const compactSearchCache=createCatalogueCache({secret,now:catalogueNow,ttlMs:12_000,maxEntries:64,maxBytes:2*1024*1024});
+  const schemaCache=createCatalogueCache({secret,now:catalogueNow,ttlMs:20_000,maxEntries:128,maxBytes:1024*1024});
+  const metadataFlight=createCatalogueCache({secret,now:catalogueNow,maxEntries:0,maxBytes:0});
+  const invalidateCatalogue=owner=>{compactSearchCache.resetOwner(owner);schemaCache.resetOwner(owner);metadataFlight.resetOwner(owner);};
+  function catalogueMetadata(owner,tool,signal){
+    return metadataFlight.read({owner,key:tool,signal,useCache:false,loader:async sharedSignal=>{
+      const metadata=await (injectedClient ?? composio()).tools.getRawComposioToolBySlug(tool, undefined,
+        {signal:AbortSignal.any([sharedSignal,AbortSignal.timeout(10_000)]),maxRetries:0});
+      return {tool,version:typeof metadata.version==='string'&&/^[A-Za-z0-9._:-]{1,80}$/.test(metadata.version)?metadata.version:null,versionPinning:false,readOnly:readOnlyMetadata(metadata,tool),...exactComposioSchema(tool,metadata)};
+    }});
+  }
+
 
   async function withSession(request, reply, operation, { metadataOnly, invalidate } = {}) {
     return withBrokerErrors(request, reply, async () => {
       const account = await accountFor(request.user?.email);
       if (!account) return reply.code(401).send({ error: 'Account unavailable', code: 'UNAUTHORIZED' });
       const { owner, db } = account;
-      if (metadataOnly) return operation();
+      if (metadataOnly) return operation(undefined, owner);
       let setup = pending.get(owner);
       if (!setup) {
         setup = sessionFor(owner, db.collection('composio_sessions'), injectedClient ?? composio(), handles)
@@ -406,10 +424,11 @@ export async function composioRoutes(fastify, { client: injectedClient,
       try {
         assertPrivateSession(handle.session, owner);
         const result = await operation(handle.session, owner);
-        if (invalidate && handles.get(owner) === handle) handles.delete(owner);
+        if (invalidate) { if(handles.get(owner)===handle) handles.delete(owner); invalidateCatalogue(owner); }
         return result;
       } catch (err) {
         if (handles.get(owner) === handle) handles.delete(owner);
+        if(invalidate)invalidateCatalogue(owner);
         throw err;
       }
     });
@@ -485,17 +504,22 @@ export async function composioRoutes(fastify, { client: injectedClient,
     return withSession(request, reply, async (session, owner) => {
       if (signal.aborted) return;
       try {
-        const result = await session.search({ query }, { signal, maxRetries: 0 });
-        if (signal.aborted) return;
-        if (!compact) return result;
-        const catalogue = compactComposioSearch(result);
-        return { ...catalogue, items: catalogue.items.map(item => {
-          const base = { ...item, schemaProof: schemaProof(owner, item.tool) };
-          if (!flowView) return base;
-          const cached = result?.toolSchemas?.[item.tool];
-          const schema = exactComposioSchema(item.tool, { slug: cached?.toolSlug, inputParameters: cached?.inputSchema });
-          return schema.schemaStatus === 'available' ? { ...base, inputSchema: schema.inputSchema } : base;
-        }) };
+        if (!compact) return await session.search({query},{signal,maxRetries:0});
+        const catalogue=await compactSearchCache.read({owner,key:[composioSessionId(session),session.configVersion??null,flowView?'flow':'compact',query],signal,
+          cacheWhen:value=>value.status==='available'&&Number.isInteger(value.matchCount)&&value.resultCount>0,
+          loader:async sharedSignal=>{
+            const result=await session.search({query},{signal:AbortSignal.any([sharedSignal,AbortSignal.timeout(10_000)]),maxRetries:0});
+            const normalized=compactComposioSearch(result);
+            return {...normalized,items:normalized.items.map(item=>{
+              if(!flowView)return item;
+              const raw=result?.toolSchemas?.[item.tool];
+              const schema=exactComposioSchema(item.tool,{slug:raw?.toolSlug,inputParameters:raw?.inputSchema});
+              return schema.schemaStatus==='available'?{...item,inputSchema:schema.inputSchema}:item;
+            })};
+          }});
+        if(signal.aborted)return;
+        // Never cache owner-specific proof capability or its expiry.
+        return {...catalogue,items:catalogue.items.map(item=>({...item,schemaProof:schemaProof(owner,item.tool)}))};
       } catch (error) { if (!signal.aborted) throw error; }
     });
   });
@@ -525,11 +549,14 @@ export async function composioRoutes(fastify, { client: injectedClient,
         } catch { /* No effect on Composio discovery. */ }
       };
       try {
-        const metadata = await (injectedClient ?? composio()).tools.getRawComposioToolBySlug(tool, undefined, { signal, maxRetries: 0 });
+        const schema=await schemaCache.read({owner,key:tool,signal,cacheWhen:value=>value.schemaStatus==='available',
+          loader:async sharedSignal=>{
+            const {schemaStatus,inputSchema}=await catalogueMetadata(owner,tool,sharedSignal);
+            if(!sharedSignal.aborted)observe('observed');
+            return {tool,schemaStatus,...(inputSchema&&{inputSchema})};
+          }});
         if (!signal.aborted) {
           if (!validSchemaProof(discovery, owner, tool)) return discoveryRequired();
-          observe('observed');
-          const schema = exactComposioSchema(tool, metadata);
           return tool === GITHUB_REPO_LIST && schema.schemaStatus === 'available'
             ? { ...schema, fixedRead: GITHUB_REPO_READ } : schema;
         }
@@ -548,9 +575,10 @@ export async function composioRoutes(fastify, { client: injectedClient,
     const tool = request.query?.tool;
     if (typeof tool !== 'string' || !toolSlug.test(tool) || tool.startsWith('COMPOSIO_'))
       return reply.code(400).send({ error: 'Invalid tool' });
-    return withSession(request, reply, async () => {
-      const metadata = await (injectedClient ?? composio()).tools.getRawComposioToolBySlug(tool, undefined, { signal: AbortSignal.timeout(10000), maxRetries: 0 });
-      return { tool, version: metadata.version ?? null, versionPinning: false, readOnly: readOnlyMetadata(metadata, tool), ...exactComposioSchema(tool, metadata) };
+    const signal=watchStreamDisconnect(reply.raw,()=>{});
+    return withSession(request, reply, async (_session,owner) => {
+      try { return await catalogueMetadata(owner,tool,signal); }
+      catch(error){if(!signal.aborted)throw error;}
     }, { metadataOnly: true });
   });
 
