@@ -50,12 +50,20 @@ function readAudio(data) {
     const { mimeType: mime, data: encoded } = part.inlineData;
     if (typeof mime !== 'string' || !/^audio\/(?:l16|pcm)(?:\s*;|$)/i.test(mime.trim()) ||
         typeof encoded !== 'string' || samples.length >= 64) return null;
-    const rateParameters = mime.split(';').slice(1).map(parameter => parameter.trim())
-      .filter(parameter => /^rate(?:\s*=|\s*$)/i.test(parameter));
-    if (rateParameters.length > 1) return null;
-    const rateText = /^rate\s*=\s*(\d{4,6})$/i.exec(rateParameters[0] ?? '')?.[1];
-    if (rateParameters.length && rateText === undefined) return null;
-    const rate = rateText === undefined ? DEFAULT_RATE : Number(rateText);
+    // WAV is advertised as 16-bit mono PCM. Do not silently relabel stereo,
+    // a different codec, or ambiguous duplicate MIME declarations as mono.
+    const params = new Map();
+    for (const field of mime.split(';').slice(1)) {
+      const match = /^(rate|channels|codec)\s*=\s*([a-z0-9]+)$/i.exec(field.trim());
+      if (!match) return null;
+      const key = match[1].toLowerCase(), value = match[2].toLowerCase();
+      if (params.has(key)) return null;
+      params.set(key,value);
+    }
+    if ((params.has('channels') && params.get('channels') !== '1') ||
+        (params.has('codec') && params.get('codec') !== 'pcm') ||
+        (params.has('rate') && !/^\d{4,6}$/.test(params.get('rate')))) return null;
+    const rate = params.has('rate') ? Number(params.get('rate')) : DEFAULT_RATE;
     if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return null;
     const pcm = Buffer.from(encoded, 'base64');
     const canonical = pcm.toString('base64');

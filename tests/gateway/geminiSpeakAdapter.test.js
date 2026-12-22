@@ -73,6 +73,15 @@ describe('createGeminiSpeakDispatch()', () => {
       await expect(run()).rejects.toThrow('did not confirm an outcome');
     });
 
+  it.each(['audio/pcm;channels=2', 'audio/pcm;codec=mp3', 'audio/pcm;channels=1;channels=2', 'audio/pcm;codec=pcm;codec=aac', 'audio/pcm;bits=8'])('rejects unsupported PCM metadata (%s)', async mimeType => {
+    stores.generate.mockResolvedValue({status:200,data:{candidates:[{content:{parts:[{inlineData:{mimeType,data:'AQIDBA=='}}]}}]}});
+    await expect(run()).rejects.toThrow('did not confirm an outcome');
+  });
+  it('accepts explicit mono PCM parameters case-insensitively',async()=>{
+    stores.generate.mockResolvedValue({status:200,data:{candidates:[{content:{parts:[{inlineData:{mimeType:'audio/L16; CHANNELS=1; CODEC=PCM; RATE=24000',data:'AQI='}}]}}]}});
+    await expect(run()).resolves.toMatchObject({status:'SUCCEEDED',value:{sampleRate:24000}});
+  });
+
   it('does not play the decodable prefix of corrupted PCM text', async () => {
     stores.generate.mockResolvedValue({ status: 200, data: { candidates: [{ content: { parts: [
       { inlineData: { mimeType: 'audio/pcm', data: 'AQI=invalid' } },
