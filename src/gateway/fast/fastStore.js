@@ -140,7 +140,7 @@ export async function fastAdmit({ request, reservation, maxProviderMs, signal })
   };
   let reply;
   let recoveryRetries = 0;
-  const concurrencyWaitUntil = Date.now() + concurrencyWaitMs(maxProviderMs);
+  const concurrencyWaitUntil = Date.now() + concurrencyWaitMs(maxProviderMs, request);
   while (true) {
     if (signal?.aborted) {
       reply = [0, 'cancelled'];
@@ -154,7 +154,7 @@ export async function fastAdmit({ request, reservation, maxProviderMs, signal })
     if (reply[1] === 'hour_changed') scope.sharedQuotaBucket = reply[2];
     else if (reply[1] === 'recovering' && recoveryRetries++ < 2) await ensureGatewayQuotaReady({ force: true });
     else if (reply[1] === 'concurrent' && Date.now() < concurrencyWaitUntil) {
-      if (!await waitForConcurrency(signal)) {
+      if (!await waitForConcurrency(signal, concurrencyWaitUntil - Date.now())) {
         reply = [0, signal?.aborted ? 'cancelled' : 'concurrent'];
         break;
       }

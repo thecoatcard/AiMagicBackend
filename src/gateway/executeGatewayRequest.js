@@ -170,7 +170,7 @@ export async function executeGatewayRequest({
       product: admission.product,
       reservationId: requestId,
     };
-    const concurrencyWaitUntil = Date.now() + concurrencyWaitMs(maxProviderMs);
+    const concurrencyWaitUntil = Date.now() + concurrencyWaitMs(maxProviderMs, request);
     let reserved;
     while (true) {
       if (signal?.aborted) {
@@ -179,8 +179,8 @@ export async function executeGatewayRequest({
       }
       reserved = await reserveGatewayQuota(scope);
       if (reserved.allowed || reserved.reason !== 'concurrent' || Date.now() >= concurrencyWaitUntil) break;
-      if (!await waitForConcurrency(signal)) {
-        reserved = { allowed: false, reason: signal.aborted ? 'cancelled' : 'concurrent' };
+      if (!await waitForConcurrency(signal, concurrencyWaitUntil - Date.now())) {
+        reserved = { allowed: false, reason: signal?.aborted ? 'cancelled' : 'concurrent' };
         break;
       }
     }

@@ -5,6 +5,7 @@ import { executeFastRequest } from '../gateway/fast/executeFastRequest.js';
 import { createSseStream } from '../gateway/sseStream.js';
 import { parseControlProposal } from '../gateway/controlAction.js';
 import { parseGenerateInput } from '../gateway/requestContract.js';
+import { flowStreamStartBudgetMs, setFlowStreamStartDeadline, abortablePreparation } from '../gateway/flowStreamDeadline.js';
 import { getSharedAccountQuota } from '../gateway/sharedAccountQuota.js';
 import { findGatewayAdmissionReplay } from '../db/admissions.js';
 import { findFastAdmissionReplay, findLegacyFastAdmissionReplay } from '../gateway/fast/fastStore.js';
@@ -195,25 +196,44 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
     if (generationProblem) return sendProblem(reply, 503, generationProblem.code, generationProblem.error);
     const { user, input, profile, admissionRequest, fastPathEnabled } = admitted;
 
+    const began = performance.now();
+    let prepareMs = null, executeMs = null, firstOutputMs = null, outcome = 'not_dispatched', quotaReason = null;
     const controller = new AbortController();
-    const onClose = () => { if (!reply.raw.writableEnded) controller.abort(); };
+    let clientDisconnected = false, startTimedOut = false, sse;
+    const onClose = () => {
+      if (!reply.raw.writableEnded) { clientDisconnected = true; controller.abort(); }
+    };
     reply.raw.once('close', onClose);
     if (reply.raw.destroyed) onClose();
-    let sse;
+    const clearStartDeadline = setFlowStreamStartDeadline({
+      budgetMs: kind === 'stream' ? flowStreamStartBudgetMs({ product: user.product, operation: input.operation, input: input.input }) : null,
+      started: () => sse?.started || controller.signal.aborted,
+      onTimeout: () => { startTimedOut = true; controller.abort(); },
+    });
+    // Read-only preparation can be abandoned safely. A dispatched provider
+    // request continues through the executor's existing ambiguity accounting.
+    const interruptedBeforeDispatch = () => {
+      if (startTimedOut && !clientDisconnected && !reply.raw.destroyed) {
+        return sendProblem(reply, 504, 'GATEWAY_START_TIMEOUT', 'The model was not ready in time. Please try again.');
+      }
+    };
     try {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) return interruptedBeforeDispatch();
       // Durable receipt lookup is independent of credential selection and quota
       // configuration. Overlap it, but leave legacy pointer adoption after
       // preparation. The executor still atomically checks the durable admission.
-      const [sharedAccountQuota, prepared, durableReplay] = await Promise.all([
+      const preparation = await abortablePreparation(() => Promise.all([
         getSharedAccountQuota(),
         Promise.resolve().then(() => prepare({ user, profile, input, signal: controller.signal, fastPathEnabled })).catch(() => null),
         fastPathEnabled ? null : findGatewayAdmissionReplay(admissionRequest),
-      ]);
-      if (controller.signal.aborted) return;
+      ]), controller.signal);
+      if (controller.signal.aborted || !preparation) return interruptedBeforeDispatch();
+      const [sharedAccountQuota, prepared, durableReplay] = preparation;
+      if (controller.signal.aborted) return interruptedBeforeDispatch();
       const normalReplay = fastPathEnabled ? null : (durableReplay ??
         await findLegacyFastAdmissionReplay(admissionRequest, { maxProviderMs: profile.maxProviderMs }));
-      if (controller.signal.aborted) return;
+      prepareMs = Math.round(performance.now() - began);
+      if (controller.signal.aborted) return interruptedBeforeDispatch();
       if (!prepared) {
         // Preparation selects a candidate but claims no capacity. The normal
         // executor does the atomic replay check when a candidate is available;
@@ -221,7 +241,7 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
         const existing = fastPathEnabled
           ? await findFastAdmissionReplay(admissionRequest, { sharedAccountQuota, maxProviderMs: profile.maxProviderMs })
           : normalReplay;
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted) return interruptedBeforeDispatch();
         return existing ? serializeResult(reply, existing, kind, admissionRequest.payload)
           : sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
       }
@@ -230,7 +250,8 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       if (kind === 'stream') {
         // The prepared context owns the byte, event and drain bounds.
         const { createDispatch, limits, retry, ...rest } = prepared;
-        sse = createSseStream({ reply, signal: controller.signal, limits, modelAlias: admissionRequest.payload.model });
+        sse = createSseStream({ reply, signal: controller.signal, limits, modelAlias: admissionRequest.payload.model,
+          onStarted: () => { firstOutputMs = Math.round(performance.now() - began); clearStartDeadline(); } });
         execution = { ...rest, dispatch: createDispatch(sse),
           ...(retry && { retry: async details => {
             if (sse.started) return null;
@@ -242,6 +263,7 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       }
       // The fast path queues result persistence and uses the same provider pool when enforced.
       const execute = fastPathEnabled ? executeFastRequest : executeGatewayRequest;
+      const executionBegan = performance.now();
       const result = await execute({
         ...execution,
         ...(sharedAccountQuota && { reservation: { ...execution.reservation, sharedAccountQuota } }),
@@ -249,6 +271,9 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
         signal: controller.signal,
         request: admissionRequest,
       });
+      executeMs = Math.round(performance.now() - executionBegan);
+      outcome = result.status;
+      quotaReason = QUOTA_REASONS.has(result.reason) ? result.reason : null;
       if (sse?.started) {
         if (result.status === 'succeeded') {
           return await sse.finish('completed', {
@@ -259,14 +284,29 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
         }
         return await sse.finish('error', streamErrorEvent(result));
       }
-      if (!reply.raw.destroyed) return serializeResult(reply, result, kind, admissionRequest.payload, profile);
+      if (!reply.raw.destroyed) {
+        if (startTimedOut) {
+          if (result.status === 'unresolved') {
+            return sendProblem(reply, 409, 'OUTCOME_UNKNOWN', 'The model did not start answering in time; its original outcome is unknown.', result.requestId);
+          }
+          return sendProblem(reply, 504, 'GATEWAY_START_TIMEOUT', 'The model was not ready in time. Please try again.', result.requestId);
+        }
+        return serializeResult(reply, result, kind, admissionRequest.payload, profile);
+      }
     } catch {
       if (sse?.started) return await sse.finish('error', streamErrorEvent({}));
       if (!reply.raw.destroyed) {
         return sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
       }
     } finally {
+      clearStartDeadline();
       reply.raw.removeListener('close', onClose);
+      // Stage and outcome only: never log prompt, account, credential, tool data.
+      if (kind === 'stream') request.log?.info({
+        product: user.product, operation: input.operation, prepareMs, executeMs, firstOutputMs,
+        totalMs: Math.round(performance.now() - began),
+        outcome: startTimedOut ? 'first_output_timeout' : clientDisconnected ? 'disconnected' : outcome, quotaReason,
+      }, '[gateway] stream stage timing');
     }
   });
 }

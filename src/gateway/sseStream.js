@@ -12,7 +12,7 @@ function limitError(code, message) {
  * drain (with a timeout), so a slow reader stops the provider read loop.
  * Headers are sent by start(), so earlier failures can still be plain JSON.
  */
-export function createSseStream({ reply, signal, limits, modelAlias }) {
+export function createSseStream({ reply, signal, limits, modelAlias, onStarted = () => {} }) {
   for (const name of POSITIVE_LIMITS) {
     if (!Number.isSafeInteger(limits?.[name]) || limits[name] < 1) {
       throw new TypeError(`${name} must be a positive safe integer`);
@@ -62,9 +62,11 @@ export function createSseStream({ reply, signal, limits, modelAlias }) {
 
     async start(id, model) {
       if (started) return;
+      if (!isOpen()) throw signal.reason ?? limitError('CLIENT_DISCONNECTED', 'Client disconnected');
       requestId = id;
       providerModel = model;
       started = true;
+      try { onStarted(); } catch { /* Observability cannot alter the stream. */ }
       reply.hijack();
       res.socket?.setNoDelay?.(true);
       res.writeHead(200, {
