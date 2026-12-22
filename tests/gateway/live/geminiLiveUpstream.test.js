@@ -54,6 +54,11 @@ describe('geminiLiveUpstream', () => {
     } finally {await upstream.close();}
   });
 
+  it('coalesced interruption and new input preserves ordering and discards old output audio',()=>{
+    const frames=mapProviderMessage({serverContent:{interrupted:true,turnComplete:true,inputTranscription:{text:'Check Gmail unread',finished:true},modelTurn:{parts:[{inlineData:{mimeType:'audio/pcm;rate=24000',data:'AQI='}}]},outputTranscription:{text:'old response'}},toolCall:{functionCalls:[{id:'new-call',name:'composio_search',args:{query:'Gmail'}}]}});
+    expect(frames).toEqual([{type:'interrupted'},{type:'turn_complete'},{type:'transcript',role:'input',text:'Check Gmail unread',final:true,finished:true},{type:'tool_call',call_id:'new-call',name:'composio_search',args:{query:'Gmail'}}]);
+  });
+
   it('preserves explicit transcript completion, including a standalone provider marker', () => {
     for (const text of [undefined, 'final']) {
       const frames = mapProviderMessage({ serverContent: { inputTranscription: { text, finished: true } } });
@@ -279,7 +284,6 @@ describe('geminiLiveUpstream', () => {
       toolCallCancellation: { ids: ['c-1', 123] },
     });
     expect(frames).toEqual([
-      { type: 'text', text: 'visible' },
       { type: 'interrupted' },
       { type: 'tool_cancel', call_ids: ['c-1'] },
     ]);

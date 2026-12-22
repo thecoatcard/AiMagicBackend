@@ -71,7 +71,11 @@ export function mapProviderMessage(message) {
   if (!isPlain(message)) return frames;
   const content = message.serverContent;
   if (isPlain(content)) {
-    const parts = Array.isArray(content.modelTurn?.parts) ? content.modelTurn.parts : [];
+    // A coalesced barge-in marker belongs to the old model turn. Deliver it
+    // before new user transcription, and discard interrupted output parts.
+    const interrupted=content.interrupted===true;
+    if(interrupted){frames.push({type:'interrupted'});if(content.turnComplete===true)frames.push({type:'turn_complete'});}
+    const parts = !interrupted && Array.isArray(content.modelTurn?.parts) ? content.modelTurn.parts : [];
     for (const part of parts) {
       if (!isPlain(part) || part.thought === true) continue;
       if (isPlain(part.inlineData) && typeof part.inlineData.mimeType === 'string' &&
@@ -89,11 +93,10 @@ export function mapProviderMessage(message) {
     if (typeof content.interimInputTranscription?.text === 'string') {
       frames.push({ type: 'transcript', role: 'input', text: content.interimInputTranscription.text, final: false });
     }
-    if (typeof content.outputTranscription?.text === 'string') {
+    if (!interrupted && typeof content.outputTranscription?.text === 'string') {
       frames.push({ type: 'transcript', role: 'output', text: content.outputTranscription.text, final: true });
     }
-    if (content.interrupted === true) frames.push({ type: 'interrupted' });
-    if (content.turnComplete === true) frames.push({ type: 'turn_complete' });
+    if (!interrupted && content.turnComplete === true) frames.push({ type: 'turn_complete' });
   }
   if (Array.isArray(message.toolCall?.functionCalls)) {
     for (const call of message.toolCall.functionCalls) {

@@ -528,9 +528,10 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     if (out.json.type === 'tool_cancel') {
       for (const id of out.json.call_ids) {
         const call = pendingCalls.get(id);
-        if (!call) continue;
+        if (finishedCalls.has(id) || refusedToolCalls.has(id) || cancelledCalls.has(id)) continue;
         pendingCalls.delete(id);
-        cancelledCalls.set(id, call.name);
+        // Preserve a cancellation tombstone even if the provider's call frame arrives later.
+        cancelledCalls.set(id, call?.name ?? null);
         if (cancelledCalls.size > MAX_FINISHED_CALLS) return finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode:'UPSTREAM_FAILED', status:'FAILED', reason:'tool_capacity_exceeded', graceful:false });
       }
     }

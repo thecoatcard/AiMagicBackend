@@ -676,6 +676,18 @@ describe('live session', () => {
     expect(await t.session.done).toMatchObject({ status: 'SUCCEEDED' });
   });
 
+  it('native cancellation tombstone suppresses a provider call delivered after the cancellation and preserves the other pending call',async()=>{
+    const t=await setup({product:'flow',operation:'flow_voice',tools:['composio_search','composio_propose_action']});
+    t.upstream.emit({type:'tool_cancel',call_ids:['cancel-before']});
+    t.upstream.emit({type:'tool_call',call_id:'cancel-before',name:'composio_propose_action',args:{tool:'GMAIL_REPLY_TO_THREAD',arguments:{message_body:'fixture'}}});
+    t.upstream.emit({type:'tool_call',call_id:'live-id',name:'composio_search',args:{query:'Gmail'}});
+    await waitFor(()=>t.socket.frames().some(f=>f.type==='tool_call'));
+    expect(t.socket.frames().filter(f=>f.type==='tool_call').map(f=>f.call_id)).toEqual(['live-id']);
+    t.socket.receiveJson({type:'tool_result',call_id:'live-id',name:'composio_search',response:{status:'ok',tools:[]}});
+    await waitFor(()=>t.upstream.sent.some(f=>f.type==='tool_result'));expect(t.upstream.sent.map(f=>f.call_id)).toEqual(['live-id']);
+    t.socket.receiveJson({type:'close'});expect(await t.session.done).toMatchObject({status:'SUCCEEDED'});
+  });
+
   it('relays a direct native tool result once even when provider repeats the same completed call ID', async () => {
     const t = await setup({ product:'flow', operation:'flow_voice', tools:['composio_search','composio_propose_action','web_search','control_start'] });
     const search={type:'tool_call',call_id:'discover-gmail',name:'composio_search',args:{query:'read Gmail'}};
