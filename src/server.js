@@ -16,8 +16,10 @@ import { createLiveCleanup } from './gateway/live/liveCleanup.js';
 import { gatewayStatusRoutes } from './routes/gatewayStatus.js';
 import { gatewayCapabilitiesRoutes } from './routes/gatewayCapabilities.js';
 import { createGatewayWiring } from './gateway/gatewayWiring.js';
-import { resolveAdminTextModels } from './gateway/adminTextModel.js';
-import { getAssignedModel, getApiAssignedModel } from './gateway/modelRouting.js';
+import { resolveAdminTextRouting } from './gateway/adminTextModel.js';
+import { getAssignedModel, getApiAssignedModel, getTextRouting, getApiTextRouting } from './gateway/modelRouting.js';
+import { modelDecisionRanker } from './gateway/modelDecisionRouting.js';
+import { isDecisionRoutingEnabled } from './gateway/decisionRoutingControl.js';
 import { createGatewayLiveWiring } from './gateway/gatewayLiveWiring.js';
 import { systemRoutes } from './routes/system.js';
 import { keysRoutes } from './routes/keys.js';
@@ -149,7 +151,8 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
   fastify.register(developerOpenApiRoutes, { prefix: '/api/v1' });
   const apiGateway = developerApi?.gateway ?? createGatewayWiring({
     getAssignedModel: getApiAssignedModel,
-    resolveTextModels: resolveAdminTextModels,
+    getOwnerTextRouting: getApiTextRouting, resolveTextRouting: resolveAdminTextRouting,
+    decisionRanker: modelDecisionRanker, isDecisionEnabled: isDecisionRoutingEnabled,
     fastPathFor: () => true,
     providerLog: {
       warn(_message, { requestId }) {
@@ -178,7 +181,9 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
     // ── User + Admin endpoints ───────────────────────────────────────────────
     // generate, stream, batch — rate-limited per user (via route-level preHandler)
     instance.register(generateRoutes);
-    const httpGateway = gateway ?? (config.gatewayHttpEnabled ? createGatewayWiring({ getAssignedModel, resolveTextModels: resolveAdminTextModels, getTokenLimitOverrides: getGatewayTokenLimits }) : {});
+    const httpGateway = gateway ?? (config.gatewayHttpEnabled ? createGatewayWiring({ getAssignedModel, getOwnerTextRouting: getTextRouting,
+      resolveTextRouting: resolveAdminTextRouting, decisionRanker: modelDecisionRanker, isDecisionEnabled: isDecisionRoutingEnabled,
+      getTokenLimitOverrides: getGatewayTokenLimits }) : {});
     instance.register(gatewayInferenceRoutes, { ...httpGateway, generationAdmissionProblem });
     instance.register(gatewayCapabilitiesRoutes, {
       ...(liveGateway.profiles && { profiles: liveGateway.profiles }),

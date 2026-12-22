@@ -10,9 +10,9 @@ const response = (overrides = {}) => ({ status: 200, data: { answers: { model: {
   type: 'choice', choice: 'option_1', probabilities, confidence: 0.65, ...overrides,
 } } } });
 
-function fixture() {
+function fixture(now = Date.now) {
   const deps = { acquire: vi.fn(async () => lease), material: vi.fn(async () => 'fixture'),
-    release: vi.fn(async () => {}), decide: vi.fn(async () => response()), poolMode: () => 'enforce' };
+    release: vi.fn(async () => {}), decide: vi.fn(async () => response()), poolMode: () => 'enforce', now };
   return { ...deps, ...createModelDecisionRanker(deps) };
 }
 
@@ -42,6 +42,7 @@ it.each([
   { probabilities: { ...probabilities, option_3: 0.1 } },
   { probabilities: { ...probabilities, option_2: 0.75 } },
   { probabilities: { ...probabilities, option_2: NaN } },
+  { probabilities: { option_0:.32, option_1:.35, option_2:.33 }, confidence:.95 },
 ])('ignores malformed or uncertain Decisions API output: %j', async invalid => {
   const f = fixture();
   f.decide.mockResolvedValueOnce(response(invalid));
@@ -83,7 +84,8 @@ it('demotes repeated verified empty replies in just the same operation and reque
 });
 
 it('separates coarse request features and context size without prompt/tool/account data, and exposes only bounded aggregates', async () => {
-  const f = fixture();
+  let clock = 1000;
+  const f = fixture(()=>clock);
   const chat = { product:'flow', operation:'flow_chat', kind:'stream', shape:0, contextSize:'short', text:'private prompt' };
   const tool = { ...chat, shape: 2, systemInstruction:'private', functionDeclarations:['private tool'] };
   expect(f.rank(chat, models)).toEqual(models);
@@ -99,13 +101,16 @@ it('separates coarse request features and context size without prompt/tool/accou
   expect(f.rank(tool, models)).toEqual([models[1], models[2], models[0]]);
   f.recordAppliedReorder();
   expect(f.rank({ ...chat, contextSize:'long' }, models)).toEqual(models);
+  expect(f.snapshot().throttled).toBe(1);
+  clock += 10_000;
+  expect(f.rank({ ...chat, contextSize:'long' }, models)).toEqual(models);
   await f.flush();
-  expect(f.snapshot()).toEqual({ eligible:5, cacheHits:1, misses:4, backgroundAttempts:3, accepted:3,
-    abstained:0, failed:0, reordered:1, appliedReorders:1, cacheEntries:3, inFlight:0, backoffMs:0 });
+  expect(f.snapshot()).toEqual({ eligible:6, cacheHits:1, misses:5, backgroundAttempts:3, accepted:3,
+    abstained:0, failed:0, reordered:1, appliedReorders:1, throttled:1, coldBaseline:5, cacheEntries:3, inFlight:0, backoffMs:0 });
   expect(f.rank({ ...chat, shape: 64 }, models)).toEqual(models);
   expect(f.rank({ ...chat, contextSize: 'private data' }, models)).toEqual(models);
   expect(f.rank(chat, [models[0], models[0]])).toEqual([models[0], models[0]]);
-  expect(f.snapshot().eligible).toBe(5);
+  expect(f.snapshot().eligible).toBe(6);
 });
 
 it('counts abstentions, failures and bounded retry backoff without provider details', async () => {
@@ -122,4 +127,17 @@ it('counts abstentions, failures and bounded retry backoff without provider deta
   expect(f.rank({ ...route, operation:'flow_ask' }, models)).toEqual(models);
   expect(f.snapshot().backoffMs).toBe(59000);
   expect(f.snapshot().backgroundAttempts).toBe(2);
+});
+
+it('accepts a bounded eight-model shortlist and refuses a weak forced choice', async ()=>{
+  const f=fixture();
+  const candidates=Array.from({length:8},(_,i)=>'gemini-'+i+'-flash');
+  const probabilities=Object.fromEntries(candidates.map((_,i)=>['option_'+i,i===7?.65:.05]));
+  f.decide.mockResolvedValueOnce(response({choice:'option_7', confidence:.8, probabilities}));
+  expect(f.rank(route,candidates)).toEqual(candidates);
+  await f.flush();
+  expect(f.rank(route,candidates)[0]).toBe(candidates[7]);
+  expect(Object.keys(f.decide.mock.calls[0][1].questions.model.criteria)).toHaveLength(8);
+  expect(f.rank(route,[...candidates,'gemini-9-flash'])).toHaveLength(9);
+  expect(f.decide).toHaveBeenCalledOnce();
 });

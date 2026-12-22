@@ -22,7 +22,12 @@ export function catalogEntry(row) {
     kinds.push('generate', 'stream');
   }
   const displayName = typeof row.displayName === 'string' ? row.displayName.trim() : '';
-  return { id, display_name: (displayName || id).slice(0, 160), kinds };
+  // Optional provider-advertised limits. Keep legacy entries without them
+  // compatible; never manufacture a token limit from the model name.
+  const limit = value => Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647;
+  return { id, display_name: (displayName || id).slice(0, 160), kinds,
+    ...(limit(row.inputTokenLimit) && { input_token_limit:row.inputTokenLimit }),
+    ...(limit(row.outputTokenLimit) && { output_token_limit:row.outputTokenLimit }) };
 }
 
 export function createCatalogReader({ acquire = acquireGatewayCredential, material = getActiveCredentialMaterial,

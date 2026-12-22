@@ -11,10 +11,9 @@ import { PROVIDER_ERROR_CLASS as ERROR_CLASS } from './providerErrors.js';
 import {
   coolingKeyIds, coolingModelCount, isKeyCooling, isModelDemoted, markEmptyModelReply, markStreamFailure, markModelFailed, markRateLimited, orderModels,
 } from './providerHealth.js';
-import { providerModelFamily, rememberRejectedModel, selectTextModels } from './textModelSelection.js';
+import { providerModelFamily, rememberRejectedModel, selectTextModels, isRecentlyRejectedModel, modelAcceptsInstructionsAndTools } from './textModelSelection.js';
 import { decodedBase64Bytes } from './requestContract.js';
 import { credentialProductForPool } from './sharedPoolProducts.js';
-import { modelDecisionRanker } from './modelDecisionRouting.js';
 import { routingShadow } from './routingShadow.js';
 import { classifyShadowProviderOutcome, shadowRetryReason } from './routingShadowStats.js';
 import { inspectStructuredReply } from './structuredOutputShadow.js';
@@ -27,6 +26,9 @@ import { dependencyIsolationShadow } from './dependencyIsolationShadow.js';
 
 // Per model: up to 5 keys, because keys the provider rejects leave rotation.
 const MAX_KEYS_PER_MODEL = 5;
+const MAX_BASELINE_MODELS = 5;
+const MAX_IMPORTED_MODELS = 3;
+const IMPORT_ROTATION_MS = 5 * 60_000;
 // A key limited on this many models is out for all of them, so it leaves rotation for a while.
 const KEY_EXHAUSTED_MODELS = 2;
 const KEY_FAILURES = new Set([401, 403, 429]);
@@ -101,6 +103,8 @@ export function createGatewayWiring({
   // Maps a text alias's default provider model to the model to call. Identity by default.
   resolveTextModel = async defaultModel => defaultModel,
   resolveTextModels = async defaultModel => [await resolveTextModel(defaultModel)],
+  getOwnerTextRouting = async (product, operation) => ({ assigned: await getAssignedModel(product, operation), imported: [] }),
+  resolveTextRouting = async defaultModel => ({ fallbacks: await resolveTextModels(defaultModel), disabled: [], confirmed:false }),
   quarantineKey = quarantineCredential,
   cooldownKey = cooldownCredential,
   // Outside shared-pool enforcement, fast-path requests pick from the in-process ring.
@@ -110,7 +114,8 @@ export function createGatewayWiring({
   // Called on every prepare to read live system config. Returns null/{} for no overrides.
   getTokenLimitOverrides = async () => ({}),
   providerLog,
-  decisionRanker = config.gatewayDecisionRoutingEnabled ? modelDecisionRanker : null,
+  decisionRanker = null,
+  isDecisionEnabled = async () => false,
   shadow = config.gatewayDecisionShadowEnabled ? routingShadow : null,
   poolShadow = sharedPoolShadow,
   keyShadow = keyCapacityShadow,
@@ -180,12 +185,19 @@ export function createGatewayWiring({
   }
 
   function textRouting({ user, profile, input }) {
-    return Promise.all([getAssignedModel(user.product, input.operation), resolveTextModels(profile.providerModels[input.model])]);
+    return Promise.all([getOwnerTextRouting(user.product, input.operation, profile.kind), resolveTextRouting(profile.providerModels[input.model])]);
   }
 
-  async function textCandidates({ user, profile, input, credentialId, routing, build, fastPathEnabled, signal }) {
+  async function decisionAllowed() {
+    if (!decisionRanker) return false;
+    try { return await isDecisionEnabled() === true; } catch { return false; }
+  }
+
+  async function textCandidates({ user, profile, input, credentialId, routing, estimatedInputTokens, decisionStart, build, fastPathEnabled, signal }) {
     if (signal?.aborted) return null;
-    const [assigned, fallbacks] = routing;
+    const [owner, configSnapshot] = routing;
+    const assigned = owner?.assigned ?? null;
+    const fallbacks = Array.isArray(configSnapshot?.fallbacks) ? configSnapshot.fallbacks : [];
     const configured = (assigned ? [assigned, ...fallbacks] : fallbacks).filter(model => providerModelFamily(model) === 'text');
     const context = input.input;
     // Native function declarations and history are provider tools as well.
@@ -202,9 +214,31 @@ export function createGatewayWiring({
       Boolean(context.images?.length), Boolean(context.files?.length), context.thinkingBudget !== undefined]
       .reduce((mask, flag, index) => mask | (Number(flag) << index), 0);
     const now = Date.now();
-    let models = orderModels(selectTextModels([...new Set(configured)], { needsInstructionOrTools, rejectionScope }).slice(0, 5), now, weakScope);
+    const baseline = orderModels(selectTextModels([...new Set(configured)], { needsInstructionOrTools, rejectionScope }).slice(0, MAX_BASELINE_MODELS), now, weakScope);
+    let models = [...baseline];
+    let decisionActive = decisionStart === true && await decisionAllowed();
+    if (signal?.aborted) return null;
+    const decisionOnly = new Set();
+    if (decisionActive && configSnapshot?.confirmed === true && Array.isArray(configSnapshot.disabled) && Array.isArray(owner?.imported)) {
+      const disabled = new Set(configSnapshot.disabled);
+      const limitsFit = model => {
+        const bounds = owner.importedLimits?.[model];
+        return (!bounds?.input || estimatedInputTokens <= bounds.input) &&
+          (!bounds?.output || profile.maxOutputTokens == null || profile.maxOutputTokens <= bounds.output);
+      };
+      const eligible = [...new Set(owner.imported)].filter(model => providerModelFamily(model) === 'text' && limitsFit(model) &&
+        !baseline.includes(model) && model !== assigned && !disabled.has(model) &&
+        (!needsInstructionOrTools || modelAcceptsInstructionsAndTools(model)) &&
+        !isRecentlyRejectedModel(model, now, rejectionScope) && !isModelDemoted(model, now, weakScope)).sort();
+      // Rotate after filtering: every healthy imported alternative may enter a bounded
+      // shortlist; no additional retries or provider decision call per individual model.
+      const offset = eligible.length > MAX_IMPORTED_MODELS ? (Math.floor(now / IMPORT_ROTATION_MS) * MAX_IMPORTED_MODELS) % eligible.length : 0;
+      for (let i = 0; i < Math.min(MAX_IMPORTED_MODELS, eligible.length); i++) decisionOnly.add(eligible[(offset + i) % eligible.length]);
+      models = orderModels([...baseline, ...decisionOnly], now, weakScope);
+    }
     if (!models.length) return null;
-    if (decisionRanker && models.length > 1) {
+    let appliedReorder = false;
+    if (decisionActive && models.length > 1) {
       const advisory = models.filter(model => model !== assigned && !isModelDemoted(model, now, weakScope));
       if (advisory.length > 1) {
         // A failed/invalid advisory service cannot stop deterministic routing.
@@ -217,7 +251,7 @@ export function createGatewayWiring({
             const ordered = models.map(model => advisory.includes(model) ? ranked[index++] : model);
             if (ordered.some((model, i) => model !== models[i])) {
               models = ordered;
-              try { decisionRanker.recordAppliedReorder?.(); } catch { /* metrics are advisory */ }
+              appliedReorder = true;
             }
           }
         } catch { /* deterministic fallback remains available */ }
@@ -226,6 +260,7 @@ export function createGatewayWiring({
 
     let modelIndex = 0;
     let tried = new Set();
+    const attemptedModels = new Set();
     let serverRetried = false;
     let emptyRecovered = false;
     const avoid = (model, extra = []) => [...new Set([...extra, ...coolingKeyIds(model)])];
@@ -234,8 +269,27 @@ export function createGatewayWiring({
       return id && !exclusions.includes(id) ? id : null;
     };
     function candidate(model, id, exclusions, attemptKind = 'primary', observedCooling) {
+      attemptedModels.add(model);
       const result = { ...build(model, id, weakScope), ...(exclusions.length && { credentialExcludeIds: exclusions }) };
-      if (!shadow) return result;
+      // A newly disabled setting must not allow an imported-only provider dispatch,
+      // even if the request was prepared while the setting was still enabled.
+      const guard = () => {
+        if (!decisionOnly.has(model)) return result;
+        const wrap = dispatch => async context => {
+          context.beginProviderPreparation?.();
+          const allowed = await decisionAllowed();
+          context.signal?.throwIfAborted();
+          if (allowed) return dispatch(context);
+          return { status:'FAILED', usage:null, retryable:true, retryReason:'decision_disabled' };
+        };
+        if (result.dispatch) result.dispatch = wrap(result.dispatch);
+        if (result.createDispatch) {
+          const factory = result.createDispatch;
+          result.createDispatch = sink => wrap(factory(sink));
+        }
+        return result;
+      };
+      if (!shadow) return guard();
       const documentClass = documentSizeClass(context);
       const jsonOptions = { objectOnly: user.product === 'api' };
       const compare = recovery => {
@@ -302,7 +356,7 @@ export function createGatewayWiring({
         result.createDispatch = sink => observe(factory(sink));
       }
       try { if (!wantsStructured && documentClass !== 'large_pdf' && !captureRecoveryPair(models, { scope: weakScope, documentClass })) compare(); } catch { /* Advisory analytics cannot block preparation. */ }
-      return result;
+      return guard();
     }
     let initial = null;
     for (; modelIndex < models.length; modelIndex++) {
@@ -310,8 +364,18 @@ export function createGatewayWiring({
       const exclusions = avoid(model);
       const firstId = !exclusions.includes(credentialId) ? credentialId : await approvedPick(exclusions);
       if (signal?.aborted) return null;
+      // Recheck after a potentially slow alternate credential lookup; a disabled
+      // setting restores the original deterministic ordering within this preparation.
+      if (decisionActive && !await decisionAllowed()) {
+        decisionActive = false; models = [...baseline]; modelIndex = -1;
+        continue;
+      }
+      if (signal?.aborted) return null;
       if (firstId) {
         initial = candidate(model, firstId, exclusions);
+        if (decisionActive && appliedReorder) {
+          try { decisionRanker.recordAppliedReorder?.(); } catch { /* metrics are advisory */ }
+        }
         tried.add(firstId);
         break;
       }
@@ -328,11 +392,21 @@ export function createGatewayWiring({
       retry: async ({ providerStatus, providerErrorClass, providerRateScope, credentialId: failedId, retryReason,
         canReacquireLocalCredential, retrySignal }) => {
         if (signal?.aborted || retrySignal?.aborted) return null;
+        if (decisionActive && !await decisionAllowed()) {
+          // Preserve the current failed attempt for health bookkeeping, then
+          // restore the deterministic order without resending earlier models.
+          const current = models[modelIndex];
+          models = [current, ...baseline.filter(model => model !== current && !attemptedModels.has(model))];
+          modelIndex = 0;
+          decisionActive = false;
+        }
+        if (signal?.aborted || retrySignal?.aborted) return null;
+        const disabledDecisionCandidate = !decisionActive && decisionOnly.has(models[modelIndex]);
         const emptyText = retryReason === 'empty_text';
         if (emptyText && models[modelIndex] !== assigned) markEmptyModelReply(models[modelIndex], weakScope);
         if (emptyText && emptyRecovered) return null;
         if (failedId) tried.add(failedId);
-        await recordKeyHealth(user.product, failedId, providerErrorClass, models[modelIndex],
+        if (retryReason !== 'decision_disabled') await recordKeyHealth(user.product, failedId, providerErrorClass, models[modelIndex],
           { scope: providerRateScope, status: providerStatus, serverRetried, rejectionScope });
         if (signal?.aborted || retrySignal?.aborted) return null;
         const attemptKind = shadowRetryReason(providerStatus, retryReason);
@@ -345,7 +419,7 @@ export function createGatewayWiring({
           serverRetried = true;
           rotate = true;
         }
-        if (retryReason === 'stream_error') rotate = false;
+        if (retryReason === 'stream_error' || retryReason === 'decision_disabled' || disabledDecisionCandidate) rotate = false;
         if (rotate && tried.size < MAX_KEYS_PER_MODEL) {
           const exclusions = avoid(models[modelIndex], [...tried]);
           const nextId = await approvedPick(exclusions);
@@ -357,6 +431,7 @@ export function createGatewayWiring({
         }
         for (modelIndex++; modelIndex < models.length; modelIndex++) {
           const model = models[modelIndex];
+          if (!decisionActive && decisionOnly.has(model)) continue;
           const exclusions = avoid(model);
           const alternateId = await approvedPick(exclusions);
           if (signal?.aborted || retrySignal?.aborted) return null;
@@ -364,7 +439,7 @@ export function createGatewayWiring({
           // Only a known model-level failure may reuse it on a different model.
           // The executor releases and takes a fresh lease before sending anything.
           const modelOnly = (emptyText && providerStatus === undefined && providerErrorClass === undefined) ||
-            (providerStatus === 400 && providerErrorClass === ERROR_CLASS.MODEL_UNSUPPORTED);
+            (providerStatus === 400 && providerErrorClass === ERROR_CLASS.MODEL_UNSUPPORTED) || retryReason === 'decision_disabled';
           const nextId = alternateId || (modelOnly && failedId && !exclusions.includes(failedId) &&
             canReacquireLocalCredential?.() === true ? failedId : null);
           if (!nextId) continue;
@@ -397,11 +472,11 @@ export function createGatewayWiring({
   return {
     async prepare(context) {
       if (!canPrepare(context)) return null;
-      const [base, routing] = await Promise.all([common(context), textRouting(context)]);
+      const [base, routing, decisionStart] = await Promise.all([common(context), textRouting(context), decisionAllowed()]);
       if (!base) return null;
       const { profile, input, user, fastPathEnabled, signal } = context;
       const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
-        routing, fastPathEnabled, signal,
+        routing, decisionStart, estimatedInputTokens: Math.max(0, base.reservation.units.tokens - (profile.maxOutputTokens ?? profile.outputReservationTokens ?? 0)), fastPathEnabled, signal,
         build: (providerModel, credentialId) => ({ credentialId, dispatch: createGeminiTextDispatch({
           providerModel,
           text: input.input.text,
@@ -446,12 +521,12 @@ export function createGatewayWiring({
 
     async prepareStream(context) {
       if (!canPrepare(context)) return null;
-      const [base, routing] = await Promise.all([common(context), textRouting(context)]);
+      const [base, routing, decisionStart] = await Promise.all([common(context), textRouting(context), decisionAllowed()]);
       if (!base) return null;
       const { profile, input, user, fastPathEnabled, signal } = context;
       const { maxEvents, maxEventBytes, maxStreamBytes, drainTimeoutMs, maxUpstreamBytes, maxLineBytes } = profile.stream;
       const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
-        routing, fastPathEnabled, signal,
+        routing, decisionStart, estimatedInputTokens: Math.max(0, base.reservation.units.tokens - (profile.maxOutputTokens ?? profile.outputReservationTokens ?? 0)), fastPathEnabled, signal,
         build: (providerModel, credentialId, scope) => ({ credentialId, createDispatch: createGeminiStreamDispatch({
           onStreamFailure: input.operation === 'flow_chat' ? () => markStreamFailure(providerModel, scope) : undefined,
           providerModel,

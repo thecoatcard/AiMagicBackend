@@ -1,4 +1,4 @@
-import { getActiveFallbackModels, getDisabledModels } from '../redis/modelConfig.js';
+import { getActiveFallbackModels, getDisabledModels, getDecisionModelConfig } from '../redis/modelConfig.js';
 
 import { legacyModelCandidates } from './textModelSelection.js';
 
@@ -24,4 +24,18 @@ export async function resolveAdminTextModels(defaultModel, {
 
 export async function resolveAdminTextModel(defaultModel, options) {
   return (await resolveAdminTextModels(defaultModel, options))[0] ?? null;
+}
+
+/** Preserve the deterministic fallback on config outage, but do not expand the
+ * eligible pool with owner imports unless the disabled list was verified. */
+export async function resolveAdminTextRouting(defaultModel, { getSnapshot = getDecisionModelConfig } = {}) {
+  try {
+    const result = await getSnapshot();
+    if (!Array.isArray(result?.active) || !Array.isArray(result?.disabled)) throw new Error('Invalid model snapshot');
+    const disabled = [...new Set(result.disabled)];
+    const fallbacks = legacyModelCandidates(result.active, 'text').filter(id => !disabled.includes(id));
+    return { fallbacks: fallbacks.length ? fallbacks : disabled.includes(defaultModel) ? [] : [defaultModel], disabled, confirmed:true };
+  } catch {
+    return { fallbacks:[defaultModel], disabled:[], confirmed:false };
+  }
 }

@@ -88,6 +88,24 @@ export async function getActiveFallbackModels() {
   throw new Error('Model configuration changed during the routing lookup');
 }
 
+/** One coherent active+disabled snapshot for Decision import eligibility. */
+export async function getDecisionModelConfig() {
+  for (let reads = 0; reads < 3; reads++) {
+    const epoch = modelCacheEpoch;
+    const [rawFallback, rawDisabled] = await getRedis().hmget(CONFIG_KEY, 'fallback_models', 'disabled_models');
+    const disabled = rawDisabled == null ? [] : JSON.parse(rawDisabled);
+    if (!Array.isArray(disabled) || !disabled.every(model => typeof model === 'string' && MODEL_ID.test(model))) {
+      throw new Error('Disabled model configuration is unconfirmed');
+    }
+    if (epoch === modelCacheEpoch) {
+      const disabledModels = [...new Set(disabled)];
+      return { active: parseModelList(rawFallback, DEFAULT_FALLBACK_MODELS).filter(model => !disabledModels.includes(model)),
+        disabled: disabledModels };
+    }
+  }
+  throw new Error('Model configuration changed during the routing lookup');
+}
+
 /** Fence outstanding local reads after any admin model change. */
 export function invalidateFallbackModelCache() {
   modelCacheEpoch++;

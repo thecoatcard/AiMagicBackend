@@ -128,7 +128,7 @@ describe('gateway wiring', () => {
     const wiring = createGatewayWiring({ selectCredential: async () => credentialId,
       getAssignedModel: async () => 'owner-model',
       resolveTextModels: async () => ['demoted-model', 'fast-model', 'accurate-model', 'gemini-decision-2'],
-      decisionRanker: { rank, recordAppliedReorder },
+      decisionRanker: { rank, recordAppliedReorder }, isDecisionEnabled: async()=>true,
     });
     const prepare = () => wiring.prepare(context('flow', 'flow_cleanup', { text: 'private prompt' }));
     const run = await prepare();
@@ -183,7 +183,7 @@ describe('gateway wiring', () => {
     const rank = vi.fn((_route, models) => models);
     const wiring = createGatewayWiring({ selectCredential:async()=>credentialId,
       resolveTextModels:async()=>['gemma-3-fixture','gemini-fast-fixture','gemini-reason-fixture'],
-      decisionRanker:{rank} });
+      decisionRanker:{rank},isDecisionEnabled:async()=>true });
     const run = async input => {
       const prepared = await wiring.prepareStream(context('flow','flow_chat',input));
       const sink = { start:vi.fn(async()=>{}), delta:vi.fn(async()=>{}), toolCall:vi.fn(async()=>{}) };
@@ -208,7 +208,7 @@ describe('gateway wiring', () => {
   ])('routes %s with only bounded request features and survives an unavailable ranker', async (operation,input,shape,contextSize)=>{
     const rank = vi.fn(()=>{throw new Error('fixture unavailable');});
     const wiring = createGatewayWiring({selectCredential:async()=>credentialId,
-      resolveTextModels:async()=>['gemini-default','gemini-other'], decisionRanker:{rank}});
+      resolveTextModels:async()=>['gemini-default','gemini-other'], decisionRanker:{rank},isDecisionEnabled:async()=>true});
     const request = context('flow',operation,input);
     const prepared = await (request.profile.kind === 'stream' ? wiring.prepareStream(request) : wiring.prepare(request));
     expect(prepared).toBeTruthy();

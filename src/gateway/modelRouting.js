@@ -1,7 +1,7 @@
 import { getDb } from '../db/client.js';
 import { GATEWAY_CAPABILITY_PROFILES } from './capabilityPolicy.js';
 import { mergeLiveProfiles } from './liveProfiles.js';
-import { getGeminiCatalog, validModelId } from '../services/geminiCatalog.js';
+import { catalogEntry, getGeminiCatalog, validModelId } from '../services/geminiCatalog.js';
 import { resolveAdminTextModel } from './adminTextModel.js';
 
 const profiles = mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES);
@@ -49,20 +49,48 @@ export function createRoutingStore({ collection = async () => (await getDb()).co
     refreshing = pending;
     return pending;
   }
+  // Owner imports are capability records, not names guessed by the caller.
+  // Revalidate recognized text families and the stored provider capability kind.
+  function textSelection(doc, product, operation, kind) {
+    const assigned = doc?.assignments?.[routeKey(product, operation)] ?? null;
+    const route = routes.find(row => row.product === product && row.operation === operation && row.kind === kind);
+    if (!route || !['generate', 'stream'].includes(kind)) return { assigned, imported: [] };
+    const imported = Object.values(doc?.imported ?? {}).filter(item => validModelId(item?.id) &&
+      Array.isArray(item.kinds) && item.kinds.includes(kind) &&
+      catalogEntry({ name:'models/' + item.id, supportedGenerationMethods:['generateContent'] })?.kinds.includes(kind));
+    const validLimit = value => Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647;
+    const importedLimits = Object.fromEntries(imported.filter(item => validLimit(item.input_token_limit) || validLimit(item.output_token_limit))
+      .map(item => [item.id, { ...(validLimit(item.input_token_limit) && { input:item.input_token_limit }),
+        ...(validLimit(item.output_token_limit) && { output:item.output_token_limit }) }]));
+    return { assigned, imported: [...new Set(imported.map(item => item.id))].sort(),
+      ...(Object.keys(importedLimits).length > 0 && { importedLimits }) };
+  }
+  async function ordinaryDoc() {
+    return !hot || Date.now() >= expires ? await refresh().catch(() => null) : hot;
+  }
+  function apiDoc() {
+    const now = Date.now();
+    if (now >= expires && now >= apiRefreshAfter) {
+      apiRefreshAfter = now + cacheMs;
+      void refresh().catch(() => {});
+    }
+    return hot;
+  }
+
   return {
+    async getTextRouting(product, operation, kind) {
+      return textSelection(await ordinaryDoc(), product, operation, kind);
+    },
+    getApiTextRouting(product, operation, kind) {
+      return textSelection(apiDoc(), product, operation, kind);
+    },
     async getRouting() { return view(await read()); },
     async getAssignedModel(product, operation) {
       // A routing config read is advisory. The credential path still enforces admission.
-      const doc = !hot || Date.now() >= expires ? await refresh().catch(() => null) : hot;
-      return doc?.assignments?.[routeKey(product, operation)] ?? null;
+      return (await ordinaryDoc())?.assignments?.[routeKey(product, operation)] ?? null;
     },
     getApiAssignedModel(product, operation) {
-      const now = Date.now();
-      if (now >= expires && now >= apiRefreshAfter) {
-        apiRefreshAfter = now + cacheMs;
-        void refresh().catch(() => {});
-      }
-      return hot?.assignments?.[routeKey(product, operation)] ?? null;
+      return apiDoc()?.assignments?.[routeKey(product, operation)] ?? null;
     },
     async patch(change) {
       if (!object(change) || Object.keys(change).some(k => !['import_models','assignments'].includes(k))) throw bad();
@@ -115,4 +143,4 @@ export function createRoutingStore({ collection = async () => (await getDb()).co
 }
 
 export const modelRouting = createRoutingStore();
-export const { getAssignedModel, getApiAssignedModel } = modelRouting;
+export const { getAssignedModel, getApiAssignedModel, getTextRouting, getApiTextRouting } = modelRouting;

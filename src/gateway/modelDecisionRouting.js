@@ -10,6 +10,9 @@ const MAX_CACHE = 128;
 const REFRESH_MS = 5 * 60_000;
 const RETRY_MS = 60_000;
 const MAX_IN_FLIGHT = 2;
+const MAX_CANDIDATES = 8;
+const ATTEMPT_BURST = 2;
+const ATTEMPT_REFILL_MS = 10_000;
 // A bounded, content-free description of the provider request. No prompt,
 // attachment, function schema/name, history text, or account data is included.
 const REQUEST_FEATURES = ['instruction', 'tools', 'structured_json', 'images', 'files', 'thinking_budget'];
@@ -22,8 +25,20 @@ export function createModelDecisionRanker({
   const cache = new Map();
   const pending = new Map();
   let unavailableUntil = 0;
+  let availableAttempts = ATTEMPT_BURST, refillAt = now();
+  function takeAttempt() {
+    const time = now();
+    const elapsed = Math.max(0, Math.floor((time - refillAt) / ATTEMPT_REFILL_MS));
+    if (elapsed > 0) {
+      availableAttempts = Math.min(ATTEMPT_BURST, availableAttempts + elapsed);
+      refillAt += elapsed * ATTEMPT_REFILL_MS;
+    }
+    if (!availableAttempts) return false;
+    availableAttempts--;
+    return true;
+  }
   const counters = { eligible: 0, cacheHits: 0, misses: 0, backgroundAttempts: 0, accepted: 0, abstained: 0,
-    failed: 0, reordered: 0, appliedReorders: 0 };
+    failed: 0, reordered: 0, appliedReorders: 0, throttled:0, coldBaseline:0 };
   function count(name) { counters[name] = Math.min(2_147_483_647, counters[name] + 1); }
 
   async function recommend(route, candidates, foregroundCredentialId, capturedPoolMode) {
@@ -49,13 +64,14 @@ export function createModelDecisionRanker({
           !scores || typeof scores !== 'object' || Array.isArray(scores) || Object.keys(scores).length !== options.length ||
           options.some(option => !Object.hasOwn(scores, option) || !Number.isFinite(scores[option]) ||
             scores[option] < 0 || scores[option] > 1 || scores[option] > scores[answer.choice]) ||
-          Math.abs(options.reduce((total, option) => total + scores[option], 0) - 1) > 0.02) return null;
+          Math.abs(options.reduce((total, option) => total + scores[option], 0) - 1) > 0.02 ||
+          scores[answer.choice] < 0.55) return null;
       return options.sort((a, b) => scores[b] - scores[a]).map(option => criteria[option]);
     } finally { await release(lease); }
   }
 
   function rank({ product, operation, kind, shape, contextSize }, candidates, foregroundCredentialId) {
-    if (!Array.isArray(candidates) || candidates.length < 2 || candidates.length > 5 || ![product, operation, kind].every(id => typeof id === 'string' && ROUTE_ID.test(id)) ||
+    if (!Array.isArray(candidates) || candidates.length < 2 || candidates.length > MAX_CANDIDATES || ![product, operation, kind].every(id => typeof id === 'string' && ROUTE_ID.test(id)) ||
         !['generate', 'stream'].includes(kind) || !candidates.every(id => typeof id === 'string' && MODEL_ID.test(id)) ||
         new Set(candidates).size !== candidates.length ||
         (shape !== undefined && (!Number.isInteger(shape) || shape < 0 || shape >= 2 ** REQUEST_FEATURES.length)) ||
@@ -73,8 +89,10 @@ export function createModelDecisionRanker({
       return entry.models?.slice() ?? candidates;
     }
     count('misses');
+    count('coldBaseline');
     // A cold/missing provider must never delay a foreground inference.
     if (pending.has(key) || pending.size >= MAX_IN_FLIGHT || now() < unavailableUntil) return candidates;
+    if (!takeAttempt()) { count('throttled'); return candidates; }
     count('backgroundAttempts');
     let failed = false;
     const task = recommend(route, snapshot, foregroundCredentialId, capturedPoolMode)

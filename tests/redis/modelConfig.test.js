@@ -10,7 +10,7 @@ vi.mock('../../src/db/config.js', () => ({
 
 import { compareAndSetFallbackModels, getPersistentConfig } from '../../src/db/config.js';
 import {
-  getFallbackModels, getImageModels, getModelConfig, getActiveFallbackModels, invalidateFallbackModelCache, loadModelConfigFromDb,
+  getFallbackModels, getImageModels, getModelConfig, getActiveFallbackModels, getDecisionModelConfig, invalidateFallbackModelCache, loadModelConfigFromDb,
   updateModelConfig, addFallbackModel, removeFallbackModel, toggleFallbackModelStatus,
   DEFAULT_FALLBACK_MODELS,
 } from '../../src/redis/modelConfig.js';
@@ -210,5 +210,17 @@ describe('removeFallbackModel()', () => {
     const result = await removeFallbackModel('model-x');
     expect(result.removed).toBe(false);
     expect(result.reason).toBe('not_found');
+  });
+});
+
+describe('Decision model config snapshot',()=>{
+  it('reads active and disabled in a single atomic hash read',async()=>{
+    mockRedis.hmget.mockClear().mockResolvedValueOnce(['["fixture-a","fixture-b"]','["fixture-b","fixture-import"]']);
+    expect(await getDecisionModelConfig()).toEqual({active:['fixture-a'],disabled:['fixture-b','fixture-import']});
+    expect(mockRedis.hmget).toHaveBeenCalledExactlyOnceWith('model:config','fallback_models','disabled_models');
+  });
+  it.each(['not-json','{"a":1}','[1]'])('fails closed on malformed disabled model data %s',async raw=>{
+    mockRedis.hmget.mockResolvedValueOnce(['["fixture-a"]',raw]);
+    await expect(getDecisionModelConfig()).rejects.toThrow();
   });
 });
