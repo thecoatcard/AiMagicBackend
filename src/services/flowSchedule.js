@@ -1,0 +1,100 @@
+import { randomUUID } from 'node:crypto';
+const WEEKDAYS = ['sunday','monday','tuesday','wednesday','thursday','friday','saturday'];
+const PAD = n => String(n).padStart(2,'0');
+const dateString = d => d.toISOString().slice(0,10);
+const formatter = zone => new Intl.DateTimeFormat('en-CA',{timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+const parts = (date, zone) => Object.fromEntries(formatter(zone).formatToParts(date).filter(x=>x.type!=='literal').map(x=>[x.type,x.value]));
+export function invalid(message) { return Object.assign(new Error(message),{statusCode:400,code:'INVALID_SCHEDULE'}); }
+function zoneName(zone) {
+  if(typeof zone!=='string'||zone.length>100||!(/^[A-Za-z_]+(?:\/[A-Za-z0-9_+\-]+)+$/.test(zone)||zone==='UTC')) throw invalid('Choose a valid IANA timezone.');
+  try { formatter(zone); return zone; } catch { throw invalid('Choose a valid IANA timezone.'); }
+}
+// DST policy: earliest instant on a repeated local minute, shift forward to the
+// first valid minute on a gap (never execute a duplicated local occurrence).
+function utcForLocal(day,time,zone) {
+  const [y,m,d]=day.split('-').map(Number),[h,min]=time.split(':').map(Number);
+  const target=Date.UTC(y,m-1,d,h,min), want=day+'T'+time;
+  // Sample possible zone offsets on both sides to avoid scanning entire days.
+  const offsets=new Set();
+  for(const hrs of [-36,-12,0,12,36]){
+    const instant=target+hrs*3600_000,p=parts(new Date(instant),zone);
+    offsets.add(Date.UTC(+p.year,+p.month-1,+p.day,+p.hour,+p.minute)-instant);
+  }
+  const compare = ms => { const p=parts(new Date(ms),zone); return p.year+'-'+p.month+'-'+p.day+'T'+p.hour+':'+p.minute; };
+  const exact=[...offsets].map(offset=>target-offset).filter(ms=>compare(ms)===want).sort((a,b)=>a-b);
+  if(exact.length)return new Date(exact[0]);
+  // Search only on a gap, bounded to 26 hours for date-line transitions.
+  const guess=Math.min(...[...offsets].map(offset=>target-offset));
+  for(let ms=guess-60_000;ms<=guess+26*3600_000;ms+=60_000) if(compare(ms)>=want)return new Date(ms);
+  throw invalid('This date could not be scheduled in that timezone.');
+}
+export function nextOccurrence(schedule,timezone,after=new Date()){
+  if(schedule.kind==='once'){
+    const at=utcForLocal(schedule.localDate,schedule.time,timezone);
+    return at>after?at:null;
+  }
+  const p=parts(after,timezone);
+  const day=new Date(Date.UTC(+p.year,+p.month-1,+p.day));
+  for(let i=0;i<8;i++){
+    const text=dateString(day);
+    if(schedule.kind==='daily'||(schedule.kind==='weekly'&&day.getUTCDay()===schedule.dayOfWeek)){
+      const at=utcForLocal(text,schedule.time,timezone);
+      if(at>after)return at;
+    }
+    day.setUTCDate(day.getUTCDate()+1);
+  }
+  throw invalid('Could not calculate the next run.');
+}
+export const EMAIL_SCOPE=Object.freeze({kind:'cloud_read',app:'gmail',operation:'check_job_application_emails',query:'newer_than:1d {subject:application subject:interview subject:assessment subject:recruiter}',limit:25});
+export const NEWS_SCOPE=Object.freeze({kind:'cloud_read',app:'web',operation:'india_daily_news',region:'IN',period:'today',limit:6});
+const DEVICE_SCOPE=Object.freeze({kind:'device',app:'device',operation:'review_reminder'});
+const HANDOFF_SCOPE=Object.freeze({kind:'device',app:'device',operation:'review_handoff'});
+const SENSITIVE=/\b(?:delete|erase|wipe|destroy|send|forward|reply|purchase|pay|transfer|password|credential|token|secret|private key|install|grant|permission|bank|credit card|medical|security|malware|execute|shell|terminal|command)\b/i;
+export function previewSchedule(instruction, timezone, now=new Date()){
+  if(typeof instruction!=='string'||instruction.trim().length<5||instruction.length>500||/[\r\n\x00-\x1f]/.test(instruction))throw invalid('Enter one clear task and schedule.');
+  const clean=instruction.trim().replace(/\s+/g,' '),zone=zoneName(timezone);
+  // Explicit clock and schedule at the end; no inference from untrusted text.
+  const timeMatch=clean.match(/\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*\.?$/i);
+  if(!timeMatch)throw invalid('Specify a time, for example every evening at 8 PM.');
+  const [,h,m='00',ap]=timeMatch;let hour=Number(h),minute=Number(m);
+  if(minute>59||(ap&&(hour<1||hour>12))||(!ap&&(hour>23||h.length!==2||!timeMatch[2])))throw invalid('Use an unambiguous time such as 8 PM or 20:00.');
+  if(ap)hour=hour%12+(ap.toLowerCase()==='pm'?12:0);
+  const time=PAD(hour)+':'+PAD(minute);
+  const head=clean.slice(0,timeMatch.index).trim();
+  const match=head.match(/^(.*?)\s+(every (?:day|morning|evening|night|sunday|monday|tuesday|wednesday|thursday|friday|saturday)|daily|weekly on (?:sunday|monday|tuesday|wednesday|thursday|friday|saturday)|on \d{4}-\d{2}-\d{2}|tomorrow|today)$/i);
+  if(!match)throw invalid('Use a daily, weekly weekday, or explicit one-time date.');
+  const [,action,whenRaw]=match,when=whenRaw.toLowerCase();
+  let schedule;
+  if(/^(daily|every (?:day|morning|evening|night))$/.test(when)){
+    if((when.endsWith('morning')&&hour>=12)||(when.endsWith('evening')&&(hour<17||hour>23)))throw invalid('The time conflicts with the requested part of day.');
+    schedule={kind:'daily',time};
+  }else{
+    const weekday=WEEKDAYS.findIndex(day=>when.endsWith(day));
+    if(weekday!==-1)schedule={kind:'weekly',dayOfWeek:weekday,time};
+    else{
+      const p=parts(now,zone),d=new Date(Date.UTC(+p.year,+p.month-1,+p.day));
+      if(when==='tomorrow')d.setUTCDate(d.getUTCDate()+1);
+      const localDate=when.startsWith('on ')?when.slice(3):dateString(d);
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(localDate)||!Number.isFinite(Date.parse(localDate))||dateString(new Date(localDate))!==localDate)throw invalid('Choose an actual calendar date.');
+      schedule={kind:'once',time,localDate};
+    }
+  }
+  let scope,title;
+  // Exact supported grammatical variants; no write or arbitrary tool commands.
+  if(/^(?:check|review|look for|find) (?:my )?(?:job application emails?|job application (?:email )?(?:updates|replies)|(?:gmail|email) (?:for|about) job applications?)$/i.test(action)){
+    scope={...EMAIL_SCOPE};title='Check job application emails';
+  }else if(/^(?:check|find|summari[sz]e|review|show me) (?:today['’]s )?(?:india|indian) news$/i.test(action)){
+    scope={...NEWS_SCOPE};title='India daily news';
+  }else if(/^remind me to [a-z0-9][a-z0-9 ,.'!?()/\-]{1,150}$/i.test(action)){
+    scope={...DEVICE_SCOPE};title='Reminder: '+action.slice(13);
+  }else if(/^on my (?:pc|computer),? [a-z0-9][a-z0-9 ,.'!?()/\-]{1,150}$/i.test(action)){
+    if(SENSITIVE.test(action))throw invalid('This sensitive or high-impact action requires direct manual review and cannot be saved as a scheduled task.');
+    const resource=action.replace(/^on my (?:pc|computer),? /i,'');
+    scope={...HANDOFF_SCOPE,resource};title='Device review: '+resource;
+  }else throw invalid('Supported tasks: job application email checks, India daily news, reminders, or explicit on-my-PC review drafts. Other web research and autonomous control are not supported.');
+  const nextRunAt=nextOccurrence(schedule,zone,now);
+  if(!nextRunAt)throw invalid('Choose a future time.');
+  return {title,instruction:clean,timezone:zone,schedule,scope,nextRunAt:nextRunAt.toISOString(),
+    warnings:scope.kind==='device'?(scope.operation==='review_handoff'?['Requires a signed-in device and explicit review; only hands off the draft, never executes it.']:['Requires a signed-in device and explicit review; no automatic control.']):(scope.app==='web'?['Reads only public India news dated today in India; no arbitrary browsing.']:['Reads only matching job application emails; never sends or changes email.'])};
+}
+export function makeId(){return randomUUID();}

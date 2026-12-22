@@ -7,6 +7,8 @@ import { ensureTicketAttachmentIndexes, startTicketAttachmentCleanup } from './d
 import { ensureToolsIndexes } from './db/tools.js';
 import { ensureBatchIndexes } from './db/batches.js';
 import { ensureBatchQueueIntentIndexes } from './db/batchQueueIntent.js';
+import { flowScheduledStore } from './routes/flowScheduledTasks.js';
+import { startFlowScheduledWorker } from './queue/flowScheduledWorker.js';
 import { startBatchQueueRecovery } from './queue/batchQueueRecovery.js';
 import { ensureLegacyUsageIndexes } from './db/legacyUsageReceipts.js';
 import { startLegacyUsageRefundRecovery } from './queue/legacyUsageRefunds.js';
@@ -74,6 +76,7 @@ async function bootstrap() {
         ensureTicketAttachmentIndexes,
         ensureLegacyUsageIndexes,
         ensureBatchQueueIntentIndexes,
+        ...(config.flowScheduledTasksEnabled ? [flowScheduledStore.ensureIndexes] : []),
         ensureTicketTextIndex,
         ensureWhitelistIndexes,
         ensureAuditLogIndexes,
@@ -177,6 +180,7 @@ async function bootstrap() {
 let stopKeyHealthSweep = () => {};
 let stopBatchRefundSettlement = async () => {};
 let stopBatchQueueRecovery = async () => {};
+let stopFlowScheduledWorker = async () => {};
 let stopLegacyUsageRefundRecovery = async () => {};
 let stopTicketAttachmentCleanup = async () => {};
 let stopDeveloperKeyArchival = async () => {};
@@ -200,6 +204,7 @@ function warmQuotaForBootstrap() {
 function startPostBootstrapWorkers() {
   stopBatchRefundSettlement = startBatchRefundSettlement({ log: server.log });
   stopBatchQueueRecovery = startBatchQueueRecovery({ log: server.log });
+  if(config.flowScheduledTasksEnabled) stopFlowScheduledWorker=startFlowScheduledWorker({store:flowScheduledStore,execute:async args=>(await import('./services/flowScheduledExecution.js')).executeFlowScheduledRun(args),log:server.log});
   stopLegacyUsageRefundRecovery = startLegacyUsageRefundRecovery({ log: server.log });
   stopTicketAttachmentCleanup = startTicketAttachmentCleanup({ log: server.log });
   stopGatewayReconciliation = startGatewayReconciliation({
@@ -257,6 +262,7 @@ const handleShutdown = async (signal) => {
     ['key health sweep', stopKeyHealthSweep],
     ['batch refund settlement', stopBatchRefundSettlement],
     ['batch queue recovery', stopBatchQueueRecovery],
+    ['flow scheduled tasks', stopFlowScheduledWorker],
     ['legacy usage refund recovery', stopLegacyUsageRefundRecovery],
     ['ticket attachment cleanup', stopTicketAttachmentCleanup],
     ['developer key archival', stopDeveloperKeyArchival],

@@ -105,6 +105,7 @@ export const config = {
   gatewaySharedPoolMode: gatewaySharedPoolMode(),
   // Turns on the new /v1/ai/live/sessions and /v1/ai/live/connect WSS relay. Off by default.
   gatewayLiveEnabled: gatewayLiveEnabled(),
+  flowScheduledTasksEnabled: process.env.FLOW_SCHEDULED_TASKS_ENABLED === 'true',
   // null follows the environment default. true or false is the owner's choice from the admin system page.
   fastPathOverride: null,
   // True when the queue based fast path serves this account. See docs/LATENCY_AND_KEY_SWITCHING_PLAN.md.

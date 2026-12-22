@@ -1,0 +1,177 @@
+import { describe,it,expect,vi } from 'vitest';
+import Fastify from 'fastify';
+import { previewSchedule,nextOccurrence } from '../../src/services/flowSchedule.js';
+import { createFlowScheduledStore } from '../../src/db/flowScheduledTasks.js';
+import { flowScheduledTaskRoutes } from '../../src/routes/flowScheduledTasks.js';
+import { reconcileFlowTasks,processFlowTask } from '../../src/queue/flowScheduledWorker.js';
+const clone=structuredClone;
+const at=(obj,key)=>key.split('.').reduce((v,k)=>v?.[k],obj);
+function matches(r,q){
+  return Object.entries(q).every(([k,v])=>{
+    if(k==='$or')return v.some(x=>matches(r,x));
+    const actual=at(r,k);
+    if(v&&typeof v==='object'&&!(v instanceof Date))return Object.entries(v).every(([op,val])=>{
+      if(op==='$in')return val.includes(actual);
+      if(op==='$lte')return actual!=null&&actual<=val;
+      if(op==='$gt')return actual!=null&&actual>val;
+      throw Error(op);
+    });
+    return v==null?actual==null:actual===v;
+  });
+}
+function memory(){
+  const collections=new Map();
+  return {collection(name){
+    if(collections.has(name))return collections.get(name);
+    const docs=new Map();
+    const api={
+      docs,createIndex:vi.fn(async()=>{}),
+      findOne:async q=>clone([...docs.values()].find(r=>matches(r,q))??null),
+      countDocuments:async q=>[...docs.values()].filter(r=>matches(r,q)).length,
+      find(q){let rows=[...docs.values()].filter(r=>matches(r,q));const c={
+        sort(s){const [k,d]=Object.entries(s)[0];rows.sort((a,b)=>d*(+at(a,k)-+at(b,k)));return c;},
+        limit(n){rows=rows.slice(0,n);return c;},toArray:async()=>clone(rows)};return c;},
+      async insertOne(r){if(docs.has(r._id)||[...docs.values()].some(x=>x.accountId===r.accountId&&x.clientRequestId===r.clientRequestId))throw Object.assign(Error(),{code:11000});docs.set(r._id,clone(r));return{};},
+      async replaceOne(q,r){const old=[...docs.values()].find(x=>matches(x,q));if(!old)return {modifiedCount:0};docs.set(old._id,clone(r));return {modifiedCount:1};},
+      async updateOne(q,update,{upsert}={}){
+        const old=[...docs.values()].find(x=>matches(x,q));
+        if(old){docs.set(old._id,{...old,...clone(update.$set??{})});return {matchedCount:1};}
+        if(upsert){docs.set(q._id,{_id:q._id,...clone(update.$setOnInsert??{}),...clone(update.$set??{})});return {matchedCount:0,upsertedCount:1};}
+        return {matchedCount:0};
+      }
+    };collections.set(name,api);return api;
+  }};
+}
+const owner={accountId:'account-a',accountEmail:'a@example.invalid'},other={accountId:'account-b',accountEmail:'b@example.invalid'};
+const instruction='Check my job application emails every evening at 8 PM';
+function fixture(){
+  const db=memory();let time=Date.parse('2026-12-22T13:00:00Z');
+  const clock={get:()=>new Date(time),advance:ms=>time+=ms};
+  const verify=vi.fn(async()=>({connectionId:'owned-private'}));
+  const options={getDb:async()=>db,now:clock.get,verifyConnection:verify};
+  const store=createFlowScheduledStore(options);
+  const create=(o=owner,i=instruction,clientRequestId='test-1')=>store.create(o,{instruction:i,timezone:'Asia/Kolkata',confirmed:true,clientRequestId});
+  return {store,second:createFlowScheduledStore(options),db,clock,verify,create};
+}
+describe('schedule parser',()=>{
+  it('parses daily and weekly with real timezone and rejects unsafe or ambiguous requests',()=>{
+    const t=new Date('2026-12-22T13:00Z');
+    expect(previewSchedule(instruction,'Asia/Kolkata',t)).toMatchObject({timezone:'Asia/Kolkata',schedule:{kind:'daily',time:'20:00'},nextRunAt:'2026-12-22T14:30:00.000Z'});
+    expect(previewSchedule('Check my job application emails every Monday at 8 PM','Asia/Kolkata',t).schedule).toEqual({kind:'weekly',dayOfWeek:1,time:'20:00'});
+    expect(previewSchedule('Remind me to review notes on 2026-12-25 at 09:30','UTC',t).scope.kind).toBe('device');
+    expect(previewSchedule('On my PC, open my project every evening at 8 PM','UTC',t).scope).toEqual({kind:'device',app:'device',operation:'review_handoff',resource:'open my project'});
+    expect(previewSchedule("Summarize today's India news every day at 08:00",'UTC',t).scope).toEqual({kind:'cloud_read',app:'web',operation:'india_daily_news',region:'IN',period:'today',limit:6});
+    expect(()=>previewSchedule('Find news about any stocks every day at 08:00','UTC',t)).toThrow();
+    expect(()=>previewSchedule('On my PC, delete files every evening at 8 PM','UTC',t)).toThrow();
+    for(const text of ['Send an email every evening at 8 PM','Check my job application emails every evening at 8','Check my job application emails at 8 PM','Check my job application emails every evening at 8 AM','Remind me to read on 2026-02-31 at 09:30'])expect(()=>previewSchedule(text,'UTC',t)).toThrow();
+  });
+  it('spring gap moves to first valid time; fall fold executes earliest once',()=>{
+    const s={kind:'daily',time:'02:30'};
+    expect(nextOccurrence(s,'America/New_York',new Date('2026-03-08T00:00Z')).toISOString()).toBe('2026-03-08T07:00:00.000Z');
+    const fall={kind:'daily',time:'01:30'};
+    expect(nextOccurrence(fall,'America/New_York',new Date('2026-11-01T00:00Z')).toISOString()).toBe('2026-11-01T05:30:00.000Z');
+    expect(nextOccurrence(fall,'America/New_York',new Date('2026-11-01T05:30Z')).toISOString()).toBe('2026-11-02T06:30:00.000Z');
+  });
+});
+describe('durable scheduler',()=>{
+  it('pins own connection on create, repeat idempotency, strict account ownership',async()=>{
+    const h=fixture(),t=await h.create();
+    expect(t.connectionId).toBeUndefined();expect(h.verify).toHaveBeenCalledTimes(1);
+    expect(await h.create()).toEqual(t);expect(h.verify).toHaveBeenCalledTimes(1);
+    await expect(h.create(owner,'Remind me to read every day at 20:00')).rejects.toMatchObject({statusCode:409});
+    expect(await h.store.list(other.accountId)).toEqual([]);
+    await expect(h.store.history(other.accountId,t.id)).rejects.toMatchObject({statusCode:404});
+    await expect(h.store.pause(other.accountId,t.id)).rejects.toMatchObject({statusCode:404});
+    expect(h.db.collection('flow_scheduled_tasks').docs.get(t.id).connectionId).toBe('owned-private');
+  });
+  it('public India news is a bounded cloud read without a private connection',async()=>{
+     const h=fixture(),t=await h.create(owner,"Summarize today's India news every evening at 8 PM");
+     expect(h.verify).not.toHaveBeenCalled();
+     await h.store.runNow(owner.accountId,t.id,'news-click');
+     const candidate=(await h.store.reconcile())[0];
+     const seen=vi.fn(async({task,assertLease})=>{expect(task.scope.app).toBe('web');expect(await assertLease()).toBe(true);return {status:'succeeded',summary:'Fixture news'};});
+     expect(await processFlowTask(candidate,{store:h.store,execute:seen})).toBe(true);
+     expect(seen).toHaveBeenCalledOnce();
+  });
+  it('two schedulers, lost Redis publication, lease expiry and stale completion are fenced',async()=>{
+    const h=fixture(),t=await h.create();h.clock.advance(90*60_000);
+    const candidateSets=await Promise.all([h.store.reconcile(),h.second.reconcile()]);
+    expect(candidateSets.flat()).toHaveLength(1);
+    const c=candidateSets.flat()[0];expect(c.runId).toHaveLength(64);
+    await reconcileFlowTasks({store:h.store,publish:async()=>{throw Error('Redis unavailable');}});
+    expect((await h.store.reconcile())[0]).toEqual(c);
+    await reconcileFlowTasks({store:h.store,publish:async()=>{}});
+    const locks=await Promise.all([h.store.lock(c),h.second.lock(c)]),first=locks.find(Boolean);
+    expect(locks.filter(Boolean)).toHaveLength(1);
+    h.clock.advance(91_000);
+    const retry=(await h.store.reconcile())[0];expect(retry.runId).toBe(c.runId);expect(retry.epoch).toBeGreaterThan(c.epoch);
+    expect(await h.store.complete(first.task,first.run,{status:'succeeded',summary:'Stale'})).toBe(false);
+    expect(await h.store.lock(c)).toBeNull();
+    const locked=await h.store.lock(retry);
+    expect(await h.store.complete(locked.task,locked.run,{status:'succeeded',summary:'Confirmed fixture'})).toBe(true);
+    await h.store.reconcile();
+    const history=await h.store.history(owner.accountId,t.id);expect(history).toHaveLength(1);expect(history[0]).toMatchObject({status:'succeeded',unread:true});
+    expect((await h.store.list(owner.accountId))[0].unreadCount).toBe(1);
+    await h.store.markRead(owner.accountId,t.id,history[0].id);
+    expect((await h.store.list(owner.accountId))[0].unreadCount).toBe(0);
+  });
+  it('manual idempotency, overlap guard, pause/resume and capped safe retries',async()=>{
+    const h=fixture(),t=await h.create();
+    const r=await h.store.runNow(owner.accountId,t.id,'click-1');
+    expect(await h.second.runNow(owner.accountId,t.id,'click-1')).toEqual(r);
+    await expect(h.store.runNow(owner.accountId,t.id,'click-2')).rejects.toMatchObject({code:'TASK_IN_PROGRESS'});
+    const candidate=(await h.store.reconcile())[0];
+    const exec=vi.fn(async()=>({status:'failed',summary:'Transient read failure',retryable:true}));
+    await processFlowTask(candidate,{store:h.store,execute:exec});expect(exec).toHaveBeenCalledTimes(1);
+    expect(await h.store.reconcile()).toEqual([]);h.clock.advance(30_000);
+    await processFlowTask((await h.store.reconcile())[0],{store:h.store,execute:exec});expect(exec).toHaveBeenCalledTimes(2);
+    await h.store.reconcile();
+    expect((await h.store.history(owner.accountId,t.id))[0].status).toBe('failed');
+    expect((await h.store.runNow(owner.accountId,t.id,'click-1')).id).toBe(r.id);
+    expect((await h.store.pause(owner.accountId,t.id)).status).toBe('paused');
+    h.clock.advance(24*3600_000);expect(await h.store.reconcile()).toEqual([]);
+    expect((await h.store.resume(owner.accountId,t.id)).status).toBe('active');
+  });
+  it('handoff acknowledgment is not successful execution',async()=>{
+    const h=fixture(),t=await h.create(owner,'On my computer, open project every evening at 8 PM');
+    const r=await h.store.runNow(owner.accountId,t.id,'handoff');
+    await h.store.heartbeat(owner,'device-a');
+    const c=await h.store.claimDevice(owner,'device-a',t.id,r.id);
+    const outcome={taskId:t.id,runId:r.id,leaseToken:c.leaseToken,status:'succeeded',summary:'Reviewed'};
+    await expect(h.store.finishDevice(owner,'device-a',outcome)).rejects.toMatchObject({statusCode:400});
+    await h.store.finishDevice(owner,'device-a',{...outcome,status:'handed_off'});
+    expect((await h.store.history(owner.accountId,t.id))[0].status).toBe('handed_off');
+  });
+  it('device offline, exact owner+installation claims, stale lease never replayed',async()=>{
+    const h=fixture(),t=await h.create(owner,'Remind me to review notes every evening at 8 PM');
+    const r=await h.store.runNow(owner.accountId,t.id,'reminder');
+    await expect(h.store.claimDevice(owner,'device-a',t.id,r.id)).rejects.toMatchObject({code:'DEVICE_OFFLINE'});
+    const hb=await h.store.heartbeat(owner,'device-a');expect(hb.pending).toEqual([{taskId:t.id,runId:r.id}]);
+    expect((await h.store.heartbeat(other,'device-b')).pending).toEqual([]);
+    await expect(h.store.claimDevice(other,'device-b',t.id,r.id)).rejects.toMatchObject({statusCode:404});
+    const claim=await h.store.claimDevice(owner,'device-a',t.id,r.id);expect(claim.run.status).toBe('running');
+    const outcome={taskId:t.id,runId:r.id,leaseToken:claim.leaseToken,status:'succeeded',summary:'Reviewed'};
+    await h.store.heartbeat(owner,'device-b');expect(await h.store.claimDevice(owner,'device-b',t.id,r.id)).toBeNull();
+    await expect(h.store.finishDevice(owner,'device-b',outcome)).rejects.toMatchObject({code:'STALE_DEVICE_LEASE'});
+    h.clock.advance(121_000);
+    await expect(h.store.finishDevice(owner,'device-a',outcome)).rejects.toMatchObject({code:'STALE_DEVICE_LEASE'});
+    await h.store.reconcile();expect((await h.store.history(owner.accountId,t.id))[0].status).toBe('unknown');
+  });
+});
+describe('route entry point',()=>{
+  it('disabled returns 404, body identity injection rejected, create and account boundary via actual Fastify',async()=>{
+    const h=fixture(),app=Fastify();let enabled=false;
+    await app.register(flowScheduledTaskRoutes,{enabled:()=>enabled,store:h.store,ownerFor:async req=>req.headers['x-user']==='other'?other:owner,deviceFor:async()=> 'device-a'});
+    const base='/v1/flow/tasks';
+    expect((await app.inject({method:'GET',url:base})).statusCode).toBe(404);enabled=true;
+    const p=await app.inject({method:'POST',url:base+'/preview',payload:{instruction,timezone:'Asia/Kolkata'}});
+    expect(p.json().preview.scope.operation).toBe('check_job_application_emails');
+    const bad=await app.inject({method:'POST',url:base,payload:{instruction,timezone:'Asia/Kolkata',confirmed:true,clientRequestId:'r1',accountId:'account-b'}});
+    expect(bad.statusCode).toBe(400);
+    const created=await app.inject({method:'POST',url:base,payload:{instruction,timezone:'Asia/Kolkata',confirmed:true,clientRequestId:'r1'}});
+    expect(created.statusCode).toBe(200);const id=created.json().item.id;
+    expect((await app.inject({method:'GET',url:base+'/'+id+'/runs',headers:{'x-user':'other'}})).statusCode).toBe(404);
+    expect((await app.inject({method:'POST',url:base+'/device/heartbeat',payload:{installationId:'foreign'}})).statusCode).toBe(400);
+    await app.close();
+  });
+});

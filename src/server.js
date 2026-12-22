@@ -53,6 +53,7 @@ import { config } from './config.js';
 import { getGatewayTokenLimits } from './redis/systemConfig.js';
 import { serializeRequestForLog } from './logging/requestSerializer.js';
 import { buildLoggerOptions } from './logging/loggerOptions.js';
+import { flowScheduledTaskRoutes } from './routes/flowScheduledTasks.js';
 import { composioRoutes } from './routes/composio.js';
 import { safeNotFoundHandler, safeRouterErrors } from './logging/routingErrors.js';
 
@@ -205,6 +206,7 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
     // apps — release catalog (all versions) for the downloadable desktop and mobile apps
     instance.register(appsRoutes);
     instance.register(composioRoutes);
+    instance.register(flowScheduledTaskRoutes);
     // models — listing available models is public for chat settings; admin routes protected inline
     instance.register(modelsRoutes);
     instance.register(modelRecommendationRoutes);
