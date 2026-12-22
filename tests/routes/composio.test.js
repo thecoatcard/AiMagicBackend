@@ -34,8 +34,53 @@ const { composioRoutes } = await import('../../src/routes/composio.js');
 
 async function appFor(sdk, options = {}) {
   const app = Fastify();
-  app.addHook('preHandler', async (request) => { request.user = { email: request.headers['x-test-user'] ?? 'a@example.com', impersonated: !!request.headers['x-test-impersonated'] }; });
-  await app.register(composioRoutes, { client: sdk, ...options });
+  app.addHook('preHandler', async (request) => {
+    request.user = { email: request.headers['x-test-user'] ?? 'a@example.com',
+      impersonated: !!request.headers['x-test-impersonated'],
+      product: request.headers['x-test-product'] ?? 'web',
+      supportSession: !!request.headers['x-test-support'], sessionClient: request.headers['x-test-client'] };
+  });
+  // Model SDK 0.33's config.user_id and account list for older catalogue
+  // fixtures. New isolation tests supply explicit provider configs and an
+  // independent private-account listing, including hostile responses.
+  const observedAccounts = new Map();
+  const adapt = (session, owner) => ({
+    ...session,
+    config: Object.hasOwn(session, 'config') ? session.config : { user_id: owner, instant: false },
+    ...(session.toolkits && { toolkits: async (...args) => {
+      const page = await session.toolkits(...args);
+      if (Array.isArray(page?.items)) {
+        const records = observedAccounts.get(owner) ?? new Map();
+        for (const item of page.items) {
+          const account = item?.connection?.connectedAccount;
+          if (!account?.id) continue;
+          records.set(item.slug + ':' + account.id, {
+            id: account.id, toolkit: { slug: item.slug }, status: account.status,
+            isDisabled: false, experimental: { accountType: 'PRIVATE' },
+          });
+        }
+        observedAccounts.set(owner, records);
+      }
+      return page;
+    } }),
+  });
+  const client = {
+    ...sdk,
+    ...(sdk.create && { create: async (owner, ...args) => adapt(await sdk.create(owner, ...args), owner) }),
+    ...(sdk.use && { use: async (id, ...args) => {
+      const owner = [...state.saved].find(([, saved]) => saved.sessionId === id)?.[0];
+      return adapt(await sdk.use(id, ...args), owner);
+    } }),
+    connectedAccounts: {
+      ...sdk.connectedAccounts,
+      list: sdk.connectedAccounts?.list ?? (async ({ userIds, toolkitSlugs, statuses }) => ({
+        items: [...(observedAccounts.get(userIds[0])?.values() ?? [])].filter(item =>
+          toolkitSlugs.includes(item.toolkit.slug) && (!statuses || statuses.includes(item.status))),
+        nextCursor: null,
+      })),
+    },
+  };
+  await app.register(composioRoutes, { client, ...options });
   return app;
 }
 
@@ -93,7 +138,7 @@ describe('Composio routes', () => {
       const post = { method: 'POST', url: '/v1/composio/connect', payload: { toolkit: 'notion' } };
       const start = await app.inject(post);
       expect(start.json()).toMatchObject({ id: account, status: 'INITIATED' });
-      expect(session.authorize).toHaveBeenCalledExactlyOnceWith('notion');
+      expect(session.authorize).toHaveBeenCalledExactlyOnceWith('notion', { experimental: { accountType: 'PRIVATE' } });
       expect(session.toolkits).not.toHaveBeenCalled();
       const status = await app.inject('/v1/composio/toolkit-status?toolkit=notion');
       expect(status.json()).toEqual({ toolkit: 'notion', connectionState: 'connected' });
@@ -208,7 +253,7 @@ describe('Composio routes', () => {
       finally { expired.mockRestore(); }
       expect(metadata).toHaveBeenCalledTimes(3);
       // Only the original search creates a session. No metadata read creates or attaches to one.
-      expect(create).toHaveBeenCalledExactlyOnceWith('aimagic_user-a', undefined, expect.objectContaining({ maxRetries: 0 }));
+      expect(create).toHaveBeenCalledExactlyOnceWith('aimagic_user-a', { instant: false }, expect.objectContaining({ maxRetries: 0 }));
       expect(use).not.toHaveBeenCalled();
     } finally { await app.close(); }
   });
@@ -221,9 +266,12 @@ describe('Composio routes', () => {
       observed.signal.addEventListener('abort', () => reject(observed.signal.reason), {once:true});
       check();
     }));
-    const session = {sessionId:'abort-fixture-session', [kind]:provider};
+    const session = { sessionId: 'abort-fixture-session', config: { user_id: 'aimagic_user-a', instant: false },
+      [kind]: provider, toolkits: vi.fn(async () => ({ items: [{ slug: 'notion', isNoAuth: true }] })) };
     const get = vi.fn(), post = vi.fn();
-    await composioRoutes({ addHook:vi.fn(), get, post }, { client:{create:vi.fn(async()=>session)} });
+    const sdk = { create: vi.fn(async () => session),
+      tools: { getRawComposioToolBySlug: vi.fn(async slug => ({ slug, toolkit: { slug: 'notion' } })) } };
+    await composioRoutes({ addHook:vi.fn(), get, post }, { client: sdk });
     const calls=kind==='search'?get.mock.calls:post.mock.calls;
     const handler=calls.find(([path])=>path===`/v1/composio/${kind}`)[1];
     const raw=Object.assign(new EventEmitter(), {writableFinished:false,destroyed:false});
@@ -327,7 +375,7 @@ describe('Composio routes', () => {
       expect(response.statusCode).toBe(200);
       expect(response.json()).toEqual({ toolkit: 'slack', connectionState: 'connected' });
       expect(response.headers['cache-control']).toBe('private, no-store');
-      expect(sdk.create).toHaveBeenCalledExactlyOnceWith('aimagic_user-b', undefined, expect.objectContaining({ maxRetries: 0 }));
+      expect(sdk.create).toHaveBeenCalledExactlyOnceWith('aimagic_user-b', { instant: false }, expect.objectContaining({ maxRetries: 0 }));
       expect(toolkits.mock.calls.map(([option]) => option)).toEqual([{ toolkits: ['slack'], limit: 2 }, { toolkits: ['slack'], limit: 2, cursor: 'second' }]);
       expect(toolkits.mock.calls.every(([, options]) => options.signal instanceof AbortSignal && options.maxRetries === 0)).toBe(true);
     } finally { await app.close(); }
@@ -481,20 +529,20 @@ describe('Composio routes', () => {
 
   it('uses verified account ID, reuses session, and keeps accounts isolated', async () => {
     state.saved.clear();
-    const session = { sessionId: 'session-a', toolkits: vi.fn(async () => ({ items: [{ slug: 'gmail', name: 'Gmail', connection: { isActive: true, connectedAccount: { id: 'account-a' } } }], cursor: null, totalPages: 1 })), search: vi.fn(async () => ({ results: ['GMAIL_FETCH_EMAILS'] })), authorize: vi.fn(async () => ({ id: 'link-1', redirectUrl: 'https://connect.composio.dev/link/1', status: 'INITIATED' })), execute: vi.fn(async () => ({ resultType: 'completed', data: 'ok' })) };
-    const sdk = { create: vi.fn(async (id) => ({ ...session, sessionId: `session-${id}` })), use: vi.fn(async () => session), connectedAccounts: { delete: vi.fn(async () => ({})) }, tools: { getRawComposioToolBySlug: vi.fn(async () => ({ version: 'v1', tags: ['readOnlyHint'] })) } };
+    const session = { sessionId: 'session-a', toolkits: vi.fn(async () => ({ items: [{ slug: 'gmail', name: 'Gmail', isNoAuth: false, connection: { isActive: true, connectedAccount: { id: 'account-a', status: 'ACTIVE' } } }], cursor: null, totalPages: 1 })), search: vi.fn(async () => ({ results: ['GMAIL_FETCH_EMAILS'] })), authorize: vi.fn(async () => ({ id: 'link-1', redirectUrl: 'https://connect.composio.dev/link/1', status: 'INITIATED' })), execute: vi.fn(async () => ({ resultType: 'completed', data: 'ok' })) };
+    const sdk = { create: vi.fn(async (id) => ({ ...session, sessionId: `session-${id}` })), use: vi.fn(async (id) => ({ ...session, sessionId: id })), connectedAccounts: { delete: vi.fn(async () => ({})) }, tools: { getRawComposioToolBySlug: vi.fn(async (slug) => ({ slug, toolkit: { slug: 'gmail' }, version: 'v1', tags: ['readOnlyHint'] })) } };
     const app = await appFor(sdk);
     try {
       const first = await app.inject({ url: '/v1/composio/toolkits' });
       expect(first.statusCode).toBe(200);
       expect(first.json().items[0].connected).toBe(true);
-      expect(sdk.create).toHaveBeenCalledWith('aimagic_user-a', undefined, expect.objectContaining({ maxRetries: 0 }));
+      expect(sdk.create).toHaveBeenCalledWith('aimagic_user-a', { instant: false }, expect.objectContaining({ maxRetries: 0 }));
       const second = await app.inject({ url: '/v1/composio/toolkits' });
       expect(second.statusCode).toBe(200);
       expect(sdk.use).not.toHaveBeenCalled();
       expect(sdk.create).toHaveBeenCalledTimes(1);
       await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'b@example.com' } });
-      expect(sdk.create).toHaveBeenCalledWith('aimagic_user-b', undefined, expect.objectContaining({ maxRetries: 0 }));
+      expect(sdk.create).toHaveBeenCalledWith('aimagic_user-b', { instant: false }, expect.objectContaining({ maxRetries: 0 }));
       const search = await app.inject({ url: '/v1/composio/search?q=fetch%20mail' });
       expect(search.statusCode).toBe(200);
       expect(session.search).toHaveBeenCalledWith({ query: 'fetch mail' }, expect.objectContaining({ signal: expect.any(AbortSignal), maxRetries:0 }));
@@ -504,7 +552,7 @@ describe('Composio routes', () => {
       expect(impersonated.statusCode).toBe(403);
       const action = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'GMAIL_FETCH_EMAILS', arguments: { limit: 2 } } });
       expect(action.statusCode).toBe(200);
-      expect(session.execute).toHaveBeenCalledWith('GMAIL_FETCH_EMAILS', { limit: 2 }, undefined, expect.objectContaining({ signal: expect.any(AbortSignal), maxRetries:0 }));
+      expect(session.execute).toHaveBeenCalledWith('GMAIL_FETCH_EMAILS', { limit: 2 }, { account: 'account-a' }, expect.objectContaining({ signal: expect.any(AbortSignal), maxRetries:0 }));
       expect(action.json()).toMatchObject({ resultType:'completed', reviewedExecution:null });
       const metadata = await app.inject({ url: '/v1/composio/tool-meta?tool=GMAIL_FETCH_EMAILS' });
       expect(metadata.json()).toMatchObject({ version: 'v1', readOnly: true });
@@ -542,6 +590,227 @@ describe('Composio routes', () => {
       const capped = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'GMAIL_FETCH_EMAILS', arguments: {} } });
       expect(capped.statusCode).toBe(429);
       expect(capped.json().code).toBe('COMPOSIO_LIMIT');
+    } finally { await app.close(); }
+  });
+});
+
+
+describe('Composio ownership boundary across CoatCardAI and Flow', () => {
+  const route = '/v1/composio/';
+  const auth = (email, product = 'web') => ({ 'x-test-user': email, 'x-test-product': product });
+  const tool = 'GMAIL_FETCH_EMAILS';
+  const emailA = 'a@example.com', emailB = 'b@example.com';
+  const ownerA = 'aimagic_user-a', ownerB = 'aimagic_user-b';
+  const accountA = 'ca_alice_only', accountB = 'ca_bob_only';
+  const item = (id, slug = 'gmail') => ({ slug, name: slug, isNoAuth: false,
+    connection: { isActive: true, connectedAccount: { id, status: 'ACTIVE' } } });
+  const account = (id, slug = 'gmail', accountType = 'PRIVATE') => ({
+    id, toolkit: { slug }, status: 'ACTIVE', isDisabled: false, experimental: { accountType },
+  });
+
+  it('reuses only the same authenticated identity across products and rejects foreign data or actions', async () => {
+    state.saved.clear();
+    const sessions = new Map();
+    const list = vi.fn(async ({ userIds }) => ({
+      items: userIds[0] === ownerA ? [account(accountA)] : [account(accountB)],
+      nextCursor: null,
+    }));
+    const remove = vi.fn();
+    const sdk = {
+      create: vi.fn(async id => {
+        // Deliberately return a foreign catalogue item too, to prove the
+        // private-account listing prevents it leaking to either frontend.
+        const own = id === ownerA ? accountA : accountB;
+        const foreign = id === ownerA ? accountB : accountA;
+        const session = {
+          sessionId: 'session-' + id,
+          config: { user_id: id, instant: false, connected_accounts: {} },
+          toolkits: vi.fn(async opts => ({ items: opts.toolkits ? [item(own)] : [item(own), item(foreign, 'other')] })),
+          search: vi.fn(async () => ({ resultType: 'completed', data: id })),
+          authorize: vi.fn(async () => ({ id: 'link-' + id, redirectUrl: 'https://fixture.invalid/connect', status: 'INITIATED' })),
+          execute: vi.fn(async (_tool, _args, opts) => ({ resultType: 'completed', data: opts.account })),
+        };
+        sessions.set(session.sessionId, session);
+        return session;
+      }),
+      use: vi.fn(async id => sessions.get(id)),
+      connectedAccounts: { list, delete: remove },
+      tools: { getRawComposioToolBySlug: vi.fn(async slug => ({ slug, toolkit: { slug: 'gmail' } })) },
+    };
+    const web = await appFor(sdk), flow = await appFor(sdk);
+    const inject = (app, path, headers, payload) => app.inject({ url: route + path, headers,
+      ...(payload && { method: 'POST', payload }) });
+    try {
+      const alice = await inject(web, 'toolkits?userId=' + ownerB, auth(emailA));
+      const bob = await inject(flow, 'toolkits', auth(emailB, 'flow'));
+      expect(alice.statusCode).toBe(200);
+      expect(bob.statusCode).toBe(200);
+      expect(alice.json().items[0]).toMatchObject({ accountId: accountA, connected: true });
+      expect(bob.json().items[0]).toMatchObject({ accountId: accountB, connected: true });
+      expect(alice.body).not.toContain(accountB);
+      expect(bob.body).not.toContain(accountA);
+      expect(alice.json().items[1]).toMatchObject({ connected: false, accountId: null, connectionState: 'unknown' });
+      expect(sdk.create.mock.calls.map(([owner]) => owner)).toEqual([ownerA, ownerB]);
+      const sameAlice = await inject(flow, 'toolkits', auth(emailA, 'flow'));
+      expect(sameAlice.json().items[0].accountId).toBe(accountA);
+      expect(sdk.create).toHaveBeenCalledTimes(2);
+      expect(sdk.use).toHaveBeenCalledWith('session-' + ownerA);
+      const aSearch = await inject(flow, 'search?q=email', auth(emailA, 'flow'));
+      const bSearch = await inject(web, 'search?q=email', auth(emailB));
+      expect(aSearch.json().data).toBe(ownerA);
+      expect(bSearch.json().data).toBe(ownerB);
+      expect(aSearch.headers['cache-control']).toBe('private, no-store');
+
+      const a = await inject(flow, 'execute', auth(emailA, 'flow'), { tool, arguments: {} });
+      const b = await inject(web, 'execute', auth(emailB), { tool, arguments: {} });
+      expect(a.json().data).toBe(accountA);
+      expect(b.json().data).toBe(accountB);
+      for (const args of [
+        { tool, arguments: {}, connectedAccountId: accountA },
+        { tool, arguments: { connected_account_id: accountA } },
+        { tool, arguments: { nested: { accountId: accountA } } },
+        { tool, arguments: { account: 'instant_account' } },
+      ]) {
+        const attempt = await inject(flow, 'execute', auth(emailB, 'flow'), args);
+        expect(attempt.statusCode).toBe(400);
+        expect(attempt.json().code).toBe('COMPOSIO_ACCOUNT_OVERRIDE_FORBIDDEN');
+      }
+      expect(sessions.get('session-' + ownerB).execute).toHaveBeenCalledTimes(1);
+      // The marker reviewed by Alice cannot authorize Bob's disconnect.
+      const cross = await inject(web, 'disconnect-confirmed', auth(emailB), {
+        toolkit: 'gmail', disconnectMarker: alice.json().items[0].disconnectMarker,
+      });
+      expect(cross.statusCode).toBe(409);
+      expect(remove).not.toHaveBeenCalled();
+      const newLink = await inject(flow, 'connect', auth(emailA, 'flow'), {
+        toolkit: 'gmail', userId: ownerB, accountType: 'SHARED',
+      });
+      expect(newLink.json().id).toBe('link-' + ownerA);
+      expect(sessions.get('session-' + ownerA).authorize).toHaveBeenCalledWith('gmail', { experimental: { accountType: 'PRIVATE' } });
+      expect(list.mock.calls.every(([q]) => q.userIds.length === 1 && q.accountType === 'PRIVATE')).toBe(true);
+      expect((await inject(web, 'toolkits', { ...auth(emailA), 'x-test-support': '1' })).statusCode).toBe(403);
+      expect((await inject(web, 'toolkits', { ...auth(emailA), 'x-test-client': 'admin-mobile' })).statusCode).toBe(403);
+    } finally { await Promise.all([web.close(), flow.close()]); }
+  });
+
+  it.each([
+    [{ user_id: ownerB, instant: false }, 'foreign SDK owner'],
+    [undefined, 'missing SDK ownership'],
+    [{ user_id: ownerA, connected_accounts: { gmail: [accountB] } }, 'pinned shared account'],
+    [{ user_id: ownerA, instant: { toolkits: {} } }, 'instant account enabled'],
+  ])('denies a returned provider session with %s (%s) before any operation', async (config, _reason) => {
+    state.saved.clear();
+    state.saved.set(ownerA, { sessionId: 'suspect-session' });
+    const session = { sessionId: 'suspect-session', config, toolkits: vi.fn(), authorize: vi.fn(), execute: vi.fn(), search: vi.fn(), proxyExecute: vi.fn() };
+    const sdk = { use: vi.fn(async () => session), create: vi.fn(), connectedAccounts: { list: vi.fn(), delete: vi.fn() } };
+    const app = await appFor(sdk);
+    try {
+      for (const [path, payload] of [
+        ['toolkits'], ['toolkit-status?toolkit=gmail'], ['search?q=gmail'],
+        ['connect', { toolkit: 'gmail' }], ['execute', { tool, arguments: {} }],
+        ['disconnect-confirmed', { toolkit: 'gmail', disconnectMarker: 'a'.repeat(64) }],
+      ]) {
+        const response = await app.inject({ url: route + path, headers: auth(emailA),
+          ...(payload && { method: 'POST', payload }) });
+        expect(response.statusCode).toBe(403);
+        expect(response.json().code).toBe('COMPOSIO_ACCOUNT_SCOPE_MISMATCH');
+      }
+      for (const fn of [session.toolkits, session.authorize, session.execute, session.search, sdk.connectedAccounts.list, sdk.connectedAccounts.delete])
+        expect(fn).not.toHaveBeenCalled();
+      expect(sdk.create).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it('does not persist a newly returned session with foreign ownership', async () => {
+    state.saved.clear();
+    const session = { sessionId: 'foreign-session', config: { user_id: ownerB }, toolkits: vi.fn() };
+    const app = await appFor({ create: vi.fn(async () => session) });
+    try {
+      const response = await app.inject({ url: route + 'toolkits', headers: auth(emailA) });
+      expect(response.statusCode).toBe(403);
+      expect(state.saved.get(ownerA)?.sessionId).toBeUndefined();
+      expect(session.toolkits).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it('accepts a legacy private-list row without the optional accountType field, but still scopes it to its authenticated owner', async () => {
+    state.saved.clear();
+    const legacy = account(accountA);
+    delete legacy.experimental;
+    const session = {
+      sessionId: 'legacy-private', config: { user_id: ownerA, instant: false },
+      toolkits: vi.fn(async () => ({ items: [item(accountA)] })),
+      execute: vi.fn(async () => ({ resultType: 'completed' })),
+    };
+    const list = vi.fn(async () => ({ items: [legacy], nextCursor: null }));
+    const app = await appFor({
+      create: async () => session,
+      connectedAccounts: { list },
+      tools: { getRawComposioToolBySlug: async slug => ({ slug, toolkit: { slug: 'gmail' } }) },
+    });
+    try {
+      const response = await app.inject({ url: route + 'execute', method: 'POST', headers: auth(emailA),
+        payload: { tool, arguments: { accountId: 'acct_legitimate_resource' } } });
+      expect(response.statusCode).toBe(200);
+      expect(list).toHaveBeenCalledWith(expect.objectContaining({
+        userIds: [ownerA], accountType: 'PRIVATE', toolkitSlugs: ['gmail'],
+      }), expect.anything());
+      expect(session.execute).toHaveBeenCalledExactlyOnceWith(tool, { accountId: 'acct_legitimate_resource' },
+        { account: accountA }, expect.anything());
+    } finally { await app.close(); }
+  });
+
+  it('blocks fixed GitHub read if the observed active account is not confirmed private and owned', async () => {
+    state.saved.clear();
+    const repoTool = 'GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER';
+    const session = {
+      sessionId: 'github-foreign', config: { user_id: ownerA, instant: false },
+      search: vi.fn(async () => ({ success: true, results: [{ primaryToolSlugs: [repoTool] }] })),
+      toolkits: vi.fn(async () => ({ items: [item(accountB, 'github')] })),
+      proxyExecute: vi.fn(),
+    };
+    const list = vi.fn(async () => ({ items: [], nextCursor: null }));
+    const app = await appFor({ create: async () => session, connectedAccounts: { list } });
+    try {
+      const found = await app.inject({ url: route + 'search?q=github&view=compact', headers: auth(emailA) });
+      const response = await app.inject({ url: route + 'github-repository-summary',
+        headers: { ...auth(emailA), 'x-composio-schema-proof': found.json().items[0].schemaProof } });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().code).toBe('COMPOSIO_CONNECTION_REQUIRED');
+      expect(session.proxyExecute).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it('denies foreign and shared account rows, even if the provider session calls them connected', async () => {
+    state.saved.clear();
+    let owned = [];
+    const session = {
+      sessionId: 'valid-session', config: { user_id: ownerA, instant: false },
+      toolkits: vi.fn(async () => ({ items: [item(accountB)] })),
+      execute: vi.fn(),
+    };
+    const list = vi.fn(async () => ({ items: owned, nextCursor: null }));
+    const remove = vi.fn();
+    const app = await appFor({
+      create: async () => session, use: async () => session,
+      connectedAccounts: { list, delete: remove },
+      tools: { getRawComposioToolBySlug: vi.fn(async slug => ({ slug, toolkit: { slug: 'gmail' } })) },
+    });
+    try {
+      // Even if an upstream page returns a SHARED account despite the PRIVATE filter.
+      for (const entries of [[], [account(accountB, 'gmail', 'SHARED')]]) {
+        owned = entries;
+        const catalogue = await app.inject({ url: route + 'toolkits', headers: auth(emailA) });
+        expect(catalogue.json().items[0]).toMatchObject({ accountId: null, connected: false, connectionState: 'unknown' });
+        expect(catalogue.json().items[0].disconnectMarker).toBeUndefined();
+        const status = await app.inject({ url: route + 'toolkit-status?toolkit=gmail', headers: auth(emailA) });
+        expect(status.json().connectionState).toBe('unknown');
+        const action = await app.inject({ url: route + 'execute', method: 'POST', headers: auth(emailA), payload: { tool, arguments: {} } });
+        expect(action.statusCode).toBe(409);
+        expect(action.json().code).toBe('COMPOSIO_CONNECTION_REQUIRED');
+      }
+      expect(session.execute).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
     } finally { await app.close(); }
   });
 });

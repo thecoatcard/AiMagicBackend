@@ -30,6 +30,28 @@ function composioSessionId(session) {
   return typeof value === 'string' && value.trim() ? value : null;
 }
 
+// The Composio project API key can retrieve *any* session by ID. Treat the
+// provider's own config.user_id as an independent ownership proof before any
+// operation, in addition to our account-scoped Mongo record.
+function assertPrivateSession(session, owner, expectedId) {
+  const id = composioSessionId(session);
+  const config = session?.config;
+  const pinned = config?.connected_accounts;
+  const unpinned = pinned === undefined || (pinned !== null &&
+    typeof pinned === 'object' && !Array.isArray(pinned) &&
+    Object.values(pinned).every(ids => Array.isArray(ids) && ids.length === 0));
+  // Composio SHARED integrations can be accessed only if explicitly pinned
+  // into a session. Neither supported product pins accounts, so fail closed
+  // on any pin rather than let an accidental shared account be selected.
+  if (!id || (expectedId !== undefined && id !== expectedId) ||
+      config?.user_id !== owner || !unpinned || (config?.instant !== undefined && config.instant !== false)) {
+    throw Object.assign(new Error('Connected-app session ownership could not be verified'), {
+      code: 'COMPOSIO_ACCOUNT_SCOPE_MISMATCH',
+    });
+  }
+  return session;
+}
+
 function composioStatus(error) {
   for (const value of [error?.status, error?.statusCode, error?.response?.status]) {
     const status = typeof value === 'string' && /^\d{3}$/.test(value) ? Number(value) : value;
@@ -52,10 +74,16 @@ async function sessionFor(userId, sessions, sdk, handles) {
       throw sessionSetupPending(saved.setupClaim);
     }
     const cached = handles.get(userId);
-    if (cached && cached.expires > Date.now() && composioSessionId(cached.session) === saved?.sessionId) return cached;
+    if (cached && cached.expires > Date.now() && composioSessionId(cached.session) === saved?.sessionId) {
+      assertPrivateSession(cached.session, userId, saved.sessionId);
+      return cached;
+    }
     handles.delete(userId);
     if (saved?.sessionId) {
-      try { return keepSession(handles, userId, await sdk.use(saved.sessionId)); }
+      try {
+        const session = await sdk.use(saved.sessionId);
+        return keepSession(handles, userId, assertPrivateSession(session, userId, saved.sessionId));
+      }
       catch (err) { if (composioStatus(err) !== 404) throw err; }
     }
     const setupClaim = { id: randomUUID(), startedAt: new Date() };
@@ -76,7 +104,7 @@ async function sessionFor(userId, sessions, sdk, handles) {
     const owned = { _id: userId, 'setupClaim.id': setupClaim.id };
     let created;
     try {
-      created = await sdk.create(userId, undefined, { signal: AbortSignal.timeout(SETUP_TIMEOUT_MS), maxRetries: 0 });
+      created = await sdk.create(userId, { instant: false }, { signal: AbortSignal.timeout(SETUP_TIMEOUT_MS), maxRetries: 0 });
     } catch (err) {
       // An explicit rejection can be retried by the next request. Transport
       // errors and upstream 5xx do not prove no session was created.
@@ -89,6 +117,9 @@ async function sessionFor(userId, sessions, sdk, handles) {
     }
     const createdId = composioSessionId(created);
     if (!createdId) throw Object.assign(sessionSetupPending(null), { setupStage: 'missing_session_identifier' });
+    // A mismatched/unknown provider session must never be persisted as this
+    // user's session. Leave the setup claim in place for safe reconciliation.
+    assertPrivateSession(created, userId, createdId);
 
     const update = { $set: { sessionId: createdId, updatedAt: new Date() }, $unset: { setupClaim: '' } };
     for (let save = 0; save < 2; save++) {
@@ -135,6 +166,52 @@ const MAX_TOOLKIT_CURSOR_LENGTH = 1024;
 
 function validToolkitCursor(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_TOOLKIT_CURSOR_LENGTH;
+}
+
+// The provider's listing API is server-side and scoped by PRIVATE + userIds.
+// Return only matching identifiers, never the SDK's credential-bearing account
+// objects. A missing, unknown, shared, disabled or unmatched account is not
+// considered active, even if a session's catalogue reports it as connected.
+async function privateAccountMatches(sdk, owner, items, { activeOnly = false } = {}) {
+  const wanted = new Map();
+  for (const item of items) {
+    const id = item?.connection?.connectedAccount?.id;
+    if (typeof id === 'string' && id && typeof item.slug === 'string' && exactSlug.test(item.slug)) {
+      if (!wanted.has(item.slug)) wanted.set(item.slug, new Set());
+      wanted.get(item.slug).add(id);
+    }
+  }
+  const matches = new Map();
+  if (!wanted.size) return matches;
+  const signal = AbortSignal.timeout(5_000);
+  const seen = new Set();
+  let cursor;
+  for (let i = 0; i < 10; i++) {
+    const page = await sdk.connectedAccounts.list({
+      userIds: [owner], accountType: 'PRIVATE', toolkitSlugs: [...wanted.keys()],
+      ...(activeOnly ? { statuses: ['ACTIVE'] } : {}),
+      limit: 100, ...(cursor ? { cursor } : {}),
+    }, { signal, maxRetries: 0 });
+    if (signal.aborted || !Array.isArray(page?.items)) return new Map();
+    for (const account of page.items) {
+      const toolkit = account?.toolkit?.slug;
+      const accountType = account?.experimental?.accountType;
+      if (!wanted.get(toolkit)?.has(account?.id) ||
+          (accountType !== undefined && accountType !== 'PRIVATE') ||
+          (activeOnly && (account.status !== 'ACTIVE' || account.isDisabled !== false))) continue;
+      if (!matches.has(toolkit)) matches.set(toolkit, new Set());
+      matches.get(toolkit).add(account.id);
+    }
+    if ([...wanted].every(([toolkit, ids]) => [...ids].every(id => matches.get(toolkit)?.has(id)))) break;
+    if (!validToolkitCursor(page.nextCursor) || seen.has(page.nextCursor)) break;
+    cursor = page.nextCursor;
+    seen.add(cursor);
+  }
+  return matches;
+}
+function accountIsPrivate(matches, item) {
+  const id = item?.connection?.connectedAccount?.id;
+  return typeof id === 'string' && matches.get(item?.slug)?.has(id) === true;
 }
 
 async function exactToolkit(session, toolkit) {
@@ -195,7 +272,10 @@ export async function composioRoutes(fastify, { client: injectedClient,
   reliabilityShadow = config.gatewayDecisionShadowEnabled ? composioReliabilityShadow : null,
   connectShadow = config.gatewayDecisionShadowEnabled ? composioConnectShadow : null } = {}) {
   fastify.addHook('preHandler', async (request, reply) => {
-    if (request.user?.impersonated || request.user?.sessionClient === 'admin-mobile')
+    // Every response in this router is account-specific, including the
+    // legacy raw tool search and errors. Do not allow cross-user HTTP caches.
+    reply.header('Cache-Control', 'private, no-store');
+    if (request.user?.impersonated || request.user?.supportSession || request.user?.sessionClient === 'admin-mobile')
       return reply.code(403).send({ error: 'This session cannot use Composio', code: 'FORBIDDEN' });
     if (!injectedClient && !composio())
       return reply.code(503).send({ error: 'Composio is not configured', code: 'COMPOSIO_UNAVAILABLE' });
@@ -204,6 +284,10 @@ export async function composioRoutes(fastify, { client: injectedClient,
   async function withBrokerErrors(request, reply, operation) {
     try { return await operation(); }
     catch (err) {
+      if (err?.code === 'COMPOSIO_ACCOUNT_SCOPE_MISMATCH') {
+        request.log.warn({ code: err.code }, 'Composio session scope mismatch');
+        return reply.code(403).send({ error: 'Connected-app session ownership could not be verified.', code: err.code });
+      }
       if (err?.code === 'COMPOSIO_SESSION_PENDING') {
         request.log.info({ code: err.code }, 'Composio session setup pending');
         return reply.header('Retry-After', '2').code(503).send({
@@ -241,6 +325,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
       }
       const handle = await setup;
       try {
+        assertPrivateSession(handle.session, owner);
         const result = await operation(handle.session, owner);
         if (invalidate && handles.get(owner) === handle) handles.delete(owner);
         return result;
@@ -263,10 +348,16 @@ export async function composioRoutes(fastify, { client: injectedClient,
       if (page.cursor != null && page.cursor !== '' && !validToolkitCursor(page.cursor)) {
         return reply.code(502).send({ error: 'Composio returned an invalid catalogue page', code: 'COMPOSIO_ERROR' });
       }
-      return { items: page.items.map(({ slug, name, logo, isNoAuth, connection }) => {
-        const accountId = connection?.connectedAccount?.id ?? null;
-        const connectionState = toolkitConnectionState(isNoAuth, connection);
-        return { slug, name, logo, isNoAuth, connected: !!connection?.isActive, accountId, connectionState,
+      const owned = await privateAccountMatches(injectedClient ?? composio(), owner, page.items);
+      return { items: page.items.map(item => {
+        const { slug, name, logo, isNoAuth, connection } = item;
+        const hasAccount = connection?.connectedAccount != null;
+        const verified = hasAccount ? accountIsPrivate(owned, item) : !connection?.isActive;
+        // Do not reveal existence, identifier or state for a mismatched
+        // connection. Keep the public app in the discoverable catalogue.
+        const accountId = verified ? connection?.connectedAccount?.id ?? null : null;
+        const connectionState = verified ? toolkitConnectionState(isNoAuth, connection) : 'unknown';
+        return { slug, name, logo, isNoAuth, connected: verified && !!connection?.isActive, accountId, connectionState,
           ...(connectionState === 'connected' && exactSlug.test(slug) && {
             disconnectMarker: disconnectMarker(owner, slug, accountId),
           }) };
@@ -282,6 +373,10 @@ export async function composioRoutes(fastify, { client: injectedClient,
       const unknown = { toolkit, connectionState: 'unknown' };
       const match = await exactToolkit(session, toolkit);
       if (!match) return unknown;
+      if (match.connection?.connectedAccount != null) {
+        const owned = await privateAccountMatches(injectedClient ?? composio(), owner, [match]);
+        if (!accountIsPrivate(owned, match)) return unknown;
+      }
       const connectionState = toolkitConnectionState(match.isNoAuth, match.connection);
       try { connectShadow?.status({ owner, toolkit, state: connectionState, accountId: match.connection?.connectedAccount?.id }); }
       catch { /* A status read must not depend on shadow reporting. */ }
@@ -366,7 +461,8 @@ export async function composioRoutes(fastify, { client: injectedClient,
     if (typeof toolkit !== 'string' || !slug.test(toolkit)) return reply.code(400).send({ error: 'Invalid toolkit' });
     return withSession(request, reply, async (session, owner) => {
       let link;
-      try { link = await session.authorize(toolkit); }
+      // Never allow a caller or default policy to make a shared integration.
+      try { link = await session.authorize(toolkit, { experimental: { accountType: 'PRIVATE' } }); }
       catch (error) {
         try {
           const status = composioStatus(error);
@@ -397,7 +493,13 @@ export async function composioRoutes(fastify, { client: injectedClient,
       const accountId = item.connection.connectedAccount.id;
       const actual = disconnectMarker(owner, toolkit, accountId);
       if (!timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(actual, 'hex'))) return review();
-      await (injectedClient ?? composio()).connectedAccounts.delete(accountId);
+      // Deletion uses a project-wide API, unlike the scoped session methods.
+      // Independently prove this exact account is owned and private before
+      // invoking it. Do not return any credential fields from the SDK list.
+      const sdk = injectedClient ?? composio();
+      const owned = await privateAccountMatches(sdk, owner, [item], { activeOnly: true });
+      if (!accountIsPrivate(owned, item)) return review();
+      await sdk.connectedAccounts.delete(accountId);
       return { outcome: 'removed-confirmed-connection' };
     }, { invalidate: true });
   });
@@ -420,6 +522,11 @@ export async function composioRoutes(fastify, { client: injectedClient,
       const connected = await exactToolkit(session, 'github');
       if (disconnected.aborted) return;
       if (!connected || toolkitConnectionState(connected.isNoAuth, connected.connection) !== 'connected') {
+        return reply.code(409).send({ error: 'Could not verify an active GitHub connection.', code: 'COMPOSIO_CONNECTION_REQUIRED' });
+      }
+      const owned = await privateAccountMatches(injectedClient ?? composio(), owner, [connected], { activeOnly: true });
+      if (disconnected.aborted) return;
+      if (!accountIsPrivate(owned, connected)) {
         return reply.code(409).send({ error: 'Could not verify an active GitHub connection.', code: 'COMPOSIO_CONNECTION_REQUIRED' });
       }
       signal.throwIfAborted();
@@ -455,11 +562,37 @@ export async function composioRoutes(fastify, { client: injectedClient,
     });
   });
 
+  // Account routing is a server authorization decision, never a model/tool
+  // argument. Direct app arguments may legitimately identify resources such
+  // as Stripe account IDs; don't confuse those with Composio credentials.
+  // Reject credential selectors at any depth and obvious Composio/Instant
+  // account IDs under generic account fields.
+  function containsAccountOverride(value) {
+    const stack = [value];
+    let checked = 0;
+    while (stack.length) {
+      const current = stack.pop();
+      if (current === null || typeof current !== 'object') continue;
+      if (++checked > 10_000) return true;
+      for (const [key, child] of Object.entries(current)) {
+        const normalized = key.replaceAll('_', '').replaceAll('-', '').toLowerCase();
+        if (['connectedaccountid', 'connectedaccount', 'composioaccountid', 'composioaccount', 'sessionid'].includes(normalized)) return true;
+        if (['accountid', 'account'].includes(normalized) && typeof child === 'string' &&
+            /^(?:ca_|conn_|instant_account$)/i.test(child)) return true;
+        if (child !== null && typeof child === 'object') stack.push(child);
+      }
+    }
+    return false;
+  }
+
   fastify.post('/v1/composio/execute', async (request, reply) => {
     const { tool, arguments: args, trustedVersion } = request.body ?? {};
     if (typeof tool !== 'string' || !toolSlug.test(tool) || !args || typeof args !== 'object' || Array.isArray(args))
       return reply.code(400).send({ error: 'Invalid tool request' });
     if (tool.startsWith('COMPOSIO_')) return reply.code(400).send({ error: 'Use the dedicated search and connect endpoints' });
+    if (['account', 'accountId', 'account_id', 'connectedAccountId', 'connected_account_id', 'userId', 'user_id', 'sessionId', 'session_id']
+        .some(key => Object.hasOwn(request.body, key)) || containsAccountOverride(args))
+      return reply.code(400).send({ error: 'Connected-app account routing is managed by AiMagic.', code: 'COMPOSIO_ACCOUNT_OVERRIDE_FORBIDDEN' });
     if (trustedVersion !== undefined && (typeof trustedVersion !== 'string' || trustedVersion.length > 80))
       return reply.code(400).send({ error: 'Invalid version' });
     // This SDK session.execute contract cannot pin or attest the executed tool version.
@@ -467,10 +600,34 @@ export async function composioRoutes(fastify, { client: injectedClient,
     if (trustedVersion !== undefined)
       return reply.code(409).send({ error: 'The executed action version cannot be guaranteed. Review it before running.', code: 'COMPOSIO_REVIEW_REQUIRED' });
     const signal = watchStreamDisconnect(reply.raw, () => {});
-    return withSession(request, reply, async (session) => {
+    return withSession(request, reply, async (session, owner) => {
       if (signal.aborted) return;
       try {
-        const result = await session.execute(tool, args, undefined, { signal, maxRetries: 0 });
+        const sdk = injectedClient ?? composio();
+        const metadata = await sdk.tools.getRawComposioToolBySlug(tool, undefined, { signal, maxRetries: 0 });
+        if (signal.aborted) return;
+        const toolkit = metadata?.toolkit?.slug;
+        const connectionRequired = () => reply.code(409).send({
+          error: 'Could not verify a personal connection for this action. Connect your own app and try again.',
+          code: 'COMPOSIO_CONNECTION_REQUIRED',
+        });
+        if (metadata?.slug !== tool || typeof toolkit !== 'string' || !exactSlug.test(toolkit)) return connectionRequired();
+        const selected = await exactToolkit(session, toolkit);
+        if (signal.aborted) return;
+        if (!selected) return connectionRequired();
+        let options;
+        // No-auth tools are public catalogue functionality; they do not use
+        // a connected integration. No implicit account choice for private apps.
+        if (selected.isNoAuth !== true) {
+          if (toolkitConnectionState(selected.isNoAuth, selected.connection) !== 'connected') return connectionRequired();
+          const owned = await privateAccountMatches(sdk, owner, [selected], { activeOnly: true });
+          if (signal.aborted) return;
+          if (!accountIsPrivate(owned, selected)) return connectionRequired();
+          // The installed SDK accepts a verified account identifier here and
+          // enforces membership of the session, including single-account mode.
+          options = { account: selected.connection.connectedAccount.id };
+        }
+        const result = await session.execute(tool, args, options, { signal, maxRetries: 0 });
         return { ...result, reviewedExecution: null }; // external data never grants review trust
       } catch (error) {
         if (signal.aborted) return;
