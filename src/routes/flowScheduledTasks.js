@@ -15,12 +15,20 @@ export async function currentScheduledOwner(request,{getDatabase=getDb,getInstal
   // Reject URL tokens, support impersonations and staff mobile sessions.
   if(!user?.email||!request.headers.authorization?.startsWith('Bearer ')||user.impersonated||user.supportSession||user.sessionClient==='admin-mobile'||Object.hasOwn(request.query??{},'token'))throw unauthorized();
   if(user.sessionVersion==='v2'&&!user.installationId)throw unauthorized();
+  // Both keys come from the authenticated session. Start the independent
+  // fresh installation lookup while the owner row is being fetched, but
+  // settle its error so an inactive/missing owner still takes precedence.
+  const installationRead=user.sessionVersion==='v2'&&user.installationId
+    ? Promise.resolve().then(()=>getInstallation(user.installationId)).then(value=>({value}),error=>({error}))
+    : null;
   const db=await getDatabase(),row=await db.collection('users').findOne({email:user.email},{projection:{_id:1,email:1,status:1,deleted_at:1}});
   if(!row||row.status!=='active'||row.deleted_at)throw unauthorized();
   const accountId=row._id.toString();
   // A freshly read installation must still bind the stable account ID.
-  if(user.sessionVersion==='v2'&&user.installationId){
-    const installation=await getInstallation(user.installationId);
+  if(installationRead){
+    const result=await installationRead;
+    if(Object.hasOwn(result,'error'))throw result.error;
+    const installation=result.value;
     if(!installation||installation.installation_id!==user.installationId||installation.account_email!==row.email.toLowerCase()||String(installation.account_id??'')!==accountId||installation.product!==user.product)throw unauthorized();
   }
   return {accountId,accountEmail:row.email};

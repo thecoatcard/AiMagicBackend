@@ -19,15 +19,23 @@ export async function gatewayStatusRoutes(fastify, { profiles, now = Date.now } 
     try {
       const identity = { requestId: requestId.toLowerCase(), accountEmail: user.email,
         installationId: user.installationId, product: user.product };
-      const [durable, transient] = await Promise.allSettled([
-        getGatewayRequestStatus(identity), fastReadStatus(identity),
-      ]);
+      // Run the independent reads concurrently, but a majority-read durable
+      // terminal receipt already wins unconditionally. Do not wait on Redis
+      // for information that cannot change this response. Both promises must
+      // settle safely even if the authoritative one completes first.
+      const settled = read => Promise.resolve().then(read).then(
+        value => ({ status: 'fulfilled', value }), reason => ({ status: 'rejected', reason }));
+      const durableRead = settled(() => getGatewayRequestStatus(identity));
+      const transientRead = settled(() => fastReadStatus(identity));
+      const durable = await durableRead;
       const fromMongo = durable.status === 'fulfilled' ? durable.value : null;
-      const fromRedis = transient.status === 'fulfilled' ? transient.value : null;
       const finished = entry => entry && ['SUCCEEDED', 'FAILED', 'CANCELLED', 'UNRESOLVED'].includes(entry.state);
+      if (finished(fromMongo)) return projectGatewayStatus(fromMongo, user.product, { profiles, now: now() });
+      const transient = await transientRead;
+      const fromRedis = transient.status === 'fulfilled' ? transient.value : null;
       const lastSeen = entry => new Date(entry?.updated_at ?? entry?.created_at ?? 0).getTime();
       const pending = fromMongo && fromRedis && lastSeen(fromRedis) > lastSeen(fromMongo) ? fromRedis : fromMongo ?? fromRedis;
-      const status = finished(fromMongo) ? fromMongo : finished(fromRedis) ? fromRedis : pending;
+      const status = finished(fromRedis) ? fromRedis : pending;
       if (!status) {
         if (durable.status === 'rejected' || transient.status === 'rejected') return reply.code(503).send({
           code: 'GATEWAY_UNAVAILABLE', error: 'Status temporarily unavailable',

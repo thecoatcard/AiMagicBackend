@@ -79,3 +79,54 @@ it('returns not found only when the inspected stores completed without a hit', a
   expect(result.statusCode).toBe(404);
   expect(result.json().code).toBe('NOT_FOUND');
 });
+
+it('returns verified terminal durable receipt while Redis is stalled or later fails', async()=>{
+  let rejectFast;
+  const stalled=new Promise((_,reject)=>{rejectFast=reject;});
+  stores.fast.mockReturnValueOnce(stalled);
+  stores.durable.mockResolvedValueOnce({request_id:requestId,state:'UNRESOLVED',usage:null});
+  let result;
+  const response=Promise.resolve(app.inject(url)).then(value=>{result=value;return value;});
+  try {
+    await vi.waitFor(()=>expect(result?.statusCode).toBe(200),{timeout:1000,interval:5});
+    expect(result.json()).toMatchObject({state:'UNRESOLVED',usage:null});
+    expect(stores.fast).toHaveBeenCalledOnce();
+  } finally { rejectFast(Error('late Redis failure'));await response; }
+});
+
+it('still waits for Redis on pending or missing durable receipts',async()=>{
+  let finishFast;
+  stores.fast.mockReturnValueOnce(new Promise(resolve=>{finishFast=resolve;}));
+  stores.durable.mockResolvedValueOnce({request_id:requestId,state:'DISPATCHING'});
+  let completed=false;
+  const response=Promise.resolve(app.inject(url)).then(value=>{completed=true;return value;});
+  await vi.waitFor(()=>expect(stores.fast).toHaveBeenCalledOnce(),{timeout:1000});
+  await new Promise(resolve=>setImmediate(resolve));
+  expect(completed).toBe(false);
+  finishFast({request_id:requestId,state:'FAILED'});
+  expect((await response).json().state).toBe('FAILED');
+});
+
+it('concurrent terminal requests complete without waiting for unrelated transient results', async()=>{
+  const finish=[];
+  stores.fast.mockImplementation(()=>new Promise(resolve=>finish.push(resolve)));
+  stores.durable.mockResolvedValueOnce({request_id:requestId,state:'SUCCEEDED',usage:null})
+    .mockResolvedValueOnce({request_id:requestId,state:'CANCELLED',usage:null});
+  let results;
+  const requests=Promise.all([app.inject(url),app.inject(url)]).then(value=>{results=value;return value;});
+  try {
+    await vi.waitFor(()=>expect(results?.length).toBe(2),{timeout:1000});
+    expect(results.map(r=>r.json().state).sort()).toEqual(['CANCELLED','SUCCEEDED']);
+    expect(stores.fast).toHaveBeenCalledTimes(2);
+  } finally {
+    finish.forEach(resolve=>resolve({request_id:requestId,state:'FAILED'}));
+    await requests;
+  }
+});
+
+it('durable failure plus terminal Redis returns the same authoritative fallback; two misses remain 404',async()=>{
+  stores.durable.mockRejectedValueOnce(Error('Mongo unavailable'));
+  stores.fast.mockResolvedValueOnce({request_id:requestId,state:'FAILED'});
+  expect((await app.inject(url)).json().state).toBe('FAILED');
+  expect((await app.inject(url)).statusCode).toBe(404);
+});

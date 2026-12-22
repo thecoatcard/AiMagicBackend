@@ -280,3 +280,48 @@ describe('route entry point',()=>{
     await app.close();
   });
 });
+
+it('overlaps fresh scheduler owner and installation reads without admitting invalid actors', async()=>{
+  const user={email:'a@example.invalid',product:'flow',sessionVersion:'v2',installationId:'device-a'};
+  const request={user,headers:{authorization:'Bearer synthetic'},query:{}};
+  let finishUser;
+  const row=new Promise(resolve=>{finishUser=resolve;});
+  const getDatabase=vi.fn(async()=>({collection:()=>({findOne:()=>row})}));
+  const getInstallation=vi.fn(async id=>({installation_id:id,account_id:'account-a',account_email:user.email,product:'flow'}));
+  const deps={getDatabase,getInstallation};
+  await expect(currentScheduledOwner({...request,user:{...user,supportSession:true}},deps)).rejects.toMatchObject({statusCode:401});
+  expect(getDatabase).not.toHaveBeenCalled();expect(getInstallation).not.toHaveBeenCalled();
+  const result=currentScheduledOwner(request,deps);
+  try {
+    await new Promise(resolve=>setImmediate(resolve));
+    expect(getInstallation).toHaveBeenCalledExactlyOnceWith('device-a');
+  } finally { finishUser({_id:'account-a',email:user.email,status:'active'}); await result; }
+  await expect(result).resolves.toEqual({accountId:'account-a',accountEmail:user.email});
+});
+
+it('preserves inactive account denial precedence when installation read fails',async()=>{
+  const request={user:{email:'a@example.invalid',product:'flow',sessionVersion:'v2',installationId:'device-a'},headers:{authorization:'Bearer synthetic'},query:{}};
+  const getDatabase=vi.fn(async()=>({collection:()=>({findOne:async()=>null})}));
+  const getInstallation=vi.fn(async()=>{throw Error('installation store unavailable');});
+  await expect(currentScheduledOwner(request,{getDatabase,getInstallation})).rejects.toMatchObject({statusCode:401});
+  await expect(currentScheduledOwner({...request,user:{email:'a@example.invalid'}},{getDatabase:async()=>({collection:()=>({findOne:async()=>({_id:'account-a',email:'a@example.invalid',status:'active'})})}),getInstallation})).resolves.toEqual({accountId:'account-a',accountEmail:'a@example.invalid'});
+});
+
+it('actual task list route waits for both fresh records and refuses mismatched installation before store access',async()=>{
+  const user={email:'a@example.invalid',product:'flow',sessionVersion:'v2',installationId:'device-a'};
+  const app=Fastify();
+  app.addHook('onRequest',async request=>{request.user=user;});
+  const store={list:vi.fn(async()=>[])};
+  let install;
+  const getInstallation=vi.fn(()=>new Promise(resolve=>{install=resolve;}));
+  const getDatabase=vi.fn(async()=>({collection:()=>({findOne:async()=>({_id:'account-a',email:user.email,status:'active'})})}));
+  await app.register(flowScheduledTaskRoutes,{enabled:()=>true,store,ownerFor:req=>currentScheduledOwner(req,{getDatabase,getInstallation})});
+  try {
+    const req=Promise.resolve(app.inject({url:'/v1/flow/tasks',headers:{authorization:'Bearer synthetic'}}));
+    await vi.waitFor(()=>expect(getInstallation).toHaveBeenCalledOnce(),{timeout:1000});
+    expect(store.list).not.toHaveBeenCalled();
+    install({installation_id:'device-a',account_id:'different-account',account_email:user.email,product:'flow'});
+    expect((await req).statusCode).toBe(401);
+    expect(store.list).not.toHaveBeenCalled();
+  } finally {await app.close();}
+});
