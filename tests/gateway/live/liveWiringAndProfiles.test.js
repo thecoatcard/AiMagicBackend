@@ -147,12 +147,15 @@ describe('flow_voice live profile', () => {
   const merged = mergeLiveProfiles(GATEWAY_CAPABILITY_PROFILES, LIVE_CAPABILITY_PROFILES);
   const voice = LIVE_CAPABILITY_PROFILES.flow.flow_voice;
 
-  it('is a live audio profile with only the flow_delegate tool and the shared policy version', () => {
+  it('is a live audio profile with the fixed native tool set and legacy opt-in delegate and the shared policy version', () => {
     expect(voice.kind).toBe('live');
     expect(voice.version).toBe(GATEWAY_POLICY_VERSION);
-    expect(voice.tools).toEqual(['flow_delegate']);
+    expect(voice.tools).toEqual(['flow_delegate','composio_search','composio_propose_action','web_search','control_start']);
     expect(voice.live.config.responseModalities).toEqual(['AUDIO']);
-    expect(voice.live.config.toolDeclarations.map(tool => tool.name)).toEqual(['flow_delegate']);
+    expect(voice.live.config.toolDeclarations.map(tool => tool.name)).toEqual(voice.tools);
+    expect(voice.live.config.toolDeclarations.slice(1).every(tool=>tool.behavior==='BLOCKING')).toBe(true);
+    expect(voice.live.config.systemInstruction).toMatch(/Gmail/);
+    expect(voice.live.config.systemInstruction).toMatch(/Notion/);
     expect(voice.live.config.toolDeclarations[0].parameters.required).toEqual(['request']);
     expect(voice.live.config.systemInstruction).toMatch(/untrusted/);
     expect(voice.live.config.systemInstruction).toMatch(/naturally acknowledge/);
@@ -164,6 +167,8 @@ describe('flow_voice live profile', () => {
   it('is authorized for flow only, with the voice alias and only its tool', () => {
     const base = { product: 'flow', operation: 'flow_voice', model: 'live_voice' };
     expect(authorizeGatewayCapability({ ...base, tools: ['flow_delegate'] }, merged).allowed).toBe(true);
+    expect(authorizeGatewayCapability({ ...base, tools: ['composio_search','composio_propose_action','web_search','control_start'] }, merged).allowed).toBe(true);
+    expect(authorizeGatewayCapability({ ...base, product:'web', tools: ['composio_search'] }, merged).allowed).toBe(false);
     expect(authorizeGatewayCapability({ ...base, tools: [] }, merged).allowed).toBe(true);
     expect(authorizeGatewayCapability({ ...base, tools: ['report_question'] }, merged).allowed).toBe(false);
     expect(authorizeGatewayCapability({ ...base, tools: ['google_search'] }, merged).allowed).toBe(false);
@@ -196,5 +201,7 @@ describe('flow_voice live profile', () => {
     expect(createUpstreamImpl.mock.calls[1][0].config.toolDeclarations).toEqual([]);
     expect(createUpstreamImpl.mock.calls[1][0].config.responseModalities).toEqual(['AUDIO']);
     expect(createUpstreamImpl.mock.calls[1][0].config.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe('Kore');
+    wiring.createUpstream({ handle: {...handle, tools:['composio_search','composio_propose_action','web_search','control_start']} });
+    expect(createUpstreamImpl.mock.calls[2][0].config.toolDeclarations.map(tool=>tool.name)).toEqual(['composio_search','composio_propose_action','web_search','control_start']);
   });
 });

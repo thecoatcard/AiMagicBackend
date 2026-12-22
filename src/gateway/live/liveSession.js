@@ -7,6 +7,7 @@ import { buildUsage, parseClientControlFrame, providerUsageFrom, toClientFrame }
 
 const OPEN = 1;
 const MAX_PENDING_CALLS = 64;
+const MAX_FINISHED_CALLS = 1024;
 const PENDING_TOOL_IDLE_GRACE_MS = 2 * 60_000;
 const MAX_TOOL_REFUSALS = 8;
 const MAX_CHECKPOINT_FAILURES = 3;
@@ -98,6 +99,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let pendingInbound = 0;
   let inbound = Promise.resolve();
   const pendingCalls = new Map();
+  const finishedCalls = new Map();
   const cancelledCalls = new Map();
   const refusedToolCalls = new Set();
   const toolWarnings = new Set();
@@ -381,12 +383,14 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         });
         return;
       case 'tool_result': {
-        if (cancelledCalls.get(frame.call_id) === frame.name) return;
+        if (cancelledCalls.get(frame.call_id) === frame.name || finishedCalls.get(frame.call_id) === frame.name) return;
         const pending = pendingCalls.get(frame.call_id);
         const name = pending?.name;
         if (name === undefined || name !== frame.name) return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'unknown_tool_call');
         if (!toolNames.has(name)) return violation(LIVE_CLOSE.INVALID_FRAME, 'TOOL_NOT_ALLOWED', 'tool_not_allowed');
+        if (finishedCalls.size >= MAX_FINISHED_CALLS) return violation(LIVE_CLOSE.INVALID_FRAME, 'TOOL_BUSY', 'tool_capacity_exceeded');
         pendingCalls.delete(frame.call_id);
+        finishedCalls.set(frame.call_id, name);
         return sendUpstream(frame);
       }
       case 'audio_end':
@@ -489,7 +493,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   }
 
   function refuseProviderTool(callId, name, code, message) {
-    if (pendingCalls.has(callId) || refusedToolCalls.has(callId) || cancelledCalls.has(callId)) return;
+    if (pendingCalls.has(callId) || refusedToolCalls.has(callId) || cancelledCalls.has(callId) || finishedCalls.has(callId)) return;
     if (refusedToolCalls.size >= MAX_TOOL_REFUSALS) {
       return finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'tool_capacity_exceeded', graceful: false });
     }
@@ -505,7 +509,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   }
 
   function deliverUpstreamFrame(out) {
-    if (out.denied) return refuseProviderTool(out.callId, out.name, out.denied, 'This tool was not negotiated for the Live session.');
+    if (out.denied) return refuseProviderTool(out.callId, out.name, out.denied, out.denied==='TOOL_INVALID_ARGS'?'Invalid or oversized native tool arguments. Check the function schema.':'This tool was not negotiated for the Live session.');
     if (out.binary) {
       outBytes += out.binary.length;
       if (enqueue(out.binary, true) && phase === 'open' && out.binary.length % 2 === 0) lastActivity = now();
@@ -515,7 +519,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     if (out.json.type === 'tool_call') {
       const { call_id, name } = out.json;
       // Do not overwrite an active call or send more than one refusal for an ID.
-      if (pendingCalls.has(call_id) || refusedToolCalls.has(call_id) || cancelledCalls.has(call_id)) return;
+      if (pendingCalls.has(call_id) || refusedToolCalls.has(call_id) || cancelledCalls.has(call_id) || finishedCalls.has(call_id)) return;
       if (pendingCalls.size >= MAX_PENDING_CALLS) {
         return refuseProviderTool(call_id, name, 'TOOL_BUSY', 'Live tool capacity is busy. This request was not run.');
       }
@@ -527,7 +531,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         if (!call) continue;
         pendingCalls.delete(id);
         cancelledCalls.set(id, call.name);
-        if (cancelledCalls.size > MAX_PENDING_CALLS) cancelledCalls.delete(cancelledCalls.keys().next().value);
+        if (cancelledCalls.size > MAX_FINISHED_CALLS) return finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode:'UPSTREAM_FAILED', status:'FAILED', reason:'tool_capacity_exceeded', graceful:false });
       }
     }
     const carriesText = (out.json.type === 'text' || out.json.type === 'transcript') && out.json.text.trim().length > 0;

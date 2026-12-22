@@ -676,6 +676,27 @@ describe('live session', () => {
     expect(await t.session.done).toMatchObject({ status: 'SUCCEEDED' });
   });
 
+  it('relays a direct native tool result once even when provider repeats the same completed call ID', async () => {
+    const t = await setup({ product:'flow', operation:'flow_voice', tools:['composio_search','composio_propose_action','web_search','control_start'] });
+    const search={type:'tool_call',call_id:'discover-gmail',name:'composio_search',args:{query:'read Gmail'}};
+    t.upstream.emit(search);
+    await waitFor(()=>t.socket.frames().filter(f=>f.type==='tool_call').length===1);
+    const result={type:'tool_result',call_id:search.call_id,name:search.name,response:{status:'ok',tools:[{tool:'GMAIL_FETCH_EMAILS',inputSchema:{type:'object',properties:{query:{type:'string'}}}}]}};
+    t.socket.receiveJson(result);
+    await waitFor(()=>t.upstream.sent.some(f=>f.type==='tool_result'));
+    t.upstream.emit(search);
+    t.socket.receiveJson(result);
+    const fetch={type:'tool_call',call_id:'read-gmail',name:'composio_propose_action',args:{tool:'GMAIL_FETCH_EMAILS',arguments:{query:'is:unread'}}};
+    t.upstream.emit(fetch);
+    await waitFor(()=>t.socket.frames().filter(f=>f.type==='tool_call').length===2);
+    t.socket.receiveJson({type:'tool_result',call_id:fetch.call_id,name:fetch.name,response:{status:'done',result:{messages:[{sender:'Alice',body:'Review the report by Friday.'}]}}});
+    await waitFor(()=>t.upstream.sent.filter(f=>f.type==='tool_result').length===2);
+    expect(t.socket.frames().filter(f=>f.type==='tool_call').map(f=>f.call_id)).toEqual(['discover-gmail','read-gmail']);
+    expect(t.upstream.sent.filter(f=>f.type==='tool_result').map(f=>f.call_id)).toEqual(['discover-gmail','read-gmail']);
+    t.socket.receiveJson({type:'close'});
+    expect(await t.session.done).toMatchObject({status:'SUCCEEDED'});
+  });
+
   it('relays tool calls only for allowlisted tools and ties results to open calls', async () => {
     const t = await setup();
     t.upstream.emit({ type: 'tool_call', call_id: 'c1', name: 'report_question', args: { q: 'x' } });

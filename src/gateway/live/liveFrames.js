@@ -7,6 +7,20 @@ const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const IMAGE_MIME = new Set(['image/jpeg', 'image/png']);
 const MAX_TOKEN_CHARS = 8192;
 const MAX_TEXT_CHARS = 32_768;
+const NATIVE_FLOW_TOOLS = new Set(['composio_search','composio_propose_action','web_search','control_start']);
+const NATIVE_ARGS_BYTES = 8 * 1024;
+const NATIVE_RESULT_BYTES = 32 * 1024;
+function nativeArgsValid(name, args) {
+  if (!NATIVE_FLOW_TOOLS.has(name)) return true;
+  if (Buffer.byteLength(JSON.stringify(args),'utf8') > NATIVE_ARGS_BYTES) return false;
+  const text = (v,max) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+  if (name === 'composio_search') return exactKeys(args,['query']) && text(args.query,200) && args.query.trim().length >= 2;
+  if (name === 'web_search') return exactKeys(args,['query']) && text(args.query,300);
+  if (name === 'control_start') return exactKeys(args,['mode','goal']) && ['browser','desktop'].includes(args.mode) && text(args.goal,1000);
+  return exactKeys(args,['tool','arguments','summary']) && typeof args.tool === 'string' &&
+    /^[A-Z][A-Z0-9_]{1,119}$/.test(args.tool) && !args.tool.startsWith('COMPOSIO_') && isPlain(args.arguments) &&
+    (args.summary === undefined || typeof args.summary === 'string' && args.summary.length <= 200);
+}
 
 const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value) &&
   [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -65,6 +79,7 @@ export function parseClientControlFrame(text, { maxMessageBytes, maxCleanupSyste
     case 'tool_result':
       if (!exactKeys(frame, ['type', 'call_id', 'name', 'response']) || !ID.test(frame.call_id ?? '') ||
           !NAME.test(frame.name ?? '') || !isPlain(frame.response)) return bad;
+      if (NATIVE_FLOW_TOOLS.has(frame.name) && Buffer.byteLength(JSON.stringify(frame.response),'utf8') > NATIVE_RESULT_BYTES) return { ok:false, code:'FRAME_TOO_LARGE' };
       return { ok: true, frame: { type: 'tool_result', call_id: frame.call_id, name: frame.name, response: frame.response } };
     case 'reauth':
       if (!exactKeys(frame, ['type', 'access_token']) || typeof frame.access_token !== 'string' ||
@@ -95,6 +110,7 @@ export function toClientFrame(frame, { maxMessageBytes, toolNames }) {
     case 'tool_call': {
       if (!ID.test(frame.call_id ?? '') || !NAME.test(frame.name ?? '') || !isPlain(frame.args)) return null;
       if (!toolNames.has(frame.name)) return { denied: 'TOOL_NOT_ALLOWED', callId: frame.call_id, name: frame.name };
+      if (!nativeArgsValid(frame.name,frame.args)) return { denied:'TOOL_INVALID_ARGS', callId:frame.call_id, name:frame.name };
       const json = { type: 'tool_call', call_id: frame.call_id, name: frame.name, args: frame.args };
       return Buffer.byteLength(JSON.stringify(json)) <= maxMessageBytes ? { json } : null;
     }

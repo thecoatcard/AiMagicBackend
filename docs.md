@@ -262,7 +262,7 @@ Common rules:
 | flow | `flow_command` | generate | `text_fast` | none |
 | flow | `flow_control` | generate | `text_fast` | none |
 | flow | `flow_live` | live | `live_stt` | none |
-| flow | `flow_voice` | live | `live_voice` | `flow_delegate` (optional) |
+| flow | `flow_voice` | live | `live_voice` | `composio_search`, `composio_propose_action`, `web_search`, `control_start` (optional fixed subset); legacy `flow_delegate` |
 | interview | `interview_chat` | stream | `text_fast` | none |
 | interview | `interview_answer` | generate | `text_fast` | none |
 | interview | `interview_agent` | generate | `text_fast` | `google_search` |
@@ -548,7 +548,7 @@ Headers: `Authorization`, `Idempotency-Key`. Body (max 4 KB, no other fields):
 |---|---|---|
 | `operation` | string | yes. A live operation: `web_live`, `flow_live`, `flow_voice`, `interview_live`, `dictation_live` |
 | `model` | string | yes. `live_voice` or `live_stt` as listed by `/v1/ai/models` |
-| `tools` | string[] | Optional. `interview_live` accepts `report_question`. `coatcard_live` accepts `maya_chat`. `flow_voice` accepts `flow_delegate`. |
+| `tools` | string[] | Optional. `interview_live` accepts `report_question`. `coatcard_live` accepts `maya_chat`. `flow_voice` accepts the fixed native subset `composio_search`, `composio_propose_action`, `web_search`, `control_start`; `flow_delegate` remains legacy opt-in only. |
 
 Response `201`:
 

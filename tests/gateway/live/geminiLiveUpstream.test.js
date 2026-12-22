@@ -33,6 +33,27 @@ describe('geminiLiveUpstream', () => {
     }finally{await upstream.close();}
   });
 
+  it('sends a native BLOCKING Live function result by exact Gemini function ID, never as clientContent', async () => {
+    const messages=[];
+    const url=await startMockProvider(ws=>ws.on('message',raw=>{
+      const m=JSON.parse(raw.toString());messages.push(m);
+      if(m.setup){ws.send(JSON.stringify({setupComplete:{}}));return;}
+      if(m.toolResponse)ws.send(JSON.stringify({serverContent:{modelTurn:{parts:[{text:'Retrieved the actual report deadline.'}]},turnComplete:true}}));
+    }));
+    const declaration={name:'composio_propose_action',behavior:'BLOCKING',parametersJsonSchema:{type:'object',properties:{tool:{type:'string'},arguments:{type:'object',additionalProperties:true}},required:['tool','arguments']}};
+    const upstream=createGeminiLiveUpstream({url,credentialId:'fixture',getMaterial:async()=>SECRET,providerModel:'gemini-3.8-live',config:{responseModalities:['AUDIO'],toolDeclarations:[declaration]}});
+    try {
+      const frames=[];upstream.onFrame(frame=>frames.push(frame));await upstream.connect();
+      const response={status:'done',result:{body:'Reviewed status: due Friday'}};
+      await upstream.sendFrame({type:'tool_result',call_id:'native-email-42',name:'composio_propose_action',response});
+      const timeout=Date.now()+1000;while(!frames.some(f=>f.type==='turn_complete')&&Date.now()<timeout)await new Promise(r=>setTimeout(r,5));
+      expect(messages[0].setup.tools[0].functionDeclarations).toEqual([declaration]);
+      expect(messages[1]).toEqual({toolResponse:{functionResponses:[{id:'native-email-42',name:'composio_propose_action',response}]}});
+      expect(messages.some(m=>m.clientContent)).toBe(false);
+      expect(frames).toContainEqual({type:'text',text:'Retrieved the actual report deadline.'});
+    } finally {await upstream.close();}
+  });
+
   it('preserves explicit transcript completion, including a standalone provider marker', () => {
     for (const text of [undefined, 'final']) {
       const frames = mapProviderMessage({ serverContent: { inputTranscription: { text, finished: true } } });
