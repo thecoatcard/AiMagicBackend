@@ -169,7 +169,7 @@ describe('Decision routing status', () => {
   it('reports runtime flags and numeric process counters only to a non-impersonating owner', async () => {
     const app = Fastify();
     const decisionStatus = vi.fn().mockReturnValue({
-      gatewayHttpEnabled:true, routingEnabled:false, shadowEnabled:true,
+      gatewayHttpEnabled:true, routingEnabled:false, configuredEnabled:false,deploymentAllowed:true,defaultEnabled:true,settingAvailable:true,shadowEnabled:true,
       counters:{eligible:10,cacheHits:6,appliedReorders:2,cacheEntries:4,account:'private',prompt:'private',failed:-1,misses:NaN}
     });
     app.addHook('onRequest', async req => {
@@ -185,7 +185,7 @@ describe('Decision routing status', () => {
       expect(response.statusCode).toBe(200);
       expect(response.headers['cache-control']).toBe('no-store');
       expect(response.json()).toEqual({
-        decision_model:'gemini-decision-2',gateway_http_enabled:true,routing_enabled:false,shadow_enabled:true,
+        decision_model:'gemini-decision-2',gateway_http_enabled:true,routing_enabled:false,configured_enabled:false,deployment_allowed:true,default_enabled:true,setting_available:true,shadow_enabled:true,
         effective_mode:'shadow_only',stats_scope:'current_process_since_startup',
         counters:{eligible:10,cacheHits:6,appliedReorders:2,cacheEntries:4},counters_are_not_actual_model_served:true,
       });

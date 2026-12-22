@@ -77,6 +77,15 @@ function developerApiFlag(name) {
   return value === 'true';
 }
 
+// Default-on advisory routing; explicit deployment false is a safety kill
+// switch that the owner's runtime override can never widen.
+function decisionRoutingDeploymentAllowed() {
+  const value=process.env.GATEWAY_DECISION_ROUTING_ENABLED;
+  if(value===undefined||value==='')return true;
+  if(value!=='true'&&value!=='false')throw new Error('GATEWAY_DECISION_ROUTING_ENABLED must be "true" or "false"');
+  return value==='true';
+}
+
 const developerApiEnabled = developerApiFlag('DEVELOPER_API_ENABLED');
 const developerKeyPepper = process.env.DEVELOPER_KEY_PEPPER || null;
 if (developerApiEnabled && (!developerKeyPepper || developerKeyPepper.length < 32)) {
@@ -98,8 +107,8 @@ export const config = {
   legacyCredentialMode: legacyCredentialMode(),
   // Turns on the new /v1/ai/generate, stream and embed wiring. Off by default.
   gatewayHttpEnabled: gatewayHttpEnabled(),
-  // Decision 2 is advisory; activation requires a provider key with Decisions API access.
-  gatewayDecisionRoutingEnabled: developerApiFlag('GATEWAY_DECISION_ROUTING_ENABLED'),
+  // Deployment safety gate only. Runtime owner control is resolved separately.
+  gatewayDecisionRoutingEnabled: decisionRoutingDeploymentAllowed(),
   gatewayDecisionShadowEnabled: developerApiFlag('GATEWAY_DECISION_SHADOW_ENABLED'),
   // off = existing policy, shadow = count both, enforce = use the shared account balance.
   gatewaySharedPoolMode: gatewaySharedPoolMode(),

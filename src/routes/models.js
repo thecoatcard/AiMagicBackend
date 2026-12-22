@@ -15,16 +15,22 @@ import { modelRouting } from '../gateway/modelRouting.js';
 import { getGeminiCatalog } from '../services/geminiCatalog.js';
 import { config } from '../config.js';
 import { DECISION_MODEL, modelDecisionRanker } from '../gateway/modelDecisionRouting.js';
+import { getDecisionRoutingControl, setDecisionRoutingControl } from '../gateway/decisionRoutingControl.js';
 
 const DECISION_COUNTERS = Object.freeze([
   'eligible','cacheHits','misses','backgroundAttempts','accepted','abstained','failed',
-  'reordered','appliedReorders','cacheEntries','inFlight','backoffMs',
+  'reordered','appliedReorders','cacheEntries','inFlight','backoffMs','throttled','coldBaseline',
 ]);
 
-function defaultDecisionStatus() {
+async function defaultDecisionStatus() {
+  const control=await getDecisionRoutingControl();
   return {
     gatewayHttpEnabled: config.gatewayHttpEnabled === true,
-    routingEnabled: config.gatewayDecisionRoutingEnabled === true,
+    routingEnabled: control.enabled,
+    configuredEnabled:control.configuredEnabled,
+    deploymentAllowed:control.deploymentAllowed,
+    defaultEnabled:control.defaultEnabled,
+    settingAvailable:control.available,
     shadowEnabled: config.gatewayDecisionShadowEnabled === true,
     counters: modelDecisionRanker.snapshot?.() ?? modelDecisionRanker.status?.() ?? null,
   };
@@ -32,7 +38,7 @@ function defaultDecisionStatus() {
 
 
 export async function modelsRoutes(fastify, {
-  routing = modelRouting, catalog = getGeminiCatalog, decisionStatus = defaultDecisionStatus,
+  routing = modelRouting, catalog = getGeminiCatalog, decisionStatus = defaultDecisionStatus, decisionSet=setDecisionRoutingControl,
   knownModelNames = listKnownModelNames, activeFallbacks = getActiveFallbackModels, now = Date.now,
 } = {}) {
   // Only display names discovered through health records, never configuration,
@@ -53,37 +59,50 @@ export async function modelsRoutes(fastify, {
     return namesInFlight;
   }
   const owner = { preHandler: [requireOwner] };
-  // A read-only view of active settings and aggregate ranker behavior, not
-  // provider output or user content. Shadow recommendations never switch models.
-  fastify.get('/v1/models/gateway-routing/decision-status', {
-    preHandler: async (request, reply) => {
-      if (request.user?.impersonated || request.user?.supportSession)
-        return reply.code(403).send({ error: 'Forbidden: Owner only', code:'FORBIDDEN' });
-      return requireOwner(request, reply);
-    },
-  }, async (_request, reply) => {
-    reply.header('Cache-Control', 'no-store');
-    try {
-      const status = await decisionStatus();
-      const gatewayHttp = status?.gatewayHttpEnabled === true;
-      const routing = status?.routingEnabled === true;
-      const shadow = status?.shadowEnabled === true;
-      const counters = Object.fromEntries(DECISION_COUNTERS.flatMap(key => {
-        const value = status?.counters?.[key];
-        return Number.isSafeInteger(value) && value >= 0 ? [[key,value]] : [];
+  // Owner-only controls and numeric process counters; no provider/user data.
+  const decisionOwner=async(request,reply)=>{
+    if(request.user?.impersonated||request.user?.supportSession)return reply.code(403).send({error:'Forbidden: Owner only',code:'FORBIDDEN'});
+    return requireOwner(request,reply);
+  };
+  async function sendDecisionStatus(reply){
+    reply.header('Cache-Control','no-store');
+    try{
+      const status=await decisionStatus();
+      const gatewayHttp=status?.gatewayHttpEnabled===true;
+      const routing=status?.routingEnabled===true;
+      const shadow=status?.shadowEnabled===true;
+      const counters=Object.fromEntries(DECISION_COUNTERS.flatMap(key=>{
+        const value=status?.counters?.[key];
+        return Number.isSafeInteger(value)&&value>=0?[[key,value]]:[];
       }));
       return {
-        decision_model: DECISION_MODEL,
-        gateway_http_enabled: gatewayHttp,
-        routing_enabled: routing,
-        shadow_enabled: shadow,
-        effective_mode: !gatewayHttp ? 'gateway_disabled' : routing ? 'active_advisory' : shadow ? 'shadow_only' : 'deterministic',
-        stats_scope: 'current_process_since_startup',
-        counters: Object.keys(counters).length ? counters : null,
-        counters_are_not_actual_model_served: true,
+        decision_model:DECISION_MODEL,
+        gateway_http_enabled:gatewayHttp,
+        routing_enabled:routing,
+        configured_enabled:typeof status?.configuredEnabled==='boolean'?status.configuredEnabled:null,
+        deployment_allowed:status?.deploymentAllowed===true,
+        default_enabled:status?.defaultEnabled===true,
+        setting_available:status?.settingAvailable===true,
+        shadow_enabled:shadow,
+        effective_mode:!gatewayHttp?'gateway_disabled':routing?'active_advisory':shadow?'shadow_only':'deterministic',
+        stats_scope:'current_process_since_startup',
+        counters:Object.keys(counters).length?counters:null,
+        counters_are_not_actual_model_served:true,
       };
-    } catch {
-      return reply.code(503).send({ error:'Decision routing status temporarily unavailable' });
+    }catch{return reply.code(503).send({error:'Decision routing status temporarily unavailable'});}
+  }
+  fastify.get('/v1/models/gateway-routing/decision-status',{preHandler:decisionOwner},async(_request,reply)=>sendDecisionStatus(reply));
+  fastify.patch('/v1/models/gateway-routing/decision-status',{preHandler:decisionOwner,bodyLimit:1024},async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    const body=request.body;
+    // Manual shape validation avoids AJV coercing strings into booleans or
+    // silently dropping unexpected properties.
+    if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==1||!Object.hasOwn(body,'enabled')||typeof body.enabled!=='boolean')
+      return reply.code(400).send({error:'Provide enabled as a boolean',code:'INVALID_DECISION_SETTING'});
+    try{await decisionSet(body.enabled);return sendDecisionStatus(reply);}
+    catch(error){
+      if(error?.code==='DECISION_DEPLOYMENT_DISABLED')return reply.code(409).send({error:'Decision routing is disabled by the deployment safety switch.',code:error.code});
+      return reply.code(503).send({error:'Decision routing change could not be confirmed. Refresh before retrying.',code:'DECISION_SETTING_UNCONFIRMED'});
     }
   });
   fastify.get('/v1/models/gateway-routing', owner, async (_request, reply) => {

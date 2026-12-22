@@ -12,6 +12,9 @@ import { runScript } from './scripts.js';
 const CONFIG_KEY = 'system:config';
 const STAGING_KEY = '{system:config}:staging';
 const REVISION_FIELD = '__revision';
+export const DECISION_ROUTING_SETTING='gateway_decision_routing_enabled';
+const DECISION_READ_DEADLINE_MS=300;
+let decisionWrites=0,decisionWriteEpoch=0,decisionMinimumRevision=0,decisionUnconfirmed=false;
 const RESERVED_FIELDS = new Set(['_id', 'updated_at', 'revision', REVISION_FIELD]);
 
 // A failed staging write never deletes live settings. Both keys share one slot.
@@ -52,6 +55,8 @@ const DEFAULTS = {
   hivemind_enabled:        '1',
   // Queue based gateway fast path: '1' on for everyone, '0' off, '' follows GATEWAY_FAST_PATH.
   gateway_fast_path:       '',
+  // Default on, subordinate to the explicit deployment safety kill switch.
+  [DECISION_ROUTING_SETTING]: '1',
   // Per-product gateway token limit overrides (JSON object: { "web": 500000, "flow": 300000, ... }).
   // Absent/empty = use hardcoded defaults from capabilityPolicy.js.
   gateway_token_limits:    '',
@@ -64,7 +69,28 @@ const DEFAULTS = {
  * Get a single system config value from Redis.
  * Returns the DEFAULTS fallback if the key has never been set.
  */
+async function getDecisionRoutingSetting() {
+  if(decisionWrites||decisionUnconfirmed)throw configUnavailable();
+  let timer;
+  try{
+    // A missing hash after Redis loss is not the same as an absent owner
+    // override in a verified durable settings projection. Read both atomically.
+    const client=getRedis();
+    if(typeof client.status==='string'&&client.status!=='ready')throw configUnavailable();
+    const result=await Promise.race([
+      Promise.resolve().then(()=>client.hmget(CONFIG_KEY,REVISION_FIELD,DECISION_ROUTING_SETTING)),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(configUnavailable()),DECISION_READ_DEADLINE_MS);}),
+    ]);
+    const [revision,value]=Array.isArray(result)?result:[];
+    if(decisionWrites||decisionUnconfirmed||typeof revision!=='string'||!/^\d+$/.test(revision)||
+       !Number.isSafeInteger(Number(revision))||Number(revision)<decisionMinimumRevision||
+       ![null,'0','1'].includes(value))throw configUnavailable();
+    return value??'1';
+  }finally{clearTimeout(timer);}
+}
+
 export async function getSystemConfig(key) {
+  if(key===DECISION_ROUTING_SETTING)return getDecisionRoutingSetting();
   const value = await getRedis().hget(CONFIG_KEY, key);
   return value ?? DEFAULTS[key] ?? null;
 }
@@ -76,7 +102,7 @@ const RUNTIME_CONTROL_MAX_AGE_MS = 5_000;
 const PREFERENCE_MAX_STALE_MS = 30_000;
 const RUNTIME_CONTROLS = new Set([
   'maintenance_mode', 'generation_enabled', 'registration_enabled',
-  'developer_api_enabled', 'developer_api_public',
+  'developer_api_enabled', 'developer_api_public', DECISION_ROUTING_SETTING,
 ]);
 
 function configUnavailable(cause) {
@@ -152,7 +178,7 @@ async function publishSystemConfig(doc, redis) {
 }
 
 /** Save in MongoDB before projecting the committed revision into Redis. */
-export async function setSystemConfig(updates) {
+async function commitSettings(updates, decisionEpoch=null) {
   const fields = Object.entries(updates);
   if (!fields.length) return;
   if (fields.some(([key]) => RESERVED_FIELDS.has(key))) throw new TypeError('Reserved settings field');
@@ -163,13 +189,19 @@ export async function setSystemConfig(updates) {
     if (!committed || !Number.isSafeInteger(committed.revision) || committed.revision < 1) {
       throw new Error('System settings commit not acknowledged');
     }
+    if(decisionEpoch!==null)decisionMinimumRevision=Math.max(decisionMinimumRevision,committed.revision);
   } catch (cause) {
+    // A lost Mongo acknowledgement is ambiguous. Remain deterministic on
+    // this process until a later confirmed write or durable reconciliation.
+    if(decisionEpoch!==null)decisionUnconfirmed=true;
     throw Object.assign(new Error('Could not confirm that the settings were saved. Refresh before retrying.', { cause }), {
       statusCode: 503, code: 'SYSTEM_CONFIG_SAVE_UNCONFIRMED',
     });
   }
   try {
     await publishSystemConfig(committed, getRedis());
+    // Any previous ambiguous concurrent write remains fenced until canonical
+    // Mongo reconciliation confirms the latest revision.
     clearSystemConfigCache();
   } catch (cause) {
     throw Object.assign(new Error('Settings were saved but are not yet confirmed live. Refresh before retrying.', { cause }), {
@@ -177,12 +209,33 @@ export async function setSystemConfig(updates) {
     });
   }
 }
+export async function setSystemConfig(updates) {
+  // Runtime Decision control can only be changed by the dedicated owner
+  // endpoint, not by the generic administrative system-settings writer.
+  if(Object.hasOwn(updates,DECISION_ROUTING_SETTING))throw Object.assign(new Error('Use the owner Decision routing control'),{statusCode:403,code:'DECISION_CONTROL_ONLY'});
+  return commitSettings(updates);
+}
+export async function setDecisionRoutingSetting(enabled){
+  if(typeof enabled!=='boolean')throw new TypeError('Decision routing enabled must be boolean');
+  const epoch=++decisionWriteEpoch;
+  decisionWrites++;
+  clearSystemConfigCache();
+  try{return await commitSettings({[DECISION_ROUTING_SETTING]:enabled?'1':'0'},epoch);}
+  finally{decisionWrites--;clearSystemConfigCache();}
+}
 
 /** Recover the live projection from MongoDB on startup, failover, or reconciliation. */
 export async function loadSystemConfigFromDb(client) {
+  const epoch=decisionWriteEpoch;
   const doc = await getPersistentConfig('system');
   if (!doc) return false;
   await publishSystemConfig(doc, client || getRedis());
+  // Never clear a newer ambiguous mutation from an older concurrent sync.
+  if(epoch===decisionWriteEpoch&&!decisionWrites){
+    decisionUnconfirmed=false;
+    decisionMinimumRevision=Math.max(decisionMinimumRevision,doc.revision??0);
+    cache.delete(DECISION_ROUTING_SETTING);inflight.delete(DECISION_ROUTING_SETTING);
+  }
   return true;
 }
 

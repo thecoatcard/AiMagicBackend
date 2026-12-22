@@ -2,14 +2,14 @@ import { randomUUID } from 'node:crypto';
 import Redis from 'ioredis';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ redis: null, read: vi.fn() }));
+const state = vi.hoisted(() => ({ redis: null, read: vi.fn(), commit:vi.fn() }));
 vi.mock('../../src/redis/client.js', () => ({ getRedis: () => state.redis }));
 vi.mock('../../src/db/config.js', () => ({
   getPersistentConfig: state.read,
-  commitSystemConfigDelta: vi.fn(),
+  commitSystemConfigDelta: state.commit,
   initializeSystemConfig: vi.fn(),
 }));
-import { getAllSystemConfig, loadSystemConfigFromDb } from '../../src/redis/systemConfig.js';
+import { getAllSystemConfig, loadSystemConfigFromDb, getSystemConfigCached, clearSystemConfigCache, setDecisionRoutingSetting, DECISION_ROUTING_SETTING } from '../../src/redis/systemConfig.js';
 
 const fixture = process.env.TEST_SYSTEM_CONFIG_REDIS_URL;
 describe.skipIf(!fixture)('settings projection with disposable Redis', () => {
@@ -68,4 +68,26 @@ describe.skipIf(!fixture)('settings projection with disposable Redis', () => {
     expect(visible).not.toHaveProperty('__revision');
     expect(visible).toMatchObject({ generation_enabled: '0', maintenance_mode: '1' });
   });
+  it('publishes a Decision setting revision, refuses old snapshot recovery, and defaults only from a verified projection',async()=>{
+    const key=DECISION_ROUTING_SETTING;
+    await state.redis.del('system:config','{system:config}:staging');clearSystemConfigCache();
+    await expect(getSystemConfigCached(key)).rejects.toMatchObject({code:'SYSTEM_CONFIG_UNAVAILABLE'});
+    state.read.mockResolvedValueOnce({_id:'system',revision:20,maintenance_mode:'0'});
+    await loadSystemConfigFromDb();
+    expect(await getSystemConfigCached(key)).toBe('1');
+    state.commit.mockResolvedValueOnce({_id:'system',revision:21,maintenance_mode:'0',[key]:'0'});
+    await setDecisionRoutingSetting(false);
+    expect(await getSystemConfigCached(key)).toBe('0');
+    expect(await state.redis.hgetall('system:config')).toMatchObject({__revision:'21',[key]:'0'});
+    state.read.mockResolvedValueOnce({_id:'system',revision:20,[key]:'1'});
+    await loadSystemConfigFromDb();
+    expect(await getSystemConfigCached(key)).toBe('0');
+    // Simulate a lost/empty projection. Runtime must not silently default on.
+    await state.redis.del('system:config');clearSystemConfigCache();
+    await expect(getSystemConfigCached(key)).rejects.toMatchObject({code:'SYSTEM_CONFIG_UNAVAILABLE'});
+    state.read.mockResolvedValueOnce({_id:'system',revision:21,[key]:'0'});
+    await loadSystemConfigFromDb();
+    expect(await getSystemConfigCached(key)).toBe('0');
+  });
+
 });
