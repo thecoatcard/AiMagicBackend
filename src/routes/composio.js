@@ -24,6 +24,12 @@ function sessionSetupPending(claim) {
   });
 }
 
+// The installed @composio/core exposes ToolRouterSession.sessionId.
+function composioSessionId(session) {
+  const value = session?.sessionId ?? session?.id;
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
 function composioStatus(error) {
   for (const value of [error?.status, error?.statusCode, error?.response?.status]) {
     const status = typeof value === 'string' && /^\d{3}$/.test(value) ? Number(value) : value;
@@ -46,7 +52,7 @@ async function sessionFor(userId, sessions, sdk, handles) {
       throw sessionSetupPending(saved.setupClaim);
     }
     const cached = handles.get(userId);
-    if (cached && cached.expires > Date.now() && cached.session.id === saved?.sessionId) return cached;
+    if (cached && cached.expires > Date.now() && composioSessionId(cached.session) === saved?.sessionId) return cached;
     handles.delete(userId);
     if (saved?.sessionId) {
       try { return keepSession(handles, userId, await sdk.use(saved.sessionId)); }
@@ -79,19 +85,20 @@ async function sessionFor(userId, sessions, sdk, handles) {
         await sessions.updateOne(owned, { $unset: { setupClaim: '' } }, SESSION_WRITE).catch(() => {});
         throw err;
       }
-      throw sessionSetupPending(null);
+      throw Object.assign(sessionSetupPending(null), { setupStage: 'provider_create' });
     }
-    if (typeof created?.id !== 'string' || !created.id.trim()) throw sessionSetupPending(null);
+    const createdId = composioSessionId(created);
+    if (!createdId) throw Object.assign(sessionSetupPending(null), { setupStage: 'missing_session_identifier' });
 
-    const update = { $set: { sessionId: created.id, updatedAt: new Date() }, $unset: { setupClaim: '' } };
+    const update = { $set: { sessionId: createdId, updatedAt: new Date() }, $unset: { setupClaim: '' } };
     for (let save = 0; save < 2; save++) {
       const write = await sessions.updateOne(owned, update, SESSION_WRITE).catch(() => null);
       if (write?.acknowledged && write.matchedCount === 1) return keepSession(handles, userId, created);
       const current = await sessions.findOne({ _id: userId }, SESSION_READ).catch(() => null);
-      if (current?.sessionId === created.id && !current.setupClaim) return keepSession(handles, userId, created);
+      if (current?.sessionId === createdId && !current.setupClaim) return keepSession(handles, userId, created);
       if (current?.setupClaim?.id !== setupClaim.id) break;
     }
-    throw sessionSetupPending(null);
+    throw Object.assign(sessionSetupPending(null), { setupStage: 'persist_session' });
   }
   throw sessionSetupPending(null);
 }
@@ -198,11 +205,13 @@ export async function composioRoutes(fastify, { client: injectedClient,
     try { return await operation(); }
     catch (err) {
       if (err?.code === 'COMPOSIO_SESSION_PENDING') {
+        request.log.info({ code: err.code }, 'Composio session setup pending');
         return reply.header('Retry-After', '2').code(503).send({
           error: 'The connected-app session is still being prepared. Try again shortly.', code: err.code,
         });
       }
       if (err?.code === 'COMPOSIO_SESSION_UNCONFIRMED') {
+        request.log.warn({ code: err.code, stage: err.setupStage || 'existing_claim' }, 'Composio session setup unconfirmed');
         return reply.code(503).send({
           error: 'Connected-app setup could not be confirmed. Contact support before reconnecting.', code: err.code,
         });

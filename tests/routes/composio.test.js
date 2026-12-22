@@ -49,7 +49,7 @@ describe('Composio routes', () => {
     const execute = vi.fn();
     const toolbox = vi.fn(async () => ({ items: [{ slug: 'github', isNoAuth: false,
       connection: { isActive: true, connectedAccount: { id: 'fixture-github', status: 'ACTIVE' } } }] }));
-    const session = { id: 'fixed-github', proxyExecute, execute, toolkits: toolbox,
+    const session = { sessionId: 'fixed-github', proxyExecute, execute, toolkits: toolbox,
       search: async () => ({ success: true, results: [{ primaryToolSlugs: [tool] }] }) };
     const app = await appFor({ create: async () => session, use: async () => session,
       tools: { getRawComposioToolBySlug: async () => ({ slug: tool, inputParameters: { type: 'object' } }) } });
@@ -82,7 +82,7 @@ describe('Composio routes', () => {
     state.saved.clear();
     const account = 'fixture_account';
     const connectShadow = { requested: vi.fn(), status: vi.fn() };
-    const session = { id: 'fixture-connect', authorize: vi.fn(async () => ({
+    const session = { sessionId: 'fixture-connect', authorize: vi.fn(async () => ({
       id: account, status: 'INITIATED', redirectUrl: 'https://fixture.invalid/connect',
     })), toolkits: vi.fn(async () => ({ items: [{ slug: 'notion', isNoAuth: false,
       connection: { isActive: true, connectedAccount: { id: account, status: 'ACTIVE' } },
@@ -117,7 +117,7 @@ describe('Composio routes', () => {
       .mockRejectedValueOnce(Object.assign(new Error('private schema'), { name: 'ComposioToolSchemaInvalidError' }))
       .mockRejectedValueOnce(Object.assign(new Error('ambiguous connection'), { code: 'ECONNRESET' }));
     const reliabilityShadow = { observe: vi.fn() };
-    const session = { id: 'fixture-schema-signal', search: async () => ({ success: true, results: [{ primaryToolSlugs: [tool] }] }) };
+    const session = { sessionId: 'fixture-schema-signal', search: async () => ({ success: true, results: [{ primaryToolSlugs: [tool] }] }) };
     const app = await appFor({ create: async () => session, use: async () => session,
       tools: { getRawComposioToolBySlug: meta } }, { reliabilityShadow });
     const url = '/v1/composio/tool-schema?tool=' + tool;
@@ -155,7 +155,7 @@ describe('Composio routes', () => {
     const raw = { success: true, results: [{ primaryToolSlugs: [...names, "COMPOSIO_GET_TOOL_SCHEMAS"], relatedToolSlugs: [names[0]], executionGuidance: 'Synthetic provider prose' }],
       toolSchemas: { [names[0]]: { toolSlug: names[0], inputSchema: { type: 'object' }, description: 'Synthetic provider details' } },
       toolkitConnectionStatuses: [{ currentUserInfo: { sample: 'Synthetic connected account data' } }] };
-    const session = { id: 'fixture-search', search: vi.fn(async () => raw) };
+    const session = { sessionId: 'fixture-search', search: vi.fn(async () => raw) };
     const app = await appFor({ create: async () => session, use: async () => session });
     try {
       const modern = await app.inject('/v1/composio/search?q=read%20notes&view=compact');
@@ -179,7 +179,7 @@ describe('Composio routes', () => {
       .mockResolvedValueOnce({ slug: tool, inputParameters: { type: 'object', properties: Object.fromEntries(
         Array.from({ length: 25 }, (_, i) => [`p${i}`, { type: 'string', enum: [String(i).padEnd(450, 'a')] }])) } })
       .mockResolvedValueOnce({ slug: tool, inputParameters: { type: 'object', properties: { id: { unknownSchemaKeyword: true } } } });
-    const session = { id: 'fixture-schema', search: vi.fn(async () => ({ success: true, results: [{ primaryToolSlugs: [tool] }] })) };
+    const session = { sessionId: 'fixture-schema', search: vi.fn(async () => ({ success: true, results: [{ primaryToolSlugs: [tool] }] })) };
     const create = vi.fn(async () => session);
     const use = vi.fn(async () => session);
     const app = await appFor({ create, use, tools: { getRawComposioToolBySlug: metadata } });
@@ -221,7 +221,7 @@ describe('Composio routes', () => {
       observed.signal.addEventListener('abort', () => reject(observed.signal.reason), {once:true});
       check();
     }));
-    const session = {id:'abort-fixture-session', [kind]:provider};
+    const session = {sessionId:'abort-fixture-session', [kind]:provider};
     const get = vi.fn(), post = vi.fn();
     await composioRoutes({ addHook:vi.fn(), get, post }, { client:{create:vi.fn(async()=>session)} });
     const calls=kind==='search'?get.mock.calls:post.mock.calls;
@@ -261,7 +261,7 @@ describe('Composio routes', () => {
       { slug: 'contradictory', isNoAuth: false, connection: { isActive: true, connectedAccount: account('INITIATED') } },
       { slug: 'public', isNoAuth: true },
     ];
-    const session = { id: 'fixture-session', toolkits: vi.fn(async () => ({ items, cursor: 'keep-cursor', totalPages: 2 })) };
+    const session = { sessionId: 'fixture-session', toolkits: vi.fn(async () => ({ items, cursor: 'keep-cursor', totalPages: 2 })) };
     const app = await appFor({ create: vi.fn(async () => session) });
     try {
       const response = await app.inject({ url: '/v1/composio/toolkits' });
@@ -286,7 +286,7 @@ describe('Composio routes', () => {
     const cursor = '+/='.repeat(341) + 'x';
     const toolkits = vi.fn().mockResolvedValueOnce({ items: [], cursor, totalPages: 2 })
       .mockResolvedValueOnce({ items: [], cursor: null, totalPages: 2 });
-    const session = { id: 'fixture-session', toolkits };
+    const session = { sessionId: 'fixture-session', toolkits };
     const app = await appFor({ create: async () => session, use: async () => session });
     try {
       const first = await app.inject('/v1/composio/toolkits');
@@ -301,7 +301,7 @@ describe('Composio routes', () => {
     state.saved.clear();
     const oversized = 'A'.repeat(1025);
     const toolkits = vi.fn().mockResolvedValue({ items: [], cursor: oversized, totalPages: 2 });
-    const app = await appFor({ create: vi.fn(async () => ({ id: 'fixture-session', toolkits })) });
+    const app = await appFor({ create: vi.fn(async () => ({ sessionId: 'fixture-session', toolkits })) });
     try {
       const invalid = await app.inject('/v1/composio/toolkits?cursor=' + oversized);
       expect(invalid.statusCode).toBe(400);
@@ -320,7 +320,7 @@ describe('Composio routes', () => {
     const wanted = { slug: 'slack', isNoAuth: false, connection: { isActive: true, connectedAccount: { id: 'fixture-id', status: 'ACTIVE' } } };
     const toolkits = vi.fn().mockResolvedValueOnce({ items: [other], cursor: 'second', totalPages: 2 })
       .mockResolvedValueOnce({ items: [wanted], cursor: null, totalPages: 2 });
-    const sdk = { create: vi.fn(async () => ({ id: 'fixture-session', toolkits })) };
+    const sdk = { create: vi.fn(async () => ({ sessionId: 'fixture-session', toolkits })) };
     const app = await appFor(sdk);
     try {
       const response = await app.inject({ url: '/v1/composio/toolkit-status?toolkit=slack', headers: { 'x-test-user': 'b@example.com' } });
@@ -343,7 +343,7 @@ describe('Composio routes', () => {
       .mockResolvedValueOnce({ items: [], cursor: 'b', totalPages: 4 })
       .mockResolvedValueOnce({ items: [], cursor: 'c', totalPages: 4 })
       .mockRejectedValueOnce(Object.assign(new Error('fixture quota limit'), { status: 429 }));
-    const session = { id: 'fixture-session', toolkits };
+    const session = { sessionId: 'fixture-session', toolkits };
     const app = await appFor({ create: vi.fn(async () => session), use: vi.fn(async () => session) });
     try {
       const read = () => app.inject({ url: '/v1/composio/toolkit-status?toolkit=gmail' });
@@ -369,7 +369,7 @@ describe('Composio routes', () => {
       timeout.abort();
       return { items: [{ slug: 'github', isNoAuth: false, connection: { isActive: true, connectedAccount: { id: 'fixture-id', status: 'ACTIVE' } } }] };
     });
-    const app = await appFor({ create: async () => ({ id: 'fixture-session', toolkits }) });
+    const app = await appFor({ create: async () => ({ sessionId: 'fixture-session', toolkits }) });
     try {
       const response = await app.inject({ url: '/v1/composio/toolkit-status?toolkit=github' });
       expect(response.json()).toEqual({ toolkit: 'github', connectionState: 'unknown' });
@@ -382,7 +382,7 @@ describe('Composio routes', () => {
     state.saved.clear();
     let item = { slug: 'github', isNoAuth: false, connection: { isActive: true, connectedAccount: { id: 'account-old', status: 'ACTIVE' } } };
     const toolkits = vi.fn(async () => ({ items: item ? [item] : [], cursor: null }));
-    const session = { id: 'fixture-session', toolkits };
+    const session = { sessionId: 'fixture-session', toolkits };
     const remove = vi.fn(async () => ({}));
     const app = await appFor({ create: vi.fn(async () => session), use: vi.fn(async () => session), connectedAccounts: { delete: remove } });
     try {
@@ -409,7 +409,7 @@ describe('Composio routes', () => {
   it.each([false, true])('lets only one replica start a session (stale session: %s)', async stale => {
     state.saved.clear();
     if (stale) state.saved.set('aimagic_user-a', { sessionId: 'old-session' });
-    const session = { id: 'session-shared', toolkits: async () => ({ items: [] }) };
+    const session = { sessionId: 'session-shared', toolkits: async () => ({ items: [] }) };
     let release;
     let started;
     const didStart = new Promise(resolve => { started = resolve; });
@@ -430,6 +430,8 @@ describe('Composio routes', () => {
       expect(waiting.json().code).toBe('COMPOSIO_SESSION_PENDING');
       release(session);
       expect((await answer).statusCode).toBe(200);
+      expect(state.saved.get('aimagic_user-a')).toMatchObject({ sessionId: 'session-shared' });
+      expect(state.saved.get('aimagic_user-a').setupClaim).toBeUndefined();
       expect((await second.inject(route)).statusCode).toBe(200);
       expect(create).toHaveBeenCalledOnce();
       expect(use).toHaveBeenLastCalledWith('session-shared');
@@ -452,7 +454,7 @@ describe('Composio routes', () => {
   it('recovers an acknowledged-by-storage session when the save response disappears', async () => {
     state.saved.clear();
     state.loseFinishAck = true;
-    const session = { id: 'session-saved', toolkits: async () => ({ items: [] }) };
+    const session = { sessionId: 'session-saved', toolkits: async () => ({ items: [] }) };
     const create = vi.fn(async () => session);
     const use = vi.fn(async () => session);
     const first = await appFor({ create, use });
@@ -467,7 +469,7 @@ describe('Composio routes', () => {
 
   it('lets the next request recover after a definite broker quota rejection', async () => {
     state.saved.clear();
-    const session = { id: 'session-after-rejection', toolkits: async () => ({ items: [] }) };
+    const session = { sessionId: 'session-after-rejection', toolkits: async () => ({ items: [] }) };
     const create = vi.fn().mockRejectedValueOnce(Object.assign(new Error('Fixture quota'), { status: 429 })).mockResolvedValueOnce(session);
     const first = await appFor({ create });
     try {
@@ -479,8 +481,8 @@ describe('Composio routes', () => {
 
   it('uses verified account ID, reuses session, and keeps accounts isolated', async () => {
     state.saved.clear();
-    const session = { id: 'session-a', toolkits: vi.fn(async () => ({ items: [{ slug: 'gmail', name: 'Gmail', connection: { isActive: true, connectedAccount: { id: 'account-a' } } }], cursor: null, totalPages: 1 })), search: vi.fn(async () => ({ results: ['GMAIL_FETCH_EMAILS'] })), authorize: vi.fn(async () => ({ id: 'link-1', redirectUrl: 'https://connect.composio.dev/link/1', status: 'INITIATED' })), execute: vi.fn(async () => ({ resultType: 'completed', data: 'ok' })) };
-    const sdk = { create: vi.fn(async (id) => ({ ...session, id: `session-${id}` })), use: vi.fn(async () => session), connectedAccounts: { delete: vi.fn(async () => ({})) }, tools: { getRawComposioToolBySlug: vi.fn(async () => ({ version: 'v1', tags: ['readOnlyHint'] })) } };
+    const session = { sessionId: 'session-a', toolkits: vi.fn(async () => ({ items: [{ slug: 'gmail', name: 'Gmail', connection: { isActive: true, connectedAccount: { id: 'account-a' } } }], cursor: null, totalPages: 1 })), search: vi.fn(async () => ({ results: ['GMAIL_FETCH_EMAILS'] })), authorize: vi.fn(async () => ({ id: 'link-1', redirectUrl: 'https://connect.composio.dev/link/1', status: 'INITIATED' })), execute: vi.fn(async () => ({ resultType: 'completed', data: 'ok' })) };
+    const sdk = { create: vi.fn(async (id) => ({ ...session, sessionId: `session-${id}` })), use: vi.fn(async () => session), connectedAccounts: { delete: vi.fn(async () => ({})) }, tools: { getRawComposioToolBySlug: vi.fn(async () => ({ version: 'v1', tags: ['readOnlyHint'] })) } };
     const app = await appFor(sdk);
     try {
       const first = await app.inject({ url: '/v1/composio/toolkits' });
