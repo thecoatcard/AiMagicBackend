@@ -1,4 +1,5 @@
 import Ajv from 'ajv';
+import { FLOW_SCHEDULED_NEWS_SCOPE, researchScheduledIndiaNews } from './flowScheduledNews.js';
 import { getDb } from '../db/client.js';
 import { getUser } from '../db/users.js';
 import { exactComposioSchema } from '../routes/composioDiscovery.js';
@@ -32,9 +33,9 @@ const unavailable = () => fault('FLOW_SCHEDULED_UNAVAILABLE',
 const reviewRequired = () => fault('FLOW_SCHEDULED_REVIEW_REQUIRED',
   'This scheduled task cannot run unattended. Use the app to review the action. No mail was changed.');
 
-function isExactScope(scope) {
-  return plain(scope) && Object.keys(scope).length === Object.keys(FLOW_SCHEDULED_GMAIL_SCOPE).length
-    && Object.entries(FLOW_SCHEDULED_GMAIL_SCOPE).every(([key,value]) => own(scope,key) && scope[key] === value);
+function isExactScope(scope,expected=FLOW_SCHEDULED_GMAIL_SCOPE) {
+  return plain(scope) && Object.keys(scope).length === Object.keys(expected).length
+    && Object.entries(expected).every(([key,value]) => own(scope,key) && scope[key] === value);
 }
 function validOwner(accountId,email) {
   return typeof accountId === 'string' && OWNER_ID.test(accountId)
@@ -189,7 +190,7 @@ function summarizeMessages(data,now) {
 const defaultEnabled = () => process.env.FLOW_SCHEDULED_TASKS_ENABLED==='true';
 export function createFlowScheduledExecutor({
   enabled=defaultEnabled, getAccount=(email)=>getUser(email,{authOnly:true}), getDatabase=getDb,
-  getSdk=composio, now=Date.now,
+  getSdk=composio, now=Date.now, fetchImpl=globalThis.fetch,
 }={}) {
   async function resolveConnection({accountId,accountEmail,signal}) {
     checkAbort(signal);
@@ -243,6 +244,18 @@ export function createFlowScheduledExecutor({
     const combined=signal?AbortSignal.any([signal,timeout]):timeout;
     try {
       if(!enabled())throw fault('FLOW_SCHEDULED_DISABLED','Cloud scheduled tasks are disabled.');
+      if(isExactScope(task?.scope,FLOW_SCHEDULED_NEWS_SCOPE)){
+        if(!validOwner(task.accountId,task.accountEmail)||task.connectionId!=null)throw reviewRequired();
+        await checkLease(assertLease,combined);
+        const account=await getAccount(task.accountEmail);
+        if(!account||account.status!=='active'||String(account._id)!==task.accountId||String(account.email).toLowerCase()!==task.accountEmail)throw reviewRequired();
+        await checkLease(assertLease,combined);
+        let result;
+        try{result=await researchScheduledIndiaNews({signal:combined,now:now(),fetchImpl});}
+        catch{checkAbort(combined);result={status:'failed',summary:'The public news feeds could not be verified.',error:'FLOW_SCHEDULED_NEWS_UNAVAILABLE',retryable:true};}
+        await checkLease(assertLease,combined);
+        return result;
+      }
       validateScopedTask(task);
       await checkLease(assertLease,combined);
       const context=await resolveConnection({accountId:task.accountId,accountEmail:task.accountEmail,signal:combined});
