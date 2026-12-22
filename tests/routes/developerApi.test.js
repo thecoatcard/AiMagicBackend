@@ -22,7 +22,7 @@ const mocks = vi.hoisted(() => ({
     lease: vi.fn(), material: vi.fn(), release: vi.fn(), select: vi.fn(),
     selectCached: vi.fn(), cachedMaterial: vi.fn(), blockApi: vi.fn(), drop: vi.fn(),
   },
-  redis: null, mongoDb: null, quotaRedis: null, systemConfig: {}, routingRead: vi.fn(async () => ({})),
+  redis: null, mongoDb: null, quotaRedis: null, systemConfig: {}, apiRouting: null, routingRead: vi.fn(async () => ({})),
   quarantineKey: vi.fn(), rateCheck: vi.fn(),
 }));
 vi.mock('../../src/db/client.js', async original => {
@@ -32,6 +32,7 @@ vi.mock('../../src/db/client.js', async original => {
 vi.mock('../../src/redis/client.js', async original => ({
   ...await original(), getRedis: () => mocks.quotaRedis ?? mocks.redis ?? {
     status: 'end', hget: async (_hash, field) => mocks.systemConfig[field] ?? null,
+    hmget: async (_hash, ...fields) => fields.map(field => mocks.systemConfig[field] ?? null),
   },
 }));
 vi.mock('../../src/gateway/fast/fastStore.js', async original => {
@@ -45,8 +46,9 @@ vi.mock('../../src/gateway/fast/fastStore.js', async original => {
 vi.mock('../../src/gateway/fast/keyRing.js', async original => ({ ...await original(), keyRing: mocks.ring }));
 vi.mock('../../src/gateway/modelRouting.js', async original => {
   const actual = await original();
-  const routing = actual.createRoutingStore({ collection: async () => ({ findOne: mocks.routingRead }) });
-  return { ...actual, getApiAssignedModel: routing.getApiAssignedModel };
+  const routing = () => mocks.apiRouting ??= actual.createRoutingStore({ collection: async () => ({ findOne: mocks.routingRead }) });
+  return { ...actual, getApiAssignedModel: (...args) => routing().getApiAssignedModel(...args),
+    getApiTextRouting: (...args) => routing().getApiTextRouting(...args) };
 });
 vi.mock('../../src/db/credentials.js', async original => ({
   ...await original(), quarantineCredential: mocks.quarantineKey,
@@ -178,6 +180,11 @@ beforeAll(async () => {
 beforeEach(() => {
   clearSystemConfigCache();
   mocks.systemConfig = {};
+  // Reset the real store instance between independent fixtures, rather than
+  // accidentally satisfying the held-cold-read test from another test's cache.
+  mocks.apiRouting = null;
+  mocks.routingRead.mockReset().mockResolvedValue({});
+  mocks.quarantineKey.mockReset();
   ready = true;
   config.developerApiEnabled = true;
   lookupKey.mockClear();
@@ -547,8 +554,13 @@ describe('Developer API production cache reads', () => {
       expect(result.statusCode).toBe(200);
       expect(result.json().choices[0].message.content).toBe('retried');
       expect(mocks.routingRead).toHaveBeenCalledOnce();
+      expect(mocks.routingRead.mock.results[0].value).toBe(routing.promise);
       expect(mocks.quarantineKey).toHaveBeenCalledExactlyOnceWith(credentialId, 'KEY_INVALID', { operationId: expect.any(String) });
+      expect(mocks.quarantineKey.mock.results[0].value).toBe(quarantine.promise);
       expect(generateContent).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(generateContent).mock.calls.map(([key]) => key)).toEqual([
+        'test-provider-material-' + credentialId, 'test-provider-material-' + secondId,
+      ]);
     } finally {
       routing.resolve({});
       quarantine.resolve(true);

@@ -134,6 +134,8 @@ describe('owner-approved Decision import pool',()=>{
       const first=rank.mock.lastCall[1]; expect(first).toHaveLength(8); expect(first.slice(0,5)).toEqual(bases);
       expect(first.slice(5).every(id=>healthy.includes(id))).toBe(true);
       clock.mockReturnValue(real+300000);
+      // Keep the same eligible universe: model demotion is only 30s.
+      markModelFailed(a);
       await wiring.prepare(context());
       expect(rank.mock.lastCall[1].slice(5)).not.toEqual(first.slice(5));
     } finally { clock.mockRestore(); }
@@ -160,6 +162,25 @@ describe('owner-approved Decision import pool',()=>{
     await dispatch(await wiring.prepare(context()));
     expect(generated()).toEqual([primary]);
     expect(recordAppliedReorder).not.toHaveBeenCalled();
+  });
+
+  it('still quarantines a real provider 401 if Decision is switched off before recovery',async()=>{
+    let enabled=true, removed=false;
+    const quarantineKey=vi.fn(async()=>true);
+    const ring={drop:vi.fn(()=>{removed=true;}),blockApi:vi.fn()};
+    const wiring=make({decisionRanker:{rank:(_route,models)=>[...models].reverse()},isDecisionEnabled:async()=>enabled,
+      quarantineKey,ring,selectCredential:async()=>removed?alternate:credentialId});
+    vi.mocked(generateContent).mockResolvedValueOnce({status:401,data:{}});
+    const prepared=await wiring.prepare(context());
+    const bad=await dispatch(prepared);
+    expect(bad).toMatchObject({status:'FAILED',providerStatus:401,providerErrorClass:'KEY_INVALID',retryable:true});
+    enabled=false;
+    const fallback=await prepared.retry({...bad,credentialId});
+    expect(quarantineKey).toHaveBeenCalledExactlyOnceWith(credentialId,'KEY_INVALID',{operationId:expect.any(String)});
+    expect(ring.drop).toHaveBeenCalledExactlyOnceWith(credentialId);
+    expect(fallback.credentialId).toBe(alternate);
+    await dispatch(fallback);
+    expect(generated()).toEqual([imported,primary]);
   });
 
   it('blocks actual imported dispatch after toggle, then recovers on baseline without replaying imported candidate',async()=>{
