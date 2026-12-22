@@ -89,6 +89,8 @@ export async function composioRoutes(fastify, { client: injectedClient } = {}) {
       if (handle && handles.get(key) === handle) handles.delete(key);
       const status = composioStatus(err);
       request.log.error({ status, name: err?.name }, 'Composio request failed');
+      if (status === 401)
+        return reply.code(502).send({ error: 'Composio authentication failed', code: 'COMPOSIO_AUTH' });
       if (status === 429 || /quota|limit exceeded/i.test(err?.message ?? ''))
         return reply.code(429).send({ error: 'Composio usage limit reached. Try again when the plan resets.', code: 'COMPOSIO_LIMIT' });
       return reply.code(502).send({ error: 'Composio is temporarily unavailable', code: 'COMPOSIO_ERROR' });

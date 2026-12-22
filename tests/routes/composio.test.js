@@ -117,6 +117,7 @@ describe('Composio routes', () => {
 
   it.each([
     [{ response: { status: 429 } }, 429, 'COMPOSIO_LIMIT'],
+    [{ status: 401 }, 502, 'COMPOSIO_AUTH'],
     [{ response: { status: 500 } }, 502, 'COMPOSIO_ERROR'],
     [{ status: 403, response: { status: 404 } }, 502, 'COMPOSIO_ERROR'],
     [{}, 502, 'COMPOSIO_ERROR'],
