@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 let redis;
+const fixture = vi.hoisted(() => ({ model: null, receipts: new Map() }));
 vi.mock('../../src/redis/client.js', () => ({
   getRedis: () => redis, redisEvents: { on() {}, off() {} },
 }));
@@ -12,11 +13,39 @@ vi.mock('../../src/db/apiKeys.js', () => ({
   incrementApiKeyStats: vi.fn(async () => {}),
 }));
 vi.mock('../../src/db/config.js', () => ({
-  savePersistentConfig: vi.fn(async () => {}), getPersistentConfig: vi.fn(async () => null),
+  savePersistentConfig: vi.fn(async () => {}),
+  getPersistentConfig: vi.fn(async key => key === 'models' ? fixture.model : null),
+  compareAndSetFallbackModels: vi.fn(async (revision, snapshot) => {
+    if (revision !== fixture.model?.revision) return null;
+    fixture.model = { ...snapshot, revision: (revision ?? 0) + 1 };
+    return fixture.model;
+  }),
 }));
 vi.mock('../../src/db/users.js', () => ({
   getUser: vi.fn(async () => ({ plan: 'free', limits: {} })),
   incrementUserUsage: vi.fn(), decrementUserUsage: vi.fn(),
+}));
+// This suite exercises real Redis windows, while modeling the Mongo receipt
+// lifecycle independently. Actual Mongo receipt transactions are covered by
+// userConcurrency.mongo.test.js with its disposable replica set.
+vi.mock('../../src/db/legacyUsageReceipts.js', () => ({
+  chargeLegacyUsage: vi.fn(async ({ id, email, count, window }) => {
+    if (fixture.receipts.has(id)) throw new Error('Unexpected repeated fixture admission');
+    fixture.receipts.set(id, { _id: id, account_email: email, count, window, state: 'charged' });
+    return true;
+  }),
+  stageLegacyUsageRefund: vi.fn(async (id, email) => {
+    const receipt = fixture.receipts.get(id);
+    if (!receipt || receipt.account_email !== email || receipt.state === 'settled') return null;
+    receipt.state = 'refund_pending';
+    return receipt;
+  }),
+  finishLegacyRefund: vi.fn(async (id, outcome) => {
+    const receipt = fixture.receipts.get(id);
+    if (receipt?.state !== 'refund_pending') throw new Error('Unexpected fixture receipt state');
+    receipt.redis_credit = outcome;
+    receipt.state = 'settled';
+  }),
 }));
 vi.mock('../../src/redis/systemConfig.js', () => ({
   getDefaultPerMin: async () => 30, getPlanDailyLimit: async () => 300,
@@ -77,19 +106,24 @@ describe.skipIf(!runtime)('real isolated Redis model and credential pools', () =
   it('does not refund a different rate window after the original counters rotate', async () => {
     const email = randomUUID() + '@example.test';
     const request = () => ({ user: { email, role: 'user' } });
-    const reply = { status: vi.fn() };
+    const reply = { status: vi.fn().mockReturnThis(), send: vi.fn() };
     const original = request(), current = request();
     await checkUserRateLimit(original, reply);
     const min = 'rate:' + email + ':min', day = 'rate:' + email + ':day';
     await redis.rename(min, min + ':previous');
     await redis.rename(day, day + ':previous');
     await checkUserRateLimit(current, reply);
+    expect(original.legacyQuotaWindow.usageReceiptId).toMatch(/^[a-f0-9]{64}$/);
+    expect(current.legacyQuotaWindow.usageReceiptId).toMatch(/^[a-f0-9]{64}$/);
+    expect(current.legacyQuotaWindow.usageReceiptId).not.toBe(original.legacyQuotaWindow.usageReceiptId);
     await refundQuota(email, 1, original.legacyQuotaWindow);
     expect(await redis.mget(min, day)).toEqual(['1', '1']);
     await refundQuota(email, 1, current.legacyQuotaWindow);
     expect(await redis.mget(min, day)).toEqual(['0', '0']);
     expect(await redis.ttl(min)).toBeGreaterThan(0);
     expect(reply.status).not.toHaveBeenCalled();
+    expect(fixture.receipts.get(original.legacyQuotaWindow.usageReceiptId).state).toBe('settled');
+    expect(fixture.receipts.get(current.legacyQuotaWindow.usageReceiptId).state).toBe('settled');
   });
 
   it('preserves a pending stream entry when a dead-letter write fails', async () => {

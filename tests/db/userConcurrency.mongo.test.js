@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { config } from '../../src/config.js';
 import { GridFSBucket, MongoClient, ObjectId } from 'mongodb';
 import { Readable } from 'node:stream';
 import { credentialMatchesAccount } from '../../src/auth/credentialIdentity.js';
@@ -22,14 +23,17 @@ vi.mock('../../src/db/client.js', () => ({ getDb: () => db }));
 
 const uri = process.env.GATEWAY_TEST_MONGO_URL;
 describe.skipIf(!uri)('account changes with disposable MongoDB', () => {
+  const originalPepper = config.developerKeyPepper;
   beforeAll(async () => {
     const url = new URL(uri);
     if (url.hostname !== '127.0.0.1' || !url.port) throw new Error('Use a dedicated loopback MongoDB fixture');
     client = await new MongoClient(uri).connect();
     db = client.db('account_test_' + randomUUID());
+    config.developerKeyPepper = randomBytes(48).toString('base64url');
     await ensureUserIndexes();
   });
   afterAll(async () => {
+    config.developerKeyPepper = originalPepper;
     await db?.dropDatabase();
     await client?.close();
   });
@@ -241,8 +245,10 @@ describe.skipIf(!uri)('account changes with disposable MongoDB', () => {
 
   it('allows one Composio session create across two servers using real MongoDB', async () => {
     const email = 'mongo-composio@example.invalid';
-    await db.collection('users').insertOne({ email, plan: 'free' });
-    const session = { id: 'mocked-shared-session', toolkits: async () => ({ items: [] }) };
+    const { insertedId } = await db.collection('users').insertOne({ email, plan: 'free' });
+    const owner = `aimagic_${insertedId.toString()}`;
+    // SDK 0.33 independently supplies the owner and explicit private policy.
+    const session = { sessionId: 'mocked-owned-session', config: { user_id: owner, instant: false }, toolkits: async () => ({ items: [], cursor: null }) };
     const ready = Promise.withResolvers();
     const started = Promise.withResolvers();
     const create = vi.fn(() => { started.resolve(); return ready.promise; });
@@ -264,7 +270,8 @@ describe.skipIf(!uri)('account changes with disposable MongoDB', () => {
       ready.resolve(session);
       expect((await initializing).statusCode).toBe(200);
       expect((await second.inject(route)).statusCode).toBe(200);
-      expect(create).toHaveBeenCalledOnce();
+      expect(create).toHaveBeenCalledExactlyOnceWith(owner, { instant: false }, expect.objectContaining({ maxRetries: 0 }));
+      expect(use).toHaveBeenCalledExactlyOnceWith(session.sessionId, undefined, expect.objectContaining({ maxRetries: 0 }));
     } finally { ready.resolve(session); await Promise.all([first.close(), second.close()]); }
   });
 
