@@ -82,6 +82,15 @@ describe('createGeminiStreamDispatch()', () => {
     expect(sink.delta).not.toHaveBeenCalled();
   });
 
+  it('never replays a confirmed empty tool declaration turn as plain-text recovery', async () => {
+    stores.stream.mockResolvedValue({ status:200, bodyStream:upstreamWith(line([], { finishReason:'STOP' })) });
+    const sink = makeSink();
+    const dispatch = createGeminiStreamDispatch({ ...settings, request:{ functionDeclarations:[
+      { name:'run_app_tool', description:'fixture', parameters:{type:'object'} } ] } })(sink);
+    expect(await dispatch({requestId,credentialId,signal:new AbortController().signal})).toEqual({status:'FAILED',usage:null});
+    expect(sink.start).not.toHaveBeenCalled();
+  });
+
   it.each([
     [['{"first":', 'true}'], 'STOP', false, 'valid'],
     [['{bad}'], 'STOP', false, 'invalid'],

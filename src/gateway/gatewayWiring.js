@@ -71,6 +71,17 @@ export function estimateTokens(profile, input) {
   return Math.max(1, Math.ceil(bytes / 3) + images + files + output);
 }
 
+function decisionContextSize(context) {
+  // Size is a coarse context-capacity hint, never a difficulty/quality score.
+  const length = value => typeof value === 'string' ? value.length : 0;
+  let chars = length(context.text) + length(context.systemInstruction);
+  for (const turn of context.history ?? []) {
+    if (chars > 16_384) return 'long';
+    chars += length(turn.text);
+  }
+  return chars > 16_384 ? 'long' : chars > 2_048 ? 'medium' : 'short';
+}
+
 // Extended contract fields (everything but `text`) plus the named tools.
 function requestExtras(input, profile) {
   const { text, ...extras } = input.input;
@@ -144,13 +155,17 @@ export function createGatewayWiring({
     }
   }
 
-  async function common({ user, profile, input, fastPathEnabled }) {
-    if (input.tools?.some(name => !isMappedTool(name))) return null;
+  function canPrepare({ input, signal }) {
+    return !signal?.aborted && !input.tools?.some(name => !isMappedTool(name));
+  }
+
+  async function common({ user, profile, input, fastPathEnabled, signal }) {
+    if (!canPrepare({ input, signal })) return null;
     const [credentialId, overrides] = await Promise.all([
       pick(user, { product: user.product }, fastPathEnabled),
       getTokenLimitOverrides(),
     ]);
-    if (!credentialId) return null;
+    if (!credentialId || signal?.aborted) return null;
     const tokenLimit = overrides?.[user.product] ?? profile.limits.tokens;
     return {
       credentialId,
@@ -164,19 +179,26 @@ export function createGatewayWiring({
     };
   }
 
-  async function textCandidates({ user, profile, input, credentialId, build, fastPathEnabled, signal }) {
-    const [assigned, fallbacks] = await Promise.all([
-      getAssignedModel(user.product, input.operation), resolveTextModels(profile.providerModels[input.model]),
-    ]);
+  function textRouting({ user, profile, input }) {
+    return Promise.all([getAssignedModel(user.product, input.operation), resolveTextModels(profile.providerModels[input.model])]);
+  }
+
+  async function textCandidates({ user, profile, input, credentialId, routing, build, fastPathEnabled, signal }) {
+    if (signal?.aborted) return null;
+    const [assigned, fallbacks] = routing;
     const configured = (assigned ? [assigned, ...fallbacks] : fallbacks).filter(model => providerModelFamily(model) === 'text');
     const context = input.input;
-    const tools = (input.tools?.length ?? 0) > 0;
+    // Native function declarations and history are provider tools as well.
+    // A known incompatible model must not get the first connected-app turn.
+    const tools = Boolean(input.tools?.length || context.functionDeclarations?.length ||
+      context.history?.some(turn => turn.toolCalls?.length || turn.toolResults?.length));
+    const wantsStructured = profile.jsonOnly === true || context.responseFormat === 'json';
     const needsInstructionOrTools = Boolean(context.systemInstruction) || tools;
-    const rejectionScope = [profile.kind, Boolean(context.systemInstruction), tools, context.responseFormat === 'json',
+    const rejectionScope = [profile.kind, Boolean(context.systemInstruction), tools, wantsStructured,
       Boolean(context.images?.length), Boolean(context.files?.length), context.thinkingBudget !== undefined].join('/');
     const weakScope = [user.product, input.operation, rejectionScope].join('/');
     const cohort = { product: user.product, operation: input.operation, kind: profile.kind };
-    const shape = [Boolean(context.systemInstruction), tools, context.responseFormat === 'json',
+    const shape = [Boolean(context.systemInstruction), tools, wantsStructured,
       Boolean(context.images?.length), Boolean(context.files?.length), context.thinkingBudget !== undefined]
       .reduce((mask, flag, index) => mask | (Number(flag) << index), 0);
     const now = Date.now();
@@ -185,13 +207,20 @@ export function createGatewayWiring({
     if (decisionRanker && models.length > 1) {
       const advisory = models.filter(model => model !== assigned && !isModelDemoted(model, now, weakScope));
       if (advisory.length > 1) {
-        const ranked = decisionRanker.rank({ product: user.product, operation: input.operation, kind: profile.kind }, advisory, credentialId);
-        // Only reorder the healthy, unpinned slots. The model cannot add or bypass a candidate.
-        if (ranked.length === advisory.length && new Set(ranked).size === advisory.length &&
-            ranked.every(model => advisory.includes(model))) {
-          let index = 0;
-          models = models.map(model => advisory.includes(model) ? ranked[index++] : model);
-        }
+        // A failed/invalid advisory service cannot stop deterministic routing.
+        try {
+          const ranked = decisionRanker.rank({ product: user.product, operation: input.operation, kind: profile.kind, shape, contextSize: decisionContextSize(context) }, [...advisory], credentialId);
+          // Only reorder the healthy, unpinned slots. The model cannot add or bypass a candidate.
+          if (Array.isArray(ranked) && ranked.length === advisory.length && new Set(ranked).size === advisory.length &&
+              ranked.every(model => advisory.includes(model))) {
+            let index = 0;
+            const ordered = models.map(model => advisory.includes(model) ? ranked[index++] : model);
+            if (ordered.some((model, i) => model !== models[i])) {
+              models = ordered;
+              try { decisionRanker.recordAppliedReorder?.(); } catch { /* metrics are advisory */ }
+            }
+          }
+        } catch { /* deterministic fallback remains available */ }
       }
     }
 
@@ -207,7 +236,6 @@ export function createGatewayWiring({
     function candidate(model, id, exclusions, attemptKind = 'primary', observedCooling) {
       const result = { ...build(model, id, weakScope), ...(exclusions.length && { credentialExcludeIds: exclusions }) };
       if (!shadow) return result;
-      const wantsStructured = context.responseFormat === 'json';
       const documentClass = documentSizeClass(context);
       const jsonOptions = { objectOnly: user.product === 'api' };
       const compare = recovery => {
@@ -281,6 +309,7 @@ export function createGatewayWiring({
       const model = models[modelIndex];
       const exclusions = avoid(model);
       const firstId = !exclusions.includes(credentialId) ? credentialId : await approvedPick(exclusions);
+      if (signal?.aborted) return null;
       if (firstId) {
         initial = candidate(model, firstId, exclusions);
         tried.add(firstId);
@@ -298,14 +327,14 @@ export function createGatewayWiring({
       first: initial,
       retry: async ({ providerStatus, providerErrorClass, providerRateScope, credentialId: failedId, retryReason,
         canReacquireLocalCredential, retrySignal }) => {
-        if (retrySignal?.aborted) return null;
+        if (signal?.aborted || retrySignal?.aborted) return null;
         const emptyText = retryReason === 'empty_text';
         if (emptyText && models[modelIndex] !== assigned) markEmptyModelReply(models[modelIndex], weakScope);
         if (emptyText && emptyRecovered) return null;
         if (failedId) tried.add(failedId);
         await recordKeyHealth(user.product, failedId, providerErrorClass, models[modelIndex],
           { scope: providerRateScope, status: providerStatus, serverRetried, rejectionScope });
-        if (retrySignal?.aborted) return null;
+        if (signal?.aborted || retrySignal?.aborted) return null;
         const attemptKind = shadowRetryReason(providerStatus, retryReason);
         const observedCooling = shadow && providerStatus === 429 && failedId ? {
           modelCoolingKeyCount: coolingKeyIds(models[modelIndex]).length,
@@ -320,7 +349,7 @@ export function createGatewayWiring({
         if (rotate && tried.size < MAX_KEYS_PER_MODEL) {
           const exclusions = avoid(models[modelIndex], [...tried]);
           const nextId = await approvedPick(exclusions);
-          if (retrySignal?.aborted) return null;
+          if (signal?.aborted || retrySignal?.aborted) return null;
           if (nextId) {
             tried.add(nextId);
             return retryFinished(candidate(models[modelIndex], nextId, exclusions, attemptKind, observedCooling));
@@ -330,7 +359,7 @@ export function createGatewayWiring({
           const model = models[modelIndex];
           const exclusions = avoid(model);
           const alternateId = await approvedPick(exclusions);
-          if (retrySignal?.aborted) return null;
+          if (signal?.aborted || retrySignal?.aborted) return null;
           // The ring hides this request's own leased key from normal selection.
           // Only a known model-level failure may reuse it on a different model.
           // The executor releases and takes a fresh lease before sending anything.
@@ -357,7 +386,7 @@ export function createGatewayWiring({
       attempted = true;
       await recordKeyHealth(user.product, failedId, providerErrorClass, providerModel,
         { scope: providerRateScope, status: providerStatus });
-      if (retrySignal?.aborted) return null;
+      if (signal?.aborted || retrySignal?.aborted) return null;
       const excludeIds = [...new Set([firstId, failedId, ...coolingKeyIds(providerModel)].filter(Boolean))];
       const nextId = await pick(user, { product: user.product, excludeIds }, fastPathEnabled);
       return nextId && !excludeIds.includes(nextId) && !signal?.aborted && !retrySignal?.aborted
@@ -367,11 +396,12 @@ export function createGatewayWiring({
 
   return {
     async prepare(context) {
-      const base = await common(context);
+      if (!canPrepare(context)) return null;
+      const [base, routing] = await Promise.all([common(context), textRouting(context)]);
       if (!base) return null;
       const { profile, input, user, fastPathEnabled, signal } = context;
       const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
-        fastPathEnabled, signal,
+        routing, fastPathEnabled, signal,
         build: (providerModel, credentialId) => ({ credentialId, dispatch: createGeminiTextDispatch({
           providerModel,
           text: input.input.text,
@@ -393,10 +423,10 @@ export function createGatewayWiring({
     },
 
     async prepareEmbed(context) {
-      const base = await common(context);
-      if (!base) return null;
+      if (!canPrepare(context)) return null;
       const { profile, input } = context;
-      const assigned = await getAssignedModel(context.user.product, input.operation);
+      const [base, assigned] = await Promise.all([common(context), getAssignedModel(context.user.product, input.operation)]);
+      if (!base || context.signal?.aborted) return null;
       const providerModel = providerModelFamily(assigned) === 'embed' ? assigned : profile.providerModels[input.model];
       const dispatch = createGeminiEmbedDispatch({ providerModel, texts: input.input.texts,
         dimensions: profile.embed.dimensions, maxResponseBytes: profile.maxResponseBytes,
@@ -405,22 +435,23 @@ export function createGatewayWiring({
     },
 
     async prepareSpeak(context) {
-      const base = await common(context);
-      if (!base) return null;
+      if (!canPrepare(context)) return null;
       const { profile, input } = context;
-      const assigned = await getAssignedModel(context.user.product, input.operation);
+      const [base, assigned] = await Promise.all([common(context), getAssignedModel(context.user.product, input.operation)]);
+      if (!base || context.signal?.aborted) return null;
       const providerModel = providerModelFamily(assigned) === 'speak' ? assigned : profile.providerModels[input.model];
       const dispatch = createGeminiSpeakDispatch({ providerModel, text: input.input.text, maxResponseBytes: profile.maxResponseBytes });
       return { ...base, dispatch, retry: oneCredentialRetry(context, base.credentialId, providerModel, dispatch) };
     },
 
     async prepareStream(context) {
-      const base = await common(context);
+      if (!canPrepare(context)) return null;
+      const [base, routing] = await Promise.all([common(context), textRouting(context)]);
       if (!base) return null;
       const { profile, input, user, fastPathEnabled, signal } = context;
       const { maxEvents, maxEventBytes, maxStreamBytes, drainTimeoutMs, maxUpstreamBytes, maxLineBytes } = profile.stream;
       const candidates = await textCandidates({ user, profile, input, credentialId: base.credentialId,
-        fastPathEnabled, signal,
+        routing, fastPathEnabled, signal,
         build: (providerModel, credentialId, scope) => ({ credentialId, createDispatch: createGeminiStreamDispatch({
           onStreamFailure: input.operation === 'flow_chat' ? () => markStreamFailure(providerModel, scope) : undefined,
           providerModel,

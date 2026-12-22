@@ -81,3 +81,45 @@ it('demotes repeated verified empty replies in just the same operation and reque
     expect(orderModels(models, 101 + MODEL_DEMOTE_MS, 'flow/cleanup/no-tools')).toEqual(models);
   } finally { resetProviderHealth(); }
 });
+
+it('separates coarse request features and context size without prompt/tool/account data, and exposes only bounded aggregates', async () => {
+  const f = fixture();
+  const chat = { product:'flow', operation:'flow_chat', kind:'stream', shape:0, contextSize:'short', text:'private prompt' };
+  const tool = { ...chat, shape: 2, systemInstruction:'private', functionDeclarations:['private tool'] };
+  expect(f.rank(chat, models)).toEqual(models);
+  expect(f.rank(tool, models)).toEqual(models);
+  expect(f.rank({ ...chat, contextSize:'long' }, models)).toEqual(models); // 2 in flight, never block
+  expect(f.snapshot()).toMatchObject({ eligible:3, cacheHits:0, misses:3, backgroundAttempts:2, inFlight:2 });
+  await f.flush();
+  const routes = f.decide.mock.calls.map(([, payload]) => JSON.parse(payload.input));
+  expect(routes).toEqual([
+    { product:'flow', operation:'flow_chat', kind:'stream', features:[], contextSize:'short' },
+    { product:'flow', operation:'flow_chat', kind:'stream', features:['tools'], contextSize:'short' },
+  ]);
+  expect(f.rank(tool, models)).toEqual([models[1], models[2], models[0]]);
+  f.recordAppliedReorder();
+  expect(f.rank({ ...chat, contextSize:'long' }, models)).toEqual(models);
+  await f.flush();
+  expect(f.snapshot()).toEqual({ eligible:5, cacheHits:1, misses:4, backgroundAttempts:3, accepted:3,
+    abstained:0, failed:0, reordered:1, appliedReorders:1, cacheEntries:3, inFlight:0, backoffMs:0 });
+  expect(f.rank({ ...chat, shape: 64 }, models)).toEqual(models);
+  expect(f.rank({ ...chat, contextSize: 'private data' }, models)).toEqual(models);
+  expect(f.rank(chat, [models[0], models[0]])).toEqual([models[0], models[0]]);
+  expect(f.snapshot().eligible).toBe(5);
+});
+
+it('counts abstentions, failures and bounded retry backoff without provider details', async () => {
+  let clock = 1000;
+  const deps = { acquire: vi.fn(async () => lease), material:vi.fn(async () => 'fixture'),
+    release:vi.fn(async () => {}), decide:vi.fn(), poolMode:()=> 'off', now:()=>clock };
+  deps.decide.mockResolvedValueOnce(response({ confidence:0.1 })).mockRejectedValueOnce(new Error('secret fixture'));
+  const f = createModelDecisionRanker(deps);
+  f.rank(route, models); await f.flush();
+  f.rank(route, models);
+  f.rank({ ...route, operation:'flow_solve' }, models); await f.flush();
+  expect(f.snapshot()).toMatchObject({ accepted:0, abstained:1, failed:1, backoffMs:60000, cacheHits:1 });
+  clock += 1000;
+  expect(f.rank({ ...route, operation:'flow_ask' }, models)).toEqual(models);
+  expect(f.snapshot().backoffMs).toBe(59000);
+  expect(f.snapshot().backgroundAttempts).toBe(2);
+});

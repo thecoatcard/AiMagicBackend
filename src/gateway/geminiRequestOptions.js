@@ -6,7 +6,8 @@ const PROVIDER_TOOLS = Object.freeze({ google_search: Object.freeze({ googleSear
 
 export function emptyTextRecovery(request) {
   // Only an explicitly completed text-only turn is eligible. Never replay a turn with tools or media.
-  if (request?.tools?.length || request?.images?.length || request?.files?.length) return {};
+  if (request?.tools?.length || request?.functionDeclarations?.length || request?.images?.length || request?.files?.length ||
+      request?.history?.some(turn => turn.toolCalls?.length || turn.toolResults?.length)) return {};
   return { retryable: true, retryReason: 'empty_text' };
 }
 

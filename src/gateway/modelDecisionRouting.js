@@ -10,6 +10,9 @@ const MAX_CACHE = 128;
 const REFRESH_MS = 5 * 60_000;
 const RETRY_MS = 60_000;
 const MAX_IN_FLIGHT = 2;
+// A bounded, content-free description of the provider request. No prompt,
+// attachment, function schema/name, history text, or account data is included.
+const REQUEST_FEATURES = ['instruction', 'tools', 'structured_json', 'images', 'files', 'thinking_budget'];
 
 export function createModelDecisionRanker({
   acquire = acquireGatewayCredential, material = getActiveCredentialMaterial,
@@ -19,9 +22,12 @@ export function createModelDecisionRanker({
   const cache = new Map();
   const pending = new Map();
   let unavailableUntil = 0;
+  const counters = { eligible: 0, cacheHits: 0, misses: 0, backgroundAttempts: 0, accepted: 0, abstained: 0,
+    failed: 0, reordered: 0, appliedReorders: 0 };
+  function count(name) { counters[name] = Math.min(2_147_483_647, counters[name] + 1); }
 
-  async function recommend(route, candidates, foregroundCredentialId) {
-    const lease = await acquire({ product: credentialProductForPool(route.product, poolMode()), ttlMs: 20_000,
+  async function recommend(route, candidates, foregroundCredentialId, capturedPoolMode) {
+    const lease = await acquire({ product: credentialProductForPool(route.product, capturedPoolMode), ttlMs: 20_000,
       ...(foregroundCredentialId && { excludeIds: [foregroundCredentialId] }) });
     if (!lease) return null;
     try {
@@ -32,7 +38,7 @@ export function createModelDecisionRanker({
         model: DECISION_MODEL,
         input: JSON.stringify(route),
         questions: { model: { type: 'choice', criteria,
-          instructions: 'Rank compatible models for this application operation. Prefer reliable, stable models. Prioritize low latency for cleanup, commands, and short chat. For complex generation and solving, prioritize reasoning and output quality. If unsure, do not favor any model strongly.' } },
+          instructions: 'Rank compatible models for this application operation and coarse request features. Prefer reliable, stable models and complete, correct replies with the requested features. Context size is only a context-capacity/load hint, not evidence of question difficulty. Prioritize low latency for cleanup, commands, and short chat. For complex generation and solving, prioritize reasoning and output quality. If unsure, do not favor any model strongly.' } },
       }, { timeoutMs: 2500 });
       const answer = data?.answers?.model;
       const scores = answer?.probabilities;
@@ -48,18 +54,33 @@ export function createModelDecisionRanker({
     } finally { await release(lease); }
   }
 
-  function rank({ product, operation, kind }, candidates, foregroundCredentialId) {
-    if (candidates.length < 2 || candidates.length > 5 || ![product, operation, kind].every(id => typeof id === 'string' && ROUTE_ID.test(id)) ||
-        !['generate', 'stream'].includes(kind) || !candidates.every(id => MODEL_ID.test(id))) return candidates;
-    const route = { product, operation, kind };
-    const key = JSON.stringify([route, candidates, poolMode()]);
+  function rank({ product, operation, kind, shape, contextSize }, candidates, foregroundCredentialId) {
+    if (!Array.isArray(candidates) || candidates.length < 2 || candidates.length > 5 || ![product, operation, kind].every(id => typeof id === 'string' && ROUTE_ID.test(id)) ||
+        !['generate', 'stream'].includes(kind) || !candidates.every(id => typeof id === 'string' && MODEL_ID.test(id)) ||
+        new Set(candidates).size !== candidates.length ||
+        (shape !== undefined && (!Number.isInteger(shape) || shape < 0 || shape >= 2 ** REQUEST_FEATURES.length)) ||
+        (contextSize !== undefined && !['short', 'medium', 'long'].includes(contextSize))) return candidates;
+    const route = { product, operation, kind, ...(shape !== undefined && { features: REQUEST_FEATURES.filter((_, index) => shape & (1 << index)) }),
+      ...(contextSize !== undefined && { contextSize }) };
+    const capturedPoolMode = poolMode();
+    const snapshot = [...candidates];
+    const key = JSON.stringify([route, snapshot, capturedPoolMode]);
+    count('eligible');
     const entry = cache.get(key);
-    if (entry?.expires > now()) return entry.models?.slice() ?? candidates;
+    if (entry?.expires > now()) {
+      count('cacheHits');
+      if (entry.models?.some((model, index) => model !== candidates[index])) count('reordered');
+      return entry.models?.slice() ?? candidates;
+    }
+    count('misses');
     // A cold/missing provider must never delay a foreground inference.
     if (pending.has(key) || pending.size >= MAX_IN_FLIGHT || now() < unavailableUntil) return candidates;
-    const task = recommend(route, candidates, foregroundCredentialId)
-      .catch(() => { unavailableUntil = now() + RETRY_MS; return null; })
+    count('backgroundAttempts');
+    let failed = false;
+    const task = recommend(route, snapshot, foregroundCredentialId, capturedPoolMode)
+      .catch(() => { failed = true; count('failed'); unavailableUntil = now() + RETRY_MS; return null; })
       .then(models => {
+        if (!failed) count(models ? 'accepted' : 'abstained');
         cache.delete(key);
         cache.set(key, { models, expires: now() + (models ? REFRESH_MS : RETRY_MS) });
         while (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value);
@@ -69,7 +90,10 @@ export function createModelDecisionRanker({
     return candidates;
   }
 
-  return { rank, async flush() { await Promise.all(pending.values()); } };
+  return { rank, recordAppliedReorder() { count('appliedReorders'); },
+    snapshot() { return { ...counters, cacheEntries: cache.size, inFlight: pending.size,
+      backoffMs: Math.max(0, Math.min(RETRY_MS, Math.ceil(unavailableUntil - now()))) }; },
+    async flush() { await Promise.all(pending.values()); } };
 }
 
 export const modelDecisionRanker = createModelDecisionRanker();

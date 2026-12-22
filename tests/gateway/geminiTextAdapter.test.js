@@ -138,7 +138,9 @@ describe('createGeminiTextDispatch()', () => {
   it('allows a fallback for a confirmed empty plain-text turn, not tool or media turns', async () => {
     stores.generate.mockResolvedValue(resultWithText('   '));
     await expect(dispatch()).resolves.toMatchObject({ status: 'FAILED', retryable: true, retryReason: 'empty_text' });
-    for (const request of [{ tools: ['google_search'] }, { images: [{ mimeType: 'image/png', data: 'Zg==' }] }]) {
+    for (const request of [{ tools: ['google_search'] }, { images: [{ mimeType: 'image/png', data: 'Zg==' }] },
+      { functionDeclarations: [{ name:'run_app_tool', description:'fixture', parameters:{ type:'object' } }] },
+      { history: [{ role:'user', toolResults:[{ id:'c1', name:'run_app_tool', result:{} }] }] }]) {
       const fn = createGeminiTextDispatch({ ...settings, request });
       await expect(fn({ credentialId, signal: new AbortController().signal }))
         .resolves.toEqual({ status: 'FAILED', usage: null });

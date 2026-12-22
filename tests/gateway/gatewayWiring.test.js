@@ -1,3 +1,4 @@
+import { PassThrough } from 'node:stream';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../../src/config.js';
 import { GATEWAY_CAPABILITY_PROFILES as profiles } from '../../src/gateway/capabilityPolicy.js';
@@ -9,13 +10,13 @@ import { createGatewayWiring, estimateTokens } from '../../src/gateway/gatewayWi
 import { createKeyRing } from '../../src/gateway/fast/keyRing.js';
 import { executeFastRequest, flushFastFinishes } from '../../src/gateway/fast/executeFastRequest.js';
 import { getActiveCredentialMaterial } from '../../src/db/credentials.js';
-import { generateContent } from '../../src/services/gemini.js';
+import { generateContent, streamGenerateContent } from '../../src/services/gemini.js';
 
 vi.mock('../../src/db/credentials.js', async importOriginal => ({
   ...await importOriginal(), getActiveCredentialMaterial: vi.fn(),
 }));
 vi.mock('../../src/services/gemini.js', async importOriginal => ({
-  ...await importOriginal(), generateContent: vi.fn(),
+  ...await importOriginal(), generateContent: vi.fn(), streamGenerateContent: vi.fn(),
 }));
 
 const credentialId = 'dcb3fcb8-6dfa-4b5e-abe0-2c9b358dba9b';
@@ -123,10 +124,11 @@ describe('gateway wiring', () => {
     markRateLimited('rate-one', 'demoted-model');
     markRateLimited('rate-two', 'demoted-model');
     const rank = vi.fn((meta, ids) => [...ids].reverse());
+    const recordAppliedReorder = vi.fn();
     const wiring = createGatewayWiring({ selectCredential: async () => credentialId,
       getAssignedModel: async () => 'owner-model',
       resolveTextModels: async () => ['demoted-model', 'fast-model', 'accurate-model', 'gemini-decision-2'],
-      decisionRanker: { rank },
+      decisionRanker: { rank, recordAppliedReorder },
     });
     const prepare = () => wiring.prepare(context('flow', 'flow_cleanup', { text: 'private prompt' }));
     const run = await prepare();
@@ -138,13 +140,80 @@ describe('gateway wiring', () => {
     }
     expect(vi.mocked(generateContent).mock.calls[0][1]).toBe('owner-model');
     expect(rank).toHaveBeenCalledExactlyOnceWith(
-      { product: 'flow', operation: 'flow_cleanup', kind: 'generate' }, ['fast-model', 'accurate-model'], credentialId);
+      { product: 'flow', operation: 'flow_cleanup', kind: 'generate', shape:0, contextSize:'short' }, ['fast-model', 'accurate-model'], credentialId);
+    expect(recordAppliedReorder).toHaveBeenCalledOnce();
     rank.mockReturnValueOnce(['outside-model', 'fast-model']);
     const badRecommendation = await prepare();
     const next = await badRecommendation.retry({ providerStatus: 404, credentialId });
     await next.dispatch({ credentialId, signal });
     expect(vi.mocked(generateContent).mock.lastCall[1]).toBe('fast-model');
+    expect(recordAppliedReorder).toHaveBeenCalledOnce();
     vi.mocked(generateContent).mockClear();
+  });
+
+  it('overlaps route configuration and credential preparation without a second selection', async () => {
+    let pick, assignment, chain;
+    const selectCredential = vi.fn(() => new Promise(resolve => { pick = resolve; }));
+    const getAssignedModel = vi.fn(() => new Promise(resolve => { assignment = resolve; }));
+    const resolveTextModels = vi.fn(() => new Promise(resolve => { chain = resolve; }));
+    const wiring = createGatewayWiring({ selectCredential, getAssignedModel, resolveTextModels, decisionRanker:null });
+    const prepared = wiring.prepareStream(context('flow','flow_chat',{ text:'fixture' }));
+    try {
+      expect(selectCredential).toHaveBeenCalledOnce();
+      expect(getAssignedModel).toHaveBeenCalledOnce();
+      expect(resolveTextModels).toHaveBeenCalledOnce();
+    } finally {
+      pick?.(credentialId); assignment?.(null); chain?.(['fixture-model']);
+      // Also releases the serial baseline when validating a regression.
+      await Promise.resolve(); await Promise.resolve();
+      assignment?.(null); chain?.(['fixture-model']);
+    }
+    expect(await prepared).toMatchObject({ credentialId, createDispatch: expect.any(Function) });
+    expect(selectCredential).toHaveBeenCalledOnce();
+  });
+
+  it('skips Gemma in a function-declaration stream and retains it for ordinary text', async () => {
+    const stream = vi.mocked(streamGenerateContent);
+    stream.mockReset().mockImplementation(async () => {
+      const bodyStream = new PassThrough();
+      bodyStream.end('data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n');
+      return { status:200, bodyStream };
+    });
+    vi.mocked(getActiveCredentialMaterial).mockResolvedValue('fixture');
+    const rank = vi.fn((_route, models) => models);
+    const wiring = createGatewayWiring({ selectCredential:async()=>credentialId,
+      resolveTextModels:async()=>['gemma-3-fixture','gemini-fast-fixture','gemini-reason-fixture'],
+      decisionRanker:{rank} });
+    const run = async input => {
+      const prepared = await wiring.prepareStream(context('flow','flow_chat',input));
+      const sink = { start:vi.fn(async()=>{}), delta:vi.fn(async()=>{}), toolCall:vi.fn(async()=>{}) };
+      await expect(prepared.createDispatch(sink)({ requestId:'7eb7fae2-ad22-4106-831a-8a4945814aa2', credentialId, signal }))
+        .resolves.toMatchObject({ status:'SUCCEEDED' });
+    };
+    await run({ text:'fixture' });
+    await run({ text:'fixture', toolProfile:'flow_apps', functionDeclarations:[
+      { name:'run_app_tool', description:'fixture', parameters:{type:'object'} },
+    ] });
+    expect(stream.mock.calls.map(call=>call[1])).toEqual(['gemma-3-fixture','gemini-fast-fixture']);
+    expect(rank.mock.calls[1][0]).toMatchObject({shape:2,contextSize:'short'});
+    expect(rank.mock.calls[1][1]).toEqual(['gemini-fast-fixture','gemini-reason-fixture']);
+  });
+
+  it.each([
+    ['flow_cleanup', {text:'hello'}, 0, 'short'],
+    ['flow_ask', {text:'x'.repeat(3000)}, 0, 'medium'],
+    ['flow_chat', {text:'hi',history:[{role:'user',text:'x'.repeat(17000)}]}, 0, 'long'],
+    ['flow_solve', {text:'solve fixture',thinkingBudget:2000},32,'short'],
+    ['flow_control', {text:'fixture'},4,'short'],
+  ])('routes %s with only bounded request features and survives an unavailable ranker', async (operation,input,shape,contextSize)=>{
+    const rank = vi.fn(()=>{throw new Error('fixture unavailable');});
+    const wiring = createGatewayWiring({selectCredential:async()=>credentialId,
+      resolveTextModels:async()=>['gemini-default','gemini-other'], decisionRanker:{rank}});
+    const request = context('flow',operation,input);
+    const prepared = await (request.profile.kind === 'stream' ? wiring.prepareStream(request) : wiring.prepare(request));
+    expect(prepared).toBeTruthy();
+    expect(rank).toHaveBeenCalledWith({product:'flow', operation, kind:request.profile.kind,shape,contextSize},
+      ['gemini-default','gemini-other'],credentialId);
   });
 
   it('uses the alternate first after repeated empty successes, only for that operation', async () => {
