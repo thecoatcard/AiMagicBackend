@@ -325,6 +325,40 @@ describe('Composio routes', () => {
     expect(provider).toHaveBeenCalledOnce();
   });
 
+  it.each(['toolkit', 'ownership'])('CA10 cancels the execute %s verification on client disconnect without executing', async phase => {
+    state.saved.clear();
+    let observed, check;
+    const started = new Promise(resolve => { check = resolve; });
+    const delayed = vi.fn((...args) => new Promise((_resolve, reject) => {
+      observed = args.at(-1);
+      observed.signal.addEventListener('abort', () => reject(observed.signal.reason), { once: true });
+      check();
+    }));
+    const execute = vi.fn();
+    const session = { sessionId: 'verification-fixture-session', config: { user_id: 'aimagic_user-a', instant: false },
+      execute, toolkits: phase === 'toolkit' ? delayed : vi.fn(async () => ({ items: [{
+        slug: 'notion', isNoAuth: false,
+        connection: { isActive: true, connectedAccount: { id: 'account-a', status: 'ACTIVE' } },
+      }] })) };
+    const get = vi.fn(), post = vi.fn();
+    const sdk = { create: vi.fn(async () => session),
+      connectedAccounts: { list: delayed },
+      tools: { getRawComposioToolBySlug: vi.fn(async slug => ({ slug, toolkit: { slug: 'notion' } })) } };
+    await composioRoutes({ addHook: vi.fn(), get, post }, { client: sdk });
+    const handler = post.mock.calls.find(([path]) => path === '/v1/composio/execute')[1];
+    const raw = Object.assign(new EventEmitter(), { writableFinished: false, destroyed: false });
+    const pending = handler({ user: { email: 'a@example.com' }, body: { tool: 'NOTION_FETCH_PAGE', arguments: {} },
+      log: { error: vi.fn() } }, { raw, code: vi.fn() });
+    await Promise.race([started, pending.then(() => { throw new Error('verification exited before provider wait'); })]);
+    raw.destroyed = true;
+    raw.emit('close');
+    await expect(pending).resolves.toBeUndefined();
+    expect(observed.signal.aborted).toBe(true);
+    expect(observed.maxRetries).toBe(0);
+    expect(delayed).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it('is protected by the server bearer authentication hook', async () => {
     const { buildServer } = await import('../../src/server.js');
     const app = buildServer({ gateway: {} });

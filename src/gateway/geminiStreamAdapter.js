@@ -130,6 +130,7 @@ export function createGeminiStreamDispatch({
       const decoder = new TextDecoder('utf-8', { fatal: true });
       let usage = null;
       let finished = false;
+      let terminalMarkerSeen = false;
       let refused = false;
       let trailingTimer;
       const trailingDeadline = new Error('Trailing provider usage deadline');
@@ -184,7 +185,13 @@ export function createGeminiStreamDispatch({
         const data = dataLines.join('\n').trim();
         dataLines = [];
         eventBytes = 0;
-        if (!data || data === '[DONE]') return; // A marker is not evidence of a Gemini finish reason by itself.
+        if (!data) return;
+        if (data === '[DONE]') {
+          // A transport marker is not a semantic finish by itself. After
+          // a confirmed finish or refusal, it makes the bounded drain unnecessary.
+          terminalMarkerSeen = finished || refused;
+          return;
+        }
         const chunk = JSON.parse(data);
         const newUsage = observedUsage(chunk?.usageMetadata);
         if (newUsage) {
@@ -286,6 +293,10 @@ export function createGeminiStreamDispatch({
           received += piece.byteLength;
           if (received > maxUpstreamBytes) throw Object.assign(new Error('Upstream limit'), { code: 'STREAM_LIMIT' });
           await consume(decoder.decode(piece, { stream: true }));
+          // Process the entire received chunk (including any late error) first.
+          // The explicit transport terminator avoids waiting on an open socket;
+          // when absent we retain the existing trailing-usage grace period.
+          if (terminalMarkerSeen && !pending.length && !dataLines.length) break;
         }
         await consume(decoder.decode());
         if (pending.length > 0) await handleLine(pending);

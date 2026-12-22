@@ -202,29 +202,30 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
     let sse;
     try {
       if (controller.signal.aborted) return;
-      const [sharedAccountQuota, prepared] = await Promise.all([
+      // Durable receipt lookup is independent of credential selection and quota
+      // configuration. Overlap it, but leave legacy pointer adoption after
+      // preparation. The executor still atomically checks the durable admission.
+      const [sharedAccountQuota, prepared, durableReplay] = await Promise.all([
         getSharedAccountQuota(),
         Promise.resolve().then(() => prepare({ user, profile, input, signal: controller.signal, fastPathEnabled })).catch(() => null),
+        fastPathEnabled ? null : findGatewayAdmissionReplay(admissionRequest),
       ]);
+      if (controller.signal.aborted) return;
+      const normalReplay = fastPathEnabled ? null : (durableReplay ??
+        await findLegacyFastAdmissionReplay(admissionRequest, { maxProviderMs: profile.maxProviderMs }));
       if (controller.signal.aborted) return;
       if (!prepared) {
         // Preparation selects a candidate but claims no capacity. The normal
         // executor does the atomic replay check when a candidate is available;
         // a busy or unavailable pool must not hide an already accepted receipt.
-        const existing = await (fastPathEnabled
-          ? findFastAdmissionReplay(admissionRequest, { sharedAccountQuota, maxProviderMs: profile.maxProviderMs })
-          : (await findGatewayAdmissionReplay(admissionRequest) ??
-            await findLegacyFastAdmissionReplay(admissionRequest, { maxProviderMs: profile.maxProviderMs })));
+        const existing = fastPathEnabled
+          ? await findFastAdmissionReplay(admissionRequest, { sharedAccountQuota, maxProviderMs: profile.maxProviderMs })
+          : normalReplay;
         if (controller.signal.aborted) return;
         return existing ? serializeResult(reply, existing, kind, admissionRequest.payload)
           : sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
       }
-      if (!fastPathEnabled) {
-        const existing = await findGatewayAdmissionReplay(admissionRequest) ??
-          await findLegacyFastAdmissionReplay(admissionRequest, { maxProviderMs: profile.maxProviderMs });
-        if (controller.signal.aborted) return;
-        if (existing) return serializeResult(reply, existing, kind, admissionRequest.payload);
-      }
+      if (normalReplay) return serializeResult(reply, normalReplay, kind, admissionRequest.payload);
       let execution = prepared;
       if (kind === 'stream') {
         // The prepared context owns the byte, event and drain bounds.

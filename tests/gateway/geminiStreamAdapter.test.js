@@ -245,6 +245,33 @@ describe('createGeminiStreamDispatch()', () => {
     }
   });
 
+  it('finishes immediately at an explicit done marker after STOP and records trailing usage', async () => {
+    const body = new PassThrough();
+    body.write(line(['complete'], { finishReason: 'STOP' }));
+    body.write('data: {"usageMetadata":{"totalTokenCount":7}}\n\ndata: [DONE]\n\n');
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: body });
+    const sink = makeSink();
+    try {
+      const destroyed = vi.spyOn(body, 'destroy');
+      expect(await run(sink)).toEqual({ status: 'SUCCEEDED', value: null, usage: { source: 'observed', totalTokens: 7 } });
+      // The old path destroyed the held-open stream when the 250 ms grace timer fired.
+      expect(destroyed.mock.calls.some(([reason]) => reason?.message === 'Trailing provider usage deadline')).toBe(false);
+      expect(body.destroyed).toBe(true);
+    } finally { body.destroy(); }
+  });
+
+  it('never treats a bare done marker as a semantic finish', async () => {
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(line(['partial']), 'data: [DONE]\n\n') });
+    await expect(run(makeSink())).rejects.toThrow('did not confirm');
+  });
+
+  it('still sees an error received in the same chunk after a done marker', async () => {
+    stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(
+      line(['complete'], { finishReason: 'STOP' }) + 'data: [DONE]\n\ndata: {"error":{"code":503}}\n\n',
+    ) });
+    expect(await run(makeSink())).toMatchObject({ status: 'FAILED' });
+  });
+
   it('does not complete after a late provider error even if STOP was seen', async () => {
     const body = upstreamWith(
       line(['partial'], { finishReason: 'STOP', usageMetadata: { promptTokenCount: 5 } }),

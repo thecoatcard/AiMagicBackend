@@ -1,12 +1,12 @@
 import Fastify from 'fastify';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ execute: vi.fn() }));
+const mocks = vi.hoisted(() => ({ execute: vi.fn(), durableReplay: vi.fn(), legacyReplay: vi.fn() }));
 vi.mock('../../src/gateway/executeGatewayRequest.js', () => ({ executeGatewayRequest: mocks.execute }));
 vi.mock('../../src/gateway/fast/executeFastRequest.js', () => ({ executeFastRequest: mocks.execute }));
-vi.mock('../../src/db/admissions.js', () => ({ findGatewayAdmissionReplay: async () => null }));
+vi.mock('../../src/db/admissions.js', () => ({ findGatewayAdmissionReplay: mocks.durableReplay }));
 vi.mock('../../src/gateway/fast/fastStore.js', () => ({
-  findFastAdmissionReplay: async () => null, findLegacyFastAdmissionReplay: async () => null,
+  findFastAdmissionReplay: async () => null, findLegacyFastAdmissionReplay: mocks.legacyReplay,
 }));
 vi.mock('../../src/gateway/sharedAccountQuota.js', async importOriginal => ({
   ...(await importOriginal()),
@@ -29,7 +29,11 @@ async function app(prepare = vi.fn(async () => ({ credentialId: 'c' }))) {
 
 const post = (fastify, url, payload) => fastify.inject({ method: 'POST', url, headers: { 'idempotency-key': 'k1' }, payload });
 
-beforeEach(() => mocks.execute.mockReset());
+beforeEach(() => {
+  mocks.execute.mockReset();
+  mocks.durableReplay.mockReset().mockResolvedValue(null);
+  mocks.legacyReplay.mockReset().mockResolvedValue(null);
+});
 
 describe('POST /v1/ai/generate flow_control', () => {
   it('returns the validated proposal as text', async () => {
@@ -98,5 +102,64 @@ describe('tool fields over HTTP', () => {
     });
     // Admission passed (not a 400 contract error or a 403 policy denial). The fake prepare cannot stream.
     expect([400, 403]).not.toContain(response.statusCode);
+  });
+});
+
+describe('normal gateway admission latency', () => {
+  const payload = { operation: 'flow_chat', model: 'text_fast', input: { text: 'hello' } };
+  function deferred() {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  it('overlaps independent durable replay lookup and preparation but waits for legacy and capacity gates before dispatch', async () => {
+    const prep = deferred(), durable = deferred(), legacy = deferred();
+    const prepare = vi.fn(() => prep.promise);
+    mocks.durableReplay.mockImplementation(() => durable.promise);
+    mocks.legacyReplay.mockImplementation(() => legacy.promise);
+    mocks.execute.mockImplementation(async ({ dispatch }) => { await dispatch(); return { status: 'succeeded', requestId: 'r1' }; });
+    const { fastify } = await app(prepare);
+    const response = Promise.resolve(post(fastify, '/v1/ai/stream', payload));
+    try {
+      await vi.waitFor(() => {
+        expect(prepare).toHaveBeenCalledTimes(1);
+        expect(mocks.durableReplay).toHaveBeenCalledTimes(1);
+      }, { timeout: 500 });
+      expect(mocks.legacyReplay).not.toHaveBeenCalled();
+      expect(mocks.execute).not.toHaveBeenCalled();
+      prep.resolve({ credentialId: 'c', limits: { maxEvents: 8, maxEventBytes: 2048, maxStreamBytes: 4096, drainTimeoutMs: 100 },
+        createDispatch: sink => async () => { await sink.start('r1', 'fixture'); await sink.delta('ok'); } });
+      durable.resolve(null);
+      await vi.waitFor(() => expect(mocks.legacyReplay).toHaveBeenCalledTimes(1));
+      expect(mocks.execute).not.toHaveBeenCalled();
+      legacy.resolve(null);
+      expect((await response).body).toContain('event: completed');
+      expect(mocks.execute).toHaveBeenCalledTimes(1);
+    } finally {
+      prep.resolve(null); durable.resolve(null); legacy.resolve(null);
+      await response; await fastify.close();
+    }
+  });
+
+  it('returns a scoped durable conflict on unavailable preparation without legacy adoption or provider dispatch', async () => {
+    mocks.durableReplay.mockResolvedValue({ status: 'conflict', requestId: 'r1' });
+    const { fastify } = await app(vi.fn(async () => null));
+    try {
+      const response = await post(fastify, '/v1/ai/stream', payload);
+      expect(response.statusCode).toBe(409);
+      expect(mocks.legacyReplay).not.toHaveBeenCalled();
+      expect(mocks.execute).not.toHaveBeenCalled();
+    } finally { await fastify.close(); }
+  });
+
+  it('fails closed on replay lookup failure and never dispatches', async () => {
+    mocks.durableReplay.mockRejectedValue(new Error('fixture failed'));
+    const { fastify } = await app();
+    try {
+      const response = await post(fastify, '/v1/ai/stream', payload);
+      expect(response.statusCode).toBe(503);
+      expect(mocks.legacyReplay).not.toHaveBeenCalled();
+      expect(mocks.execute).not.toHaveBeenCalled();
+    } finally { await fastify.close(); }
   });
 });

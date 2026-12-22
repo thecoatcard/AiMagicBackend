@@ -227,7 +227,7 @@ function validToolkitCursor(value) {
 // Return only matching identifiers, never the SDK's credential-bearing account
 // objects. A missing, unknown, shared, disabled or unmatched account is not
 // considered active, even if a session's catalogue reports it as connected.
-async function privateAccountMatches(sdk, owner, items, { activeOnly = false } = {}) {
+async function privateAccountMatches(sdk, owner, items, { activeOnly = false, signal: outerSignal } = {}) {
   const wanted = new Map();
   for (const item of items) {
     const id = item?.connection?.connectedAccount?.id;
@@ -238,10 +238,12 @@ async function privateAccountMatches(sdk, owner, items, { activeOnly = false } =
   }
   const matches = new Map();
   if (!wanted.size) return matches;
-  const signal = AbortSignal.timeout(5_000);
+  const deadline = AbortSignal.timeout(5_000);
+  const signal = outerSignal ? AbortSignal.any([outerSignal, deadline]) : deadline;
   const seen = new Set();
   let cursor;
   for (let i = 0; i < 10; i++) {
+    if (signal.aborted) return new Map();
     const page = await sdk.connectedAccounts.list({
       userIds: [owner], accountType: 'PRIVATE', toolkitSlugs: [...wanted.keys()],
       ...(activeOnly ? { statuses: ['ACTIVE'] } : {}),
@@ -276,6 +278,7 @@ async function exactToolkit(session, toolkit, { signal: outerSignal } = {}) {
   const seen = new Set();
   let cursor, match;
   for (let index = 0; index < 3; index++) {
+    if (signal.aborted) return null;
     let page;
     try {
       page = await session.toolkits({ toolkits: [toolkit], limit: 2, ...(cursor ? { cursor } : {}) }, { signal, maxRetries: 0 });
@@ -645,12 +648,12 @@ export async function composioRoutes(fastify, { client: injectedClient,
       if (!validSchemaProof(proof, owner, GITHUB_REPO_LIST)) {
         return reply.code(428).send({ error: 'Discover the GitHub repository list first.', code: 'COMPOSIO_SCHEMA_DISCOVERY_REQUIRED' });
       }
-      const connected = await exactToolkit(session, 'github');
+      const connected = await exactToolkit(session, 'github', { signal });
       if (disconnected.aborted) return;
       if (!connected || toolkitConnectionState(connected.isNoAuth, connected.connection) !== 'connected') {
         return reply.code(409).send({ error: 'Could not verify an active GitHub connection.', code: 'COMPOSIO_CONNECTION_REQUIRED' });
       }
-      const owned = await privateAccountMatches(injectedClient ?? composio(), owner, [connected], { activeOnly: true });
+      const owned = await privateAccountMatches(injectedClient ?? composio(), owner, [connected], { activeOnly: true, signal });
       if (disconnected.aborted) return;
       if (!accountIsPrivate(owned, connected)) {
         return reply.code(409).send({ error: 'Could not verify an active GitHub connection.', code: 'COMPOSIO_CONNECTION_REQUIRED' });
@@ -753,7 +756,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
         });
         if (metadata?.slug !== tool || typeof toolkit !== 'string' || !exactSlug.test(toolkit)) return connectionRequired();
         if(expectedReadMarker!==undefined&&(!['gmail','notion'].includes(toolkit)||!readOnlyMetadata(metadata,tool)))return reviewRead();
-        const selected = await exactToolkit(session, toolkit);
+        const selected = await exactToolkit(session, toolkit, { signal });
         if (signal.aborted) return;
         if (!selected) return connectionRequired();
         let options;
@@ -761,7 +764,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
         // a connected integration. No implicit account choice for private apps.
         if (selected.isNoAuth !== true) {
           if (toolkitConnectionState(selected.isNoAuth, selected.connection) !== 'connected') return connectionRequired();
-          const owned = await privateAccountMatches(sdk, owner, [selected], { activeOnly: true });
+          const owned = await privateAccountMatches(sdk, owner, [selected], { activeOnly: true, signal });
           if (signal.aborted) return;
           if (!accountIsPrivate(owned, selected)) return connectionRequired();
           // The installed SDK accepts a verified account identifier here and
