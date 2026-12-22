@@ -40,7 +40,15 @@ export function createModelDecisionRanker({
   const cache = new Map();
   const pending = new Map();
   let unavailableUntil = 0;
-  let observedKey = null;
+  let observedKey = null, keyEpoch = 0;
+  function currentKey() {
+    const value=key();
+    const current=typeof value==='string'&&value?value:null;
+    if (observedKey!==current) {
+      observedKey=current; keyEpoch++; cache.clear(); unavailableUntil=0;
+    }
+    return current;
+  }
   let availableAttempts = ATTEMPT_BURST, refillAt = now();
   function takeAttempt() {
     const time = now();
@@ -87,9 +95,8 @@ export function createModelDecisionRanker({
         (contextSize !== undefined && !['short', 'medium', 'long'].includes(contextSize))) return candidates;
     const route = { product, operation, kind, ...(shape !== undefined && { features: REQUEST_FEATURES.filter((_, index) => shape & (1 << index)) }),
       ...(contextSize !== undefined && { contextSize }) };
-    const capturedKey = key();
-    if (typeof capturedKey !== 'string' || !capturedKey) return candidates;
-    if (observedKey !== capturedKey) { observedKey = capturedKey; cache.clear(); unavailableUntil = 0; }
+    const capturedKey=currentKey(), capturedEpoch=keyEpoch;
+    if (!capturedKey) return candidates;
     const snapshot = [...candidates];
     const observed = evidence(route,snapshot,shape);
     const validLimit=value=>Number.isSafeInteger(value)&&value>0&&value<=2_147_483_647;
@@ -97,7 +104,7 @@ export function createModelDecisionRanker({
       const row=capabilityBounds?.[id];
       return row&&(validLimit(row.input)||validLimit(row.output))?[[id,{...(validLimit(row.input)&&{input:row.input}),...(validLimit(row.output)&&{output:row.output})}]]:[];
     }));
-    const cacheKey = JSON.stringify([route, snapshot, observed, bounds]);
+    const cacheKey = JSON.stringify([capturedEpoch, route, snapshot, observed, bounds]);
     count('eligible');
     const entry = cache.get(cacheKey);
     if (entry?.expires > now()) {
@@ -113,10 +120,10 @@ export function createModelDecisionRanker({
     count('backgroundAttempts');
     let failed = false;
     const task = recommend(route, snapshot, capturedKey, observed, bounds)
-      .catch(() => { failed = true; count('failed'); unavailableUntil = now() + RETRY_MS; return null; })
+      .catch(() => { failed = true; count('failed'); if (keyEpoch===capturedEpoch) unavailableUntil = now() + RETRY_MS; return null; })
       .then(models => {
         if (!failed) count(models ? 'accepted' : 'abstained');
-        if (observedKey !== capturedKey) return;
+        if (keyEpoch!==capturedEpoch) return;
         cache.delete(cacheKey);
         cache.set(cacheKey, { models, expires: now() + (models ? REFRESH_MS : RETRY_MS) });
         while (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value);
@@ -126,7 +133,7 @@ export function createModelDecisionRanker({
     return candidates;
   }
 
-  return { rank, available:()=>Boolean(key()), observe(route, evidence) { observations.observe(route,evidence); }, recordAppliedReorder() { count('appliedReorders'); },
+  return { rank, available:()=>Boolean(currentKey()), observe(route, evidence) { observations.observe(route,evidence); }, recordAppliedReorder() { count('appliedReorders'); },
     snapshot() { return { ...counters, cacheEntries: cache.size, inFlight: pending.size,
       backoffMs: Math.max(0, Math.min(RETRY_MS, Math.ceil(unavailableUntil - now()))) }; },
     async flush() { await Promise.all(pending.values()); } };

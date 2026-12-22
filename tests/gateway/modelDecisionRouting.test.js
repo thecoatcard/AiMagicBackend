@@ -150,3 +150,19 @@ it('includes coarse comparable measured evidence only above the minimum sample t
   expect(criteria.option_0).toContain('"p95LatencyUpperMs":500'); expect(criteria.option_1).toContain('insufficient samples');
   expect(JSON.stringify(criteria)).not.toContain('never send this');
 });
+
+it('fences stale in-flight rank results across isolated key rotation or removal without exposing key material',async()=>{
+  let key='fixture-a'; const requests=[];
+  const decide=vi.fn((_,payload)=>new Promise((resolve,reject)=>requests.push({resolve,reject,payload})));
+  const f=createModelDecisionRanker({key:()=>key,decide});
+  expect(f.rank(route,models)).toEqual(models);
+  key=null; expect(f.available()).toBe(false);
+  key='fixture-b'; expect(f.rank(route,models)).toEqual(models);
+  requests[1].resolve(response()); requests[0].reject(Error('old isolated key revoked'));
+  await f.flush();
+  expect(f.rank(route,models)).toEqual([models[1],models[2],models[0]]);
+  expect(f.snapshot().backoffMs).toBe(0);
+  key=null; expect(f.available()).toBe(false); key='fixture-b';
+  expect(f.rank(route,models)).toEqual(models); // an observed key absence invalidates even a reused key
+  expect(JSON.stringify(f.snapshot())).not.toContain('fixture-');
+});
