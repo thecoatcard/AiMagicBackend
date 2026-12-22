@@ -4,7 +4,7 @@ Feature gate: `FLOW_SCHEDULED_TASKS_ENABLED=false` by default. While disabled al
 
 ## Input and authorization
 
-Authenticated account is resolved to its current Mongo user ID, not a client-provided ID. Support and staff mobile sessions are rejected; a v2 installation must still bind the current stable account. Device endpoints additionally require an active account-bound Flow installation, derived exclusively from the validated JWT.
+Authenticated account is resolved to its current Mongo user ID, not a client-provided ID. Support and staff mobile sessions are rejected; a v2 installation must still bind the current stable account. Device task creation and device endpoints require an active account-bound Flow installation, derived exclusively from the validated JWT. Device tasks are permanently bound to the creating installation; another installation of the same account can see its task/history but cannot claim or finish it. Responses expose only deviceBound and deviceAssignment metadata, not the internal raw ID.
 
 Supported direct task phrases, with explicit daily, weekly weekday, or one-time time:
 

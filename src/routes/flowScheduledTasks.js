@@ -10,25 +10,26 @@ function bodyKeys(body,keys){
   if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!keys.includes(key)))throw invalid();
   return body;
 }
-export async function currentScheduledOwner(request){
+export async function currentScheduledOwner(request,{getDatabase=getDb,getInstallation=getActiveInstallation}={}){
   const user=request.user;
   // Reject URL tokens, support impersonations and staff mobile sessions.
-  if(!user?.email||!request.headers.authorization?.startsWith('Bearer ')||user.impersonated||user.sessionClient==='admin-mobile'||Object.hasOwn(request.query??{},'token'))throw unauthorized();
-  const db=await getDb(),row=await db.collection('users').findOne({email:user.email},{projection:{_id:1,email:1,status:1,deleted_at:1}});
+  if(!user?.email||!request.headers.authorization?.startsWith('Bearer ')||user.impersonated||user.supportSession||user.sessionClient==='admin-mobile'||Object.hasOwn(request.query??{},'token'))throw unauthorized();
+  if(user.sessionVersion==='v2'&&!user.installationId)throw unauthorized();
+  const db=await getDatabase(),row=await db.collection('users').findOne({email:user.email},{projection:{_id:1,email:1,status:1,deleted_at:1}});
   if(!row||row.status!=='active'||row.deleted_at)throw unauthorized();
   const accountId=row._id.toString();
   // A freshly read installation must still bind the stable account ID.
   if(user.sessionVersion==='v2'&&user.installationId){
-    const installation=await getActiveInstallation(user.installationId);
-    if(!installation||installation.account_email!==row.email.toLowerCase()||String(installation.account_id??'')!==accountId||installation.product!==user.product)throw unauthorized();
+    const installation=await getInstallation(user.installationId);
+    if(!installation||installation.installation_id!==user.installationId||installation.account_email!==row.email.toLowerCase()||String(installation.account_id??'')!==accountId||installation.product!==user.product)throw unauthorized();
   }
   return {accountId,accountEmail:row.email};
 }
-export async function currentScheduledDevice(request,owner){
+export async function currentScheduledDevice(request,owner,{getInstallation=getActiveInstallation}={}){
   const u=request.user;
-  if(u?.product!=='flow'||u.sessionVersion!=='v2'||!u.installationId)throw unauthorized();
-  const installation=await getActiveInstallation(u.installationId);
-  if(!installation||installation.product!=='flow'||installation.account_email!==owner.accountEmail.toLowerCase()||
+  if(u?.impersonated||u?.supportSession||u?.product!=='flow'||u.sessionVersion!=='v2'||!u.installationId)throw unauthorized();
+  const installation=await getInstallation(u.installationId);
+  if(!installation||installation.installation_id!==u.installationId||installation.product!=='flow'||installation.account_email!==owner.accountEmail.toLowerCase()||
       String(installation.account_id??'')!==owner.accountId)throw unauthorized();
   return installation.installation_id;
 }
@@ -47,7 +48,7 @@ export async function flowScheduledTaskRoutes(fastify,{enabled=()=>config.flowSc
   }});
   const base='/v1/flow/tasks';
   route('POST',base+'/preview',async(req)=>{const b=bodyKeys(req.body,['instruction','timezone']);return {preview:previewSchedule(b.instruction,b.timezone)};});
-  route('POST',base,async(req,owner)=>({item:await store.create(owner,bodyKeys(req.body,['instruction','timezone','confirmed','clientRequestId']))}));
+  route('POST',base,async(req,owner)=>({item:await store.create(owner,bodyKeys(req.body,['instruction','timezone','confirmed','clientRequestId']),{resolveDevice:()=>deviceFor(req,owner)})}));
   route('GET',base,async(_req,owner)=>({items:await store.list(owner.accountId)}));
   route('GET',base+'/:id/runs',async(req,owner)=>({items:await store.history(owner.accountId,req.params.id)}));
   for(const action of ['pause','resume'])route('POST',base+'/:id/'+action,async(req,owner)=>{bodyKeys(req.body??{},[]);return {item:await store[action](owner.accountId,req.params.id)};});

@@ -18,7 +18,8 @@ function makeRun(t,key,when,now){
 const cleanRun=r=>({id:r.id,taskId:r.taskId,scheduledAt:ISO(r.scheduledAt),status:r.status,summary:r.summary??null,error:r.error??null,
   createdAt:ISO(r.createdAt),finishedAt:ISO(r.finishedAt),unread:r.unread===true});
 const cleanTask=(t,unreadCount=0)=>({id:t.id,title:t.title,instruction:t.instruction,timezone:t.timezone,schedule:t.schedule,scope:t.scope,status:t.status,
-  nextRunAt:ISO(t.nextRunAt),createdAt:ISO(t.createdAt),updatedAt:ISO(t.updatedAt),unreadCount});
+  nextRunAt:ISO(t.nextRunAt),createdAt:ISO(t.createdAt),updatedAt:ISO(t.updatedAt),unreadCount,
+  ...(t.scope.kind==='device'&&{deviceBound:typeof t.deviceInstallationId==='string',deviceAssignment:'creator'})});
 function finishRun(r,outcome,now){
   const status=TERMINAL.has(outcome?.status)?outcome.status:'unknown';
   return {...r,status,summary:safeText(outcome?.summary)||'No confirmed result.',error:safeText(outcome?.error,500)||null,
@@ -48,31 +49,40 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
       tasks.createIndex({accountId:1,clientRequestId:1},{unique:true}),
       tasks.createIndex({status:1,nextRunAt:1}),
       tasks.createIndex({'activeRun.status':1,'activeRun.availableAt':1}),
+      tasks.createIndex({accountId:1,deviceInstallationId:1,status:1,'activeRun.status':1}),
       runs.createIndex({accountId:1,taskId:1,createdAt:-1}),
       runs.createIndex({accountId:1,taskId:1,unread:1}),
       devices.createIndex({expiresAt:1},{expireAfterSeconds:0}),
     ]);
   }
-  async function create(owner,input){
+  async function create(owner,input,{resolveDevice}={}){
     const {tasks}=await coll();const {instruction,timezone,clientRequestId,confirmed}=input??{};
     if(confirmed!==true||typeof clientRequestId!=='string'||! /^[A-Za-z0-9._:-]{1,100}$/.test(clientRequestId))throw invalid('Confirm the task preview and use a valid request ID.');
     const payloadHash=hash(instruction,timezone);
-    let existing=await tasks.findOne({accountId:owner.accountId,clientRequestId},read);
-    if(existing){
+    async function deviceBinding(){
+      const id=await resolveDevice?.();
+      if(typeof id!=='string'||!id||id.length>100)throw err(401,'VERIFIED_DEVICE_REQUIRED','Create device tasks from a signed-in Flow installation.');
+      return id;
+    }
+    async function replay(existing){
       if(existing.payloadHash!==payloadHash)throw err(409,'IDEMPOTENCY_CONFLICT','This request ID was already used.');
+      if(existing.scope.kind==='device'&&(!existing.deviceInstallationId||existing.deviceInstallationId!==await deviceBinding()))throw err(409,'DEVICE_BINDING_MISMATCH','This request was originally created on a different Flow installation.');
       return cleanTask(existing,await unread(existing));
     }
+    let existing=await tasks.findOne({accountId:owner.accountId,clientRequestId},read);
+    if(existing)return replay(existing);
     const p=previewSchedule(instruction,timezone,now()),id=randomUUID();
-    let connectionId;
+    let connectionId,deviceInstallationId;
+    if(p.scope.kind==='device')deviceInstallationId=await deviceBinding();
     if(p.scope.kind==='cloud_read'&&p.scope.app==='gmail'){
       try{connectionId=(await verifyConnection?.({accountId:owner.accountId,accountEmail:owner.accountEmail,signal:AbortSignal.timeout(15_000)}))?.connectionId;}catch{}
       if(typeof connectionId!=='string'||!connectionId||connectionId.length>250)throw err(409,'PRIVATE_CONNECTION_REQUIRED','Connect one personal Gmail account before scheduling this check.');
     }
     const t={_id:id,id,accountId:owner.accountId,accountEmail:owner.accountEmail,clientRequestId,payloadHash,rev:0,
-      title:p.title,instruction:p.instruction,timezone:p.timezone,schedule:p.schedule,scope:p.scope,...(connectionId&&{connectionId}),status:'active',
+      title:p.title,instruction:p.instruction,timezone:p.timezone,schedule:p.schedule,scope:p.scope,...(connectionId&&{connectionId}),...(deviceInstallationId&&{deviceInstallationId}),status:'active',
       nextRunAt:new Date(p.nextRunAt),activeRun:null,createdAt:now(),updatedAt:now()};
     try{await tasks.insertOne(t,opts);return cleanTask(t);}
-    catch(e){if(e.code!==11000)throw e;existing=await tasks.findOne({accountId:owner.accountId,clientRequestId},read);if(!existing||existing.payloadHash!==payloadHash)throw err(409,'IDEMPOTENCY_CONFLICT','This request ID was already used.');return cleanTask(existing,await unread(existing));}
+    catch(e){if(e.code!==11000)throw e;existing=await tasks.findOne({accountId:owner.accountId,clientRequestId},read);if(!existing)throw err(409,'IDEMPOTENCY_CONFLICT','This request ID was already used.');return replay(existing);}
   }
   async function unread(t){const {runs}=await coll();return await runs.countDocuments({accountId:t.accountId,taskId:t.id,unread:true},read)+(t.activeRun?.unread&&!await runs.findOne({_id:t.activeRun.id},read)?1:0);}
   async function list(accountId){const {tasks}=await coll();const items=await tasks.find({accountId},read).sort({createdAt:-1}).limit(200).toArray();return Promise.all(items.map(async t=>cleanTask(t,await unread(t))));}
@@ -181,7 +191,7 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
   async function heartbeat(owner,installationId){
     const {devices,tasks}=await coll(),expiresAt=new Date(+now()+HEARTBEAT_MS);
     await devices.updateOne({_id:hash(owner.accountId,installationId)},{$set:{accountId:owner.accountId,installationId,expiresAt}}, {upsert:true,...opts});
-    const pending=await tasks.find({accountId:owner.accountId,status:'active','activeRun.status':'waiting_device','activeRun.waitUntil':{$gt:now()}},read).limit(50).toArray();
+    const pending=await tasks.find({accountId:owner.accountId,deviceInstallationId:installationId,status:'active','activeRun.status':'waiting_device','activeRun.waitUntil':{$gt:now()}},read).limit(50).toArray();
     return {expiresAt:expiresAt.toISOString(),pending:pending.map(t=>({taskId:t.id,runId:t.activeRun.id}))};
   }
   async function claimDevice(owner,installationId,id,runId){
@@ -189,7 +199,7 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     let claimed=false;
     const t=await change(owner.accountId,id,t=>{
       claimed=false;
-      const r=t.activeRun;if(t.status!=='active'||t.scope.kind!=='device'||r?.id!==runId||r.status!=='waiting_device'||r.waitUntil<=now())return null;
+      const r=t.activeRun;if(t.status!=='active'||t.scope.kind!=='device'||t.deviceInstallationId!==installationId||r?.id!==runId||r.status!=='waiting_device'||r.waitUntil<=now())return null;
       claimed=true;return {activeRun:{...r,status:'running',epoch:r.epoch+1,attempt:r.attempt+1,deviceId:installationId,leaseToken:randomUUID(),leaseUntil:new Date(+now()+DEVICE_LEASE_MS)}};
     });
     return claimed&&t.activeRun?.deviceId===installationId?{task:cleanTask(t),run:cleanRun(t.activeRun),leaseToken:t.activeRun.leaseToken,expiresAt:ISO(t.activeRun.leaseUntil)}:null;
@@ -199,7 +209,7 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     let done=false;
     await change(owner.accountId,taskId,t=>{
       done=false;
-      const r=t.activeRun;if(t.scope.kind!=='device'||r?.id!==runId||r.status!=='running'||r.deviceId!==installationId||r.leaseToken!==leaseToken||r.leaseUntil<=now())return null;
+      const r=t.activeRun;if(t.scope.kind!=='device'||t.deviceInstallationId!==installationId||r?.id!==runId||r.status!=='running'||r.deviceId!==installationId||r.leaseToken!==leaseToken||r.leaseUntil<=now())return null;
       if((t.scope.operation==='review_handoff'&&status==='succeeded')||(t.scope.operation==='review_reminder'&&status==='handed_off'))throw invalid('A device handoff cannot report an unexecuted task as successful.');
       done=true;return {activeRun:finishRun(r,{status,summary,error},now())};
     });

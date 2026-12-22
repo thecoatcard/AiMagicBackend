@@ -2,7 +2,7 @@ import { describe,it,expect,vi } from 'vitest';
 import Fastify from 'fastify';
 import { previewSchedule,nextOccurrence } from '../../src/services/flowSchedule.js';
 import { createFlowScheduledStore } from '../../src/db/flowScheduledTasks.js';
-import { flowScheduledTaskRoutes } from '../../src/routes/flowScheduledTasks.js';
+import { flowScheduledTaskRoutes,currentScheduledOwner,currentScheduledDevice } from '../../src/routes/flowScheduledTasks.js';
 import { reconcileFlowTasks,processFlowTask } from '../../src/queue/flowScheduledWorker.js';
 const clone=structuredClone;
 const at=(obj,key)=>key.split('.').reduce((v,k)=>v?.[k],obj);
@@ -50,7 +50,7 @@ function fixture(){
   const verify=vi.fn(async()=>({connectionId:'owned-private'}));
   const options={getDb:async()=>db,now:clock.get,verifyConnection:verify};
   const store=createFlowScheduledStore(options);
-  const create=(o=owner,i=instruction,clientRequestId='test-1')=>store.create(o,{instruction:i,timezone:'Asia/Kolkata',confirmed:true,clientRequestId});
+  const create=(o=owner,i=instruction,clientRequestId='test-1',installation='device-a')=>store.create(o,{instruction:i,timezone:'Asia/Kolkata',confirmed:true,clientRequestId},{resolveDevice:async()=>installation});
   return {store,second:createFlowScheduledStore(options),db,clock,verify,create};
 }
 describe('schedule parser',()=>{
@@ -144,10 +144,16 @@ describe('durable scheduler',()=>{
   });
   it('device offline, exact owner+installation claims, stale lease never replayed',async()=>{
     const h=fixture(),t=await h.create(owner,'Remind me to review notes every evening at 8 PM');
+    expect(t.deviceBound).toBe(true);expect(t.deviceAssignment).toBe('creator');expect(t.deviceInstallationId).toBeUndefined();
+    expect(h.db.collection('flow_scheduled_tasks').docs.get(t.id).deviceInstallationId).toBe('device-a');
+    await expect(h.create(owner,'Remind me to review notes every evening at 8 PM','test-1','device-b')).rejects.toMatchObject({code:'DEVICE_BINDING_MISMATCH'});
     const r=await h.store.runNow(owner.accountId,t.id,'reminder');
     await expect(h.store.claimDevice(owner,'device-a',t.id,r.id)).rejects.toMatchObject({code:'DEVICE_OFFLINE'});
     const hb=await h.store.heartbeat(owner,'device-a');expect(hb.pending).toEqual([{taskId:t.id,runId:r.id}]);
     expect((await h.store.heartbeat(other,'device-b')).pending).toEqual([]);
+    expect((await h.store.heartbeat(owner,'device-b')).pending).toEqual([]);
+    expect(await h.store.claimDevice(owner,'device-b',t.id,r.id)).toBeNull();
+    expect((await h.store.history(owner.accountId,t.id))[0].id).toBe(r.id);
     await expect(h.store.claimDevice(other,'device-b',t.id,r.id)).rejects.toMatchObject({statusCode:404});
     const claim=await h.store.claimDevice(owner,'device-a',t.id,r.id);expect(claim.run.status).toBe('running');
     const outcome={taskId:t.id,runId:r.id,leaseToken:claim.leaseToken,status:'succeeded',summary:'Reviewed'};
@@ -159,6 +165,37 @@ describe('durable scheduler',()=>{
   });
 });
 describe('route entry point',()=>{
+  it('support/impersonation and revoked or stale installation bindings are refused before device access',async()=>{
+    const user={email:'a@example.invalid',product:'flow',sessionVersion:'v2',installationId:'device-a'};
+    const request={user,headers:{authorization:'Bearer synthetic'},query:{}};
+    const db={collection:()=>({findOne:async()=>({_id:'account-a',email:user.email,status:'active'})})};
+    const getDatabase=vi.fn(async()=>db);
+    const getInstallation=vi.fn(async id=>id==='device-a'?{installation_id:id,account_id:'account-a',account_email:user.email,product:'flow'}:null);
+    const deps={getDatabase,getInstallation};
+    for(const changes of [{supportSession:true},{impersonated:true},{installationId:undefined},{installationId:'revoked'}]){
+      await expect(currentScheduledOwner({...request,user:{...user,...changes}},deps)).rejects.toMatchObject({statusCode:401});
+    }
+    expect(await currentScheduledOwner(request,deps)).toEqual(owner);
+    await expect(currentScheduledOwner(request,{...deps,getInstallation:async()=>({installation_id:'device-a',account_id:'retired-account',account_email:user.email,product:'flow'})})).rejects.toMatchObject({statusCode:401});
+    await expect(currentScheduledOwner(request,{...deps,getInstallation:async()=>({installation_id:'device-b',account_id:'account-a',account_email:user.email,product:'flow'})})).rejects.toMatchObject({statusCode:401});
+    expect(await currentScheduledDevice(request,owner,deps)).toBe('device-a');
+    await expect(currentScheduledDevice({...request,user:{email:user.email}},owner,deps)).rejects.toMatchObject({statusCode:401});
+    await expect(currentScheduledDevice({...request,user:{...user,supportSession:true}},owner,deps)).rejects.toMatchObject({statusCode:401});
+  });
+  it('device task creation needs a server-resolved installation, rejects client binding and legacy create',async()=>{
+    const h=fixture(),app=Fastify();
+    const deviceFor=vi.fn(async req=>{if(req.headers['x-test-device']!=='active')throw Object.assign(Error('Verified Flow installation required'),{statusCode:401});return 'device-a';});
+    await app.register(flowScheduledTaskRoutes,{enabled:()=>true,store:h.store,ownerFor:async()=>owner,deviceFor});
+    const url='/v1/flow/tasks',payload={instruction:'Remind me to review notes every evening at 8 PM',timezone:'UTC',confirmed:true,clientRequestId:'device-r1'};
+    expect((await app.inject({method:'POST',url,payload})).statusCode).toBe(401);
+    expect((await app.inject({method:'POST',url,payload:{...payload,deviceInstallationId:'device-b'},headers:{'x-test-device':'active'}})).statusCode).toBe(400);
+    const response=await app.inject({method:'POST',url,payload,headers:{'x-test-device':'active'}});
+    expect(response.statusCode).toBe(200);
+    expect(response.json().item).toMatchObject({deviceBound:true,deviceAssignment:'creator'});
+    expect(JSON.stringify(response.json())).not.toContain('device-a');
+    expect(h.db.collection('flow_scheduled_tasks').docs.get(response.json().item.id).deviceInstallationId).toBe('device-a');
+    await app.close();
+  });
   it('disabled returns 404, body identity injection rejected, create and account boundary via actual Fastify',async()=>{
     const h=fixture(),app=Fastify();let enabled=false;
     await app.register(flowScheduledTaskRoutes,{enabled:()=>enabled,store:h.store,ownerFor:async req=>req.headers['x-user']==='other'?other:owner,deviceFor:async()=> 'device-a'});
