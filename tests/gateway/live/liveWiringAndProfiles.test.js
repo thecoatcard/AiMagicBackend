@@ -156,6 +156,10 @@ describe('flow_voice live profile', () => {
     expect(voice.live.config.toolDeclarations.slice(1).every(tool=>tool.behavior==='BLOCKING')).toBe(true);
     expect(voice.live.config.systemInstruction).toMatch(/Gmail/);
     expect(voice.live.config.systemInstruction).toMatch(/Notion/);
+    expect(voice.live.config.systemInstruction).toMatch(/Google Sheets get spreadsheet values/);
+    expect(voice.live.config.systemInstruction).toMatch(/schemaStatus available and inputSchema, immediately call composio_propose_action/);
+    expect(voice.live.config.systemInstruction).toMatch(/narrow discovery once/);
+    expect(voice.live.config.systemInstruction).toMatch(/Never guess IDs, ranges or content/);
     expect(voice.live.config.toolDeclarations[0].parameters.required).toEqual(['request']);
     expect(voice.live.config.systemInstruction).toMatch(/untrusted/);
     expect(voice.live.config.systemInstruction).toMatch(/naturally acknowledge/);

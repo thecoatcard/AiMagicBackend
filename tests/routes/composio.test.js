@@ -251,6 +251,35 @@ describe('Composio routes', () => {
     } finally { await app.close(); }
   });
 
+  it.each([
+    ['GMAIL_FETCH_EMAILS', 'gmail', { type: 'object', properties: { query: { type: 'string' }, max_results: { type: 'integer' } } }],
+    ['GOOGLESHEETS_BATCH_GET_VALUES', 'googlesheets', { type: 'object', required: ['spreadsheet_id', 'ranges'], properties: { spreadsheet_id: { type: 'string' }, ranges: { type: 'array', items: { type: 'string' } } } }],
+  ])('Flow discovery for %s exposes full schemas but keeps partial references proof-only', async (tool, toolkit, schema) => {
+    state.saved.clear();
+    const session = { sessionId: 'live-discovery', search: vi.fn(async ({query}) => ({
+      success: true, results: [{ primaryToolSlugs: [tool], relatedToolSlugs: [] }],
+      toolSchemas: { [tool]: { toolSlug: tool, toolkit, hasFullSchema: query==='full',
+        inputSchema: query==='full'?schema:{type:'object',properties:{}},
+        ...(query!=='full'&&{schemaRef:{args:{toolSlugs:[tool]},tool:'COMPOSIO_GET_TOOL_SCHEMAS',message:'private provider text'}}),
+      } }, toolkitConnectionStatuses: [{toolkit,hasActiveConnection:true,currentUserInfo:{email:'private@example.com'}}],
+    })) };
+    const getRawComposioToolBySlug = vi.fn(async () => ({slug:tool,inputParameters:schema}));
+    const app = await appFor({create:async()=>session,use:async()=>session,tools:{getRawComposioToolBySlug}});
+    try {
+      const full=(await app.inject('/v1/composio/search?q=full&view=flow')).json();
+      expect(full.items[0]).toMatchObject({tool,inputSchema:schema});
+      const partial=(await app.inject('/v1/composio/search?q=partial&view=flow')).json();
+      expect(partial.items[0]).toMatchObject({tool,schemaProof:expect.any(String)});
+      expect(partial.items[0]).not.toHaveProperty('inputSchema');
+      expect(JSON.stringify(partial)).not.toContain('private');
+      const headers={'x-composio-schema-proof':partial.items[0].schemaProof};
+      const url='/v1/composio/tool-schema?tool='+tool;
+      expect((await app.inject({url,headers:{...headers,'x-test-user':'b@example.com'}})).statusCode).toBe(428);
+      expect(getRawComposioToolBySlug).not.toHaveBeenCalled();
+      expect((await app.inject({url,headers})).json()).toEqual({tool,schemaStatus:'available',inputSchema:schema});
+    } finally { await app.close(); }
+  });
+
   it('CA20 returns only the exact bounded SDK input contract or an explicit unavailable schema', async () => {
     state.saved.clear();
     const tool = 'NOTION_FETCH_PAGE';

@@ -516,7 +516,10 @@ export async function composioRoutes(fastify, { client: injectedClient,
             return {...normalized,items:normalized.items.map(item=>{
               if(!flowView)return item;
               const raw=result?.toolSchemas?.[item.tool];
-              const schema=exactComposioSchema(item.tool,{slug:raw?.toolSlug,inputParameters:raw?.inputSchema});
+              // SDK 0.33 may explicitly return a schema reference or a partial
+              // schema. Never pass those off as an exact contract. The proof
+              // below remains available for the dedicated metadata endpoint.
+              const schema=exactComposioSchema(item.tool,{slug:raw?.toolSlug,inputParameters:raw?.hasFullSchema===false||raw?.schemaRef?undefined:raw?.inputSchema});
               return schema.schemaStatus==='available'?{...item,inputSchema:schema.inputSchema}:item;
             })};
           }});
