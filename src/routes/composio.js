@@ -329,9 +329,19 @@ const READ_PROVENANCE_TOOLS = new Set([
   'GMAIL_FETCH_THREAD_BY_THREAD_ID','GMAIL_GET_MESSAGE','GMAIL_GET_EMAIL','GMAIL_GET_THREAD',
   'NOTION_SEARCH','NOTION_SEARCH_NOTION_PAGE','NOTION_RETRIEVE_PAGE','NOTION_GET_PAGE','NOTION_GET_PAGE_MARKDOWN',
   'NOTION_FETCH_BLOCK_CONTENTS','NOTION_LIST_BLOCK_CHILDREN','NOTION_FETCH_BLOCK_METADATA','NOTION_GET_BLOCK',
+  'GITHUB_GET_REPOSITORY_CONTENT','GITHUB_GET_REPOSITORY','GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER',
   'GOOGLESHEETS_SEARCH_SPREADSHEETS','GOOGLESHEETS_GET_SHEET_NAMES','GOOGLESHEETS_VALUES_GET','GOOGLEDRIVE_FIND_FILE','GOOGLEDRIVE_LIST_FILES','GOOGLEDRIVE_GET_FILE_METADATA',
 ]);
-const READ_PROVENANCE_TOOLKITS = new Set(['gmail','notion','googlesheets','googledrive']);
+const READ_PROVENANCE_TOOLKITS = new Set(['gmail','notion','googlesheets','googledrive','github']);
+// The marker is connection proof, never authority to expand an automatic
+// GitHub file read into directories, credential files or arbitrary routing.
+function safeGitHubReadMarkerArgs(args){
+  if(!args||typeof args!=='object'||Array.isArray(args)||!Object.keys(args).every(k=>['owner','repo','path','ref'].includes(k)))return false;
+  const {owner,repo,path,ref}=args;
+  return typeof owner==='string'&&/^[a-z0-9][a-z0-9-]{0,99}$/i.test(owner)&&typeof repo==='string'&&/^[a-z0-9][a-z0-9_.-]{0,99}$/i.test(repo)&&typeof path==='string'&&path.length<=240&&path.split('/').every(seg=>/^[a-z0-9_][a-z0-9_.-]{0,119}$/i.test(seg))&&
+    /\.(?:md|mdx|rst|txt|adoc|js|mjs|cjs|jsx|ts|tsx|java|kt|py|go|rs|cs|cpp|c|h|rb|php|swift|html|css|scss|sql)$/i.test(path)&&!/(?:^|[/_.-])(?:env|vault|auth|keystore|keychain|config|settings|backup|account)(?:$|[/_.-])/i.test(path)&&!/secret|credential|password|token|private[-_]?key|api[-_]?key|id[-_]rsa|id[-_]ed25519/i.test(path)&&
+    (ref===undefined||typeof ref==='string'&&/^[a-z0-9][a-z0-9_./-]{0,99}$/i.test(ref)&&!ref.includes('..'));
+}
 function readConnectionMarker(owner, toolkit, accountId) {
   return createHmac('sha256', config.jwtSecret).update(JSON.stringify(['composio-read-connection:v1',owner,toolkit,accountId])).digest('hex');
 }
@@ -770,7 +780,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
         .some(key => Object.hasOwn(request.body, key)) || containsAccountOverride(args))
       return reply.code(400).send({ error: 'Connected-app account routing is managed by AiMagic.', code: 'COMPOSIO_ACCOUNT_OVERRIDE_FORBIDDEN' });
     const reviewRead=()=>reply.code(409).send({error:'Could not confirm the same verified personal read connection. Review this action manually.',code:'COMPOSIO_REVIEW_REQUIRED'});
-    if(expectedReadMarker!==undefined&&(typeof expectedReadMarker!=='string'||!markerPattern.test(expectedReadMarker)||!READ_PROVENANCE_TOOLS.has(tool)))return reviewRead();
+    if(expectedReadMarker!==undefined&&(typeof expectedReadMarker!=='string'||!markerPattern.test(expectedReadMarker)||!READ_PROVENANCE_TOOLS.has(tool)||tool==='GITHUB_GET_REPOSITORY_CONTENT'&&!safeGitHubReadMarkerArgs(args)))return reviewRead();
     if(expectedReadMarker!==undefined){
       const stack=[{value:args,root:true}];
       while(stack.length){

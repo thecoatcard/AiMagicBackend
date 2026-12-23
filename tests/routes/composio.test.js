@@ -766,6 +766,21 @@ describe('Composio routes', () => {
     }finally{await app.close();}
   });
 
+  it('binds exact GitHub repository file read to the active private account and refuses reuse for writes',async()=>{
+    state.saved.clear();let account='ca_git_one';
+    const session={sessionId:'github-marker',toolkits:async()=>({items:[{slug:'github',isNoAuth:false,connection:{isActive:true,connectedAccount:{id:account,status:'ACTIVE'}}}]}),execute:vi.fn(async()=>({resultType:'completed',data:{content:'fixture'}}))};
+    const sdk={create:async owner=>({...session,sessionId:'github-marker-'+owner}),use:async id=>({...session,sessionId:id}),tools:{getRawComposioToolBySlug:async slug=>({slug,toolkit:{slug:'github'},version:'v1',tags:['readOnlyHint']})}};
+    const app=await appFor(sdk);try{
+      const proof=(await app.inject('/v1/composio/toolkit-status?toolkit=github&readProof=1')).json();expect(proof.readConnectionMarker).toMatch(/^[a-f0-9]{64}$/);expect(JSON.stringify(proof)).not.toContain(account);
+      const payload={tool:'GITHUB_GET_REPOSITORY_CONTENT',arguments:{owner:'thecoatcard',repo:'AiMagicBackend',path:'docs.md'},readConnectionMarker:proof.readConnectionMarker};const url='/v1/composio/execute';
+      expect((await app.inject({method:'POST',url,payload})).json().readConnectionMarker).toBe(proof.readConnectionMarker);expect(session.execute).toHaveBeenCalledOnce();
+      account='ca_git_two';expect((await app.inject({method:'POST',url,payload})).json().code).toBe('COMPOSIO_REVIEW_REQUIRED');
+      account='ca_git_one';expect((await app.inject({method:'POST',url,payload,headers:{'x-test-user':'b@example.com'}})).json().code).toBe('COMPOSIO_REVIEW_REQUIRED');
+      expect((await app.inject({method:'POST',url,payload:{...payload,tool:'GITHUB_CREATE_OR_UPDATE_FILE'}})).json().code).toBe('COMPOSIO_REVIEW_REQUIRED');
+      for(const path of ['.env','src/credentials.js','../docs.md','', 'src'])expect((await app.inject({method:'POST',url,payload:{...payload,arguments:{...payload.arguments,path}}})).json().code).toBe('COMPOSIO_REVIEW_REQUIRED');expect(session.execute).toHaveBeenCalledOnce();
+    }finally{await app.close();}
+  });
+
   it('provider contradictions and provider-supplied receipt cannot masquerade as a confirmed read',async()=>{
     state.saved.clear();
     let result;
