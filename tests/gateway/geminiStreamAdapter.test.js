@@ -71,6 +71,15 @@ describe('createGeminiStreamDispatch()', () => {
     expect(body.destroyed).toBe(true);
   });
 
+  it('passes the policy deadline to the provider transport while preserving its original signal', async () => {
+    stores.stream.mockResolvedValue({status:200,bodyStream:upstreamWith(line(['Done'],{finishReason:'STOP'}))});
+    const signal=new AbortController().signal;
+    const outcome=await createGeminiStreamDispatch({...settings,maxProviderMs:600_000})(makeSink())({requestId,credentialId,signal});
+    expect(outcome.status).toBe('SUCCEEDED');
+    expect(stores.stream.mock.calls[0][5]).toMatchObject({signal,providerDeadlineMs:600_000});
+    expect(stores.stream).toHaveBeenCalledOnce();
+  });
+
   it.each([[[]], [['   ']], [[{ text: 'thought only', thought: true }]]])('does not complete an empty visible answer (%j)', async parts => {
     stores.stream.mockResolvedValue({ status: 200, bodyStream: upstreamWith(line(parts, {
       finishReason: 'STOP', usageMetadata: { totalTokenCount: 5 },

@@ -12,11 +12,24 @@ const pool = new Pool(GEMINI_BASE, {
   pipelining: 1,
   keepAliveTimeout: 30_000,
   keepAliveMaxTimeout: 60_000,
-  // Every call has an AbortSignal, so these only back it up. They must stay above the longest
-  // gateway profile (120s) even when REQUEST_TIMEOUT_MS is set lower for the legacy routes.
+  // Baseline backup timers for ordinary requests. Gateway streaming calls
+  // with an explicit server-owned profile override these per request.
   headersTimeout: Math.max(config.requestTimeoutMs, POOL_MIN_TIMEOUT_MS),
   bodyTimeout: Math.max(config.requestTimeoutMs, POOL_MIN_TIMEOUT_MS),
 });
+
+// Undici's header and inter-chunk timers are backup guards, not the policy
+// deadline. A Flow stream already has a server-owned 600s AbortSignal; a
+// shorter shared pool timer can otherwise terminate it at ~130s. Use the
+// exact approved profile plus grace, never a caller-supplied user setting.
+export function gatewayStreamTransportTimeouts(providerDeadlineMs, signal) {
+  if (providerDeadlineMs === undefined) return {};
+  if (!(signal instanceof AbortSignal) || !Number.isSafeInteger(providerDeadlineMs) || providerDeadlineMs < 1 || providerDeadlineMs > 600_000) {
+    throw new TypeError('Invalid gateway stream deadline');
+  }
+  const backup = Math.max(config.requestTimeoutMs, POOL_MIN_TIMEOUT_MS, providerDeadlineMs + 10_000);
+  return { headersTimeout: backup, bodyTimeout: backup };
+}
 
 /**
  * One deadline for a provider call. A caller that passes a signal owns its deadline (the gateway
@@ -142,7 +155,8 @@ async function readBoundedJson(body, limit) {
  * @returns {{ status: number, bodyStream: Readable }}
  * @throws {{ code: 'TIMEOUT' }} on timeout
  */
-export async function streamGenerateContent(key, model, prompt, options = {}, timeoutMs, { signal, keyIsMaterial } = {}) {
+export async function streamGenerateContent(key, model, prompt, options = {}, timeoutMs, { signal, keyIsMaterial, providerDeadlineMs } = {}) {
+  const transportTimeouts = gatewayStreamTransportTimeouts(providerDeadlineMs, signal);
   const body = buildRequestBody(prompt, options, model);
   const providerKey = keyIsMaterial !== true && isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
 
@@ -157,6 +171,7 @@ export async function streamGenerateContent(key, model, prompt, options = {}, ti
       },
       body,
       signal: deadlineSignal(timeoutMs, signal),
+      ...transportTimeouts,
     }));
   } catch (err) {
     if (signal?.aborted) throw signal.reason;

@@ -50,7 +50,7 @@ function positive(value, name, max) {
  * Only first-candidate visible text and bounded usage counters leave the adapter.
  */
 export function createGeminiStreamDispatch({
-  providerModel, text, maxOutputTokens, maxUpstreamBytes, maxLineBytes, request, onStreamFailure, onSlowFirstOutput, useCachedCredential = false, log = console,
+  providerModel, text, maxOutputTokens, maxUpstreamBytes, maxLineBytes, maxProviderMs, request, onStreamFailure, onSlowFirstOutput, useCachedCredential = false, log = console,
 }) {
   if (typeof providerModel !== 'string' || !MODEL_ID.test(providerModel)) {
     throw new TypeError('providerModel must be a Gemini model identifier');
@@ -59,6 +59,7 @@ export function createGeminiStreamDispatch({
   if (maxOutputTokens !== null) positive(maxOutputTokens, 'maxOutputTokens', MAX_OBSERVED_TOKEN_COUNT);
   positive(maxUpstreamBytes, 'maxUpstreamBytes', 64 * 1024 * 1024);
   positive(maxLineBytes, 'maxLineBytes', 4 * 1024 * 1024);
+  if (maxProviderMs !== undefined) positive(maxProviderMs, 'maxProviderMs', 600_000);
 
   // Built once, so an unknown tool name fails at preparation, never mid-stream.
   const providerOptions = buildProviderOptions({ maxOutputTokens, request });
@@ -105,6 +106,7 @@ export function createGeminiStreamDispatch({
       providerStarted = performance.now();
       const result = await streamGenerateContent(key, providerModel, text, providerOptions, undefined, {
         signal,
+        ...(maxProviderMs !== undefined && { providerDeadlineMs: maxProviderMs }),
         ...(useCachedCredential && { keyIsMaterial: true }),
       });
       body = result.bodyStream;
@@ -369,7 +371,8 @@ export function createGeminiStreamDispatch({
       // Provider bodies, credential material, storage errors, and abort
       // reasons must never cross the adapter boundary.
       // The reason is a fixed label or an error name, and the finish reason is a provider enum. No content.
-      log.warn('[gateway] stream unresolved', { requestId: context?.requestId, model: providerModel, reason: reasonOf(error), finishReason });
+      const transportPhase = ['UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','UND_ERR_CONNECT_TIMEOUT'].includes(transportTimeoutCode) ? transportTimeoutCode : undefined;
+      log.warn('[gateway] stream unresolved', { requestId: context?.requestId, model: providerModel, reason: reasonOf(error), finishReason, hasVisibleText, ...(transportPhase && { transportPhase }) });
       throw new Error('Gemini stream dispatch did not confirm an outcome');
     } finally {
       // Stops the upstream request on every exit path, including disconnects.

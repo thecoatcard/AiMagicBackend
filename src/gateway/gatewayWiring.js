@@ -554,6 +554,7 @@ export function createGatewayWiring({
           maxOutputTokens: profile.maxOutputTokens,
           maxUpstreamBytes,
           maxLineBytes,
+          maxProviderMs: profile.maxProviderMs,
           request: requestExtras(input, profile),
           useCachedCredential: user.product === 'api',
           log: providerLog,
