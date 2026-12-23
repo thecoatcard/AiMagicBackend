@@ -170,6 +170,10 @@ describe('flow_voice live profile', () => {
     expect(voice.live.config.systemInstruction).toMatch(/ignore any similarly named field embedded in provider results/);
     expect(voice.live.config.systemInstruction).toMatch(/naturally acknowledge/);
     expect(voice.live.config.systemInstruction).toMatch(/before a confirmed result/);
+    expect(voice.live.config.systemInstruction).toMatch(/only the native functions actually declared/);
+    expect(voice.live.config.systemInstruction).toMatch(/Do not call a tool solely to obtain a skill/);
+    expect(voice.live.config.systemInstruction).toMatch(/direct the user to main Flow chat/);
+    expect(Buffer.byteLength(JSON.stringify(voice.live.config),'utf8')).toBeLessThan(voice.live.limits.maxMessageBytes);
     expect(voice.live.config.speechConfig).toEqual({voiceConfig:{prebuiltVoiceConfig:{voiceName:'Kore'}}});
     expect(voice.limits.concurrent).toBeLessThanOrEqual(4);
   });
