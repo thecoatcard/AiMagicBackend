@@ -257,7 +257,10 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       const result = await execute({
         ...execution,
         ...(sharedAccountQuota && { reservation: { ...execution.reservation, sharedAccountQuota } }),
-        releaseConcurrencyOnDisconnect: kind === 'stream',
+        // A disconnected Flow generate (e.g. background title) must not
+        // hold the caller's slot for the entire 610-second provider lease.
+        // Durable ambiguous receipt and provider-credential fence remain intact.
+        releaseConcurrencyOnDisconnect: kind === 'stream' || (kind === 'generate' && user.product === 'flow'),
         signal: controller.signal,
         request: admissionRequest,
       });
@@ -285,11 +288,11 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
     } finally {
       reply.raw.removeListener('close', onClose);
       // Stage and outcome only: never log prompt, account, credential, tool data.
-      if (kind === 'stream') request.log?.info({
+      if (kind === 'stream' || (kind === 'generate' && user.product === 'flow')) request.log?.info({
         product: user.product, operation: input.operation, prepareMs, executeMs, firstOutputMs,
         totalMs: Math.round(performance.now() - began),
         outcome: clientDisconnected ? 'disconnected' : outcome, quotaReason,
-      }, '[gateway] stream stage timing');
+      }, kind === 'stream' ? '[gateway] stream stage timing' : '[gateway] generate stage timing');
     }
   });
 }

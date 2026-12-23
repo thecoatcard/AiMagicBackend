@@ -30,7 +30,7 @@ const installationId = 'web-installation';
 const accountEmail = 'user@test.com';
 const operation = 'chat_text';
 const profile = { models: ['chat'], tools: [] };
-const profiles = { web: { [operation]: profile } };
+const profiles = { web: { [operation]: profile }, flow: { flow_solve: profile } };
 const payload = { operation, model: 'chat', input: { text: 'Fixture prompt' } };
 const executionContext = {
   credentialId,
@@ -488,12 +488,14 @@ describe('POST /v1/ai/generate', () => {
     expectNoAdmission();
   });
 
-  it('aborts execution when the client disconnects before response headers', async () => {
+  it.each(['web', 'flow'])('aborts execution when %s disconnects before response headers, releases only eligible caller slot', async product => {
+    mocks.getActiveInstallation.mockResolvedValueOnce(installFor({ product }));
     const entry = new EventTarget();
     const deadline = AbortSignal.timeout(3000);
     let finish;
     let client;
-    mocks.execute.mockImplementationOnce(({ signal }) => {
+    mocks.execute.mockImplementationOnce(({ signal, releaseConcurrencyOnDisconnect }) => {
+      expect(releaseConcurrencyOnDisconnect).toBe(product === 'flow');
       const execution = new Promise(resolve => {
         finish = () => resolve({ status: 'cancelled', requestId });
         signal.addEventListener('abort', finish, { once: true });
@@ -503,14 +505,14 @@ describe('POST /v1/ai/generate', () => {
     });
 
     try {
-      const address = await app.listen({ host: '127.0.0.1', port: 0 });
+      const address = app.server.listening ? 'http://127.0.0.1:' + app.server.address().port : await app.listen({ host: '127.0.0.1', port: 0 });
       const started = once(entry, 'executing', { signal: deadline });
-      const body = JSON.stringify(payload);
+      const body = JSON.stringify(product === 'flow' ? { ...payload, operation: 'flow_solve' } : payload);
       client = request(`${address}/v1/ai/generate`, {
         agent: false,
         method: 'POST',
         headers: {
-          authorization: `Bearer ${installationToken()}`,
+          authorization: `Bearer ${installationToken({ product })}`,
           'content-type': 'application/json',
           'content-length': Buffer.byteLength(body),
           'idempotency-key': 'disconnect-1',

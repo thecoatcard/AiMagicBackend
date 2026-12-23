@@ -233,6 +233,46 @@ describe.skipIf(!mongoUrl || !redisUrl)('gateway execution with disposable Mongo
     expect(await executeGatewayRequest({ ...fixture, dispatch })).toEqual({ status: 'replayed', requestId, state: 'SUCCEEDED' });
   });
 
+  it('reuses a disconnected Flow generate caller slot while retaining the exact provider fence and consumed quota', async () => {
+    const fixture = input();
+    fixture.request.product = 'flow';
+    fixture.request.operation = 'flow_solve';
+    fixture.reservation.limits = { requests: 2, tokens: 10, concurrent: 1 };
+    fixture.maxProviderMs = 10000;
+    const first = await createEncryptedCredential({ material: 'fixture-disconnected-first', scope: { products: ['flow'] } });
+    const second = await createEncryptedCredential({ material: 'fixture-disconnected-second', scope: { products: ['flow'] } });
+    fixture.credentialId = first.credential_id;
+    const controller = new AbortController();
+    let held;
+    const dispatch = vi.fn(async ({ credentialLease }) => {
+      held = credentialLease;
+      controller.abort();
+      return { status: 'SUCCEEDED', value: 'late result' };
+    });
+    const aborted = await executeGatewayRequest({ ...fixture, signal: controller.signal, releaseConcurrencyOnDisconnect: true, dispatch });
+    expect(aborted.status).toBe('unresolved');
+    expect(dispatch).toHaveBeenCalledOnce();
+    await (await import('../../src/gateway/executeGatewayRequest.js')).flushGatewayReleases();
+    expect(await getGatewayCredentialLeaseRemainingMs(held)).toBeGreaterThan(0);
+    expect(await executeGatewayRequest({ ...fixture, dispatch })).toMatchObject({ status: 'replayed', state: 'UNRESOLVED' });
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(await db.collection('gateway_usage_events').countDocuments({ request_id: aborted.requestId })).toBe(1);
+    const chargeCheck = await reserveGatewayQuota({ ...fixture.reservation, limits: { requests: 1, tokens: 10, concurrent: 1 },
+      accountEmail: fixture.request.accountEmail, installationId: fixture.request.installationId, product: 'flow', reservationId: randomUUID() });
+    expect(chargeCheck).toMatchObject({ allowed: false, reason: 'requests' });
+    const freshDispatch = vi.fn(async () => ({ status: 'SUCCEEDED', value: 'fresh response' }));
+    const fresh = await executeGatewayRequest({ ...fixture, credentialId: second.credential_id,
+      request: { ...fixture.request, idempotencyKey: randomUUID() }, dispatch: freshDispatch });
+    expect(fresh).toMatchObject({ status: 'succeeded', value: 'fresh response' });
+    expect(freshDispatch).toHaveBeenCalledOnce();
+    expect(await getGatewayCredentialLeaseRemainingMs(held)).toBeGreaterThan(0);
+    await (await import('../../src/gateway/executeGatewayRequest.js')).flushGatewayReleases();
+    const exhausted = await executeGatewayRequest({ ...fixture, credentialId: second.credential_id,
+      request: { ...fixture.request, idempotencyKey: randomUUID() }, dispatch: freshDispatch });
+    expect(exhausted).toMatchObject({ status: 'denied', reason: 'requests' });
+    expect(freshDispatch).toHaveBeenCalledOnce();
+  });
+
   it.skipIf(!secondaryRedisUrl)('fences the same credential across independent Redis instances', async () => {
     validateFixture(secondaryRedisUrl, 'redis:');
     expect(secondaryRedisUrl).not.toBe(redisUrl);
