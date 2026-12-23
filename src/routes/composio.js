@@ -347,10 +347,14 @@ function normalizedExecutionResult(outcome, { legacy = false, expectedReadMarker
   return {...transport,resultType,successful:resultType==='completed',reviewedExecution:null,
     ...(expectedReadMarker!==undefined&&resultType==='completed'&&{readConnectionMarker:expectedReadMarker})};
 }
+function conflictingReadMetadata(metadata,tool) {
+  const tags=Array.isArray(metadata?.tags)?metadata.tags:[];
+  return tags.some(tag=>['createHint','updateHint','destructiveHint','writeHint','writeOnlyHint'].includes(tag)) ||
+    /(?:^|_)(?:CREATE|UPDATE|DELETE|REMOVE|SEND|POST|PUT|PATCH|WRITE|PUBLISH|ARCHIVE|REVOKE)(?:_|$)/.test(tool);
+}
 function readOnlyMetadata(metadata, tool) {
   const tags = Array.isArray(metadata.tags) ? metadata.tags : [];
-  return tags.includes('readOnlyHint') && !tags.some(tag => ['createHint', 'updateHint', 'destructiveHint'].includes(tag))
-    && !/(?:^|_)(?:CREATE|UPDATE|DELETE|REMOVE|SEND|POST|PUT|PATCH|WRITE|PUBLISH|ARCHIVE|REVOKE)(?:_|$)/.test(tool);
+  return tags.includes('readOnlyHint') && !conflictingReadMetadata(metadata,tool);
 }
 
 export async function composioRoutes(fastify, { client: injectedClient,
@@ -521,10 +525,14 @@ export async function composioRoutes(fastify, { client: injectedClient,
       if (deadline.aborted || !accountIsPrivate(owned,match)) return {items:[],connectionState:'unknown'};
       const rows=await Promise.allSettled(plan.tools.map(async tool=>{
         const metadata=await sdk.tools.getRawComposioToolBySlug(tool,undefined,{signal:deadline,maxRetries:0});
-        if (deadline.aborted || metadata?.slug!==tool || metadata?.toolkit?.slug!==plan.toolkit || !readOnlyMetadata(metadata,tool)) return null;
+        if (deadline.aborted || metadata?.slug!==tool || metadata?.toolkit?.slug!==plan.toolkit || conflictingReadMetadata(metadata,tool)) return null;
         const schema=exactComposioSchema(tool,metadata);
         if (schema.schemaStatus!=='available') return null;
-        return {tool,summary:tool.toLowerCase().replaceAll('_',' ').slice(0,96),inputSchema:schema.inputSchema};
+        // Missing readOnlyHint does not hide a documented read action,
+        // but neither discovery nor a catalogue slug attests permission.
+        // Fresh tool-meta/execute still require the explicit read-only tag.
+        return {tool,summary:tool.toLowerCase().replaceAll('_',' ').slice(0,96),inputSchema:schema.inputSchema,
+          readMetadataStatus:readOnlyMetadata(metadata,tool)?'read_only_hint':'manual_review_required'};
       }));
       return {connectionState:'connected',items:deadline.aborted?[]:rows.flatMap(row=>row.status==='fulfilled'&&row.value?[row.value]:[])};
     } catch { return {items:[],connectionState:'unknown'}; } // scoped discovery remains unavailable; never infer ownership

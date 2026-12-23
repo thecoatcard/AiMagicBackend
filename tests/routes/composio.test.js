@@ -288,19 +288,20 @@ describe('Composio routes', () => {
     const schema={type:'object',required:['fixture_id'],properties:{fixture_id:{type:'string',description:'private provider prose'}}};
     const search=vi.fn(async()=>({success:true,results:[{primaryToolSlugs:misses}],toolSchemas:{}}));
     const execute=vi.fn(async()=>({resultType:'completed',data:{fixture:true}}));
-    let disabled=false, selectedId='fixture-account-1', wrongToolkit=false, writeTag=false;
+    let disabled=false, selectedId='fixture-account-1', wrongToolkit=false, writeTag=false, missingTag=false;
     const session={sessionId:'scoped-read',search,execute,toolkits:vi.fn(async({toolkits})=>({items:[{slug:toolkits[0],isNoAuth:false,
       connection:{isActive:true,connectedAccount:{id:selectedId,status:'ACTIVE'}}}],cursor:null}))};
     const list=vi.fn(async({userIds,toolkitSlugs,accountType,statuses})=>({items:userIds[0]==='aimagic_user-a'?[{id:selectedId,
       toolkit:{slug:toolkitSlugs[0]},status:'ACTIVE',isDisabled:disabled,experimental:{accountType:'PRIVATE'}}]:[],nextCursor:null}));
     const metadata=vi.fn(async(tool)=>({slug:tool,toolkit:{slug:wrongToolkit?'gmail':tool.split('_')[0].toLowerCase()},version:'v1',
-      tags:writeTag?['readOnlyHint','updateHint']:['readOnlyHint'],inputParameters:schema}));
+      tags:writeTag?['readOnlyHint','updateHint']:missingTag?[]:['readOnlyHint'],inputParameters:schema}));
     const sdk={create:async()=>session,use:async()=>session,connectedAccounts:{list},tools:{getRawComposioToolBySlug:metadata}};
     const app=await appFor(sdk);
     const url=query=>'/v1/composio/search?view=flow&q='+encodeURIComponent(query);
     try{
       const first=(await app.inject(url('find Google Sheet for job applications'))).json();
       expect(first).toMatchObject({status:'available',discoveryStatus:'ready',connectionState:'connected',truncated:true,matchCount:null});expect(first.items.map(row=>row.tool)).toEqual(sheets);
+      expect(first.items[0].readMetadataStatus).toBe('read_only_hint');
       expect(first.items[0].inputSchema).toEqual({type:'object',required:['fixture_id'],properties:{fixture_id:{type:'string'}}});
       expect(first.items[0].schemaProof).toMatch(/^\d+\.[a-f0-9]{64}$/);
       expect(search).toHaveBeenCalledWith({query:'find Google Sheet for job applications',toolkits:['googlesheets']},expect.objectContaining({maxRetries:0}));
@@ -337,7 +338,14 @@ describe('Composio routes', () => {
       expect(metadata).toHaveBeenCalledTimes(before);
       expect((await app.inject({url:'/v1/composio/tool-schema?tool='+sheets[0],headers:{'x-test-user':'b@example.com','x-composio-schema-proof':first.items[0].schemaProof}})).statusCode).toBe(428);
       wrongToolkit=true;expect((await app.inject(url('find Google Sheet for job applications'))).json()).toMatchObject({items:[],discoveryStatus:'exact_schema_unavailable',connectionState:'connected'});
-      wrongToolkit=false;writeTag=true;expect((await app.inject(url('find Google Sheet for job applications'))).json().items).toEqual([]);
+      wrongToolkit=false;missingTag=true;
+      const manual=(await app.inject(url('find Google Sheet for job applications'))).json();
+      expect(manual.items.map(row=>row.tool)).toEqual(sheets);
+      expect(manual.items.every(row=>row.readMetadataStatus==='manual_review_required')).toBe(true);
+      expect((await app.inject('/v1/composio/tool-meta?tool='+sheets[0])).json().readOnly).toBe(false);
+      const missingTagMarker=(await app.inject('/v1/composio/toolkit-status?toolkit=googlesheets&readProof=1')).json().readConnectionMarker;
+      expect((await app.inject({method:'POST',url:'/v1/composio/execute',payload:{...payload,readConnectionMarker:missingTagMarker}})).statusCode).toBe(409);
+      missingTag=false;writeTag=true;expect((await app.inject(url('find Google Sheet for job applications'))).json().items).toEqual([]);
       // The write-tagged action and obviously write action cannot use the read marker.
       const liveMarker=(await app.inject('/v1/composio/toolkit-status?toolkit=googlesheets&readProof=1')).json().readConnectionMarker;
       for(const tool of [sheets[0],'GOOGLESHEETS_UPDATE_VALUES']) expect((await app.inject({method:'POST',url:'/v1/composio/execute',payload:{...payload,tool,readConnectionMarker:liveMarker}})).statusCode).toBe(409);
