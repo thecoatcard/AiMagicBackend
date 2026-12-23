@@ -117,7 +117,12 @@ function composioStatus(error) {
 async function accountFor(email) {
   if (!email) return null;
   const db = await getDb();
-  const user = await db.collection('users').findOne({ email }, { projection: { _id: 1 } });
+  const normalized = String(email).trim().toLowerCase();
+  const users = db.collection('users');
+  const user = await users.findOne(
+    { email: normalized },
+    { projection: { _id: 1 }, collation: { locale: 'en', strength: 2 }, sort: { _id: 1 } },
+  );
   return user ? { owner: `aimagic_${user._id.toString()}`, db } : null;
 }
 
@@ -884,7 +889,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
   // provider ownership and private policy via sdk.use(); `clear` requires an
   // explicit operator attestation that the session does not exist upstream.
   fastify.post('/v1/composio/admin/reconcile-session', async (request, reply) => {
-    if (request.user?.role !== 'admin' || request.user?.impersonated || request.user?.supportSession || request.user?.sessionClient === 'admin-mobile') {
+    if (!['admin', 'owner'].includes(request.user?.role) || request.user?.impersonated || request.user?.supportSession || request.user?.sessionClient === 'admin-mobile') {
       return reply.code(403).send({ error: 'Admin authorization required.', code: 'FORBIDDEN' });
     }
     const body = request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : null;
