@@ -157,6 +157,9 @@ describe('flow_voice live profile', () => {
     expect(voice.live.config.systemInstruction).toMatch(/Gmail/);
     expect(voice.live.config.systemInstruction).toMatch(/Notion/);
     expect(voice.live.config.systemInstruction).toMatch(/Google Sheets get spreadsheet values/);
+    expect(voice.live.config.systemInstruction).toMatch(/GOOGLESHEETS_SEARCH_SPREADSHEETS.*GOOGLESHEETS_GET_SHEET_NAMES.*GOOGLESHEETS_VALUES_GET/);
+    expect(voice.live.config.systemInstruction).toMatch(/Do not switch to Google Drive unless it is separately connected/);
+    expect(voice.live.config.systemInstruction).not.toMatch(/discover a matching Drive file first/);
     expect(voice.live.config.systemInstruction).toMatch(/schemaStatus available and inputSchema, immediately call composio_propose_action/);
     expect(voice.live.config.systemInstruction).toMatch(/narrow discovery once/);
     expect(voice.live.config.systemInstruction).toMatch(/Never guess IDs, ranges or content/);
