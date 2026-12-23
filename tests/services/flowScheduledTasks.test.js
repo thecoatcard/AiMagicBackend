@@ -66,6 +66,51 @@ describe('schedule parser',()=>{
     expect(()=>previewSchedule('On my PC, delete files every evening at 8 PM','UTC',t)).toThrow();
     for(const text of ['Send an email every evening at 8 PM','Check my job application emails every evening at 8','Check my job application emails at 8 PM','Check my job application emails every evening at 8 AM','Check my job application emails every night at 8 AM','Remind me to read on 2026-02-31 at 09:30'])expect(()=>previewSchedule(text,'UTC',t)).toThrow();
   });
+  it('recognizes the same supported action and exact daily clock in any order',()=>{
+    const t=new Date('2026-12-22T13:00Z');
+    const variants=[
+      'Check my job application emails every day at 8 PM',
+      'Check my job application emails at 8 PM every day',
+      'Every day at 8 PM, check my job application emails.',
+      'At 8 PM every day, check my job application emails',
+      'Every day, check my job application emails at 8 PM.',
+      '8 PM, check my job application emails every day',
+      'Every day 20:00, check Gmail for job application emails.',
+    ];
+    const expected=previewSchedule(variants[0],'Asia/Kolkata',t);
+    for(const text of variants){
+      const preview=previewSchedule(text,'Asia/Kolkata',t);
+      expect(preview).toEqual({...expected,instruction:text});
+    }
+    for(const text of ['9 AM every day, check my job application emails.','At 09:00, check job application replies daily','Check job application email updates daily at 9 AM']){
+      expect(previewSchedule(text,'Asia/Kolkata',t)).toMatchObject({scope:expected.scope,schedule:{kind:'daily',time:'09:00'},nextRunAt:'2026-12-23T03:30:00.000Z'});
+    }
+    expect(previewSchedule('Every Monday at 8 PM, check my job application emails','Asia/Kolkata',t).schedule).toEqual({kind:'weekly',dayOfWeek:1,time:'20:00'});
+    expect(previewSchedule('At 12 AM, remind me to review notes on 2026-12-25','UTC',t).schedule).toEqual({kind:'once',localDate:'2026-12-25',time:'00:00'});
+    expect(previewSchedule('On 2026-12-25, remind me to review notes at 12 PM','UTC',t).schedule).toEqual({kind:'once',localDate:'2026-12-25',time:'12:00'});
+    expect(previewSchedule('Every morning at 08:00, summarize today\'s India news','UTC',t).scope.app).toBe('web');
+    expect(previewSchedule('Every evening at 8 PM, on my PC open my project','UTC',t).scope.operation).toBe('review_handoff');
+  });
+  it('rejects ambiguous or invalid times and does not broaden supported intent',()=>{
+    const t=new Date('2026-12-22T13:00Z');
+    const variants=[
+      'Every day at 8, check my job application emails',
+      'Every day at 13 PM, check my job application emails',
+      'Every day at 8:60 PM, check my job application emails',
+      'Every day at 25:00, check my job application emails',
+      'Every evening at 9 AM, check my job application emails',
+      'At 9 AM, check my job application emails',
+      'Every day, check my job application emails',
+      'Every day at 8 PM, check my job application emails at 9 PM',
+      'Every day at 8 PM, remind me to review notes every Monday',
+      'Remind me to review notes at 8 PM every day at 9 PM',
+      'Every day at 8 PM, send a Gmail reply',
+      'Every day at 8 PM, check Gmail for QA-subject',
+      'Every evening at 8 PM, on my PC delete files',
+      'On 2026-02-31 at 09:00, remind me to review notes',
+    ];
+    for(const text of variants)expect(()=>previewSchedule(text,'UTC',t),text).toThrow();
+  });
   it('resolves half-hour gaps and repeated times, and non-hour offsets',()=>{
     const time=new Date('2026-01-01T00:00:00Z');
     for(const [date,clock,zone,utc] of [
@@ -264,6 +309,28 @@ describe('route entry point',()=>{
     expect(JSON.stringify(response.json())).not.toContain('device-a');
     expect(h.db.collection('flow_scheduled_tasks').docs.get(response.json().item.id).deviceInstallationId).toBe('device-a');
     await app.close();
+  });
+  it('actual preview preserves a reordered instruction, changes no tasks, and create requires the exact confirmed preview',async()=>{
+    const h=fixture(),app=Fastify();
+    vi.useFakeTimers({toFake:['Date']});vi.setSystemTime(h.clock.get());
+    try{
+      await app.register(flowScheduledTaskRoutes,{enabled:()=>true,store:h.store,ownerFor:async()=>owner});
+      const base='/v1/flow/tasks';
+      const instruction='Every day at 8 PM, check my job application emails.';
+      const payload={instruction,timezone:'Asia/Kolkata'};
+      const p=await app.inject({method:'POST',url:base+'/preview',payload});
+      expect(p.statusCode).toBe(200);
+      const {preview}=p.json();
+      expect(preview).toMatchObject({instruction,schedule:{kind:'daily',time:'20:00'},timezone:'Asia/Kolkata',scope:{kind:'cloud_read',app:'gmail',operation:'check_job_application_emails'},nextRunAt:'2026-12-22T14:30:00.000Z'});
+      expect(await h.store.list(owner.accountId)).toEqual([]);expect(h.verify).not.toHaveBeenCalled();
+      const invalidPreview=await app.inject({method:'POST',url:base+'/preview',payload:{...payload,instruction:'Every day at 8 PM, check Gmail for QA-subject'}});
+      expect(invalidPreview.statusCode).toBe(400);expect(invalidPreview.json().error).toMatch(/Supported tasks/);
+      const unconfirmed=await app.inject({method:'POST',url:base,payload:{...payload,confirmed:false,clientRequestId:'prefix-preview',expectedNextRunAt:preview.nextRunAt}});
+      expect(unconfirmed.statusCode).toBe(400);expect(h.verify).not.toHaveBeenCalled();
+      const created=await app.inject({method:'POST',url:base,payload:{...payload,confirmed:true,clientRequestId:'prefix-preview',expectedNextRunAt:preview.nextRunAt}});
+      expect(created.statusCode).toBe(200);expect(created.json().item).toMatchObject({instruction,schedule:preview.schedule,nextRunAt:preview.nextRunAt,scope:preview.scope});
+      expect(h.verify).toHaveBeenCalledTimes(1);
+    }finally{await app.close();vi.useRealTimers();}
   });
   it('disabled returns 404, body identity injection rejected, create and account boundary via actual Fastify',async()=>{
     const h=fixture(),app=Fastify();let enabled=false;

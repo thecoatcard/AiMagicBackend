@@ -50,20 +50,49 @@ export const NEWS_SCOPE=Object.freeze({kind:'cloud_read',app:'web',operation:'in
 const DEVICE_SCOPE=Object.freeze({kind:'device',app:'device',operation:'review_reminder'});
 const HANDOFF_SCOPE=Object.freeze({kind:'device',app:'device',operation:'review_handoff'});
 const SENSITIVE=/\b(?:delete|erase|wipe|destroy|send|forward|reply|purchase|pay|transfer|password|credential|token|secret|private key|install|grant|permission|bank|credit card|medical|security|malware|execute|shell|terminal|command)\b/i;
+// A bounded grammar, not a model or free-form time heuristic. Each supported
+// recurrence/date and explicit clock must appear exactly once, at the edges
+// of the action or together before/after it. Accept the same intent in any
+// of the six orderings, never infer omitted clock or recurrence values.
+const SCHEDULE_WHEN = `(?<when>every (?:day|morning|evening|night|${WEEKDAYS.join('|')})|daily|weekly on (?:${WEEKDAYS.join('|')})|on \\d{4}-\\d{2}-\\d{2}|tomorrow|today)`;
+const SCHEDULE_CLOCK = '(?:at\\s+)?(?<h>\\d{1,2})(?::(?<m>\\d{2}))?\\s*(?<ap>am|pm)?';
+const SCHEDULE_ACTION = '(?<action>.+?)';
+const SCHEDULE_SEPARATOR = '(?:\\s*,\\s*|\\s+)';
+const SCHEDULE_ORDERS = [
+  [SCHEDULE_ACTION,SCHEDULE_WHEN,SCHEDULE_CLOCK],
+  [SCHEDULE_ACTION,SCHEDULE_CLOCK,SCHEDULE_WHEN],
+  [SCHEDULE_WHEN,SCHEDULE_CLOCK,SCHEDULE_ACTION],
+  [SCHEDULE_CLOCK,SCHEDULE_WHEN,SCHEDULE_ACTION],
+  [SCHEDULE_WHEN,SCHEDULE_ACTION,SCHEDULE_CLOCK],
+  [SCHEDULE_CLOCK,SCHEDULE_ACTION,SCHEDULE_WHEN]
+].map(order=>new RegExp('^'+order.join(SCHEDULE_SEPARATOR)+'$','i'));
+function splitSchedule(clean){
+  const text=clean.replace(/\.$/,'').trim();
+  const candidates=new Map();
+  for(const pattern of SCHEDULE_ORDERS){
+    const parts=pattern.exec(text)?.groups;
+    if(!parts)continue;
+    const candidate={action:parts.action.trim().replace(/,$/,'').trim(),when:parts.when.toLowerCase(),h:parts.h,m:parts.m,ap:parts.ap?.toLowerCase()};
+    candidates.set(JSON.stringify(candidate),candidate);
+  }
+  if(candidates.size>1)throw invalid('Specify one clear task, recurrence and time.');
+  if(!candidates.size){
+    if(!/\b(?:at\s+\d{1,2}|\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|\d{2}:\d{2}\b)/i.test(text))throw invalid('Specify a time, for example every evening at 8 PM.');
+    throw invalid('Use a daily, weekly weekday, or explicit one-time date with one unambiguous time.');
+  }
+  const picked=[...candidates.values()][0];
+  // A second clock attached to the action is ambiguous: do not treat an
+  // apparent scheduling clause as part of a broad reminder or PC draft.
+  if(/\bat\s+\d{1,2}(?::\d{2})?(?:\s*(?:am|pm)\b|\b)/i.test(picked.action)||new RegExp('(?:^|\\s)'+SCHEDULE_WHEN+'$','i').test(picked.action))throw invalid('Specify one clear task, recurrence and time.');
+  return picked;
+}
 export function previewSchedule(instruction, timezone, now=new Date()){
   if(typeof instruction!=='string'||instruction.trim().length<5||instruction.length>500||/[\r\n\x00-\x1f]/.test(instruction))throw invalid('Enter one clear task and schedule.');
   const clean=instruction.trim().replace(/\s+/g,' '),zone=zoneName(timezone);
-  // Explicit clock and schedule at the end; no inference from untrusted text.
-  const timeMatch=clean.match(/\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*\.?$/i);
-  if(!timeMatch)throw invalid('Specify a time, for example every evening at 8 PM.');
-  const [,h,m='00',ap]=timeMatch;let hour=Number(h),minute=Number(m);
-  if(minute>59||(ap&&(hour<1||hour>12))||(!ap&&(hour>23||h.length!==2||!timeMatch[2])))throw invalid('Use an unambiguous time such as 8 PM or 20:00.');
-  if(ap)hour=hour%12+(ap.toLowerCase()==='pm'?12:0);
+  const {action,when,h,m,ap}=splitSchedule(clean);let hour=Number(h),minute=Number(m??'00');
+  if(minute>59||(ap&&(hour<1||hour>12))||(!ap&&(hour>23||h.length!==2||!m)))throw invalid('Use an unambiguous time such as 8 PM or 20:00.');
+  if(ap)hour=hour%12+(ap==='pm'?12:0);
   const time=PAD(hour)+':'+PAD(minute);
-  const head=clean.slice(0,timeMatch.index).trim();
-  const match=head.match(/^(.*?)\s+(every (?:day|morning|evening|night|sunday|monday|tuesday|wednesday|thursday|friday|saturday)|daily|weekly on (?:sunday|monday|tuesday|wednesday|thursday|friday|saturday)|on \d{4}-\d{2}-\d{2}|tomorrow|today)$/i);
-  if(!match)throw invalid('Use a daily, weekly weekday, or explicit one-time date.');
-  const [,action,whenRaw]=match,when=whenRaw.toLowerCase();
   let schedule;
   if(/^(daily|every (?:day|morning|evening|night))$/.test(when)){
     if((when.endsWith('morning')&&hour>=12)||(when.endsWith('evening')&&(hour<17||hour>23))||(when.endsWith('night')&&hour>=6&&hour<20))throw invalid('The time conflicts with the requested part of day.');
@@ -81,7 +110,7 @@ export function previewSchedule(instruction, timezone, now=new Date()){
   }
   let scope,title;
   // Exact supported grammatical variants; no write or arbitrary tool commands.
-  if(/^(?:check|review|look for|find) (?:my )?(?:job application emails?|job application (?:email )?(?:updates|replies)|(?:gmail|email) (?:for|about) job applications?)$/i.test(action)){
+  if(/^(?:check|review|look for|find) (?:my )?(?:job application emails?|job application (?:email )?(?:updates|replies)|(?:gmail|emails?) (?:for|about) job applications?(?: emails?)?)$/i.test(action)){
     scope={...EMAIL_SCOPE};title='Check job application emails';
   }else if(/^(?:check|find|summari[sz]e|review|show me) (?:today['’]s )?(?:india|indian) news$/i.test(action)){
     scope={...NEWS_SCOPE};title='India daily news';
