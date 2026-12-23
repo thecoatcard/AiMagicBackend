@@ -105,6 +105,8 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   const toolWarnings = new Set();
   let providerGoAwaySent = false;
   let attachmentMode=false;
+  let audioStreamOpen=false;
+  let attachmentsForwarded=0;
   const attachmentIds=new Set();
   let cleanupSpec = null;
   let cleanupState = 'idle'; // idle, running, done
@@ -252,6 +254,9 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     try {
       const confirmed = await stopped;
       const finalStatus = confirmed ? status : 'UNRESOLVED';
+      // File discussion diagnostics are fixed stage/status counters only. No
+      // attachment id, contents, user/session identifiers, or provider error text.
+      if(attachmentMode)try{log('live_attachment_terminal',{operation:'flow_voice',status:finalStatus,reason,close_code:code,forwarded:attachmentsForwarded});}catch{/* telemetry cannot change settlement */}
       const usage = buildUsage({ inBytes, outBytes, provider: providerUsage });
       const terminal = await durability.finalize(handle, {
         status: finalStatus,
@@ -347,6 +352,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     }
     inBytes += buffer.length;
     await sendUpstream({ type: 'audio', data: buffer });
+    if(!closed&&handle.operation==='flow_voice')audioStreamOpen=true;
   }
 
   async function sendUpstream(frame, { countsActivity = true } = {}) {
@@ -397,14 +403,21 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       }
       case 'audio_end':
         if (frame.cleanup && cleanupEnabled && cleanupState === 'idle') { cleanupSpec = frame.cleanup; armCleanupQuiet(); }
+        // Older Flow desktop versions could emit another audioStreamEnd after
+        // mute when attaching a file. Do not forward a terminator for an absent
+        // stream. Dictation and other product operations retain their contract.
+        if(handle.operation==='flow_voice'){if(!audioStreamOpen)return;audioStreamOpen=false;}
         return sendUpstream({ type: 'audio_end' });
       case 'attachment': {
         if(handle.operation!=='flow_voice')return violation(LIVE_CLOSE.INVALID_FRAME,'INVALID_FRAME','attachment_not_allowed');
         if(attachmentIds.has(frame.id))return;
         if(pendingCalls.size||attachmentIds.size>=4)return sendJson({type:'attachment_result',id:frame.id,status:pendingCalls.size?'busy':'limit'});
         attachmentIds.add(frame.id);attachmentMode=true;
+        // If a legacy client omitted the end of its active microphone stream,
+        // flush exactly once before delivering the file on this same session.
+        if(audioStreamOpen){audioStreamOpen=false;await sendUpstream({type:'audio_end'});if(closed)return;}
         await sendUpstream(frame);
-        if(!closed)sendJson({type:'attachment_result',id:frame.id,status:'sent'});
+        if(!closed){attachmentsForwarded++;try{log('live_attachment_forwarded',{operation:'flow_voice',forwarded:attachmentsForwarded});}catch{/* telemetry cannot change delivery */}sendJson({type:'attachment_result',id:frame.id,status:'sent'});}
         return;
       }
       case 'video':

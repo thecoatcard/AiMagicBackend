@@ -19,7 +19,7 @@ async function waitFor(check, ms = 1500) {
   throw new Error('condition not met in time');
 }
 
-async function setup({ limits = {}, upstreamOptions = {}, storeOptions = {}, authExpiresIn = 3_600_000, depsOverride = {}, tools = ['report_question'], hello = true, product = 'web', operation = 'live_transcribe' } = {}) {
+async function setup({ limits = {}, upstreamOptions = {}, storeOptions = {}, authExpiresIn = 3_600_000, depsOverride = {}, tools = ['report_question'], hello = true, product = 'web', operation = 'live_transcribe', log=()=>{} } = {}) {
   const stores = createFakeLiveDeps(storeOptions);
   const durability = createLiveDurability(stores.deps);
   const admitted = await durability.admit({
@@ -36,7 +36,7 @@ async function setup({ limits = {}, upstreamOptions = {}, storeOptions = {}, aut
     validateAccessToken: async () => ({ valid: false }),
     ...depsOverride,
   };
-  const session = runLiveSession({ socket, handle, authExpiresAt: Date.now() + authExpiresIn, upstream, durability, deps });
+  const session = runLiveSession({ socket, handle, authExpiresAt: Date.now() + authExpiresIn, upstream, durability, deps, log });
   if (hello) {
     socket.receiveJson({ type: 'hello', session_id: handle.sessionId, installation_id: 'inst-1' });
     await waitFor(() => socket.frames().some(frame => frame.type === 'ready'));
@@ -927,4 +927,34 @@ it('negotiates file attachment only for flow_voice and refuses provider tools fo
  }finally{await t.session.cancel();}
  const old=await setup({product:'flow',operation:'flow_live'});expect(old.socket.frames().find(x=>x.type==='ready').features).not.toContain('file_attachment_v1');
  old.socket.receiveJson({type:'attachment',id:'test-file',mime:'text/plain',data:'QUJD'});expect(await old.session.done).toMatchObject({reason:'attachment_not_allowed'});
+});
+
+for(const [label,firstAudio,explicitEnds,expected] of [
+ ['muted before any audio',false,2,['attachment']],
+ ['muted after audio with duplicate terminator',true,2,['audio','audio_end','attachment']],
+ ['legacy attachment with unended audio',true,0,['audio','audio_end','attachment']]
+])it('flow_voice preserves a valid private file session and terminates active audio once: '+label,async()=>{
+ let open=false;const log=vi.fn();
+ const t=await setup({product:'flow',operation:'flow_voice',log,upstreamOptions:{onSend(frame){if(frame.type==='audio')open=true;if(frame.type==='audio_end'){if(!open)throw Error('Mock provider rejected duplicate terminator');open=false;}}}});
+ try{
+  if(firstAudio)t.socket.receiveBinary(pcm(640));
+  for(let i=0;i<explicitEnds;i++)t.socket.receiveJson({type:'audio_end'});
+  const frame={type:'attachment',id:'private-id-fixture',mime:'text/plain',data:Buffer.from('Private fixture bytes').toString('base64')};
+  t.socket.receiveJson(frame);await waitFor(()=>t.socket.frames().some(f=>f.type==='attachment_result'));
+  expect(t.upstream.sent.map(x=>x.type)).toEqual(expected);expect(t.socket.frames().find(f=>f.type==='attachment_result').status).toBe('sent');
+  t.socket.receiveBinary(pcm(640));t.socket.receiveJson({type:'audio_end'});t.socket.receiveJson({type:'close'});
+  expect(await t.session.done).toMatchObject({status:'SUCCEEDED',reason:'client_close'});
+  expect(t.upstream.sent.map(x=>x.type)).toEqual([...expected,'audio','audio_end']);
+  expect(log.mock.calls).toContainEqual(['live_attachment_forwarded',{operation:'flow_voice',forwarded:1}]);
+  expect(log.mock.calls).toContainEqual(['live_attachment_terminal',{operation:'flow_voice',status:'SUCCEEDED',reason:'client_close',close_code:1000,forwarded:1}]);
+  expect(JSON.stringify(log.mock.calls)).not.toMatch(/private-id-fixture|Private fixture bytes/);expect(JSON.stringify(log.mock.calls)).not.toContain(SECRET);
+ }finally{await t.session.cancel();}
+});
+it('flow_voice attachment provider failure retains no receipt and logs only static stage outcome',async()=>{
+ const log=vi.fn();const t=await setup({product:'flow',operation:'flow_voice',log,upstreamOptions:{onSend(frame){if(frame.type==='attachment')throw Error('Private fixture provider message');}}});
+ t.socket.receiveJson({type:'attachment',id:'private-id-fixture',mime:'text/plain',data:Buffer.from('Private fixture bytes').toString('base64')});
+ expect(await t.session.done).toMatchObject({status:'FAILED',reason:'upstream_send_failed'});
+ expect(t.socket.frames().some(x=>x.type==='attachment_result')).toBe(false);
+ expect(log.mock.calls).toContainEqual(['live_attachment_terminal',{operation:'flow_voice',status:'FAILED',reason:'upstream_send_failed',close_code:LIVE_CLOSE.UPSTREAM_FAILED,forwarded:0}]);
+ expect(JSON.stringify(log.mock.calls)).not.toMatch(/private-id-fixture|Private fixture/);
 });
