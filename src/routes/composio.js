@@ -3,7 +3,7 @@ import { config } from '../config.js';
 import { Composio } from '@composio/core';
 import { getDb } from '../db/client.js';
 import { watchStreamDisconnect } from './streamCancellation.js';
-import { compactComposioSearch, exactComposioSchema, isDiscoverableTool } from './composioDiscovery.js';
+import { compactComposioSearch, exactComposioSchema, isDiscoverableTool, explicitReadDiscovery, scopedReadCatalogue } from './composioDiscovery.js';
 import { classifyComposioSchemaSignal, composioReliabilityShadow, recognizedComposioToolkit } from '../gateway/composioReliabilityShadow.js';
 import { composioConnectShadow } from '../gateway/composioConnectShadow.js';
 import { createCatalogueCache } from './composioCatalogueCache.js';
@@ -329,7 +329,9 @@ const READ_PROVENANCE_TOOLS = new Set([
   'GMAIL_FETCH_THREAD_BY_THREAD_ID','GMAIL_GET_MESSAGE','GMAIL_GET_EMAIL','GMAIL_GET_THREAD',
   'NOTION_SEARCH','NOTION_SEARCH_NOTION_PAGE','NOTION_RETRIEVE_PAGE','NOTION_GET_PAGE','NOTION_GET_PAGE_MARKDOWN',
   'NOTION_FETCH_BLOCK_CONTENTS','NOTION_LIST_BLOCK_CHILDREN','NOTION_FETCH_BLOCK_METADATA','NOTION_GET_BLOCK',
+  'GOOGLESHEETS_SEARCH_SPREADSHEETS','GOOGLESHEETS_GET_SHEET_NAMES','GOOGLESHEETS_VALUES_GET','GOOGLEDRIVE_FIND_FILE','GOOGLEDRIVE_LIST_FILES','GOOGLEDRIVE_GET_FILE_METADATA',
 ]);
+const READ_PROVENANCE_TOOLKITS = new Set(['gmail','notion','googlesheets','googledrive']);
 function readConnectionMarker(owner, toolkit, accountId) {
   return createHmac('sha256', config.jwtSecret).update(JSON.stringify(['composio-read-connection:v1',owner,toolkit,accountId])).digest('hex');
 }
@@ -491,27 +493,60 @@ export async function composioRoutes(fastify, { client: injectedClient,
       }
       try { connectShadow?.status({ owner, toolkit, state: connectionState, accountId: match.connection?.connectedAccount?.id }); }
       catch { /* A status read must not depend on shadow reporting. */ }
-      return { toolkit, connectionState, ...(request.query?.readProof==='1'&&connectionState==='connected'&&['gmail','notion'].includes(toolkit)&&{
+      return { toolkit, connectionState, ...(request.query?.readProof==='1'&&connectionState==='connected'&&READ_PROVENANCE_TOOLKITS.has(toolkit)&&{
         readConnectionMarker:readConnectionMarker(owner,toolkit,match.connection.connectedAccount.id),
       }) };
     });
   });
+
+  async function scopedReadHints(session, owner, plan, signal) {
+    // Independent live ownership check. Do not use a search response or a
+    // cached catalogue row as evidence that the user's integration is active.
+    const deadline=AbortSignal.any([signal,AbortSignal.timeout(6_000)]);
+    const sdk=injectedClient??composio();
+    try {
+      const match=await exactToolkit(session,plan.toolkit,{signal:deadline});
+      if (!match || match.isNoAuth===true) return {items:[],connectionState:'unknown'};
+      const connectionState=toolkitConnectionState(match.isNoAuth,match.connection);
+      if (connectionState!=='connected') {
+        // A catalogue row with a foreign account ID must not report an
+        // apparent disconnected/pending personal integration.
+        if(match.connection?.connectedAccount!=null){
+          const evidence=await privateAccountMatches(sdk,owner,[match],{signal:deadline});
+          if(deadline.aborted||!accountIsPrivate(evidence,match))return {items:[],connectionState:'unknown'};
+        }
+        return {items:[],connectionState};
+      }
+      const owned=await privateAccountMatches(sdk,owner,[match],{activeOnly:true,signal:deadline});
+      if (deadline.aborted || !accountIsPrivate(owned,match)) return {items:[],connectionState:'unknown'};
+      const rows=await Promise.allSettled(plan.tools.map(async tool=>{
+        const metadata=await sdk.tools.getRawComposioToolBySlug(tool,undefined,{signal:deadline,maxRetries:0});
+        if (deadline.aborted || metadata?.slug!==tool || metadata?.toolkit?.slug!==plan.toolkit || !readOnlyMetadata(metadata,tool)) return null;
+        const schema=exactComposioSchema(tool,metadata);
+        if (schema.schemaStatus!=='available') return null;
+        return {tool,summary:tool.toLowerCase().replaceAll('_',' ').slice(0,96),inputSchema:schema.inputSchema};
+      }));
+      return {connectionState:'connected',items:deadline.aborted?[]:rows.flatMap(row=>row.status==='fulfilled'&&row.value?[row.value]:[])};
+    } catch { return {items:[],connectionState:'unknown'}; } // scoped discovery remains unavailable; never infer ownership
+  }
 
   fastify.get('/v1/composio/search', async (request, reply) => {
     const query = String(request.query?.q ?? '').trim().slice(0, 200);
     if (!query) return reply.code(400).send({ error: 'Search query required' });
     const flowView = request.query?.view === 'flow';
     const compact = request.query?.view === 'compact' || flowView;
+    const readPlan=flowView?explicitReadDiscovery(query):null;
     if (compact) reply.header('Cache-Control', 'private, no-store');
     const signal = watchStreamDisconnect(reply.raw, () => {});
     return withSession(request, reply, async (session, owner) => {
       if (signal.aborted) return;
       try {
         if (!compact) return await session.search({query},{signal,maxRetries:0});
+        const hints=readPlan?scopedReadHints(session,owner,readPlan,signal):null;
         const catalogue=await compactSearchCache.read({owner,key:[composioSessionId(session),session.configVersion??null,flowView?'flow':'compact',query],signal,
           cacheWhen:value=>value.status==='available'&&Number.isInteger(value.matchCount)&&value.resultCount>0,
           loader:async sharedSignal=>{
-            const result=await session.search({query},{signal:AbortSignal.any([sharedSignal,AbortSignal.timeout(10_000)]),maxRetries:0});
+            const result=await session.search({query,...(readPlan&&{toolkits:[readPlan.toolkit]})},{signal:AbortSignal.any([sharedSignal,AbortSignal.timeout(readPlan?5_000:10_000)]),maxRetries:0});
             const normalized=compactComposioSearch(result);
             return {...normalized,items:normalized.items.map(item=>{
               if(!flowView)return item;
@@ -522,10 +557,11 @@ export async function composioRoutes(fastify, { client: injectedClient,
               const schema=exactComposioSchema(item.tool,{slug:raw?.toolSlug,inputParameters:raw?.hasFullSchema===false||raw?.schemaRef?undefined:raw?.inputSchema});
               return schema.schemaStatus==='available'?{...item,inputSchema:schema.inputSchema}:item;
             })};
-          }});
+          }}).catch(error=>{if(!readPlan)throw error;return {status:'unavailable',items:[],resultCount:0,matchCount:null,truncated:false};});
+        const selected=readPlan?scopedReadCatalogue(catalogue,readPlan,await hints):catalogue;
         if(signal.aborted)return;
         // Never cache owner-specific proof capability or its expiry.
-        return {...catalogue,items:catalogue.items.map(item=>({...item,schemaProof:schemaProof(owner,item.tool)}))};
+        return {...selected,items:selected.items.map(item=>({...item,schemaProof:schemaProof(owner,item.tool)}))};
       } catch (error) { if (!signal.aborted) throw error; }
     });
   });
@@ -758,7 +794,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
           code: 'COMPOSIO_CONNECTION_REQUIRED',
         });
         if (metadata?.slug !== tool || typeof toolkit !== 'string' || !exactSlug.test(toolkit)) return connectionRequired();
-        if(expectedReadMarker!==undefined&&(!['gmail','notion'].includes(toolkit)||!readOnlyMetadata(metadata,tool)))return reviewRead();
+        if(expectedReadMarker!==undefined&&(!READ_PROVENANCE_TOOLKITS.has(toolkit)||toolkit!==tool.split('_')[0].toLowerCase()||!readOnlyMetadata(metadata,tool)))return reviewRead();
         const selected = await exactToolkit(session, toolkit, { signal });
         if (signal.aborted) return;
         if (!selected) return connectionRequired();

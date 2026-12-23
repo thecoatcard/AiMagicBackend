@@ -280,6 +280,75 @@ describe('Composio routes', () => {
     } finally { await app.close(); }
   });
 
+  it('recovers Google Sheets discovery from recorded irrelevant semantic results using exact owned read schemas', async()=>{
+    state.saved.clear();
+    const sheets=['GOOGLESHEETS_SEARCH_SPREADSHEETS','GOOGLESHEETS_GET_SHEET_NAMES','GOOGLESHEETS_VALUES_GET'];
+    const drive=['GOOGLEDRIVE_FIND_FILE','GOOGLEDRIVE_LIST_FILES'];
+    const misses=['GMAIL_SEARCH_PEOPLE','GMAIL_FETCH_EMAILS','GOOGLEDRIVE_ADD_FILE_SHARING_PREFERENCE','GOOGLEDRIVE_FIND_FOLDER'];
+    const schema={type:'object',required:['fixture_id'],properties:{fixture_id:{type:'string',description:'private provider prose'}}};
+    const search=vi.fn(async()=>({success:true,results:[{primaryToolSlugs:misses}],toolSchemas:{}}));
+    const execute=vi.fn(async()=>({resultType:'completed',data:{fixture:true}}));
+    let disabled=false, selectedId='fixture-account-1', wrongToolkit=false, writeTag=false;
+    const session={sessionId:'scoped-read',search,execute,toolkits:vi.fn(async({toolkits})=>({items:[{slug:toolkits[0],isNoAuth:false,
+      connection:{isActive:true,connectedAccount:{id:selectedId,status:'ACTIVE'}}}],cursor:null}))};
+    const list=vi.fn(async({userIds,toolkitSlugs,accountType,statuses})=>({items:userIds[0]==='aimagic_user-a'?[{id:selectedId,
+      toolkit:{slug:toolkitSlugs[0]},status:'ACTIVE',isDisabled:disabled,experimental:{accountType:'PRIVATE'}}]:[],nextCursor:null}));
+    const metadata=vi.fn(async(tool)=>({slug:tool,toolkit:{slug:wrongToolkit?'gmail':tool.split('_')[0].toLowerCase()},version:'v1',
+      tags:writeTag?['readOnlyHint','updateHint']:['readOnlyHint'],inputParameters:schema}));
+    const sdk={create:async()=>session,use:async()=>session,connectedAccounts:{list},tools:{getRawComposioToolBySlug:metadata}};
+    const app=await appFor(sdk);
+    const url=query=>'/v1/composio/search?view=flow&q='+encodeURIComponent(query);
+    try{
+      const first=(await app.inject(url('find Google Sheet for job applications'))).json();
+      expect(first).toMatchObject({status:'available',discoveryStatus:'ready',connectionState:'connected',truncated:true,matchCount:null});expect(first.items.map(row=>row.tool)).toEqual(sheets);
+      expect(first.items[0].inputSchema).toEqual({type:'object',required:['fixture_id'],properties:{fixture_id:{type:'string'}}});
+      expect(first.items[0].schemaProof).toMatch(/^\d+\.[a-f0-9]{64}$/);
+      expect(search).toHaveBeenCalledWith({query:'find Google Sheet for job applications',toolkits:['googlesheets']},expect.objectContaining({maxRetries:0}));
+      expect(list).toHaveBeenCalledWith(expect.objectContaining({userIds:['aimagic_user-a'],accountType:'PRIVATE',statuses:['ACTIVE'],toolkitSlugs:['googlesheets']}),expect.any(Object));
+      expect(JSON.stringify(first)).not.toContain('fixture-account');expect(JSON.stringify(first)).not.toContain('private provider prose');
+      for(const q of ['search Google Drive for job application spreadsheet','list files in Google Drive','search Google Drive for file named Job Application Tracker']){
+        const reply=(await app.inject(url(q))).json(); expect(reply.items.map(row=>row.tool)).toEqual(drive);
+      }
+      search.mockResolvedValueOnce({success:false,error:'private provider failure'});
+      const recovery=(await app.inject(url('search Google Sheets by name'))).json();
+      expect(recovery).toMatchObject({status:'available',discoveryStatus:'ready'});expect(recovery.items.map(row=>row.tool)).toEqual(sheets);
+      const typed=(await app.inject(url('google sheets get spreadsheet rows find values search sheet'))).json();
+      expect(typed.items.map(row=>row.tool)).toEqual(sheets);
+      const gmail=(await app.inject(url('search Gmail emails for job applications'))).json();
+      expect(gmail.items.map(row=>row.tool)).toEqual(['GMAIL_FETCH_EMAILS']);
+      const marker=(await app.inject('/v1/composio/toolkit-status?toolkit=googlesheets&readProof=1')).json().readConnectionMarker;
+      expect(marker).toMatch(/^[a-f0-9]{64}$/);
+      const payload={tool:sheets[0],arguments:{fixture_id:'read-only'},readConnectionMarker:marker};
+      expect((await app.inject({method:'POST',url:'/v1/composio/execute',payload})).json()).toMatchObject({resultType:'completed',readConnectionMarker:marker});
+      expect(execute).toHaveBeenCalledExactlyOnceWith(sheets[0],payload.arguments,{account:selectedId},expect.objectContaining({maxRetries:0}));
+      selectedId='fixture-account-2';
+      expect((await app.inject({method:'POST',url:'/v1/composio/execute',payload})).statusCode).toBe(409);
+      expect(execute).toHaveBeenCalledTimes(1);
+      const driveMarker=(await app.inject('/v1/composio/toolkit-status?toolkit=googledrive&readProof=1')).json().readConnectionMarker;
+      expect(driveMarker).toMatch(/^[a-f0-9]{64}$/);expect(driveMarker).not.toBe(marker);
+      const drivePayload={tool:'GOOGLEDRIVE_GET_FILE_METADATA',arguments:{fixture_id:'file'},readConnectionMarker:driveMarker};
+      expect((await app.inject({method:'POST',url:'/v1/composio/execute',payload:drivePayload})).json()).toMatchObject({resultType:'completed',readConnectionMarker:driveMarker});
+      expect((await app.inject({method:'POST',url:'/v1/composio/execute',payload:{...drivePayload,readConnectionMarker:marker}})).statusCode).toBe(409);
+      expect(execute).toHaveBeenCalledTimes(2);
+      // A cached search result cannot keep a disabled or foreign account discoverable.
+      disabled=true;expect((await app.inject(url('find Google Sheet for job applications'))).json()).toMatchObject({items:[],discoveryStatus:'connection_unverified',connectionState:'unknown'});
+      disabled=false;const before=metadata.mock.calls.length;
+      expect((await app.inject({url:url('find Google Sheet for job applications'),headers:{'x-test-user':'b@example.com'}})).json().items).toEqual([]);
+      expect(metadata).toHaveBeenCalledTimes(before);
+      expect((await app.inject({url:'/v1/composio/tool-schema?tool='+sheets[0],headers:{'x-test-user':'b@example.com','x-composio-schema-proof':first.items[0].schemaProof}})).statusCode).toBe(428);
+      wrongToolkit=true;expect((await app.inject(url('find Google Sheet for job applications'))).json()).toMatchObject({items:[],discoveryStatus:'exact_schema_unavailable',connectionState:'connected'});
+      wrongToolkit=false;writeTag=true;expect((await app.inject(url('find Google Sheet for job applications'))).json().items).toEqual([]);
+      // The write-tagged action and obviously write action cannot use the read marker.
+      const liveMarker=(await app.inject('/v1/composio/toolkit-status?toolkit=googlesheets&readProof=1')).json().readConnectionMarker;
+      for(const tool of [sheets[0],'GOOGLESHEETS_UPDATE_VALUES']) expect((await app.inject({method:'POST',url:'/v1/composio/execute',payload:{...payload,tool,readConnectionMarker:liveMarker}})).statusCode).toBe(409);
+      expect(execute).toHaveBeenCalledTimes(2);
+      // Legacy compact and ordinary non-read searches retain their catalogue contract.
+      expect((await app.inject('/v1/composio/search?view=compact&q=find%20Google%20Sheet')).json().items.map(row=>row.tool)).toEqual(misses);
+      expect((await app.inject(url('add sharing preference in Google Drive'))).json().items.map(row=>row.tool)).toEqual(misses);
+      expect((await app.inject(url('list Google Sheets charts'))).json().items.map(row=>row.tool)).toEqual(misses);
+    }finally{await app.close();}
+  });
+
   it('CA20 returns only the exact bounded SDK input contract or an explicit unavailable schema', async () => {
     state.saved.clear();
     const tool = 'NOTION_FETCH_PAGE';

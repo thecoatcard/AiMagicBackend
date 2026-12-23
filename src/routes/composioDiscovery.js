@@ -8,6 +8,55 @@ const record = value => value !== null && typeof value === 'object' && !Array.is
 
 const unavailableSearch = () => ({ status: 'unavailable', items: [], resultCount: 0, matchCount: null, truncated: false });
 
+// This is discovery only, never a permission classification. Keep the set
+// intentionally small: ordinary explicit app reads, with exact server-picked
+// slugs whose existence/schema/read classification will be verified remotely.
+const readIntent = /\b(?:read|find|search|list|get|fetch|retrieve|check|lookup|look\s+up|show|inspect)\b/i;
+const writeIntent = /\b(?:add|create|update|delete|remove|write|send|share|publish|archive|move|copy|rename|modify|edit|append|insert|replace|clear|grant|revoke)\b/i;
+export function explicitReadDiscovery(query) {
+  if (typeof query !== 'string' || !readIntent.test(query) || writeIntent.test(query)) return null;
+  const matches = [
+    [/\b(?:google\s*sheets?|google\s+spreadsheets?)\b/i, 'googlesheets'],
+    [/\bgoogle\s*drive\b/i, 'googledrive'],
+    [/\bgmail\b/i, 'gmail'],
+  ].filter(([pattern]) => pattern.test(query));
+  if (matches.length !== 1) return null; // do not guess or cross app boundaries
+  const toolkit = matches[0][1];
+  let tools;
+  if (toolkit === 'googlesheets') {
+    const references = /\b(?:find|search|list|named|title)\b/i.test(query);
+    const values = /\b(?:rows?|values?|cells?|ranges?|contents?)\b/i.test(query);
+    const tabs=/\b(?:tabs?|worksheets?|sheet\s+names?)\b/i.test(query);
+    // Leave specialist reads (charts, developer metadata, table schema, etc.)
+    // on the general provider search path rather than force unrelated values.
+    if (/\b(?:charts?|metadata|tables?|conditional|validation|formatting|filters?)\b/i.test(query) ||
+        (!references&&!values&&!tabs&&!/^(?:read|check|get)\s+(?:my\s+)?google\s*sheets?$/i.test(query.trim()))) return null;
+    tools = tabs && !values ? ['GOOGLESHEETS_GET_SHEET_NAMES','GOOGLESHEETS_SEARCH_SPREADSHEETS','GOOGLESHEETS_VALUES_GET']
+      : !references && values ? ['GOOGLESHEETS_VALUES_GET','GOOGLESHEETS_GET_SHEET_NAMES','GOOGLESHEETS_SEARCH_SPREADSHEETS']
+      : ['GOOGLESHEETS_SEARCH_SPREADSHEETS','GOOGLESHEETS_GET_SHEET_NAMES','GOOGLESHEETS_VALUES_GET'];
+  } else if (toolkit === 'googledrive') {
+    if (!/\b(?:find|search|list|lookup|look\s+up)\b/i.test(query) || !/\b(?:files?|spreadsheets?|sheets?)\b/i.test(query)) return null;
+    tools = ['GOOGLEDRIVE_FIND_FILE','GOOGLEDRIVE_LIST_FILES'];
+  }
+  else {
+    if (!/\b(?:emails?|mail|inbox|threads?|messages?)\b/i.test(query) && !/^(?:check|read|search|fetch)\s+(?:my\s+)?gmail$/i.test(query.trim())) return null;
+    tools = /\bthreads?\b/i.test(query) ? ['GMAIL_FETCH_EMAILS','GMAIL_GET_THREAD'] : ['GMAIL_FETCH_EMAILS'];
+  }
+  return {toolkit,tools};
+}
+export function scopedReadCatalogue(catalogue, plan, hints) {
+  const rows = new Map(hints.items.map(item=>[item.tool,item]));
+  // Verified exact read actions go first. Never present an unrelated write or
+  // another toolkit as the answer to an explicitly scoped ordinary read.
+  const items = plan.tools.flatMap(tool=>rows.has(tool)?[rows.get(tool)]:[]);
+  const connectionState=hints.connectionState;
+  const discoveryStatus=items.length?'ready':connectionState==='connected'?'exact_schema_unavailable'
+    : ['disconnected','pending'].includes(connectionState)?'connection_required':'connection_unverified';
+  return {status:items.length||catalogue.status==='available'?'available':'unavailable',items,resultCount:items.length,matchCount:null,
+    // Exact known reads only, never claim exhaustive recall.
+    truncated:true,discoveryStatus,connectionState};
+}
+
 export function compactComposioSearch(search) {
   if (search?.success !== true) return unavailableSearch();
   const matches = new Set();
