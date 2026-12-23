@@ -1,7 +1,7 @@
 const WINDOW = 15 * 60_000;
 const MIN = 30;
 const MAX = 100_000;
-const known = new Set(['GMAIL', 'NOTION', 'GITHUB']);
+const known = new Set(['GMAIL', 'NOTION', 'GITHUB', 'GOOGLEDRIVE', 'GOOGLESHEETS', 'GOOGLEDOCS', 'GOOGLECALENDAR', 'SLACK', 'OUTLOOK']);
 
 export function recognizedComposioToolkit(tool) {
   if (typeof tool !== 'string') return null;

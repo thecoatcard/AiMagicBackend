@@ -878,7 +878,81 @@ export async function composioRoutes(fastify, { client: injectedClient,
       }
     });
   });
+
+  // Explicit, admin-only, auditable reconciliation for orphaned setupClaim records.
+  // Never clears a claim based on elapsed time alone: `adopt` verifies exact
+  // provider ownership and private policy via sdk.use(); `clear` requires an
+  // explicit operator attestation that the session does not exist upstream.
+  fastify.post('/v1/composio/admin/reconcile-session', async (request, reply) => {
+    if (request.user?.role !== 'admin' || request.user?.impersonated || request.user?.supportSession || request.user?.sessionClient === 'admin-mobile') {
+      return reply.code(403).send({ error: 'Admin authorization required.', code: 'FORBIDDEN' });
+    }
+    const body = request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : null;
+    if (!body) return reply.code(400).send({ error: 'Invalid request body.', code: 'INVALID_REQUEST' });
+    const targetEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const claimId = typeof body.claimId === 'string' ? body.claimId.trim() : '';
+    const action = body.action === 'adopt' || body.action === 'clear' ? body.action : '';
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 240) : '';
+    if (!targetEmail || !claimId || !action || !reason) {
+      return reply.code(400).send({ error: 'email, claimId, action (adopt|clear), and reason are required.', code: 'INVALID_REQUEST' });
+    }
+    return withBrokerErrors(request, reply, async () => {
+      const target = await accountFor(targetEmail);
+      if (!target) return reply.code(404).send({ error: 'Account not found.', code: 'NOT_FOUND' });
+      const sdk = injectedClient ?? composio();
+      const result = await reconcileComposioSessionClaim({
+        sessions: target.db.collection('composio_sessions'),
+        userId: target.owner,
+        claimId,
+        action,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId.trim() : undefined,
+        providerVerifiedAbsent: body.providerVerifiedAbsent === true,
+        reason,
+        actor: request.user.email || 'admin',
+        sdk,
+        log: request.log,
+      });
+      if (!result.ok) return reply.code(result.status).send({ error: result.error, code: result.code });
+      invalidateCatalogue(target.owner);
+      handles.delete(target.owner);
+      return reply.code(200).send(result);
+    });
+  });
+}
+
+async function reconcileComposioSessionClaim({ sessions, userId, claimId, action, sessionId, providerVerifiedAbsent, reason, actor, sdk, log }) {
+  const saved = await sessions.findOne({ _id: userId }, SESSION_READ);
+  if (!saved?.setupClaim || saved.setupClaim.id !== claimId) {
+    return { ok: false, status: 409, code: 'COMPOSIO_CLAIM_MISMATCH', error: 'No matching setup claim found for this account.' };
+  }
+  const owned = { _id: userId, 'setupClaim.id': claimId };
+  if (action === 'adopt') {
+    if (!sessionId || typeof sdk?.use !== 'function') {
+      return { ok: false, status: 400, code: 'INVALID_REQUEST', error: 'A verifiable sessionId is required to adopt a claim.' };
+    }
+    const verified = await sdk.use(sessionId, undefined, { signal: AbortSignal.timeout(SETUP_TIMEOUT_MS), maxRetries: 0 });
+    const prepared = await prepareSavedPrivateSession(verified, userId, sessionId, sdk);
+    const verifiedId = composioSessionId(prepared);
+    const write = await sessions.updateOne(owned, { $set: { sessionId: verifiedId, updatedAt: new Date() }, $unset: { setupClaim: '' } }, SESSION_WRITE);
+    if (!write?.acknowledged || write.matchedCount !== 1) {
+      return { ok: false, status: 409, code: 'COMPOSIO_CLAIM_MISMATCH', error: 'Setup claim changed before reconciliation completed.' };
+    }
+    log?.info?.({ action: 'adopt', owner: userId, claimStage: saved.setupClaim.stage || 'unknown', actor, reason }, 'Composio setup claim reconciled');
+    return { ok: true, action: 'adopt', sessionId: verifiedId, claimStage: saved.setupClaim.stage || 'unknown' };
+  }
+  if (action === 'clear') {
+    if (providerVerifiedAbsent !== true) {
+      return { ok: false, status: 400, code: 'VERIFICATION_REQUIRED', error: 'Explicit providerVerifiedAbsent attestation is required before clearing a claim.' };
+    }
+    const write = await sessions.updateOne(owned, { $unset: { setupClaim: '' }, $set: { updatedAt: new Date() } }, SESSION_WRITE);
+    if (!write?.acknowledged || write.matchedCount !== 1) {
+      return { ok: false, status: 409, code: 'COMPOSIO_CLAIM_MISMATCH', error: 'Setup claim changed before reconciliation completed.' };
+    }
+    log?.warn?.({ action: 'clear', owner: userId, claimStage: saved.setupClaim.stage || 'unknown', actor, reason }, 'Composio setup claim cleared after verification');
+    return { ok: true, action: 'clear', claimStage: saved.setupClaim.stage || 'unknown' };
+  }
+  return { ok: false, status: 400, code: 'INVALID_REQUEST', error: 'Unsupported reconciliation action.' };
 }
 
 // Internal, reusable broker policy checks. They expose no HTTP endpoint.
-export { composio, assertPrivateSession, exactToolkit, toolkitConnectionState, useExplicitLegacyExecution, readOnlyMetadata, composioStatus };
+export { composio, assertPrivateSession, exactToolkit, toolkitConnectionState, useExplicitLegacyExecution, readOnlyMetadata, composioStatus, reconcileComposioSessionClaim };

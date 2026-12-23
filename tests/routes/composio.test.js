@@ -84,6 +84,43 @@ async function appFor(sdk, options = {}) {
   return app;
 }
 
+describe('Composio admin claim reconciliation', () => {
+  it('requires explicit verification, exact claimId, and private ownership proof', async () => {
+    const { reconcileComposioSessionClaim } = await import('../../src/routes/composio.js');
+    state.saved.set('aimagic_user-a', { setupClaim: { id: 'claim-1', startedAt: new Date(0), stage: 'provider_create' } });
+    const sessions = {
+      findOne: async ({ _id }) => state.saved.get(_id),
+      updateOne: async (filter, { $set, $unset }) => {
+        const existing = state.saved.get(filter._id);
+        if (filter['setupClaim.id'] && existing?.setupClaim?.id !== filter['setupClaim.id']) {
+          return { acknowledged: true, matchedCount: 0 };
+        }
+        const next = { ...existing, ...$set };
+        if ($unset?.setupClaim !== undefined) delete next.setupClaim;
+        state.saved.set(filter._id, next);
+        return { acknowledged: true, matchedCount: 1 };
+      },
+    };
+    const log = { info: vi.fn(), warn: vi.fn() };
+    // Mismatched claimId fails closed.
+    const mismatch = await reconcileComposioSessionClaim({ sessions, userId: 'aimagic_user-a', claimId: 'wrong', action: 'clear', providerVerifiedAbsent: true, reason: 'test', actor: 'admin', sdk: {}, log });
+    expect(mismatch.ok).toBe(false);
+    expect(mismatch.status).toBe(409);
+    // Clear without explicit providerVerifiedAbsent attestation fails closed.
+    const unverified = await reconcileComposioSessionClaim({ sessions, userId: 'aimagic_user-a', claimId: 'claim-1', action: 'clear', providerVerifiedAbsent: false, reason: 'test', actor: 'admin', sdk: {}, log });
+    expect(unverified.ok).toBe(false);
+    expect(unverified.code).toBe('VERIFICATION_REQUIRED');
+    // Adopt verifies ownership via sdk.use() and atomically clears claim.
+    const adopt = await reconcileComposioSessionClaim({
+      sessions, userId: 'aimagic_user-a', claimId: 'claim-1', action: 'adopt', sessionId: 'sess-verified', reason: 'verified upstream', actor: 'admin', log,
+      sdk: { use: async () => ({ sessionId: 'sess-verified', config: { user_id: 'aimagic_user-a', instant: false } }) },
+    });
+    expect(adopt).toEqual({ ok: true, action: 'adopt', sessionId: 'sess-verified', claimStage: 'provider_create' });
+    expect(state.saved.get('aimagic_user-a')).toMatchObject({ sessionId: 'sess-verified' });
+    expect(state.saved.get('aimagic_user-a').setupClaim).toBeUndefined();
+  });
+});
+
 describe('Composio routes', () => {
 
   it('executes only the fixed, account-scoped GitHub repository GET after its discovery', async () => {
