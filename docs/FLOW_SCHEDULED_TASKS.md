@@ -34,3 +34,9 @@ Task state: active, paused, completed. Run state: pending, queued, running, wait
 Mongo task document contains at most one active occurrence and its durable queue outbox. CAS revision prevents overlap, deterministic SHA-256 run ID links precise occurrence, and attempt epoch/lease fences stale workers. Terminal receipt is upserted before CAS clears the outbox. Durable history is owner-scoped, and unread flags are targeted. Queue publishes deterministic run/epoch keys; failed and ambiguous Redis publications leave durable state. Queue failover reinitializes clients; periodic reconciliation republishes due/queued entries. A confirmed retryable safe read has max two attempts; a lost lease may retry safe read once, but never device work. Thrown/uncertain outcomes are marked unknown. No write execution scope.
 
 Reads/list responses are bounded (200 tasks, 100 latest runs). History is persisted; there is no automatic deletion in this experimental version. Device reminders expire after 24 hours waiting. No autonomous device execution or real production datastore or external service actions were exercised by local tests.
+
+### Delete a schedule
+
+- `POST /v1/flow/tasks/:id/delete` with `{"confirmed":true}` permanently removes future scheduling for the authenticated owner. It is idempotent and does not erase past results.
+- `GET /v1/flow/tasks` excludes deleted schedules. `GET /v1/flow/tasks?includeDeleted=1` adds `deletedItems` with archive entries; the existing owner-scoped `/:id/runs` history route works for both.
+- Unclaimed waiting or queued runs are recorded as cancelled. An already-claimed exact cloud or device lease may finish, but cannot retry or schedule another run. A deleted schedule cannot resume or accept a new run. Old clients receive only non-deleted schedules.

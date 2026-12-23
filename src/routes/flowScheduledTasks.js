@@ -57,9 +57,10 @@ export async function flowScheduledTaskRoutes(fastify,{enabled=()=>config.flowSc
   const base='/v1/flow/tasks';
   route('POST',base+'/preview',async(req)=>{const b=bodyKeys(req.body,['instruction','timezone']);return {preview:previewSchedule(b.instruction,b.timezone)};});
   route('POST',base,async(req,owner)=>({item:await store.create(owner,bodyKeys(req.body,['instruction','timezone','confirmed','clientRequestId','expectedNextRunAt']),{resolveDevice:()=>deviceFor(req,owner)})}));
-  route('GET',base,async(_req,owner)=>({items:await store.list(owner.accountId)}));
+  route('GET',base,async(req,owner)=>({items:await store.list(owner.accountId),...(req.query?.includeDeleted==='1'&&{deletedItems:await store.listDeleted(owner.accountId)})}));
   route('GET',base+'/:id/runs',async(req,owner)=>({items:await store.history(owner.accountId,req.params.id)}));
   for(const action of ['pause','resume'])route('POST',base+'/:id/'+action,async(req,owner)=>{bodyKeys(req.body??{},[]);return {item:await store[action](owner.accountId,req.params.id)};});
+  route('POST',base+'/:id/delete',async(req,owner)=>{const b=bodyKeys(req.body,['confirmed']);if(b.confirmed!==true)throw invalid();return {item:await store.deleteTask(owner.accountId,req.params.id)};});
   route('POST',base+'/:id/run-now',async(req,owner)=>({run:await store.runNow(owner.accountId,req.params.id,bodyKeys(req.body,['clientRequestId']).clientRequestId)}));
   route('POST',base+'/:id/runs/:runId/read',async(req,owner)=>{bodyKeys(req.body??{},[]);await store.markRead(owner.accountId,req.params.id,req.params.runId);return {};});
   route('POST',base+'/device/heartbeat',async(req,owner)=>{bodyKeys(req.body??{},[]);return store.heartbeat(owner,await deviceFor(req,owner));});

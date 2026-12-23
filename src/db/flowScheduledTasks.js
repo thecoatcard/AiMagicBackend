@@ -92,7 +92,9 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     catch(e){if(e.code!==11000)throw e;existing=await tasks.findOne({accountId:owner.accountId,clientRequestId},read);if(!existing)throw err(409,'IDEMPOTENCY_CONFLICT','This request ID was already used.');return replay(existing);}
   }
   async function unread(t){const {runs}=await coll();return await runs.countDocuments({accountId:t.accountId,taskId:t.id,unread:true},read)+(t.activeRun?.unread&&!await runs.findOne({_id:t.activeRun.id},read)?1:0);}
-  async function list(accountId){const {tasks}=await coll();const items=await tasks.find({accountId},read).sort({createdAt:-1}).limit(200).toArray();return Promise.all(items.map(async t=>cleanTask(t,await unread(t))));}
+  async function list(accountId){const {tasks}=await coll();const items=await tasks.find({accountId,status:{$ne:'deleted'}},read).sort({createdAt:-1}).limit(200).toArray();return Promise.all(items.map(async t=>cleanTask(t,await unread(t))));}
+  async function listDeleted(accountId){const {tasks}=await coll();const items=await tasks.find({accountId,status:'deleted'},read).sort({updatedAt:-1}).limit(200).toArray();return Promise.all(items.map(async t=>cleanTask(t,await unread(t))));}
+
   async function history(accountId,id){
     const t=await owned(accountId,id),{runs}=await coll();const items=await runs.find({accountId,taskId:id},read).sort({createdAt:-1}).limit(100).toArray();
     if(t.activeRun&&!items.some(r=>r.id===t.activeRun.id))items.unshift(t.activeRun);
@@ -114,8 +116,19 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
       return {status:'paused',nextRunAt:null,...(cancel&&{activeRun:finishRun(r,{status:'cancelled',summary:'Task paused before execution.'},now())})};
     });return cleanTask(t,await unread(t));
   }
+  // Irreversible schedule removal, not history destruction. A revision CAS
+  // fences published jobs and unclaimed device reminders. A previously claimed
+  // exact lease may finish, but deleted schedules never dispatch or retry.
+  async function deleteTask(accountId,id){
+    const t=await change(accountId,id,t=>{
+      if(t.status==='deleted')return null;
+      const r=t.activeRun,cancel=r&&['pending','queued','waiting_device'].includes(r.status)&&!r.leaseToken;
+      return {status:'deleted',nextRunAt:null,...(cancel&&{activeRun:finishRun(r,{status:'cancelled',summary:'Schedule deleted before execution.'},now())})};
+    });return cleanTask(t,await unread(t));
+  }
   async function resume(accountId,id){
     const t=await change(accountId,id,t=>{
+      if(t.status==='deleted')throw err(409,'TASK_DELETED','This schedule was deleted and cannot be resumed.');
       if(t.status!=='paused')return null;
       const at=nextOccurrence(t.schedule,t.timezone,now());
       if(!at)return {status:'completed',nextRunAt:null};
@@ -137,6 +150,7 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
       if(t.activeRun?.id===runId)return cleanRun(t.activeRun);
       const existing=await runs.findOne({_id:runId,accountId,taskId:id},read);if(existing)return cleanRun(existing);
       if(t.activeRun&&TERMINAL.has(t.activeRun.status)){await archive(t);t=await owned(accountId,id);continue;}
+      if(t.status==='deleted')throw err(409,'TASK_DELETED','This schedule was deleted and cannot run.');
       if(t.status!=='active')throw err(409,'TASK_NOT_ACTIVE','Resume this task before running it.');
       if(t.activeRun)throw err(409,'TASK_IN_PROGRESS','This task already has an unfinished run.');
       const r=makeRun(t,'manual:'+clientRequestId,now(),now());
@@ -212,7 +226,7 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
   }
   async function assertLease(task,run){
     const t=await owned(task.accountId,task.id),r=t.activeRun;
-    return !!(t.status==='active'&&r?.status==='running'&&r.id===run.id&&r.epoch===run.epoch&&r.leaseToken===run.leaseToken&&r.leaseUntil>now());
+    return !!(['active','deleted'].includes(t.status)&&r?.status==='running'&&r.id===run.id&&r.epoch===run.epoch&&r.leaseToken===run.leaseToken&&r.leaseUntil>now());
   }
   async function heartbeat(owner,installationId){
     const {devices,tasks}=await coll(),expiresAt=new Date(+now()+HEARTBEAT_MS);
@@ -241,5 +255,5 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     });
     if(!done)throw err(409,'STALE_DEVICE_LEASE','Device review lease has expired or changed.');
   }
-  return {ensureIndexes,create,list,history,markRead,pause,resume,runNow,reconcile,markQueued,lock,complete,assertLease,heartbeat,claimDevice,finishDevice};
+  return {ensureIndexes,create,list,listDeleted,history,markRead,pause,resume,deleteTask,runNow,reconcile,markQueued,lock,complete,assertLease,heartbeat,claimDevice,finishDevice};
 }

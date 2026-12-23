@@ -12,6 +12,7 @@ function matches(r,q){
     const actual=at(r,k);
     if(v&&typeof v==='object'&&!(v instanceof Date))return Object.entries(v).every(([op,val])=>{
       if(op==='$in')return val.includes(actual);
+      if(op==='$ne')return actual!==val;
       if(op==='$lte')return actual!=null&&actual<=val;
       if(op==='$gt')return actual!=null&&actual>val;
       throw Error(op);
@@ -324,4 +325,44 @@ it('actual task list route waits for both fresh records and refuses mismatched i
     expect((await req).statusCode).toBe(401);
     expect(store.list).not.toHaveBeenCalled();
   } finally {await app.close();}
+});
+
+it('deleting queued task fences stale Redis jobs and preserves its cancelled history',async()=>{
+ const h=fixture(),t=await h.create();await h.store.runNow(owner.accountId,t.id,'queued');const [candidate]=await h.store.reconcile();await h.store.markQueued(candidate);
+ await expect(h.store.deleteTask(other.accountId,t.id)).rejects.toMatchObject({statusCode:404});
+ const deleted=await h.store.deleteTask(owner.accountId,t.id);expect(deleted).toMatchObject({status:'deleted',nextRunAt:null});expect(await h.second.deleteTask(owner.accountId,t.id)).toEqual(deleted);
+ expect(await h.store.lock(candidate)).toBeNull();await h.store.markQueued(candidate);expect(await h.store.reconcile()).toEqual([]);
+ expect(await h.store.list(owner.accountId)).toEqual([]);expect(await h.store.listDeleted(owner.accountId)).toMatchObject([{id:t.id,status:'deleted'}]);expect(await h.store.listDeleted(other.accountId)).toEqual([]);
+ expect(await h.store.history(owner.accountId,t.id)).toMatchObject([{status:'cancelled',summary:'Schedule deleted before execution.'}]);
+ await expect(h.store.resume(owner.accountId,t.id)).rejects.toMatchObject({code:'TASK_DELETED'});await expect(h.store.runNow(owner.accountId,t.id,'new')).rejects.toMatchObject({code:'TASK_DELETED'});
+ h.clock.advance(7*24*3600_000);expect(await h.store.reconcile()).toEqual([]);expect(await h.store.history(owner.accountId,t.id)).toHaveLength(1);
+});
+it('deletion retains exact already-claimed running lease, records real outcome and never retries',async()=>{
+ const h=fixture(),t=await h.create();await h.store.runNow(owner.accountId,t.id,'running');const [candidate]=await h.store.reconcile(),claim=await h.store.lock(candidate);
+ await h.second.deleteTask(owner.accountId,t.id);expect(await h.store.assertLease(claim.task,claim.run)).toBe(true);
+ expect(await h.store.lock(candidate)).toBeNull();expect(await h.store.complete(claim.task,claim.run,{status:'failed',retryable:true,summary:'Read failed'})).toBe(true);expect(await h.store.reconcile()).toEqual([]);
+ expect(await h.store.history(owner.accountId,t.id)).toMatchObject([{status:'failed',summary:'Read failed'}]);expect((await h.store.listDeleted(owner.accountId))[0].status).toBe('deleted');
+});
+it('deleting a waiting device reminder prevents claim and keeps the cancellation receipt',async()=>{
+ const h=fixture(),t=await h.create(owner,'Remind me to review notes on 2026-12-25 at 09:30','device-delete');const r=await h.store.runNow(owner.accountId,t.id,'device-run');
+ await h.store.heartbeat(owner,'device-a');await h.store.deleteTask(owner.accountId,t.id);expect((await h.store.heartbeat(owner,'device-a')).pending).toEqual([]);expect(await h.store.claimDevice(owner,'device-a',t.id,r.id)).toBeNull();expect(await h.store.history(owner.accountId,t.id)).toMatchObject([{status:'cancelled'}]);
+});
+it('delete endpoint requires exact confirmation, authenticated owner, and archived history remains available',async()=>{
+ const h=fixture(),t=await h.create(),app=Fastify(),base='/v1/flow/tasks',url=base+'/'+t.id+'/delete';
+ await app.register(flowScheduledTaskRoutes,{enabled:()=>true,store:h.store,ownerFor:async req=>req.headers['x-user']==='other'?other:owner});try{
+ for(const payload of [{},{confirmed:false},{confirmed:true,accountId:'account-a'}])expect((await app.inject({method:'POST',url,payload})).statusCode).toBe(400);
+ expect((await app.inject({method:'POST',url,payload:{confirmed:true},headers:{'x-user':'other'}})).statusCode).toBe(404);
+ expect((await app.inject({method:'POST',url,payload:{confirmed:true}})).json().item.status).toBe('deleted');
+ expect((await app.inject({url:base})).json().items).toEqual([]);const archived=(await app.inject({url:base+'?includeDeleted=1'})).json();expect(archived.deletedItems).toMatchObject([{id:t.id,status:'deleted'}]);
+ expect((await app.inject({url:base+'?includeDeleted=1',headers:{'x-user':'other'}})).json().deletedItems).toEqual([]);
+ expect((await app.inject({url:base+'/'+t.id+'/runs'})).statusCode).toBe(200);
+ }finally{await app.close();}
+});
+
+it('deleting an already claimed device review preserves its valid lease and prior runs; cannot claim again',async()=>{
+ const h=fixture(),t=await h.create(owner,'Remind me to review notes on 2026-12-25 at 09:30','device-running-delete');const first=await h.store.runNow(owner.accountId,t.id,'first');await h.store.heartbeat(owner,'device-a');const claim=await h.store.claimDevice(owner,'device-a',t.id,first.id);
+ await h.store.finishDevice(owner,'device-a',{taskId:t.id,runId:first.id,leaseToken:claim.leaseToken,status:'succeeded',summary:'First review'});await h.store.reconcile();
+ const second=await h.store.runNow(owner.accountId,t.id,'second');const active=await h.store.claimDevice(owner,'device-a',t.id,second.id);await h.store.deleteTask(owner.accountId,t.id);
+ expect(await h.store.claimDevice(owner,'device-a',t.id,second.id)).toBeNull();await h.store.finishDevice(owner,'device-a',{taskId:t.id,runId:second.id,leaseToken:active.leaseToken,status:'succeeded',summary:'Second review finished'});await h.store.reconcile();
+ expect((await h.store.history(owner.accountId,t.id)).map(r=>r.summary).sort()).toEqual(['First review','Second review finished']);expect((await h.store.listDeleted(owner.accountId))[0].status).toBe('deleted');
 });
