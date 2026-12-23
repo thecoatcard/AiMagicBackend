@@ -149,9 +149,21 @@ function admitRequest(request, reply, kind, profiles, prepare) {
     return null;
   }
   const idempotencyKey = request.headers['idempotency-key'];
+  if (typeof idempotencyKey !== 'string' || !IDEMPOTENCY_KEY.test(idempotencyKey)) {
+    reply.code(400).send({
+      code: 'INVALID_REQUEST',
+      reason: 'MISSING_OR_INVALID_IDEMPOTENCY_KEY',
+      error: 'A valid request body and Idempotency-Key header are required',
+    });
+    return null;
+  }
   const input = parseBody(request.body, kind, user.product);
-  if (typeof idempotencyKey !== 'string' || !IDEMPOTENCY_KEY.test(idempotencyKey) || !input) {
-    sendProblem(reply, 400, 'INVALID_REQUEST', 'A valid request body and Idempotency-Key header are required');
+  if (!input) {
+    reply.code(400).send({
+      code: 'INVALID_REQUEST',
+      reason: 'INVALID_REQUEST_BODY',
+      error: 'A valid request body and Idempotency-Key header are required',
+    });
     return null;
   }
   const policy = authorizeGatewayCapability({ ...input, product: user.product }, profiles);

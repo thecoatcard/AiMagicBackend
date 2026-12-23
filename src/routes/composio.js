@@ -151,12 +151,15 @@ async function sessionFor(userId, sessions, sdk, handles) {
       claim = await sessions.updateOne(scoped, { $set: { setupClaim } }, { ...SESSION_WRITE, upsert: !saved });
     } catch (err) {
       if (err?.code === 11000) continue;
-      throw sessionSetupPending(null);
+      throw sessionSetupPending({ startedAt: new Date() });
     }
-    if (!claim.acknowledged) throw sessionSetupPending(null);
+    if (!claim.acknowledged) throw sessionSetupPending({ startedAt: new Date() });
     if (claim.matchedCount !== 1 && claim.upsertedCount !== 1) continue;
 
     const owned = { _id: userId, 'setupClaim.id': setupClaim.id };
+    const markClaimStage = async (stage) => {
+      await sessions.updateOne(owned, { $set: { 'setupClaim.stage': stage } }, SESSION_WRITE).catch(() => {});
+    };
     let created;
     try {
       created = await sdk.create(userId, { instant: false }, { signal: AbortSignal.timeout(SETUP_TIMEOUT_MS), maxRetries: 0 });
@@ -168,13 +171,18 @@ async function sessionFor(userId, sessions, sdk, handles) {
         await sessions.updateOne(owned, { $unset: { setupClaim: '' } }, SESSION_WRITE).catch(() => {});
         throw err;
       }
+      await markClaimStage('provider_create');
       throw Object.assign(sessionSetupPending(null), { setupStage: 'provider_create' });
     }
     const createdId = composioSessionId(created);
-    if (!createdId) throw Object.assign(sessionSetupPending(null), { setupStage: 'missing_session_identifier' });
+    if (!createdId) {
+      await markClaimStage('missing_session_identifier');
+      throw Object.assign(sessionSetupPending(null), { setupStage: 'missing_session_identifier' });
+    }
     // A mismatched/unknown provider session must never be persisted as this
     // user's session. Leave the setup claim in place for safe reconciliation.
-    assertPrivateSession(created, userId, createdId);
+    try { assertPrivateSession(created, userId, createdId); }
+    catch (err) { await markClaimStage('assert_private_session'); throw err; }
 
     const update = { $set: { sessionId: createdId, updatedAt: new Date() }, $unset: { setupClaim: '' } };
     for (let save = 0; save < 2; save++) {
@@ -184,9 +192,10 @@ async function sessionFor(userId, sessions, sdk, handles) {
       if (current?.sessionId === createdId && !current.setupClaim) return keepSession(handles, userId, created);
       if (current?.setupClaim?.id !== setupClaim.id) break;
     }
+    await markClaimStage('persist_session');
     throw Object.assign(sessionSetupPending(null), { setupStage: 'persist_session' });
   }
-  throw sessionSetupPending(null);
+  throw sessionSetupPending({ startedAt: new Date() });
 }
 
 function keepSession(handles, owner, session) {
