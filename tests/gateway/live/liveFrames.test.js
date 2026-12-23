@@ -129,3 +129,5 @@ it('validates canonical bounded Live attachment payloads, never paths or unsuppo
  const oversized={...file,data:Buffer.alloc(16385,65).toString('base64')};
  expect(parseClientControlFrame(JSON.stringify(oversized),{maxMessageBytes:262144}).ok).toBe(false);
 });
+
+it('rejects compressed images with excessive declared pixel dimensions before forwarding',()=>{const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jGxkAAAAASUVORK5CYII=','base64');const f={type:'attachment',id:'png',mime:'image/png',data:png.toString('base64')};expect(parse(f).ok).toBe(true);png.writeUInt32BE(100000,16);expect(parse({...f,data:png.toString('base64')}).ok).toBe(false);});
