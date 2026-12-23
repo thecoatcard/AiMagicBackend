@@ -106,10 +106,15 @@ function serializeResult(reply, result, kind, payload, profile) {
         return sendProblem(reply.header('Retry-After', '1'), 503, 'GATEWAY_UNAVAILABLE', 'Gateway quota is resetting', requestId);
       }
       if (result.reason === 'concurrent') reply.header('Retry-After', '1');
+      // Only attach request_id for non-concurrent denials. A concurrent denial
+      // has already cancelled its admission without dispatch (or never admitted),
+      // so omitting request_id lets clients wait and retry cleanly instead of
+      // failing immediately with "Another AI request is still running".
+      const includeRequestId = requestId && result.reason !== 'concurrent';
       return reply.code(429).send({
         code: 'QUOTA_EXCEEDED',
         error: 'Gateway quota exceeded for this request',
-        ...(requestId && { request_id: requestId }),
+        ...(includeRequestId && { request_id: requestId }),
         ...(QUOTA_REASONS.has(result.reason) && { quota_reason: result.reason }),
       });
     case 'failed':
