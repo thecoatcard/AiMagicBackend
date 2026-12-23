@@ -65,6 +65,11 @@ function readProviderAudio({ mimeType, data }) {
   return pcm;
 }
 
+function audioOffsetMs(value){
+  if(typeof value!=='string'||!/^\d{1,4}(?:\.\d{1,9})?s$/.test(value))return null;
+  const ms=Math.round(Number(value.slice(0,-1))*1000);
+  return Number.isSafeInteger(ms)&&ms>=0&&ms<=900_000?ms:null;
+}
 /** Provider message to normalized frames. Unknown shapes produce nothing. */
 export function mapProviderMessage(message) {
   const frames = [];
@@ -87,8 +92,10 @@ export function mapProviderMessage(message) {
     }
     const input = content.inputTranscription;
     if (typeof input?.text === 'string' || input?.finished === true) {
+      const startMs=audioOffsetMs(input.startOffset),endMs=audioOffsetMs(input.endOffset);
       frames.push({ type: 'transcript', role: 'input', text: typeof input.text === 'string' ? input.text : '',
-        final: true, ...(input.finished === true && { finished: true }) });
+        final: true, ...(input.finished === true && { finished: true }),
+        ...(startMs!==null&&endMs!==null&&endMs>=startMs?{start_ms:startMs,end_ms:endMs}:{}) });
     }
     if (typeof content.interimInputTranscription?.text === 'string') {
       frames.push({ type: 'transcript', role: 'input', text: content.interimInputTranscription.text, final: false });
@@ -98,6 +105,9 @@ export function mapProviderMessage(message) {
     }
     if (!interrupted && content.turnComplete === true) frames.push({ type: 'turn_complete' });
   }
+  const activity=message.voiceActivity;
+  const activityMs=audioOffsetMs(activity?.audioOffset);
+  if(activityMs!==null&&['ACTIVITY_START','ACTIVITY_END'].includes(activity?.type))frames.push({type:'voice_activity',phase:activity.type==='ACTIVITY_START'?'start':'end',offset_ms:activityMs});
   if (Array.isArray(message.toolCall?.functionCalls)) {
     for (const call of message.toolCall.functionCalls) {
       if (!isPlain(call) || typeof call.id !== 'string' || typeof call.name !== 'string') continue;

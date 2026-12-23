@@ -95,7 +95,7 @@ export function parseClientControlFrame(text, { maxMessageBytes, maxCleanupSyste
  * fields named here can reach a client, so raw provider payloads, URLs and
  * error text never pass through.
  */
-export function toClientFrame(frame, { maxMessageBytes, toolNames }) {
+export function toClientFrame(frame, { maxMessageBytes, toolNames, allowVoiceActivity=false }) {
   if (!isPlain(frame)) return null;
   switch (frame.type) {
     case 'audio':
@@ -103,7 +103,10 @@ export function toClientFrame(frame, { maxMessageBytes, toolNames }) {
     case 'transcript':
       if (!['input', 'output'].includes(frame.role) || typeof frame.text !== 'string' || frame.text.length > MAX_TEXT_CHARS) return null;
       return { json: { type: 'transcript', role: frame.role, text: frame.text, final: frame.final === true,
-        ...(frame.role === 'input' && frame.final === true && frame.finished === true && { finished: true }) } };
+        ...(frame.role === 'input' && frame.final === true && frame.finished === true && { finished: true }),
+        ...(allowVoiceActivity&&frame.role==='input'&&frame.final===true&&Number.isSafeInteger(frame.start_ms)&&Number.isSafeInteger(frame.end_ms)&&frame.start_ms>=0&&frame.end_ms>=frame.start_ms&&frame.end_ms<=900000?{start_ms:frame.start_ms,end_ms:frame.end_ms}:{}) } };
+    case 'voice_activity':
+      return allowVoiceActivity&&['start','end'].includes(frame.phase)&&Number.isSafeInteger(frame.offset_ms)&&frame.offset_ms>=0&&frame.offset_ms<=900000?{json:{type:'voice_activity',phase:frame.phase,offset_ms:frame.offset_ms}}:null;
     case 'text':
       return typeof frame.text === 'string' && frame.text.length <= MAX_TEXT_CHARS
         ? { json: { type: 'text', text: frame.text } } : null;

@@ -478,7 +478,8 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     }
     const counters = providerUsageFrom(frame);
     if (counters) { providerUsage = { ...providerUsage, ...counters }; return; }
-    const out = toClientFrame(frame, { maxMessageBytes: limits.maxMessageBytes, toolNames });
+    if(frame?.type==='voice_activity'&&handle.operation!=='flow_voice')return;
+    const out = toClientFrame(frame, { maxMessageBytes: limits.maxMessageBytes, toolNames, allowVoiceActivity:handle.operation==='flow_voice' });
     if (!out) return log('live_upstream_frame_dropped', { session_id: handle.sessionId, type: typeof frame?.type === 'string' ? frame.type : 'unknown' });
     if (phase === 'connecting') {
       const size = out.binary?.length ?? Buffer.byteLength(JSON.stringify(out.json ?? out));
