@@ -3,7 +3,7 @@ import { config } from '../../config.js';
 import { liveStageShadow } from '../liveStageShadow.js';
 import { dictationLimitSample, dictationLimitShadow } from '../dictationLimitShadow.js';
 import { assertUpstreamLive } from './liveUpstream.js';
-import { buildUsage, parseClientControlFrame, providerUsageFrom, toClientFrame } from './liveFrames.js';
+import { ATTACHMENT_FEATURE, buildUsage, parseClientControlFrame, providerUsageFrom, toClientFrame } from './liveFrames.js';
 
 const OPEN = 1;
 const MAX_PENDING_CALLS = 64;
@@ -104,6 +104,8 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   const refusedToolCalls = new Set();
   const toolWarnings = new Set();
   let providerGoAwaySent = false;
+  let attachmentMode=false;
+  const attachmentIds=new Set();
   let cleanupSpec = null;
   let cleanupState = 'idle'; // idle, running, done
   let cleanupQuiet = null;
@@ -396,6 +398,15 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       case 'audio_end':
         if (frame.cleanup && cleanupEnabled && cleanupState === 'idle') { cleanupSpec = frame.cleanup; armCleanupQuiet(); }
         return sendUpstream({ type: 'audio_end' });
+      case 'attachment': {
+        if(handle.operation!=='flow_voice')return violation(LIVE_CLOSE.INVALID_FRAME,'INVALID_FRAME','attachment_not_allowed');
+        if(attachmentIds.has(frame.id))return;
+        if(pendingCalls.size||attachmentIds.size>=4)return sendJson({type:'attachment_result',id:frame.id,status:pendingCalls.size?'busy':'limit'});
+        attachmentIds.add(frame.id);attachmentMode=true;
+        await sendUpstream(frame);
+        if(!closed)sendJson({type:'attachment_result',id:frame.id,status:'sent'});
+        return;
+      }
       case 'video':
       case 'text':
         return sendUpstream(frame);
@@ -443,7 +454,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       session_id: handle.sessionId,
       expires_at: new Date(sessionEndsAt).toISOString(),
       auth_expires_at: new Date(authExp).toISOString(),
-      features: cleanupEnabled ? ['cleanup'] : [],
+      features: [...(cleanupEnabled?['cleanup']:[]),...(handle.operation==='flow_voice'?[ATTACHMENT_FEATURE]:[])],
       limits: {
         max_audio_frame_bytes: limits.maxAudioFrameBytes,
         max_message_bytes: limits.maxMessageBytes,
@@ -519,6 +530,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     trackCleanup(out.json);
     if (out.json.type === 'tool_call') {
       const { call_id, name } = out.json;
+      if(attachmentMode)return refuseProviderTool(call_id,name,'TOOL_DISABLED_FOR_ATTACHMENTS','Tools are disabled for this file discussion. Answer using the attached data and conversation only.');
       // Do not overwrite an active call or send more than one refusal for an ID.
       if (pendingCalls.has(call_id) || refusedToolCalls.has(call_id) || cancelledCalls.has(call_id) || finishedCalls.has(call_id)) return;
       if (pendingCalls.size >= MAX_PENDING_CALLS) {

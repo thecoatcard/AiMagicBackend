@@ -7,6 +7,18 @@ const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const IMAGE_MIME = new Set(['image/jpeg', 'image/png']);
 const MAX_TOKEN_CHARS = 8192;
 const MAX_TEXT_CHARS = 32_768;
+export const ATTACHMENT_FEATURE='file_attachment_v1';
+const ATTACHMENT_TEXT_BYTES=16*1024, ATTACHMENT_IMAGE_BYTES=128*1024;
+function attachment(frame){
+  if(!exactKeys(frame,['type','id','mime','data'])||!ID.test(frame.id??'')||!['text/plain',...IMAGE_MIME].includes(frame.mime)||typeof frame.data!=='string'||!frame.data.length||frame.data.length%4!==0||!BASE64.test(frame.data)||frame.data.length>Math.ceil(ATTACHMENT_IMAGE_BYTES/3)*4)return null;
+  const bytes=Buffer.from(frame.data,'base64');
+  if(bytes.toString('base64')!==frame.data||!bytes.length)return null;
+  if(frame.mime==='text/plain'){if(bytes.length>ATTACHMENT_TEXT_BYTES)return null;try{const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);if(!text.trim()||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text))return null;}catch{return null;}}
+  else if(bytes.length>ATTACHMENT_IMAGE_BYTES)return null;
+  else if(frame.mime==='image/png'&&!bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))return null;
+  else if(frame.mime==='image/jpeg'&&(bytes.length<5||!bytes.subarray(0,3).equals(Buffer.from([255,216,255]))||!bytes.subarray(-2).equals(Buffer.from([255,217]))))return null;
+  return {type:'attachment',id:frame.id,mime:frame.mime,data:frame.data};
+}
 const NATIVE_FLOW_TOOLS = new Set(['composio_search','composio_propose_action','web_search','control_start']);
 const NATIVE_ARGS_BYTES = 8 * 1024;
 const NATIVE_RESULT_BYTES = 32 * 1024;
@@ -76,6 +88,7 @@ export function parseClientControlFrame(text, { maxMessageBytes, maxCleanupSyste
           frame.text.trim().length === 0 || frame.text.length > MAX_TEXT_CHARS ||
           (frame.image !== undefined && !image(frame.image, maxMessageBytes))) return bad;
       return { ok: true, frame: { type: 'text', text: frame.text, ...(frame.image && { image: { mime: frame.image.mime, data: frame.image.data } }) } };
+    case 'attachment': { const value=attachment(frame); return value?{ok:true,frame:value}:bad; }
     case 'tool_result':
       if (!exactKeys(frame, ['type', 'call_id', 'name', 'response']) || !ID.test(frame.call_id ?? '') ||
           !NAME.test(frame.name ?? '') || !isPlain(frame.response)) return bad;

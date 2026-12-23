@@ -120,3 +120,12 @@ describe('limits', () => {
     expect(() => normalizeLiveLimits({ ...PLACEHOLDER_LIVE_LIMITS, maxMessageBytes: 2 * 1024 * 1024 })).toThrow(/ceiling/);
   });
 });
+
+
+it('validates canonical bounded Live attachment payloads, never paths or unsupported MIME',()=>{
+ const file={type:'attachment',id:'file-1',mime:'text/plain',data:Buffer.from('Fixture text').toString('base64')};
+ expect(parse(file)).toEqual({ok:true,frame:file});
+ for(const bad of [{...file,path:'private'}, {...file,mime:'application/pdf'}, {...file,data:'AA=='},{...file,data:'A==='},{...file,mime:'image/png',data:'QUJD'}])expect(parse(bad).ok).toBe(false);
+ const oversized={...file,data:Buffer.alloc(16385,65).toString('base64')};
+ expect(parseClientControlFrame(JSON.stringify(oversized),{maxMessageBytes:262144}).ok).toBe(false);
+});

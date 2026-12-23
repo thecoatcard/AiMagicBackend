@@ -908,3 +908,23 @@ describe('live session', () => {
     expect(JSON.stringify(t.socket.sent.map(item => item.data))).not.toContain(SECRET);
   });
 });
+
+
+it('negotiates file attachment only for flow_voice and refuses provider tools for its private segment',async()=>{
+ const t=await setup({product:'flow',operation:'flow_voice',tools:['composio_search']});
+ try{
+  expect(t.socket.frames().find(x=>x.type==='ready').features).toContain('file_attachment_v1');
+  const frame={type:'attachment',id:'test-file',mime:'text/plain',data:Buffer.from('Fixture document').toString('base64')};
+  t.socket.receiveJson(frame);await waitFor(()=>t.socket.frames().some(x=>x.type==='attachment_result'));
+  expect(t.socket.frames().find(x=>x.type==='attachment_result')).toEqual({type:'attachment_result',id:'test-file',status:'sent'});
+  expect(t.upstream.sent).toContainEqual(frame);
+  t.upstream.emit({type:'tool_call',call_id:'blocked',name:'composio_search',args:{query:'Gmail'}});
+  await waitFor(()=>t.upstream.sent.some(x=>x.type==='tool_result'));
+  expect(t.socket.frames().some(x=>x.type==='tool_call')).toBe(false);
+  expect(t.upstream.sent.find(x=>x.type==='tool_result').response.error).toMatch(/disabled/);
+  t.socket.receiveJson(frame);await new Promise(r=>setTimeout(r,15));
+  expect(t.upstream.sent.filter(x=>x.type==='attachment')).toHaveLength(1);
+ }finally{await t.session.cancel();}
+ const old=await setup({product:'flow',operation:'flow_live'});expect(old.socket.frames().find(x=>x.type==='ready').features).not.toContain('file_attachment_v1');
+ old.socket.receiveJson({type:'attachment',id:'test-file',mime:'text/plain',data:'QUJD'});expect(await old.session.done).toMatchObject({reason:'attachment_not_allowed'});
+});
