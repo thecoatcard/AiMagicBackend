@@ -350,6 +350,17 @@ export function createGeminiStreamDispatch({
     } catch (error) {
       try { if (providerRequestSent && isObservedProviderTimeout(error, context.signal)) context.observeDocumentTimeout?.(); }
       catch { /* Advisory instrumentation only. */ }
+      // Recognized upstream transport header/body timeout without deliverable
+      // output is useful routing evidence for a future request, even though
+      // this request's outcome remains unresolved. Do not mark client/local
+      // deadline aborts, connection setup failures or ambiguous resets; and
+      // never send a provider status (which would globally demote the model).
+      const transportTimeoutCode = error?.code === 'TIMEOUT' ? error.originalCode : error?.code;
+      if (providerRequestSent && !hasVisibleText && !context.signal?.aborted &&
+          ['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(transportTimeoutCode)) {
+        try { onStreamFailure?.(undefined); } catch { /* advisory only */ }
+      }
+
       // Never sent, or failed while connecting (no response yet): a retry is safe.
       if ((validContext && !providerRequestSent) || (!body && isConnectPhaseError(error))) {
         log.warn('[gateway] stream failed: before_provider_response', { requestId: context?.requestId, model: providerModel });

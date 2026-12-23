@@ -433,3 +433,69 @@ it.each([ [9000,true], [1000,false] ])('observes first visible provider output a
     expect(sink.start).toHaveBeenCalledOnce();
   } finally {timing.mockRestore();}
 });
+describe('Flow transport timeout health evidence', () => {
+  it.each([
+    ['wrapped headers timeout', 'TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', true],
+    ['direct headers timeout', 'UND_ERR_HEADERS_TIMEOUT', undefined, true],
+    ['wrapped body timeout', 'TIMEOUT', 'UND_ERR_BODY_TIMEOUT', true],
+    ['connection timeout', 'TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT', false],
+    ['unknown timeout', 'TIMEOUT', undefined, false],
+    ['ambiguous reset', 'ECONNRESET', undefined, false],
+  ])('marks only known provider no-output transport timeouts (%s)', async (_label, code, originalCode, marked) => {
+    const onStreamFailure=vi.fn(), sink=makeSink(), log={warn:vi.fn()};
+    stores.stream.mockRejectedValue(Object.assign(new Error(secret),{code,originalCode}));
+    const result=createGeminiStreamDispatch({...settings,onStreamFailure,log})(sink)({requestId,credentialId,signal:new AbortController().signal});
+    if(originalCode==='UND_ERR_CONNECT_TIMEOUT')
+      await expect(result).resolves.toEqual({status:'FAILED',usage:null,retryable:true});
+    else await expect(result).rejects.toThrow('did not confirm an outcome');
+    expect(onStreamFailure).toHaveBeenCalledTimes(Number(marked));
+    if(marked)expect(onStreamFailure).toHaveBeenCalledWith(undefined);
+    expect(sink.start).not.toHaveBeenCalled();
+    expect(stores.stream).toHaveBeenCalledOnce();
+    expect(JSON.stringify(log.warn.mock.calls)).not.toContain(secret);
+  });
+  it.each(['AbortError','TimeoutError'])('does not mark a local signal %s', async name => {
+    const controller=new AbortController(),onStreamFailure=vi.fn();
+    stores.stream.mockImplementation(async()=>{
+      controller.abort(new DOMException('client/local bound',name));
+      throw Object.assign(new Error(secret),{code:'TIMEOUT',originalCode:'UND_ERR_HEADERS_TIMEOUT'});
+    });
+    await expect(createGeminiStreamDispatch({...settings,onStreamFailure})(makeSink())({requestId,credentialId,signal:controller.signal})).rejects.toThrow('did not confirm');
+    expect(onStreamFailure).not.toHaveBeenCalled();
+  });
+  it.each([false,true])('marks a body transport timeout only before visible output (visible=%s)', async visible => {
+    const onStreamFailure=vi.fn(),sink=makeSink();
+    const bodyStream=new PassThrough();
+    const failure=Object.assign(new Error(secret),{code:'UND_ERR_BODY_TIMEOUT'});
+    stores.stream.mockResolvedValue({status:200,bodyStream});
+    if(visible){
+      bodyStream.write(line(['partial']));
+      sink.delta.mockImplementation(async()=>{setImmediate(()=>bodyStream.destroy(failure));});
+    }else setImmediate(()=>bodyStream.destroy(failure));
+    await expect(createGeminiStreamDispatch({...settings,onStreamFailure})(sink)({requestId,credentialId,signal:new AbortController().signal})).rejects.toThrow('did not confirm');
+    expect(onStreamFailure).toHaveBeenCalledTimes(visible?0:1);
+    expect(sink.start).toHaveBeenCalledTimes(visible?1:0);
+    expect(stores.stream).toHaveBeenCalledOnce();
+  });
+});
+
+
+it('timeout evidence reorders only future requests with the same weak shape for five minutes', async () => {
+  const { markStreamFailure, markModelFailed, orderModels, resetProviderHealth }=await import('../../src/gateway/providerHealth.js');
+  const scope='flow/flow_chat/stream/true/false/true/false/false/false';
+  const models=['gemini-2.5-flash','gemini-2.5-pro'],now=1000;
+  resetProviderHealth();
+  try{
+    stores.stream.mockRejectedValue(Object.assign(new Error(secret),{code:'TIMEOUT',originalCode:'UND_ERR_HEADERS_TIMEOUT'}));
+    const onStreamFailure=vi.fn(status=>{
+      // This is the production flow_chat wiring callback.
+      markStreamFailure(models[0],scope,now);
+      if([500,502,503,504].includes(status))markModelFailed(models[0],now);
+    });
+    await expect(createGeminiStreamDispatch({...settings,onStreamFailure})(makeSink())({requestId,credentialId,signal:new AbortController().signal})).rejects.toThrow('did not confirm');
+    expect(orderModels(models,now,scope)).toEqual([models[1],models[0]]);
+    expect(orderModels(models,now,'flow/flow_chat/other-shape')).toEqual(models);
+    expect(orderModels(models,now+300001,scope)).toEqual(models);
+    expect(stores.stream).toHaveBeenCalledOnce();
+  }finally{resetProviderHealth();}
+});
