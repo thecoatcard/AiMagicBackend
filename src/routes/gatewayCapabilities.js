@@ -44,6 +44,7 @@ function summarizeOperations(productProfiles, { httpEnabled, liveEnabled }) {
     kind: profile.kind,
     models: [...profile.models],
     tools: [...profile.tools],
+    ...(profile.exclusiveTools && { exclusive_tools: [...profile.exclusiveTools] }),
     enabled: profile.kind === 'live' ? liveEnabled : httpEnabled,
     limits: publicLimits(profile),
   }));

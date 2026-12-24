@@ -150,7 +150,8 @@ describe('flow_voice live profile', () => {
   it('is a live audio profile with the fixed native tool set and legacy opt-in delegate and the shared policy version', () => {
     expect(voice.kind).toBe('live');
     expect(voice.version).toBe(GATEWAY_POLICY_VERSION);
-    expect(voice.tools).toEqual(['flow_delegate','composio_search','composio_propose_action','web_search','control_start']);
+    expect(voice.tools).toEqual(['flow_delegate','composio_search','composio_propose_action','web_search','control_start','flow_workflow']);
+    expect(voice.exclusiveTools).toEqual(['flow_workflow']);
     expect(voice.live.config.responseModalities).toEqual(['AUDIO']);
     expect(voice.live.config.toolDeclarations.map(tool => tool.name)).toEqual(voice.tools);
     expect(voice.live.config.toolDeclarations.slice(1).every(tool=>tool.behavior==='BLOCKING')).toBe(true);
@@ -184,6 +185,14 @@ describe('flow_voice live profile', () => {
   it('is authorized for flow only, with the voice alias and only its tool', () => {
     const base = { product: 'flow', operation: 'flow_voice', model: 'live_voice' };
     expect(authorizeGatewayCapability({ ...base, tools: ['flow_delegate'] }, merged).allowed).toBe(true);
+    expect(authorizeGatewayCapability({ ...base, tools: ['flow_workflow'] }, merged).allowed).toBe(true);
+    for (const other of ['flow_delegate','composio_search','composio_propose_action','web_search','control_start']) {
+      expect(authorizeGatewayCapability({ ...base, tools: ['flow_workflow',other] }, merged)).toMatchObject({ allowed:false, reason:'tool_not_allowed' });
+    }
+    for (const product of ['web','dictation','interview','coatcard']) {
+      expect(authorizeGatewayCapability({ ...base, product, tools: ['flow_workflow'] }, merged).allowed).toBe(false);
+    }
+    expect(authorizeGatewayCapability({ ...base, operation:'flow_live', model:'live_stt', tools:['flow_workflow'] }, merged).allowed).toBe(false);
     expect(authorizeGatewayCapability({ ...base, tools: ['composio_search','composio_propose_action','web_search','control_start'] }, merged).allowed).toBe(true);
     expect(authorizeGatewayCapability({ ...base, product:'web', tools: ['composio_search'] }, merged).allowed).toBe(false);
     expect(authorizeGatewayCapability({ ...base, tools: [] }, merged).allowed).toBe(true);
@@ -220,5 +229,25 @@ describe('flow_voice live profile', () => {
     expect(createUpstreamImpl.mock.calls[1][0].config.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe('Kore');
     wiring.createUpstream({ handle: {...handle, tools:['composio_search','composio_propose_action','web_search','control_start']} });
     expect(createUpstreamImpl.mock.calls[2][0].config.toolDeclarations.map(tool=>tool.name)).toEqual(['composio_search','composio_propose_action','web_search','control_start']);
+    // Legacy and native-only sessions still have their prior policy.
+    for (const call of createUpstreamImpl.mock.calls) {
+      expect(call[0].config.systemInstruction).toBe(profile.live.config.systemInstruction);
+      expect(call[0].config.systemInstruction).toMatch(/direct the user to main Flow chat/);
+    }
+    wiring.createUpstream({ handle: {...handle, tools:['flow_workflow']} });
+    const config = createUpstreamImpl.mock.lastCall[0].config;
+    expect(config.toolDeclarations).toEqual([expect.objectContaining({name:'flow_workflow',behavior:'BLOCKING'})]);
+    expect(config.toolDeclarations[0]).not.toHaveProperty('parameters');
+    expect(config.toolDeclarations[0]).not.toHaveProperty('parametersJsonSchema');
+    expect(config.systemInstruction).toMatch(/finalized user speech.*same supported chat workflow/);
+    expect(config.systemInstruction).toMatch(/Do not categorically say you cannot generate a downloadable file/);
+    expect(config.systemInstruction).toMatch(/Follow-up requests use the existing conversation there/);
+    expect(config.systemInstruction).toMatch(/with no arguments/);
+    expect(config.systemInstruction).toMatch(/Spoken agreement is not approval/);
+    expect(config.systemInstruction).toMatch(/started is an acceptance receipt only/);
+    expect(config.systemInstruction).toMatch(/During private file discussion, do not call tools/);
+    expect(config.systemInstruction).not.toMatch(/direct the user to main Flow chat|flow_delegate is reserved|composio_propose_action/);
+    expect(() => wiring.createUpstream({handle:{...handle,tools:['flow_workflow','composio_search']}})).toThrow(/exclusive/);
+    expect(profile.live.config.toolDeclarations.map(tool=>tool.name)).toEqual(voice.tools);
   });
 });

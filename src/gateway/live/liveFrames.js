@@ -26,13 +26,17 @@ function attachment(frame){
   if(frame.mime!=='text/plain'&&!safeAttachmentDimensions(frame.mime,bytes))return null;
   return {type:'attachment',id:frame.id,mime:frame.mime,data:frame.data};
 }
-const NATIVE_FLOW_TOOLS = new Set(['composio_search','composio_propose_action','web_search','control_start']);
+const NATIVE_FLOW_TOOLS = new Set(['composio_search','composio_propose_action','web_search','control_start','flow_workflow']);
+const FLOW_WORKFLOW_STATUSES = new Set(['started','completed','failed','cancelled','denied','not_run','requires_review','busy','unavailable']);
 const NATIVE_ARGS_BYTES = 8 * 1024;
 const NATIVE_RESULT_BYTES = 32 * 1024;
 function nativeArgsValid(name, args) {
   if (!NATIVE_FLOW_TOOLS.has(name)) return true;
   if (Buffer.byteLength(JSON.stringify(args),'utf8') > NATIVE_ARGS_BYTES) return false;
   const text = (v,max) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+  // The model supplies no authority-bearing arguments. The desktop independently
+  // resolves the current finalized speech and existing owner-scoped context.
+  if (name === 'flow_workflow') return exactKeys(args,[]);
   if (name === 'composio_search') return exactKeys(args,['query']) && text(args.query,200) && args.query.trim().length >= 2;
   if (name === 'web_search') return exactKeys(args,['query']) && text(args.query,300);
   if (name === 'control_start') return exactKeys(args,['mode','goal']) && ['browser','desktop'].includes(args.mode) && text(args.goal,1000);
@@ -100,6 +104,9 @@ export function parseClientControlFrame(text, { maxMessageBytes, maxCleanupSyste
       if (!exactKeys(frame, ['type', 'call_id', 'name', 'response']) || !ID.test(frame.call_id ?? '') ||
           !NAME.test(frame.name ?? '') || !isPlain(frame.response)) return bad;
       if (NATIVE_FLOW_TOOLS.has(frame.name) && Buffer.byteLength(JSON.stringify(frame.response),'utf8') > NATIVE_RESULT_BYTES) return { ok:false, code:'FRAME_TOO_LARGE' };
+      // Do not return document bytes or private connected-app data to Live;
+      // the typed workflow renders those receipts in the authenticated desktop.
+      if (frame.name === 'flow_workflow' && (!exactKeys(frame.response,['status']) || !FLOW_WORKFLOW_STATUSES.has(frame.response.status))) return bad;
       return { ok: true, frame: { type: 'tool_result', call_id: frame.call_id, name: frame.name, response: frame.response } };
     case 'reauth':
       if (!exactKeys(frame, ['type', 'access_token']) || typeof frame.access_token !== 'string' ||

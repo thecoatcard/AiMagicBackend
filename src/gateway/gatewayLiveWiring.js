@@ -3,7 +3,7 @@ import { config } from '../config.js';
 import { credentialProductForPool } from './sharedPoolProducts.js';
 import { providerModelFamily } from './textModelSelection.js';
 import { GATEWAY_CAPABILITY_PROFILES } from './capabilityPolicy.js';
-import { LIVE_CAPABILITY_PROFILES, mergeLiveProfiles } from './liveProfiles.js';
+import { FLOW_WORKFLOW_VOICE_INSTRUCTION, LIVE_CAPABILITY_PROFILES, mergeLiveProfiles } from './liveProfiles.js';
 import { createGeminiLiveUpstream } from './live/geminiLiveUpstream.js';
 
 /**
@@ -59,6 +59,12 @@ export function createGatewayLiveWiring({
       }
       const toolNames = new Set(handle.tools ?? []);
       const liveConfig = { ...profile.live.config };
+      if (handle.product === 'flow' && handle.operation === 'flow_voice' && toolNames.has('flow_workflow')) {
+        // Negotiation rejects mixed sets before admission. Guard the persisted
+        // handle as well, and never expose the new instruction to a legacy client.
+        if (toolNames.size !== 1) throw new Error('Invalid exclusive Live workflow');
+        liveConfig.systemInstruction = FLOW_WORKFLOW_VOICE_INSTRUCTION;
+      }
       if (Array.isArray(liveConfig.toolDeclarations)) {
         liveConfig.toolDeclarations = liveConfig.toolDeclarations.filter(tool => toolNames.has(tool.name));
       }

@@ -360,6 +360,12 @@ export function authorizeGatewayCapability(input, profiles = GATEWAY_CAPABILITY_
     if (!requestedTools || [...requestedTools].some(name => !availableTools.has(name))) {
       return { allowed: false, reason: 'tool_not_allowed' };
     }
+    // Some negotiated tools replace, rather than supplement, other routes.
+    // A workflow-only Live session must never mix direct tools with its signal.
+    const exclusiveTools = nameSet(ownValue(profile, 'exclusiveTools') ?? []);
+    if (!exclusiveTools || (requestedTools.size > 1 && [...requestedTools].some(name => exclusiveTools.has(name)))) {
+      return { allowed: false, reason: 'tool_not_allowed' };
+    }
   }
   if (inputBytes(ownValue(input, 'input')) > (ownValue(profile, 'maxInputBytes') ?? Infinity)) {
     return { allowed: false, reason: 'input_too_large' };

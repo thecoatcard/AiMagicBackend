@@ -131,3 +131,26 @@ it('validates canonical bounded Live attachment payloads, never paths or unsuppo
 });
 
 it('rejects compressed images with excessive declared pixel dimensions before forwarding',()=>{const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jGxkAAAAASUVORK5CYII=','base64');const f={type:'attachment',id:'png',mime:'image/png',data:png.toString('base64')};expect(parse(f).ok).toBe(true);png.writeUInt32BE(100000,16);expect(parse({...f,data:png.toString('base64')}).ok).toBe(false);});
+
+
+describe('exclusive Flow workflow protocol', () => {
+  const ctx = { maxMessageBytes: 262144, toolNames: new Set(['flow_workflow']) };
+  const call = {type:'tool_call', call_id:'wf',name:'flow_workflow',args:{}};
+  const result = {type:'tool_result',call_id:'wf',name:'flow_workflow'};
+  it('relays only zero-argument signals, never model-authored scope or authority', () => {
+    expect(toClientFrame(call,ctx)).toEqual({json:call});
+    for (const args of [{request:'delete'}, {approved:true}, {destination:'fixture'}, {args:{}}, {status:'started'}]) {
+      expect(toClientFrame({...call,args},ctx)).toEqual({denied:'TOOL_INVALID_ARGS',callId:'wf',name:'flow_workflow'});
+    }
+    expect(toClientFrame(call,{...ctx,toolNames:new Set(['flow_delegate'])})).toEqual({denied:'TOOL_NOT_ALLOWED',callId:'wf',name:'flow_workflow'});
+  });
+  it('accepts only the defined status object and refuses private output/unknown status', () => {
+    for (const status of ['started','completed','failed','cancelled','denied','not_run','requires_review','busy','unavailable']) {
+      const frame={...result,response:{status}};
+      expect(parse(frame)).toEqual({ok:true,frame});
+    }
+    for (const response of [{},{status:'success'},{status:1},{status:'started',result:'private'}, {status:'completed',file:'private'}, {status:'completed',approved:true}]) {
+      expect(parse({...result,response})).toEqual({ok:false,code:'INVALID_FRAME'});
+    }
+  });
+});

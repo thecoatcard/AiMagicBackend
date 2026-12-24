@@ -89,7 +89,12 @@ describe('GET /v1/ai/models and GET /v1/ai/status', () => {
     if (product === 'flow') {
       const chat = body.operations.find(op => op.operation === 'flow_chat');
       expect(chat.limits.max_concurrent_requests).toBe(2);
-      expect(body.operations.find(op => op.operation === 'flow_voice').limits).not.toHaveProperty('max_concurrent_requests');
+      const voice = body.operations.find(op => op.operation === 'flow_voice');
+      expect(voice.limits).not.toHaveProperty('max_concurrent_requests');
+      expect(voice.tools).toContain('flow_workflow');
+      expect(voice.exclusive_tools).toEqual(['flow_workflow']);
+    } else {
+      expect(body.operations.every(op => !op.tools.includes('flow_workflow'))).toBe(true);
     }
 
     const statusRes = await appEnabled.inject({ method: 'GET', url: '/v1/ai/status', headers: { authorization: `Bearer ${token}` } });

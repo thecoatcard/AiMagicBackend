@@ -958,3 +958,56 @@ it('flow_voice attachment provider failure retains no receipt and logs only stat
  expect(log.mock.calls).toContainEqual(['live_attachment_terminal',{operation:'flow_voice',status:'FAILED',reason:'upstream_send_failed',close_code:LIVE_CLOSE.UPSTREAM_FAILED,forwarded:0}]);
  expect(JSON.stringify(log.mock.calls)).not.toMatch(/private-id-fixture|Private fixture/);
 });
+
+
+describe('negotiated workflow-only Flow voice relay', () => {
+  const fixtureCall={type:'tool_call',call_id:'workflow',name:'flow_workflow',args:{}};
+  const fixtureResult={type:'tool_result',call_id:'workflow',name:'flow_workflow',response:{status:'started'}};
+  it('relays one valid workflow signal/result per provider ID, blocks native calls and cancels stale results', async () => {
+    const t=await setup({product:'flow',operation:'flow_voice',tools:['flow_workflow']});
+    try{
+      t.upstream.emit({...fixtureCall,call_id:'invalid',args:{request:'invented authority'}});
+      t.upstream.emit({...fixtureCall,call_id:'legacy',name:'composio_search',args:{query:'fixture'}});
+      t.upstream.emit(fixtureCall);
+      t.upstream.emit(fixtureCall);
+      await waitFor(()=>t.socket.frames().some(f=>f.call_id==='workflow'));
+      expect(t.socket.frames().filter(f=>f.type==='tool_call')).toEqual([fixtureCall]);
+      t.socket.receiveJson(fixtureResult);
+      await waitFor(()=>t.upstream.sent.some(f=>f.call_id==='workflow'));
+      t.upstream.emit(fixtureCall);
+      t.socket.receiveJson(fixtureResult);
+      t.upstream.emit({...fixtureCall,call_id:'cancelled'});
+      await waitFor(()=>t.socket.frames().some(f=>f.call_id==='cancelled'));
+      t.upstream.emit({type:'tool_cancel',call_ids:['cancelled']});
+      await waitFor(()=>t.socket.frames().some(f=>f.type==='tool_cancel'));
+      t.socket.receiveJson({...fixtureResult,call_id:'cancelled'});
+      t.socket.receiveJson({type:'close'});
+      expect(await t.session.done).toMatchObject({status:'SUCCEEDED'});
+      expect(t.upstream.sent.filter(f=>f.call_id==='workflow')).toEqual([fixtureResult]);
+      expect(t.upstream.sent.some(f=>f.call_id==='cancelled')).toBe(false);
+      expect(t.upstream.sent.find(f=>f.call_id==='invalid').response.error).toMatch(/Invalid/);
+      expect(t.upstream.sent.find(f=>f.call_id==='legacy').response.error).toMatch(/not negotiated/);
+    }finally{await t.session.cancel();}
+  });
+  it('keeps workflow tools disabled after a private attachment',async()=>{
+    const t=await setup({product:'flow',operation:'flow_voice',tools:['flow_workflow']});
+    try{
+      t.socket.receiveJson({type:'attachment',id:'file-workflow',mime:'text/plain',data:Buffer.from('Fixture private data').toString('base64')});
+      await waitFor(()=>t.socket.frames().some(f=>f.type==='attachment_result'&&f.status==='sent'));
+      t.upstream.emit(fixtureCall);
+      await waitFor(()=>t.upstream.sent.some(f=>f.call_id==='workflow'));
+      expect(t.upstream.sent.find(f=>f.call_id==='workflow').response.error).toMatch(/disabled/);
+      expect(t.socket.frames().some(f=>f.type==='tool_call')).toBe(false);
+    }finally{await t.session.cancel();}
+  });
+  it('rejects non-status workflow tool results without forwarding their contents',async()=>{
+    const t=await setup({product:'flow',operation:'flow_voice',tools:['flow_workflow']});
+    try{
+      t.upstream.emit(fixtureCall);
+      await waitFor(()=>t.socket.frames().some(f=>f.call_id==='workflow'));
+      t.socket.receiveJson({...fixtureResult,response:{status:'completed',result:'Private fixture result'}});
+      expect(await t.session.done).toMatchObject({status:'CANCELLED'});
+      expect(t.upstream.sent.some(f=>f.call_id==='workflow')).toBe(false);
+    }finally{await t.session.cancel();}
+  });
+});

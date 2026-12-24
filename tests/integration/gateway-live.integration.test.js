@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import { WebSocket } from 'ws';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gatewayLiveRoutes } from '../../src/routes/gatewayLive.js';
+import { LIVE_CAPABILITY_PROFILES } from '../../src/gateway/liveProfiles.js';
 import { createLiveDurability } from '../../src/gateway/live/liveDurability.js';
 import { createLiveTicketStore, createMemoryTicketBackend } from '../../src/gateway/live/liveTicketStore.js';
 import { PLACEHOLDER_LIVE_LIMITS } from '../../src/gateway/live/liveConstants.js';
@@ -717,4 +718,38 @@ describe('live gateway integration', () => {
     expect(again.status).toBe(200);
     expect(await again.json()).toEqual({ session_id: created.session_id, state: 'CANCELLED' });
   });
+});
+
+
+it('negotiates an authenticated workflow-only Flow session through actual HTTP and WebSocket without native tool escalation', async () => {
+  const t=await boot({override:()=>({profiles:LIVE_CAPABILITY_PROFILES})});
+  const user={...userA,product:'flow'};
+  const payload={operation:'flow_voice',model:'live_voice',tools:['flow_workflow']};
+  // Typed route admission must reject mixed and cross-product capabilities
+  // before reserving work or issuing a ticket.
+  const rejected=await createSession(t,{user,payload:{...payload,tools:['flow_workflow','composio_search']}});
+  expect(rejected.status).toBe(403);expect(rejected.json.code).toBe('CAPABILITY_DENIED');
+  expect((await createSession(t,{user:{...user,product:'dictation'},payload})).status).toBe(403);
+  expect((await createSession(t,{user:null,payload})).status).toBe(401);
+  expect(t.state.sessions.size).toBe(0);expect(t.upstreams).toHaveLength(0);
+  const {client,upstream}=await openSession(t,{user,payload});
+  expect(client.has('ready')).toBe(true);
+  const call={type:'tool_call',call_id:'wf-live',name:'flow_workflow',args:{}};
+  const result={type:'tool_result',call_id:call.call_id,name:call.name,response:{status:'started'}};
+  upstream.emit({...call,call_id:'fake-intent',args:{request:'unauthorized action'}});
+  upstream.emit({...call,call_id:'native',name:'composio_search',args:{query:'fixture'}});
+  upstream.emit(call);upstream.emit(call);
+  await waitFor(()=>client.frames.some(f=>f.call_id===call.call_id));
+  expect(client.frames.filter(f=>f.type==='tool_call')).toEqual([call]);
+  client.send(result);client.send(result);
+  await waitFor(()=>upstream.sent.some(f=>f.call_id===call.call_id));
+  client.send({type:'close'});await client.closed;
+  expect(upstream.sent.filter(f=>f.call_id===call.call_id)).toEqual([result]);
+  expect(upstream.sent.find(f=>f.call_id==='fake-intent').response.error).toMatch(/Invalid/);
+  expect(upstream.sent.find(f=>f.call_id==='native').response.error).toMatch(/not negotiated/);
+  const old=await openSession(t,{user,payload:{...payload,tools:['composio_search']}});
+  old.upstream.emit({type:'tool_call',call_id:'legacy-native',name:'composio_search',args:{query:'Gmail'}});
+  await waitFor(()=>old.client.frames.some(f=>f.call_id==='legacy-native'));
+  expect(old.client.frames.find(f=>f.call_id==='legacy-native')).toMatchObject({name:'composio_search'});
+  old.client.send({type:'close'});await old.client.closed;
 });
