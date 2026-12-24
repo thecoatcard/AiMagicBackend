@@ -166,11 +166,10 @@ async function fixtureAccount(email) {
 vi.mock('../../../src/db/users.js', () => ({
   getUser: vi.fn(fixtureAccount),
   getPublicUser: vi.fn(fixtureAccount),
-  getUserForLogin: vi.fn(async email => {
+  getUserForLogin: vi.fn(async (email, options) => {
     const canonical = email.toLowerCase();
-    if (canonical === mockAdminDoc.email) return mockAdminDoc;
-    if (canonical === mockOwnerDoc.email) return mockOwnerDoc;
-    return { ...mockUserDoc, email: canonical };
+    const user = canonical === mockAdminDoc.email ? mockAdminDoc : canonical === mockOwnerDoc.email ? mockOwnerDoc : {...mockUserDoc,email:canonical};
+    return options?.authoritative ? {...user,_id:'65c0a10123456789abcdef01'} : user;
   }),
   getOrCreateUser: vi.fn(async (email) => ({ ...mockUserDoc, email,
     ...(email === mockAdminDoc.email && mockAdminDoc),

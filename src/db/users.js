@@ -34,18 +34,18 @@ const DEFAULT_LIMITS = {
 const PUBLIC_USER_PROJECTION = { _id: 0, previous_otp: 0, previous_otp_expires_at: 0, referral_count: 0, credential_epoch: 0 };
 const EMAIL_CASE_INSENSITIVE = { locale: 'en', strength: 2 };
 
-async function findUserForLogin(col, email) {
+async function findUserForLogin(col, email, authoritative = false) {
   const normalizedEmail = email.trim().toLowerCase();
   // Resolve every capitalization variant to the same oldest matching account.
   // This also keeps legacy mixed-case records from splitting one identity.
   return col.findOne(
     { email: normalizedEmail },
-    { collation: EMAIL_CASE_INSENSITIVE, sort: { _id: 1 } },
+    { collation: EMAIL_CASE_INSENSITIVE, sort: { _id: 1 }, ...(authoritative ? { readPreference: 'primary', readConcern: { level: 'majority' }, timeoutMS: 3000 } : {}) },
   );
 }
 
-export async function getUserForLogin(email) {
-  return findUserForLogin((await getDb()).collection('users'), email);
+export async function getUserForLogin(email, {authoritative = false} = {}) {
+  return findUserForLogin((await getDb()).collection('users'), email, authoritative);
 }
 
 /**
@@ -57,12 +57,15 @@ export async function getUserForLogin(email) {
  * 
  * Returns the persisted user document.
  */
-export async function getOrCreateUser(email, referralCode = null, { includeAccountId = false } = {}) {
+export async function getOrCreateUser(email, referralCode = null, { includeAccountId = false, issuanceAccountId } = {}) {
   const db = await getDb();
   const col = db.collection('users');
 
   // 1. Check if user already exists
-  let user = await findUserForLogin(col, email);
+  let user = await findUserForLogin(col, email, issuanceAccountId !== undefined);
+  // A bound OTP belongs only to the same preexisting identity, or to an
+  // exclusively created new account if issuance observed no account.
+  if (issuanceAccountId !== undefined && (issuanceAccountId === null ? user != null : user?._id == null || String(user._id) !== issuanceAccountId)) return null;
   // Preserve the stored identity used by existing entitlements and sessions.
   email = user?.email ?? email.toLowerCase();
 
@@ -78,7 +81,7 @@ export async function getOrCreateUser(email, referralCode = null, { includeAccou
       }
     }
 
-    await col.updateOne({ email }, { $setOnInsert: {
+    const insert = await col.updateOne({ email }, { $setOnInsert: {
       email,
       role:           'user',
       plan:           'free',
@@ -92,7 +95,8 @@ export async function getOrCreateUser(email, referralCode = null, { includeAccou
       gift_count:     0,
     } }, { upsert: true, writeConcern: { w: 'majority' } });
 
-    user = await col.findOne({ email }, includeAccountId ? {} : { projection: { _id: 0 } });
+    if (issuanceAccountId === null && !insert?.upsertedId) return null;
+    user = await col.findOne(issuanceAccountId === null ? { email, _id: insert.upsertedId } : { email }, includeAccountId ? {} : { projection: { _id: 0 } });
   } else {
     // The authentication path must retain the same persisted account if an
     // email is concurrently retired and reused. Never substitute another row.
@@ -232,13 +236,13 @@ export async function setAllowPreviousOtp(email, enabled) {
 /**
  * Update the stored previous OTP and its expiry.
  */
-export async function updatePreviousOtp(email, otp) {
+export async function updatePreviousOtp(email, otp, {accountId} = {}) {
   const db = await getDb();
   const expiresAt = new Date();
   expiresAt.setDate(expiresAt.getDate() + 3); // 3 days validity
 
   await db.collection('users').updateOne(
-    { email },
+    accountId != null ? { email, _id:accountId } : { email },
     { 
       $set: { 
         previous_otp: otp,

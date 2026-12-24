@@ -102,6 +102,34 @@ describe('getOrCreateUser()', () => {
     expect(users.findOne).toHaveBeenLastCalledWith({_id,email},{});
   });
 
+  it('binds a preexisting issuance identity and refuses missing or substituted accounts before writes',async()=>{
+    const users=mockDb.collection('users'),email='fixture@example.invalid',_id=new ObjectId();
+    const account={_id,email,role:'user',referral_code:'FIXTURE'};
+    users.findOne.mockResolvedValueOnce({...account,_id:new ObjectId()});
+    expect(await getOrCreateUser(email,null,{includeAccountId:true,issuanceAccountId:String(_id)})).toBeNull();
+    expect(users.updateOne).not.toHaveBeenCalled();
+    users.findOne.mockResolvedValueOnce(null);
+    expect(await getOrCreateUser(email,null,{includeAccountId:true,issuanceAccountId:String(_id)})).toBeNull();
+    expect(users.updateOne).not.toHaveBeenCalled();
+    users.findOne.mockResolvedValueOnce(account).mockResolvedValueOnce(account);
+    expect(await getOrCreateUser(email,null,{includeAccountId:true,issuanceAccountId:String(_id)})).toEqual(account);
+    expect(users.updateOne).toHaveBeenCalledWith({_id,email},expect.any(Object));
+  });
+  it('requires exclusive upsert and reads exactly the inserted account when issuance observed absence',async()=>{
+    const users=mockDb.collection('users'),email='fixture@example.invalid',_id=new ObjectId();
+    const account={_id,email,role:'user',referral_code:'FIXTURE'};
+    users.findOne.mockResolvedValueOnce(account);
+    expect(await getOrCreateUser(email,null,{includeAccountId:true,issuanceAccountId:null})).toBeNull();
+    expect(users.updateOne).not.toHaveBeenCalled();
+    users.findOne.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    users.updateOne.mockResolvedValueOnce({matchedCount:1,upsertedCount:0});
+    expect(await getOrCreateUser(email,null,{includeAccountId:true,issuanceAccountId:null})).toBeNull();
+    users.findOne.mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce(account);
+    users.updateOne.mockResolvedValueOnce({upsertedId:_id});
+    expect(await getOrCreateUser(email,null,{includeAccountId:true,issuanceAccountId:null})).toEqual(account);
+    expect(users.findOne).toHaveBeenLastCalledWith({email,_id},{});
+  });
+
   it('stores the referral link with the account without making a second counter write', async () => {
     const users = mockDb.collection('users');
     const email = 'referred@example.test';

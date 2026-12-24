@@ -117,3 +117,28 @@ describe('verifyOtp()', () => {
     expect(result.reason).toBe('invalid_otp');
   });
 });
+
+describe('atomic issuance record',()=>{
+  it('persists one TTL-bound code and account record, including explicit absent identity',async()=>{
+    await persistOtp('user@test.com','123456','flow',{issuanceAccountId:'account_a'});
+    expect(mockRedis.set).toHaveBeenLastCalledWith('otp:flow:user@test.com','123456:account_a','EX',600);
+    await persistOtp('user@test.com','654321','flow',{issuanceAccountId:null});
+    expect(mockRedis.set).toHaveBeenLastCalledWith('otp:flow:user@test.com','654321:~','EX',600);
+    await expect(persistOtp('user@test.com','123456','flow',{issuanceAccountId:'invalid:account'})).rejects.toThrow('Invalid OTP issuance identity');
+  });
+  it('returns only the identity atomically consumed alongside the verified code',async()=>{
+    mockRedis.eval.mockResolvedValueOnce([2,'account_a']).mockResolvedValueOnce([2,'~']).mockResolvedValueOnce(2).mockResolvedValueOnce(0);
+    await expect(verifyOtp('user@test.com','123456')).resolves.toEqual({valid:true,issuanceAccountId:'account_a'});
+    await expect(verifyOtp('user@test.com','123456')).resolves.toEqual({valid:true,issuanceAccountId:null});
+    await expect(verifyOtp('user@test.com','123456')).resolves.toEqual({valid:true});
+    await expect(verifyOtp('user@test.com','123456')).resolves.toEqual({valid:false,reason:'otp_expired_or_not_found'});
+    const [script,keyCount,codeKey,attemptsKey]=mockRedis.eval.mock.calls.at(-1);
+    expect(script).toContain("redis.call('DEL', KEYS[1])");
+    expect(script).toContain('return {2, account}');
+    expect([keyCount,codeKey,attemptsKey]).toEqual([2,'otp:user@test.com','otp_attempts:user@test.com']);
+  });
+  it('fails closed when identity in the verification result is corrupt',async()=>{
+    mockRedis.eval.mockResolvedValueOnce([2,'account~bad']);
+    await expect(verifyOtp('user@test.com','123456')).rejects.toThrow('not acknowledged');
+  });
+});

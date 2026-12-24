@@ -404,34 +404,24 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       return { error: 'This email address is not authorised to access this service.', code: 'NOT_WHITELISTED' };
     }
 
-    const existingUser = await getUserForLogin(email);
+    const existingUser = await getUserForLogin(email, {authoritative:true});
     if (mobile && !mobileStaffRole(existingUser?.email ?? email, existingUser, config.ownerEmail)) {
       return reply.code(403).send({ error: 'A staff account is required', code: 'FORBIDDEN' });
     }
     const isNewUser = !existingUser;
 
-    let otp = null;
-    let previousExpiryMs = 0;
-
-    // If opted-in, check if there's a valid previous OTP to reuse
-    if (!otpScope && existingUser?.allow_previous_otp && existingUser.previous_otp) {
-      const now = new Date();
-      const expiry = existingUser.previous_otp_expires_at ? new Date(existingUser.previous_otp_expires_at) : null;
-      if (expiry && expiry > now) {
-        otp = existingUser.previous_otp;
-        previousExpiryMs = expiry.getTime();
-      }
-    }
-
-    // Generate new OTP if none exists or previous is expired/disabled
-    if (!otp) {
-      otp = createOtpValue();
-    }
+    // Previous-OTP fallback remains available to legacy reads, but an issued
+    // code must be newly generated and must not equal a reusable previous code.
+    let otp = createOtpValue();
+    for (let i=0; i<8 && otp === existingUser?.previous_otp; i++) otp = createOtpValue();
+    if (otp === existingUser?.previous_otp) return reply.code(503).send({error:'Sign-in temporarily unavailable',code:'UNAVAILABLE'});
+    const issuanceAccountId = existingUser ? credentialAccountId(existingUser) : null;
+    if (existingUser && !isCanonicalAccountId(issuanceAccountId)) return reply.code(503).send({error:'Sign-in temporarily unavailable',code:'UNAVAILABLE'});
 
     // Store a usable code before asking the mail service to accept delivery.
     let receipt;
     try {
-      receipt = otpScope ? await persistOtp(email, otp, otpScope) : await persistOtp(email, otp);
+      receipt = await persistOtp(email, otp, otpScope, {issuanceAccountId});
     } catch {
       fastify.log.error('[auth] OTP persistence unavailable; email not attempted');
       return reply.code(503).send({
@@ -453,7 +443,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       };
     }
 
-    const expiresAtMs = Math.max(receipt.expiresAtMs, previousExpiryMs);
+    const expiresAtMs = receipt.expiresAtMs;
     return {
       message: 'OTP email accepted for delivery.',
       expires_at: new Date(expiresAtMs).toISOString(),
@@ -519,14 +509,18 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     }
 
     // Upsert user document — creates with role:'user' if first login
-    const userDoc = await getOrCreateUser(email, referralCode, { includeAccountId:true });
-    if (!userDoc) return reply.code(503).send({ error: 'Sign-in temporarily unavailable', code: 'UNAVAILABLE' });
+    const issuanceAccountId = !authResult.isPrevious && (authResult.issuanceAccountId === null || isCanonicalAccountId(authResult.issuanceAccountId)) ? authResult.issuanceAccountId : undefined;
+    const userDoc = await getOrCreateUser(email, referralCode, { includeAccountId:true, ...(issuanceAccountId !== undefined ? {issuanceAccountId} : {}) });
+    if (!userDoc || (isCanonicalAccountId(issuanceAccountId) && credentialAccountId(userDoc) !== issuanceAccountId)) {
+      if (issuanceAccountId !== undefined) return reply.code(401).send({error:'Sign in again with a fresh verification code.',code:'IDENTITY_REAUTH_REQUIRED'});
+      return reply.code(503).send({ error: 'Sign-in temporarily unavailable', code: 'UNAVAILABLE' });
+    }
     if (userDoc.status === 'blocked') return reply.code(403).send({ error: 'Account blocked', code: 'ACCOUNT_BLOCKED' });
     const accountEmail = userDoc.email;
 
     // If they logged in with a FRESH OTP, update their previous_otp for next time
-    if (!otpScope && !authResult.isPrevious) {
-      await updatePreviousOtp(accountEmail, otp);
+    if (!otpScope && issuanceAccountId !== undefined && userDoc._id != null) {
+      await updatePreviousOtp(accountEmail, otp, {accountId:userDoc._id});
     }
 
     const role = mobile ? mobileStaffRole(accountEmail, userDoc, config.ownerEmail) : userDoc?.role ?? 'user';
@@ -534,7 +528,13 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
 
     // Create new session. The limit (1 for user, 3 for admin/owner) applies per client app.
     const accountId = credentialAccountId(userDoc);
-    const { token, wasSuperseded } = await createSession(accountEmail, role, userDoc.plan ?? 'free', client ?? null, ...(isCanonicalAccountId(accountId)?[{accountId}]:[]));
+    if (issuanceAccountId !== undefined) {
+      const current = await getUserForLogin(accountEmail, {authoritative:true});
+      if (!isCanonicalAccountId(accountId) || credentialAccountId(current) !== accountId || current?.status === 'blocked') {
+        return reply.code(401).send({error:'Sign in again with a fresh verification code.',code:'IDENTITY_REAUTH_REQUIRED'});
+      }
+    }
+    const { token, wasSuperseded } = await createSession(accountEmail, role, userDoc.plan ?? 'free', client ?? null, ...(issuanceAccountId !== undefined && isCanonicalAccountId(accountId)?[{accountId}]:[]));
 
     if (wasSuperseded) {
       notifySessionInvalidated(accountEmail);
