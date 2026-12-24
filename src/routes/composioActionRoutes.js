@@ -112,12 +112,16 @@ export async function composioActionRoutes(fastify,{
     // Fresh server-owned target, provider metadata, version and policy; caller
     // cannot override args, provider account, nonce or reviewed schema.
     const ctx=await resolveActionContext({principal,tool:proposal.tool,args:proposal.args});
+    const current=await native(request);
+    if(current.accountId!==principal.accountId||current.installationId!==principal.installationId||current.sessionEpoch!==principal.sessionEpoch)throw err('ACTION_PRINCIPAL_REQUIRED');
     const claim=await ledger.claim({principal,provider:ctx.provider,policy:ctx.policy,actionId:id});
     let outcome='outcome-unknown';
     // Any provider-side status, network error or thrown SDK invocation is
     // uncertain. Only this local preflight before calling the adapter may
     // indicate definitely not-dispatched. No retries at this boundary.
-    if(request.raw.aborted||reply.raw.destroyed)outcome='broker-preflight-not-dispatched';
+    let finalPrincipal;
+    try{finalPrincipal=await native(request);}catch{}
+    if(!finalPrincipal||finalPrincipal.accountId!==principal.accountId||finalPrincipal.installationId!==principal.installationId||finalPrincipal.sessionEpoch!==principal.sessionEpoch||request.raw.aborted||reply.raw.destroyed)outcome='broker-preflight-not-dispatched';
     else {
       try {
         const result=await dispatchOnce({principal,context:ctx,claim});

@@ -57,6 +57,8 @@ import { serializeRequestForLog } from './logging/requestSerializer.js';
 import { buildLoggerOptions } from './logging/loggerOptions.js';
 import { flowScheduledTaskRoutes } from './routes/flowScheduledTasks.js';
 import { composioRoutes } from './routes/composio.js';
+import { composioActionRoutes } from './routes/composioActionRoutes.js';
+import { createReviewedComposioAdapter } from './routes/composioReviewedAdapter.js';
 import { safeNotFoundHandler, safeRouterErrors } from './logging/routingErrors.js';
 
 
@@ -128,6 +130,10 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
 
   // Public routes — no auth required
   fastify.register(healthRoutes, { isReady });
+  // Separate browser review and strict native V2 authorization are owned by
+  // this route plugin, not by the generic bearer-only group. Disabled unless
+  // an independently audited server capability is explicitly configured.
+  fastify.register(composioActionRoutes,createReviewedComposioAdapter());
   const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring({ getAssignedModel }) : {});
   let liveRelay;
   const acceptsLiveTraffic = () => (!isReady || isReady()) && liveRelay && !liveRelay.isDraining();

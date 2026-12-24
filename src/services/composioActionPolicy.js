@@ -163,12 +163,17 @@ const reads=new Set([
 ]);
 const conflictTags=new Set(['createHint','updateHint','destructiveHint','writeHint','writeOnlyHint']);
 export function knownRead(tool) {return reads.has(tool);}
-export function verifiedLegacyRead({tool,metadata,args}) {
-  if(!knownRead(tool)||metadata?.slug!==tool||metadata?.toolkit?.slug!==tool.split('_')[0].toLowerCase()||!plain(args))return false;
+export function verifiedReadContract({tool,metadata}) {
+  if(!knownRead(tool)||metadata?.slug!==tool||metadata?.toolkit?.slug!==tool.split('_')[0].toLowerCase())return null;
   const tags=Array.isArray(metadata.tags)?metadata.tags:[];
-  if(!tags.includes('readOnlyHint')||tags.some(x=>conflictTags.has(x)))return false;
+  if(!tags.includes('readOnlyHint')||tags.some(x=>conflictTags.has(x)))return null;
   const schema=exactComposioSchema(tool,metadata);
-  if(schema.schemaStatus!=='available'||schemaHasUnsafePattern(schema.inputSchema))return false;
+  if(schema.schemaStatus!=='available'||schemaHasUnsafePattern(schema.inputSchema))return null;
+  return schema;
+}
+export function verifiedLegacyRead({tool,metadata,args}) {
+  const schema=verifiedReadContract({tool,metadata});
+  if(!schema||!plain(args))return false;
   try {
     if(Buffer.byteLength(canonicalActionJSON(args))>MAX_ARGS_BYTES)return false;
     const props=schema.inputSchema.properties;

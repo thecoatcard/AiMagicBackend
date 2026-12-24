@@ -1,3 +1,5 @@
+import jwt from 'jsonwebtoken';
+import { createReviewedComposioAdapter } from '../../src/routes/composioReviewedAdapter.js';
 import Fastify from 'fastify';
 import { composioActionRoutes } from '../../src/routes/composioActionRoutes.js';
 import { createHash,generateKeyPairSync,randomBytes,randomUUID,sign } from 'node:crypto';
@@ -21,7 +23,7 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
   const keys=generateKeyPairSync('ec',{namedCurve:'prime256v1'});
   const credential={id:randomBytes(32).toString('base64url'),accountId,status:'active',algorithm:-7,independentEnrollment:true,signCount:0,userHandle:randomBytes(32).toString('base64url'),publicKeyPem:keys.publicKey.export({type:'spki',format:'pem'})};
   const browserSession=Object.freeze({synthetic:true}),csrf=randomUUID();
-  const provider={status:'connected',owner:'fixture-owner',sessionId:'fixture-session',toolkit:'gmail',accountId:'fixture-private',accountLabel:'owner-fixture@example.invalid',connectionRevision:'revision-1',sessionPolicyFingerprint:'fixture-fingerprint'};
+  const provider={status:'connected',owner:'aimagic_'+accountId,sessionId:'fixture-session',toolkit:'gmail',accountId:'fixture-private',accountLabel:'owner-fixture@example.invalid',connectionRevision:'2026-12-24T00:00:00.123456Z',sessionPolicyFingerprint:'a'.repeat(64)};
   const tool='GMAIL_SEND_EMAIL';
   const metadata={slug:tool,toolkit:{slug:'gmail'},version:'v1',tags:['writeHint'],inputParameters:{type:'object',properties:{recipient_email:{type:'string'},subject:{type:'string'},body:{type:'string'},is_html:{type:'boolean'}},required:['recipient_email','subject','body'],additionalProperties:false}};
   const policy=(subject,over={})=>canonicalMutation({tool,metadata,pinnedVersion:'v1',macKey,args:{recipient_email:'fixture@example.invalid',subject,body:'Synthetic test only',...over}});
@@ -75,7 +77,7 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     await ledger.approve({principal,actionId:proposal.actionId,browserSession,csrf,assertion:proof});
     await expect(ledger.approve({principal,actionId:proposal.actionId,browserSession,csrf,assertion:proof})).rejects.toThrow();
     await expect(claim(principal,policy('changed'),proposal.actionId)).rejects.toThrow();
-    await expect(claim(principal,pol,proposal.actionId,{...provider,connectionRevision:'changed'})).rejects.toThrow();
+    await expect(claim(principal,pol,proposal.actionId,{...provider,connectionRevision:'2026-12-24T00:00:02.123456Z'})).rejects.toThrow();
     await expect(claim(principal,pol,proposal.actionId,{...provider,accountLabel:'different@example.invalid'})).rejects.toThrow();
     const drifted=canonicalMutation({tool,metadata:{...metadata,inputParameters:{...metadata.inputParameters,properties:{...metadata.inputParameters.properties,is_html:{type:'boolean',default:false}}}},pinnedVersion:'v1',macKey,args:pol.args});
     await expect(claim(principal,drifted,proposal.actionId)).rejects.toThrow('ACTION_BINDING_MISMATCH');
@@ -95,7 +97,7 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     ledger=await make();
     await ledger.settle({principal:dispatchOwner,actionId:dispatch.actionId,claimNonce:dispatch.claimNonce,outcome:'provider-429'});
     clock+=25*60*60*1000; await ledger.maintenance();
-    const reconnected={...provider,accountId:'fixture-reconnected-private',connectionRevision:'revision-2'};
+    const reconnected={...provider,accountId:'fixture-reconnected-private',connectionRevision:'2026-12-24T00:00:01.123456Z'};
     const next=await approved(principal,b,reconnected);
     await expect(claim(principal,b,next.actionId,reconnected)).rejects.toThrow('ACTION_PREVIOUS_OUTCOME_PENDING');
   });
@@ -124,6 +126,8 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     await expect(prepare({...principal,sessionEpoch:'forged'},pol)).rejects.toThrow('ACTION_PRINCIPAL_REQUIRED');
     await expect(ledger.prepare({principal,provider:{...provider,connectionRevision:null},policy:pol,clientActionId:randomUUID()})).rejects.toThrow('ACTION_POLICY_UNSUPPORTED');
     await expect(ledger.prepare({principal,provider:{...provider,accountLabel:null},policy:pol,clientActionId:randomUUID()})).rejects.toThrow('ACTION_POLICY_UNSUPPORTED');
+    await expect(ledger.prepare({principal,provider:{...provider,owner:'aimagic_'+String(new ObjectId())},policy:pol,clientActionId:randomUUID()})).rejects.toThrow('ACTION_POLICY_UNSUPPORTED');
+    await expect(ledger.prepare({principal,provider:{...provider,connectionRevision:'fabricated'},policy:pol,clientActionId:randomUUID()})).rejects.toThrow('ACTION_POLICY_UNSUPPORTED');
     const p=await approved(principal,pol);
     const replacement=generateKeyPairSync('ec',{namedCurve:'prime256v1'}).publicKey.export({type:'spki',format:'pem'});
     await db.collection('composio_review_credentials').updateOne({id:credential.id},{$set:{publicKeyPem:replacement}});
@@ -136,7 +140,7 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     await app.register(composioActionRoutes,{ledger,reviewOrigin:origin,rpId,
       authorizeNative:async req=>req.headers.authorization==='Bearer synthetic-native'?principal:null,
       authorizeBrowserReview:async req=>req.headers.cookie==='review=synthetic-browser'?{accountId,browserSession,csrf}:null,
-      resolveActionContext:async({tool:requested,args})=>({provider:drift?{...provider,connectionRevision:'changed'}:provider,policy:canonicalMutation({tool:requested,metadata,pinnedVersion:'v1',macKey,args})}),
+      resolveActionContext:async({tool:requested,args})=>({provider:drift?{...provider,connectionRevision:'2026-12-24T00:00:02.123456Z'}:provider,policy:canonicalMutation({tool:requested,metadata,pinnedVersion:'v1',macKey,args})}),
       dispatchOnce:async({claim})=>{dispatches++;expect(claim.args.subject).toBe('route');return {verifiedCompleted:true};},
     });
     const headers={authorization:'Bearer synthetic-native'};
@@ -167,6 +171,58 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
       expect(results.filter(r=>r.statusCode===200)).toHaveLength(1);expect(dispatches).toBe(1);
       const status=await app.inject({method:'GET',url:base+'/'+actionId+'/status',headers});
       expect(status.json().state).toBe('SUCCEEDED');expect(status.body).not.toContain('Synthetic test only');
+    }finally{await app.close();}
+  });
+  it('actual reviewed Composio adapter uses fresh strict identity, private profile proof and positively confirmed SDK receipt once',async()=>{
+    const owner='aimagic_'+accountId,sessionId='adapter-fixture-session',account='ca_synthetic_adapter',revision='2026-12-24T00:00:00.123456Z';
+    await db.collection('composio_sessions').insertOne({_id:owner,sessionId});
+    let dispatches=0,authChecks=0,expireAfter=Infinity,version='v1',validLabel=true,positiveReceipt=true;
+    const session={sessionId,config:{user_id:owner,instant:false,multi_account:{enable:false}},toolkits:async()=>({items:[{slug:'gmail',isNoAuth:false,connection:{isActive:true,connectedAccount:{id:account,status:'ACTIVE'}}}]})};
+    const sdk={use:async()=>session,connectedAccounts:{list:async()=>({items:[{id:account,toolkit:{slug:'gmail'},status:'ACTIVE',isDisabled:false,updatedAt:revision,experimental:{accountType:'PRIVATE'}}],nextCursor:null})},
+      tools:{getRawComposioToolBySlug:async()=>({...metadata,version}),execute:async(tool,options,requestOptions)=>{
+        dispatches++;expect(tool).toBe('GMAIL_SEND_EMAIL');expect(options.userId).toBe(owner);expect(options.connectedAccountId).toBe(account);expect(options.version).toBe('v1');expect(options.allowTracing).toBe(false);expect(requestOptions.maxRetries).toBe(0);
+        return positiveReceipt?{successful:true,data:{id:'fixture-message-id'}}:{successful:true,data:{unverified:'payload'}};
+      }}};
+    const nativeSecret='fixture-verified-native-token';
+    const token=jwt.sign({typ:'gateway_access_v2',account_id:accountId,installation_id:principal.installationId,product:'flow'},nativeSecret,{audience:'gateway',expiresIn:'15m'});
+    const validateIdentity=async candidate=>{
+      authChecks++;
+      let p;try{p=jwt.verify(candidate,nativeSecret,{audience:'gateway'});}catch{return {valid:false};}
+      if(authChecks>=expireAfter)return {valid:false};
+      return {valid:true,accountId:p.account_id,verifiedAccountId:p.account_id,installationId:p.installation_id,product:p.product};
+    };
+    const capability={ledger,macKey,reviewOrigin:origin,rpId,
+      authorizeBrowserReview:async req=>req.headers.cookie==='review=synthetic-browser'?{accountId,browserSession,csrf}:null,
+      verifiedMailboxIdentity:async({proof})=>({verified:validLabel,owner:proof.owner,accountId:proof.accountId,connectionRevision:proof.connectionRevision,email:'verified-adapter@example.invalid'})};
+    const app=Fastify({trustProxy:true});
+    const adapter=createReviewedComposioAdapter({capability,client:sdk,dbLookup:async()=>db,validateIdentity,maintenance:async()=>false});
+    await app.register(composioActionRoutes,adapter);
+    const headers={authorization:'Bearer '+token};
+    const bHeaders={host:rpId,'x-forwarded-proto':'https',cookie:'review=synthetic-browser',origin,'x-review-csrf':csrf};
+    const base='/v2/composio/actions';
+    const propose=subject=>app.inject({method:'POST',url:base+'/prepare',headers,payload:{clientActionId:randomUUID(),tool,arguments:policy(subject).args}});
+    async function reviewAction(subject){
+      const result=await propose(subject);expect(result.statusCode).toBe(200);
+      const {actionId}=result.json();
+      const view=await inspect(principal,actionId);expect(view.target).toBe('verified-adapter@example.invalid');
+      expect((await app.inject({method:'POST',url:base+'/review/'+actionId+'/approve',headers:bHeaders,payload:{assertion:assertion(view.challenge)}})).json().state).toBe('APPROVED');
+      return actionId;
+    }
+    const execute=actionId=>app.inject({method:'POST',url:base+'/'+actionId+'/execute',headers});
+    try{
+      validLabel=false;expect((await propose('unverified label')).statusCode).toBe(428);expect(dispatches).toBe(0);validLabel=true;
+      const action=await reviewAction('adapter success');
+      version='v2';expect((await execute(action)).statusCode).toBe(409);expect(dispatches).toBe(0);version='v1';
+      const results=await Promise.all([execute(action),execute(action)]);
+      expect(results.filter(x=>x.statusCode===200)).toHaveLength(1);expect(dispatches).toBe(1);
+      // An HTTP-success-shaped result missing positive provider resource proof
+      // cannot be called success or retried after restart/new approval.
+      positiveReceipt=false;const unknown=await reviewAction('missing provider receipt');
+      expect((await execute(unknown)).json().state).toBe('UNCERTAIN');expect(dispatches).toBe(2);
+      const retry=await reviewAction('missing provider receipt');expect((await execute(retry)).json().code).toBe('ACTION_PREVIOUS_OUTCOME_PENDING');expect(dispatches).toBe(2);
+      const expires=await reviewAction('authorization expires');expireAfter=authChecks+3;
+      const result=await execute(expires);expect(result.json().state).toBe('NOT_DISPATCHED');expect(dispatches).toBe(2);
+      expireAfter=Infinity;expect((await execute(expires)).statusCode).toBe(409);expect(dispatches).toBe(2);
     }finally{await app.close();}
   });
 });

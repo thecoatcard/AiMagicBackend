@@ -9,6 +9,7 @@ import { createDeveloperKey, listDeveloperKeys } from '../../src/db/developerApi
 import { stageTicketUpload, sweepTicketAttachments } from '../../src/db/ticketAttachments.js';
 import { appendMessage, createTicket, deleteTicket, ensureTicketIndexes, getTicketById, listTickets } from '../../src/db/tickets.js';
 import Fastify from 'fastify';
+import jwt from 'jsonwebtoken';
 import { runBatchExecutionOnce } from '../../src/queue/batchExecution.js';
 import { composioRoutes } from '../../src/routes/composio.js';
 import { chargeBatchUsage } from '../../src/db/batchUsageSettlement.js';
@@ -21,6 +22,23 @@ let client;
 let db;
 vi.mock('../../src/db/client.js', () => ({ getDb: () => db }));
 
+async function fixtureComposioAuth(email,accountObjectId) {
+  const accountId=String(accountObjectId),installationId=randomUUID(),product='flow';
+  const secret=randomBytes(32).toString('base64url');
+  await db.collection('installations').insertOne({account_email:email,account_id:accountId,installation_id:installationId,product,state:'active',revoked_at:null});
+  const token=jwt.sign({typ:'gateway_access_v2',email,account_id:accountId,installation_id:installationId,product},secret,{audience:'gateway',expiresIn:'15m'});
+  const hook=async request=>{request.user={email,accountId,installationId,product,sessionVersion:'v2'};request.headers.authorization='Bearer '+token;};
+  const validateConnectionIdentity=async raw=>{
+    try{
+      const p=jwt.verify(raw,secret,{audience:'gateway'});
+      if(p.typ!=='gateway_access_v2'||p.account_id!==accountId||p.installation_id!==installationId)return {valid:false};
+      const account=await db.collection('users').findOne({_id:accountObjectId,status:'active'});
+      const install=await db.collection('installations').findOne({account_id:accountId,installation_id:installationId,product,state:'active',revoked_at:null});
+      return account&&install?{valid:true,email,accountId,verifiedAccountId:accountId,installationId,product}:{valid:false};
+    }catch{return {valid:false};}
+  };
+  return {hook,validateConnectionIdentity};
+}
 const uri = process.env.GATEWAY_TEST_MONGO_URL;
 describe.skipIf(!uri)('account changes with disposable MongoDB', () => {
   const originalPepper = config.developerKeyPepper;
@@ -245,7 +263,8 @@ describe.skipIf(!uri)('account changes with disposable MongoDB', () => {
 
   it('allows one Composio session create across two servers using real MongoDB', async () => {
     const email = 'mongo-composio@example.invalid';
-    const { insertedId } = await db.collection('users').insertOne({ email, plan: 'free' });
+    const { insertedId } = await db.collection('users').insertOne({ email, plan: 'free',status:'active' });
+    const fixture=await fixtureComposioAuth(email,insertedId);
     const owner = `aimagic_${insertedId.toString()}`;
     // SDK 0.33 independently supplies the owner and explicit private policy.
     const session = { sessionId: 'mocked-owned-session', config: { user_id: owner, instant: false }, toolkits: async () => ({ items: [], cursor: null }) };
@@ -255,8 +274,8 @@ describe.skipIf(!uri)('account changes with disposable MongoDB', () => {
     const use = vi.fn(async () => session);
     const open = async () => {
       const app = Fastify();
-      app.addHook('onRequest', async request => { request.user = { email }; });
-      await app.register(composioRoutes, { client: { create, use } });
+      app.addHook('onRequest',fixture.hook);
+      await app.register(composioRoutes,{client:{create,use},validateConnectionIdentity:fixture.validateConnectionIdentity});
       return app;
     };
     const first = await open();
@@ -278,13 +297,14 @@ describe.skipIf(!uri)('account changes with disposable MongoDB', () => {
   it('adopts a durably recorded known Composio ID exactly once across two servers and never clears unknown legacy claims',async()=>{
     const email='mongo-composio-recovery@example.invalid';
     const {insertedId}=await db.collection('users').insertOne({email,status:'active'});
+    const fixture=await fixtureComposioAuth(email,insertedId);
     const owner='aimagic_'+String(insertedId),id='fixture-known-composio-session';
     const sessions=db.collection('composio_sessions');
     await sessions.insertOne({_id:owner,setupClaim:{id:randomUUID(),startedAt:new Date(0),stage:'persist_session',candidateSessionId:id}});
     const create=vi.fn(),use=vi.fn(async()=>({sessionId:id,config:{user_id:owner,instant:false},toolkits:async()=>({items:[],cursor:null})}));
     const open=async()=>{
-      const app=Fastify();app.addHook('onRequest',async request=>{request.user={email,accountId:String(insertedId)};});
-      await app.register(composioRoutes,{client:{create,use}});return app;
+      const app=Fastify();app.addHook('onRequest',fixture.hook);
+      await app.register(composioRoutes,{client:{create,use},validateConnectionIdentity:fixture.validateConnectionIdentity});return app;
     };
     const a=await open(),b=await open();
     try{

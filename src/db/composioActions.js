@@ -1,3 +1,4 @@
+import { hasMutationConnectionProof } from '../routes/composioConnectionProof.js';
 import { createCipheriv,createDecipheriv,randomBytes,randomUUID } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import { actionHash,actionMac,canonicalActionJSON,mutationFenceKeys,POLICY_REVISION } from '../services/composioActionPolicy.js';
@@ -19,8 +20,8 @@ const scope=p=>{
 };
 const binding=(principal,provider,policy,macKey)=>{
   const p=scope(principal);
-  if(provider?.status!=='connected'||!['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].every(k=>str(provider[k],512)) ||
-    provider.toolkit!==policy?.toolkit || !str(provider.accountLabel,320) || !/^[^@\s<>]{1,128}@[^@\s<>]{1,190}$/.test(provider.accountLabel) || !str(policy.tool)||!str(policy.version)||policy.policyRevision!==POLICY_REVISION||
+  if(!hasMutationConnectionProof(provider)||provider.owner!=='aimagic_'+p.accountId||!['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].every(k=>str(provider[k],512)) ||
+    provider.toolkit!==policy?.toolkit || !str(provider.accountLabel,320) || !/^[A-Za-z0-9.!#$%&'*+/=?^_{}|~-]{1,128}@[A-Za-z0-9.-]{1,190}$/.test(provider.accountLabel) || !str(policy.tool)||!str(policy.version)||policy.policyRevision!==POLICY_REVISION||
     !hex(policy.argsDigest)||!hex(policy.schemaDigest)||!str(policy.risk)) throw fail('ACTION_POLICY_UNSUPPORTED');
   return {principal:p,provider:{...Object.fromEntries(['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].map(k=>[k,provider[k]])),labelDigest:actionMac(macKey,'provider-display-label-v1',provider.accountLabel)},
     policy:Object.fromEntries(['toolkit','tool','risk','version','policyRevision','schemaDigest','argsDigest'].map(k=>[k,policy[k]]))};

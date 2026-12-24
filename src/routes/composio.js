@@ -5,7 +5,7 @@ import { requireOwner } from '../auth/roles.js';
 import { validateInstallationAccessToken } from '../auth/v2Session.js';
 import { validConnectionPrincipal } from './composioConnectionAttempts.js';
 import { Composio } from '@composio/core';
-import Ajv2020 from 'ajv/dist/2020.js';
+import { knownRead, knownMutation, verifiedLegacyRead, verifiedReadContract } from '../services/composioActionPolicy.js';
 import { getDb } from '../db/client.js';
 import { watchStreamDisconnect } from './streamCancellation.js';
 import { compactComposioSearch, exactComposioSchema, isDiscoverableTool, explicitReadDiscovery, scopedReadCatalogue } from './composioDiscovery.js';
@@ -15,41 +15,6 @@ import { createCatalogueCache } from './composioCatalogueCache.js';
 import { resolveVerifiedConnection, resolveVerifiedConnections, hasMutationConnectionProof, composioSessionId, scopeMismatch, assertPrivateSessionIdentity,
   assertPrivateSession, toolkitConnectionState, exactToolkit, exactSlug, validToolkitCursor } from './composioConnectionProof.js';
 
-// These critical Gmail operations are still subject to the existing desktop
-// review flow. A fresh schema is independently enforced before provider dispatch.
-const gmailReviewedWrites = new Set(['GMAIL_CREATE_EMAIL_DRAFT', 'GMAIL_SEND_EMAIL']);
-// Public provider descriptors for these two text-only actions. Unknown aliases,
-// opaque nested structures and future fields need an explicit safety review
-// instead of trusting an accidentally permissive provider schema.
-const gmailCommonFields = ['recipient_email', 'extra_recipients', 'cc', 'bcc',
-  'body', 'subject', 'is_html', 'user_id', 'attachment'];
-const gmailReviewedFields = {
-  GMAIL_CREATE_EMAIL_DRAFT: new Set([...gmailCommonFields, 'timezone', 'thread_id']),
-  GMAIL_SEND_EMAIL: new Set([...gmailCommonFields, 'include_signature', 'from_email']),
-};
-function validGmailWriteInput(tool, metadata, args) {
-  if (metadata?.toolkit?.slug !== 'gmail' || typeof metadata.version !== 'string' ||
-      !/^[A-Za-z0-9._:-]{1,80}$/.test(metadata.version) || metadata.version.toLowerCase() === 'latest') return false;
-  // No trusted attachment staging exists for these actions. Never accept a path,
-  // remote URL, provider file identifier or mailbox override as a shortcut.
-  for (const [key, value] of Object.entries(args)) {
-    if (!gmailReviewedFields[tool].has(key) ||
-        ((key === 'attachment' || key === 'from_email') && value !== null) ||
-        (key === 'user_id' && value !== 'me')) return false;
-    // Text-only fields cannot carry arbitrary objects or nested account/file selectors.
-    if (value !== null && typeof value !== 'string' && typeof value !== 'boolean' &&
-        !(Array.isArray(value) && value.every(item => typeof item === 'string'))) return false;
-  }
-  const { schemaStatus, inputSchema } = exactComposioSchema(tool, metadata);
-  if (schemaStatus !== 'available' || Buffer.byteLength(JSON.stringify(args)) > 8_000) return false;
-  try {
-    // JSON Schema 2020-12 treats format as annotation by default. The provider
-    // remains responsible for enforcing provider-specific formats as before.
-    const ajv = new Ajv2020({ strictSchema: true, strictTypes: false, strictTuples: false,
-      validateFormats: false, allErrors: false });
-    return ajv.compile(inputSchema)(args);
-  } catch { return false; }
-}
 let client;
 function composio() {
   if (!process.env.COMPOSIO_API_KEY) return null;
@@ -162,13 +127,13 @@ async function accountFor(email, accountId) {
   let user = null;
   if (accountId != null) {
     if (typeof accountId !== 'string' || !/^[a-f0-9]{24}$/i.test(accountId)) return null;
-    user = await users.findOne({ _id: new ObjectId(accountId) }, { projection: { _id: 1, email: 1, status: 1, deleted_at: 1 } });
+    user = await users.findOne({ _id: new ObjectId(accountId) }, { ...SESSION_READ, projection: { _id: 1, email: 1, status: 1, deleted_at: 1 } });
     if (!user || user.deleted_at || (user.status !== undefined && user.status !== 'active')) return null;
     if (typeof user.email !== 'string' || user.email.toLowerCase() !== email.trim().toLowerCase()) return null;
     return { owner: `aimagic_${user._id.toString()}`, db };
   }
   const normalized = String(email).trim().toLowerCase();
-  const matches = await users.find({ email: normalized }, { projection: { _id: 1, status: 1, deleted_at: 1 }, collation: { locale: 'en', strength: 2 } }).limit(2).toArray();
+  const matches = await users.find({ email: normalized }, { ...SESSION_READ, projection: { _id: 1, status: 1, deleted_at: 1 }, collation: { locale: 'en', strength: 2 } }).limit(2).toArray();
   if (matches.length !== 1) return null;
   user = matches[0];
   if (!user || user.deleted_at || (user.status !== undefined && user.status !== 'active')) return null;
@@ -358,14 +323,6 @@ function disconnectMarker(owner, toolkit, accountId) {
 }
 // Separate domain from disconnect authorization. The marker proves only
 // this account's selected personal read connection, not general permission.
-const READ_PROVENANCE_TOOLS = new Set([
-  'GMAIL_FETCH_EMAILS','GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID','GMAIL_FETCH_MESSAGE_BY_THREAD_ID',
-  'GMAIL_FETCH_THREAD_BY_THREAD_ID','GMAIL_GET_MESSAGE','GMAIL_GET_EMAIL','GMAIL_GET_THREAD',
-  'NOTION_SEARCH','NOTION_SEARCH_NOTION_PAGE','NOTION_RETRIEVE_PAGE','NOTION_GET_PAGE','NOTION_GET_PAGE_MARKDOWN',
-  'NOTION_FETCH_BLOCK_CONTENTS','NOTION_LIST_BLOCK_CHILDREN','NOTION_FETCH_BLOCK_METADATA','NOTION_GET_BLOCK',
-  'GITHUB_GET_REPOSITORY_CONTENT','GITHUB_GET_REPOSITORY','GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER',
-  'GOOGLESHEETS_SEARCH_SPREADSHEETS','GOOGLESHEETS_GET_SHEET_NAMES','GOOGLESHEETS_VALUES_GET','GOOGLEDRIVE_FIND_FILE','GOOGLEDRIVE_LIST_FILES','GOOGLEDRIVE_GET_FILE_METADATA',
-]);
 const READ_PROVENANCE_TOOLKITS = new Set(['gmail','notion','googlesheets','googledrive','github']);
 // The marker is connection proof, never authority to expand an automatic
 // GitHub file read into directories, credential files or arbitrary routing.
@@ -401,6 +358,11 @@ function readOnlyMetadata(metadata, tool) {
   return tags.includes('readOnlyHint') && !conflictingReadMetadata(metadata,tool);
 }
 
+// Scheduled executor keeps its existing narrower singleton/read proof checks.
+// Public metadata must not advertise a generic tag as server authority.
+function serverReadMetadata(metadata,tool){
+  return !!verifiedReadContract({tool,metadata});
+}
 export async function composioRoutes(fastify, { client: injectedClient,
   reliabilityShadow = config.gatewayDecisionShadowEnabled ? composioReliabilityShadow : null,
   connectShadow = config.gatewayDecisionShadowEnabled ? composioConnectShadow : null, catalogueNow=Date.now,
@@ -411,6 +373,18 @@ export async function composioRoutes(fastify, { client: injectedClient,
     reply.header('Cache-Control', 'private, no-store');
     if (request.user?.impersonated || request.user?.supportSession || request.user?.sessionClient === 'admin-mobile')
       return reply.code(403).send({ error: 'This session cannot use Composio', code: 'FORBIDDEN' });
+    // Private provider accounts and catalogue/status are account-ID bound.
+    // Legacy email-only tokens cannot resolve a replacement account after
+    // retirement. Strict fresh authorization does not trust middleware cache.
+    const auth=request.headers.authorization,user=request.user;
+    if(user?.sessionVersion!=='v2'||typeof auth!=='string'||!/^Bearer [^\s]+$/.test(auth)||Object.hasOwn(request.query??{},'token'))
+      return reply.code(403).send({error:'Sign in again with a verified account installation to use connected apps.',code:'COMPOSIO_IDENTITY_UPGRADE_REQUIRED'});
+    let live;
+    try{live=await validateConnectionIdentity(auth.slice(7));}catch{return reply.code(503).send({error:'Connected-app authorization is unavailable.',code:'COMPOSIO_AUTH_UNAVAILABLE'});}
+    if(live?.valid!==true||typeof live.verifiedAccountId!=='string'||live.verifiedAccountId!==live.accountId||
+        live.accountId!==user.accountId||live.installationId!==user.installationId||live.product!==user.product||
+        live.email?.toLowerCase()!==user.email?.toLowerCase())
+      return reply.code(403).send({error:'Sign in again with a verified account installation to use connected apps.',code:'COMPOSIO_IDENTITY_UPGRADE_REQUIRED'});
     if (!injectedClient && !composio())
       return reply.code(503).send({ error: 'Composio is not configured', code: 'COMPOSIO_UNAVAILABLE' });
   });
@@ -467,14 +441,14 @@ export async function composioRoutes(fastify, { client: injectedClient,
       if (metadata?.slug !== tool) {
         throw Object.assign(new Error('Composio returned mismatched tool metadata'), { name: 'ComposioToolSchemaInvalidError' });
       }
-      return {tool,version:typeof metadata.version==='string'&&/^[A-Za-z0-9._:-]{1,80}$/.test(metadata.version)?metadata.version:null,versionPinning:false,readOnly:readOnlyMetadata(metadata,tool),...exactComposioSchema(tool,metadata)};
+      return {tool,version:typeof metadata.version==='string'&&/^[A-Za-z0-9._:-]{1,80}$/.test(metadata.version)?metadata.version:null,versionPinning:false,readOnly:serverReadMetadata(metadata,tool),risk:serverReadMetadata(metadata,tool)?'verified-read':knownMutation(tool)??'unsupported',...exactComposioSchema(tool,metadata)};
     }});
   }
 
 
   async function withSession(request, reply, operation, { metadataOnly, invalidate } = {}) {
     return withBrokerErrors(request, reply, async () => {
-      const account = await accountFor(request.user?.email, request.user?.accountId);
+      const account = request.user?.accountId ? await accountFor(request.user.email, request.user.accountId) : null;
       if (!account) return reply.code(401).send({ error: 'Account unavailable', code: 'UNAUTHORIZED' });
       const { owner, db } = account;
       if (metadataOnly) return operation(undefined, owner);
@@ -562,7 +536,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
         // but neither discovery nor a catalogue slug attests permission.
         // Fresh tool-meta/execute still require the explicit read-only tag.
         return {tool,summary:tool.toLowerCase().replaceAll('_',' ').slice(0,96),inputSchema:schema.inputSchema,
-          readMetadataStatus:readOnlyMetadata(metadata,tool)?'read_only_hint':'manual_review_required'};
+          readMetadataStatus:serverReadMetadata(metadata,tool)?'read_only_hint':'manual_review_required'};
       }));
       return {connectionState:'connected',items:deadline.aborted?[]:rows.flatMap(row=>row.status==='fulfilled'&&row.value?[row.value]:[])};
     } catch { return {items:[],connectionState:'unknown'}; } // scoped discovery remains unavailable; never infer ownership
@@ -745,28 +719,12 @@ export async function composioRoutes(fastify, { client: injectedClient,
     });
   });
 
-  // Slug-only clients must not be able to delete a different account than the one reviewed.
-  fastify.post('/v1/composio/disconnect', async (_request, reply) =>
-    reply.code(409).send({ error: 'Refresh or update the app to review the exact connection before disconnecting.', code: 'COMPOSIO_REVIEW_REQUIRED' }));
-
-  // Versioned route so a new client cannot accidentally invoke an older slug-only handler.
-  fastify.post('/v1/composio/disconnect-confirmed', async (request, reply) => {
-    const { toolkit, disconnectMarker: expected } = request.body ?? {};
-    const review = () => reply.code(409).send({ error: 'Could not confirm the same connection. Refresh and review it before disconnecting.', code: 'COMPOSIO_REVIEW_REQUIRED' });
-    if (typeof toolkit !== 'string' || !exactSlug.test(toolkit) || typeof expected !== 'string' || !markerPattern.test(expected)) return review();
-    return withSession(request, reply, async (session, owner) => {
-      const sdk=injectedClient??composio();
-      const proof=await resolveVerifiedConnection({sdk,session,owner,toolkit});
-      if(proof.status==='disconnected')return {outcome:'already-disconnected'};
-      if(!hasMutationConnectionProof(proof))return review();
-      const accountId=proof.accountId;
-      const actual=disconnectMarker(owner,toolkit,accountId);
-      if(!timingSafeEqual(Buffer.from(expected,'hex'),Buffer.from(actual,'hex')))return review();
-      await sdk.connectedAccounts.delete(accountId);
-      return { outcome: 'removed-confirmed-connection' };
-    }, { invalidate: true });
-  });
-
+  // Client-local marker/card is target binding, never independent approval.
+  // Until the server review capability supports disconnect, deny both legacy
+  // mutation routes before any provider call, including exact valid markers.
+  const approvalProtocolRequired=reply=>reply.code(428).send({error:'Use the independently verified connected-action approval protocol.',code:'COMPOSIO_APPROVAL_PROTOCOL_REQUIRED'});
+  fastify.post('/v1/composio/disconnect',async(_request,reply)=>approvalProtocolRequired(reply));
+  fastify.post('/v1/composio/disconnect-confirmed',async(_request,reply)=>approvalProtocolRequired(reply));
   // This is a fixed HTTP read, not an automatically approved version of a
   // remotely mutable catalogue action. Never accept a caller's URL or options.
   fastify.get('/v1/composio/github-repository-summary', async (request, reply) => {
@@ -846,12 +804,14 @@ export async function composioRoutes(fastify, { client: injectedClient,
     if (typeof tool !== 'string' || !toolSlug.test(tool) || !args || typeof args !== 'object' || Array.isArray(args))
       return reply.code(400).send({ error: 'Invalid tool request' });
     if (tool.startsWith('COMPOSIO_')) return reply.code(400).send({ error: 'Use the dedicated search and connect endpoints' });
+    if(!knownRead(tool))return approvalProtocolRequired(reply);
     if (['account', 'accountId', 'account_id', 'connectedAccountId', 'connected_account_id', 'userId', 'user_id', 'sessionId', 'session_id']
         .some(key => Object.hasOwn(request.body, key)) || containsAccountOverride(args))
       return reply.code(400).send({ error: 'Connected-app account routing is managed by AiMagic.', code: 'COMPOSIO_ACCOUNT_OVERRIDE_FORBIDDEN' });
     const reviewRead=()=>reply.code(409).send({error:'Could not confirm the same verified personal read connection. Review this action manually.',code:'COMPOSIO_REVIEW_REQUIRED'});
-    if(expectedReadMarker!==undefined&&(typeof expectedReadMarker!=='string'||!markerPattern.test(expectedReadMarker)||!READ_PROVENANCE_TOOLS.has(tool)||tool==='GITHUB_GET_REPOSITORY_CONTENT'&&!safeGitHubReadMarkerArgs(args)))return reviewRead();
-    if(expectedReadMarker!==undefined){
+    if(expectedReadMarker!==undefined&&(typeof expectedReadMarker!=='string'||!markerPattern.test(expectedReadMarker)||!knownRead(tool)||tool==='GITHUB_GET_REPOSITORY_CONTENT'&&!safeGitHubReadMarkerArgs(args)))return reviewRead();
+    if(tool==='GITHUB_GET_REPOSITORY_CONTENT'&&!safeGitHubReadMarkerArgs(args))return reviewRead();
+    {
       const stack=[{value:args,root:true}];
       while(stack.length){
         const {value,root}=stack.pop();
@@ -882,12 +842,11 @@ export async function composioRoutes(fastify, { client: injectedClient,
           code: 'COMPOSIO_CONNECTION_REQUIRED',
         });
         if (metadata?.slug !== tool || typeof toolkit !== 'string' || !exactSlug.test(toolkit)) return connectionRequired();
-        if (gmailReviewedWrites.has(tool) && !validGmailWriteInput(tool, metadata, args))
-          return reply.code(422).send({ error: 'The Gmail action input could not be verified against its current schema.', code: 'COMPOSIO_ACTION_REJECTED' });
+        if(!verifiedLegacyRead({tool,metadata,args}))return approvalProtocolRequired(reply);
         if(expectedReadMarker!==undefined&&(!READ_PROVENANCE_TOOLKITS.has(toolkit)||toolkit!==tool.split('_')[0].toLowerCase()||!readOnlyMetadata(metadata,tool)))return reviewRead();
         const selected=await resolveVerifiedConnection({sdk,session,owner,toolkit,signal});
         if(signal.aborted)return;
-        if(!['connected','no-auth'].includes(selected.status)||(gmailReviewedWrites.has(tool)&&selected.status==='no-auth'))return connectionRequired();
+        if(selected.status!=='connected')return connectionRequired();
         let options;
         if(selected.status==='connected'){
           const accountId=selected.accountId;
@@ -937,7 +896,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
   // Owner-only, read-only diagnostic endpoint exposing non-secret claim state
   // (never raw claim IDs, candidate session IDs, or provider credentials).
   fastify.get('/v1/composio/admin/session-claim', async (request, reply) => {
-    if (!request.user?.email || !request.headers.authorization?.startsWith('Bearer ') || Object.hasOwn(request.query ?? {}, 'token') || request.user?.sessionVersion === 'v2' || request.user?.impersonated || request.user?.supportSession || request.user?.sessionClient === 'admin-mobile') {
+    if (!request.user?.email || !request.headers.authorization?.startsWith('Bearer ') || Object.hasOwn(request.query ?? {}, 'token') || request.user?.sessionVersion !== 'v2' || request.user?.product !== 'web' || request.user?.impersonated || request.user?.supportSession || request.user?.sessionClient === 'admin-mobile') {
       return reply.code(403).send({ error: 'Owner web authorization required.', code: 'FORBIDDEN' });
     }
     await requireOwner(request, reply);
@@ -960,40 +919,12 @@ export async function composioRoutes(fastify, { client: injectedClient,
   // provider ownership and private policy via sdk.use(); `clear` stays fenced without
   // independently verifiable provider proof of absence.
   fastify.post('/v1/composio/admin/reconcile-session', async (request, reply) => {
-    if (!request.user?.email || !request.headers.authorization?.startsWith('Bearer ') || Object.hasOwn(request.query ?? {}, 'token') || request.user?.sessionVersion === 'v2' || request.user?.impersonated || request.user?.supportSession || request.user?.sessionClient === 'admin-mobile') {
+    if (!request.user?.email || !request.headers.authorization?.startsWith('Bearer ') || Object.hasOwn(request.query ?? {}, 'token') || request.user?.sessionVersion !== 'v2' || request.user?.product !== 'web' || request.user?.impersonated || request.user?.supportSession || request.user?.sessionClient === 'admin-mobile') {
       return reply.code(403).send({ error: 'Owner web authorization required.', code: 'FORBIDDEN' });
     }
     await requireOwner(request, reply);
     if (reply.sent) return reply;
-    const body = request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : null;
-    if (!body) return reply.code(400).send({ error: 'Invalid request body.', code: 'INVALID_REQUEST' });
-    const targetEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-    const claimId = typeof body.claimId === 'string' ? body.claimId.trim() : '';
-    const action = body.action === 'adopt' || body.action === 'clear' ? body.action : '';
-    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 240) : '';
-    if (!targetEmail || !claimId || !action || !reason) {
-      return reply.code(400).send({ error: 'email, claimId, action (adopt|clear), and reason are required.', code: 'INVALID_REQUEST' });
-    }
-    return withBrokerErrors(request, reply, async () => {
-      const target = await accountFor(targetEmail);
-      if (!target) return reply.code(404).send({ error: 'Account not found.', code: 'NOT_FOUND' });
-      const sdk = injectedClient ?? composio();
-      const result = await reconcileComposioSessionClaim({
-        sessions: target.db.collection('composio_sessions'),
-        userId: target.owner,
-        claimId,
-        action,
-        sessionId: typeof body.sessionId === 'string' ? body.sessionId.trim() : undefined,
-        reason,
-        actor: request.user.email,
-        sdk,
-        log: request.log,
-      });
-      if (!result.ok) return reply.code(result.status).send({ error: result.error, code: result.code });
-      invalidateCatalogue(target.owner);
-      handles.delete(target.owner);
-      return reply.code(200).send(result);
-    });
+    return approvalProtocolRequired(reply);
   });
 }
 
