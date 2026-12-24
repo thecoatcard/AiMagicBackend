@@ -141,16 +141,20 @@ function boundedJsonInput(input, tool) {
     }
   }
   const activeRefs = new Set();
-  const walk = (node, depth) => {
+  const optionalGmailAttachment = (tool === 'GMAIL_CREATE_EMAIL_DRAFT' || tool === 'GMAIL_SEND_EMAIL') &&
+    record(input?.properties) && Object.hasOwn(input.properties, 'attachment') &&
+    !(Array.isArray(input.required) && input.required.includes('attachment'));
+  const walk = (node, depth, inAttachment = false) => {
     if (++count > 500 || depth > 14) throw TOO_LARGE;
     if (typeof node === 'boolean') return spend(node);
     if (!record(node)) throw UNSUPPORTED;
     if (Object.hasOwn(node, '$ref')) {
       const ref = node.$ref;
       if (typeof ref !== 'string' || !definitions.has(ref) || activeRefs.has(ref) ||
-          Object.keys(node).some(key => key !== '$ref' && !annotations.has(key))) throw UNSUPPORTED;
+          Object.keys(node).some(key => key !== '$ref' && !annotations.has(key) &&
+            !(inAttachment && key === 'file_uploadable' && typeof node[key] === 'boolean'))) throw UNSUPPORTED;
       activeRefs.add(ref);
-      try { return walk(definitions.get(ref), depth + 1); }
+      try { return walk(definitions.get(ref), depth + 1, inAttachment); }
       finally { activeRefs.delete(ref); }
     }
     const result = Object.create(null);
@@ -160,14 +164,16 @@ function boundedJsonInput(input, tool) {
       const value = node[key];
       // SDK extension flags file staging; it is not a JSON Schema assertion.
       // Do not grant staging capability from schema metadata.
-      if (key === 'file_uploadable' && typeof value === 'boolean' &&
-          (tool === 'GMAIL_CREATE_EMAIL_DRAFT' || tool === 'GMAIL_SEND_EMAIL')) continue;
+      // Only the documented, optional root attachment property is safe to
+      // normalize: Gmail execution refuses every non-null value for it.
+      if (key === 'file_uploadable' && typeof value === 'boolean' && inAttachment) continue;
       string(key);
       if (childMaps.has(key)) {
         if (!record(value)) throw UNSUPPORTED;
-        result[key] = Object.fromEntries(Object.keys(value).map(name => [string(name), walk(value[name], depth + 1)]));
-      } else if (children.has(key)) result[key] = walk(value, depth + 1);
-      else if (childLists.has(key)) result[key] = list(value, entry => walk(entry, depth + 1));
+        result[key] = Object.fromEntries(Object.keys(value).map(name => [string(name), walk(value[name], depth + 1,
+          inAttachment || (optionalGmailAttachment && depth === 0 && key === 'properties' && name === 'attachment'))]));
+      } else if (children.has(key)) result[key] = walk(value, depth + 1, inAttachment);
+      else if (childLists.has(key)) result[key] = list(value, entry => walk(entry, depth + 1, inAttachment));
       else if (key === 'type') {
         const addType = name => { if (!types.has(name)) throw UNSUPPORTED; return string(name); };
         result[key] = Array.isArray(value) ? list(value, addType) : addType(value);
