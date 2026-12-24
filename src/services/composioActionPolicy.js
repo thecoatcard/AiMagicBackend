@@ -95,3 +95,43 @@ export function mutationFenceKeys(macKey, principal, provider, policy) {
   return [exact,semantic];
 }
 
+
+// Explicit server-reviewed read catalogue. Tool tags alone never grant access.
+// The route still verifies owner, personal connection, bearer and read markers.
+const reads=new Set([
+  'GMAIL_FETCH_EMAILS','GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID','GMAIL_FETCH_MESSAGE_BY_THREAD_ID',
+  'GMAIL_FETCH_THREAD_BY_THREAD_ID','GMAIL_GET_MESSAGE','GMAIL_GET_EMAIL','GMAIL_GET_THREAD',
+  'NOTION_SEARCH','NOTION_SEARCH_NOTION_PAGE','NOTION_RETRIEVE_PAGE','NOTION_GET_PAGE','NOTION_GET_PAGE_MARKDOWN',
+  'NOTION_FETCH_BLOCK_CONTENTS','NOTION_LIST_BLOCK_CHILDREN','NOTION_FETCH_BLOCK_METADATA','NOTION_GET_BLOCK',
+  'GITHUB_GET_REPOSITORY_CONTENT','GITHUB_GET_REPOSITORY','GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER',
+  'GOOGLESHEETS_SEARCH_SPREADSHEETS','GOOGLESHEETS_GET_SHEET_NAMES','GOOGLESHEETS_VALUES_GET',
+  'GOOGLEDRIVE_FIND_FILE','GOOGLEDRIVE_LIST_FILES','GOOGLEDRIVE_GET_FILE_METADATA',
+]);
+const conflictTags=new Set(['createHint','updateHint','destructiveHint','writeHint','writeOnlyHint']);
+export function knownRead(tool) {return reads.has(tool);}
+export function verifiedLegacyRead({tool,metadata,args}) {
+  if(!knownRead(tool)||metadata?.slug!==tool||metadata?.toolkit?.slug!==tool.split('_')[0].toLowerCase()||!plain(args))return false;
+  const tags=Array.isArray(metadata.tags)?metadata.tags:[];
+  if(!tags.includes('readOnlyHint')||tags.some(x=>conflictTags.has(x)))return false;
+  const schema=exactComposioSchema(tool,metadata);
+  if(schema.schemaStatus!=='available'||schemaHasUnsafePattern(schema.inputSchema))return false;
+  try {
+    if(Buffer.byteLength(canonicalActionJSON(args))>MAX_ARGS_BYTES)return false;
+    const props=schema.inputSchema.properties;
+    if(!plain(props)||Object.keys(args).some(k=>!Object.hasOwn(props,k)))return false;
+    const walk=(v,depth=0)=>{
+      if(Array.isArray(v))return v.length<=100&&v.every(x=>walk(x,depth+1));
+      if(plain(v))return Object.entries(v).every(([name,item])=>{
+        const key=name.replace(/[_-]/g,'').toLowerCase();
+        if(['connectedaccountid','connectedaccount','composioaccountid','composioaccount','sessionid','authconfig','authconfigid'].includes(key))return false;
+        if(key==='userid'&&!(depth===0&&tool.startsWith('GMAIL_')&&name==='user_id'&&item==='me'))return false;
+        if(['maxresults','pagesize','limit'].includes(key)&&(!Number.isInteger(item)||item<1||item>100))return false;
+        return walk(item,depth+1);
+      });
+      return typeof v!=='string'||v.length<=MAX_ARGS_BYTES;
+    };
+    if(!walk(args))return false;
+    return !!new Ajv2020({strictSchema:true,strictTypes:false,strictTuples:false,validateFormats:false,allErrors:false,useDefaults:false,coerceTypes:false,removeAdditional:false}).compile(schema.inputSchema)(args);
+  } catch {return false;}
+}
+

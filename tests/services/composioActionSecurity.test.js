@@ -1,6 +1,6 @@
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { canonicalActionJSON, canonicalMutation, mutationFenceKeys } from '../../src/services/composioActionPolicy.js';
+import { canonicalActionJSON, canonicalMutation, mutationFenceKeys, verifiedLegacyRead } from '../../src/services/composioActionPolicy.js';
 import { REVIEW_HEADERS,renderExactReview,verifyActionAssertion } from '../../src/services/composioActionReviewProof.js';
 
 const macKey=randomBytes(32);
@@ -67,5 +67,27 @@ describe('separately enrolled WebAuthn assertion',()=>{
     expect(html).toContain('&lt;script&gt;'); expect(html).not.toContain('<script>');
     expect(REVIEW_HEADERS['Content-Security-Policy']).toContain("frame-ancestors 'none'");
   });
+});
+
+
+
+// Legacy route classification is fail-closed even if metadata labels a
+// mutation as read-only or a new unknown action has a valid schema.
+describe('legacy verified read path',()=>{
+  const readTool='GMAIL_FETCH_EMAILS';
+  const readMeta={slug:readTool,toolkit:{slug:'gmail'},version:'v1',tags:['readOnlyHint'],inputParameters:{type:'object',properties:{query:{type:'string'},max_results:{type:'integer'},user_id:{type:'string'}},additionalProperties:false}};
+  const good={tool:readTool,metadata:readMeta,args:{query:'subject:fixture',max_results:5,user_id:'me'}};
+  it('allows bounded exact known read with fresh metadata',()=>expect(verifiedLegacyRead(good)).toBe(true));
+  it.each([
+    {tool:'GMAIL_SEND_EMAIL',metadata:{...readMeta,slug:'GMAIL_SEND_EMAIL'}},
+    {tool:'GMAIL_UNKNOWN_ACTION',metadata:{...readMeta,slug:'GMAIL_UNKNOWN_ACTION'}},
+    {metadata:{...readMeta,tags:[]}},
+    {metadata:{...readMeta,tags:['readOnlyHint','writeHint']}},
+    {metadata:{...readMeta,toolkit:{slug:'notion'}}},
+    {metadata:{...readMeta,inputParameters:{type:'object',unsupported:true}}},
+    {args:{query:'fixture',max_results:101}},
+    {args:{query:'fixture',user_id:'someone'}},
+    {args:{query:'fixture',unexpected:'value'}},
+  ])('denies unknown, conflicting or broadened legacy action %#',over=>expect(verifiedLegacyRead({...good,...over})).toBe(false));
 });
 
