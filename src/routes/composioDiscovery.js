@@ -107,7 +107,7 @@ const types = new Set(['object', 'array', 'string', 'integer', 'number', 'boolea
 const UNSUPPORTED = Symbol('unsupported schema');
 const TOO_LARGE = Symbol('oversize schema');
 
-function boundedJsonInput(input) {
+function boundedJsonInput(input, tool) {
   let count = 0;
   let bytes = 0;
   const spend = value => {
@@ -127,14 +127,41 @@ function boundedJsonInput(input) {
     return value.map(fn);
   };
   const scalar = value => value === null || typeof value === 'boolean' || Number.isFinite(value) ? spend(value) : string(value);
+  // Provider input contracts can use local definitions (notably optional Gmail
+  // attachments). Inline exact reachable definitions; never fetch or guess refs.
+  const definitions = new Map();
+  for (const key of ['$defs', 'definitions']) {
+    if (!record(input) || !Object.hasOwn(input, key)) continue;
+    const map = input[key];
+    if (!record(map)) throw UNSUPPORTED;
+    if (Object.keys(map).length > 120) throw TOO_LARGE;
+    for (const name of Object.keys(map)) {
+      if (!/^[A-Za-z0-9_-]{1,120}$/.test(name) || ['__proto__','constructor','prototype'].includes(name)) throw UNSUPPORTED;
+      definitions.set('#/' + key + '/' + name, map[name]);
+    }
+  }
+  const activeRefs = new Set();
   const walk = (node, depth) => {
     if (++count > 500 || depth > 14) throw TOO_LARGE;
     if (typeof node === 'boolean') return spend(node);
     if (!record(node)) throw UNSUPPORTED;
+    if (Object.hasOwn(node, '$ref')) {
+      const ref = node.$ref;
+      if (typeof ref !== 'string' || !definitions.has(ref) || activeRefs.has(ref) ||
+          Object.keys(node).some(key => key !== '$ref' && !annotations.has(key))) throw UNSUPPORTED;
+      activeRefs.add(ref);
+      try { return walk(definitions.get(ref), depth + 1); }
+      finally { activeRefs.delete(ref); }
+    }
     const result = Object.create(null);
     for (const key of Object.keys(node)) {
       if (annotations.has(key)) continue;
+      if (depth === 0 && (key === '$defs' || key === 'definitions')) continue;
       const value = node[key];
+      // SDK extension flags file staging; it is not a JSON Schema assertion.
+      // Do not grant staging capability from schema metadata.
+      if (key === 'file_uploadable' && typeof value === 'boolean' &&
+          (tool === 'GMAIL_CREATE_EMAIL_DRAFT' || tool === 'GMAIL_SEND_EMAIL')) continue;
       string(key);
       if (childMaps.has(key)) {
         if (!record(value)) throw UNSUPPORTED;
@@ -151,7 +178,7 @@ function boundedJsonInput(input) {
       else if (key === 'format' && typeof value === 'string' && /^[a-z][a-z0-9_-]{0,79}$/i.test(value)) result[key] = string(value);
       else if (key === 'uniqueItems' && typeof value === 'boolean') result[key] = spend(value);
       else if (numeric.has(key) && typeof value === 'number' && Number.isFinite(value)) result[key] = spend(value);
-      else throw UNSUPPORTED; // No reference fetching or silently partial validation constraints.
+      else throw UNSUPPORTED; // Never discard unknown validation constraints.
     }
     return result;
   };
@@ -165,7 +192,7 @@ export function exactComposioSchema(tool, metadata) {
   const unsupported = { tool, schemaStatus: 'unsupported' };
   if (!isDiscoverableTool(tool) || metadata?.slug !== tool) return unsupported;
   try {
-    return { tool, schemaStatus: 'available', inputSchema: boundedJsonInput(metadata.inputParameters) };
+    return { tool, schemaStatus: 'available', inputSchema: boundedJsonInput(metadata.inputParameters, tool) };
   } catch (error) {
     return error === TOO_LARGE ? { tool, schemaStatus: 'too_large' } : unsupported;
   }
