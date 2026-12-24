@@ -836,9 +836,9 @@ describe('Composio routes', () => {
     } finally { await app.close(); }
   });
 
-  it('adds precise marketplace connection states without changing the legacy Boolean', async () => {
+  it('uses the same verified active proof for precise marketplace states and Boolean', async () => {
     state.saved.clear();
-    const account = (status) => ({ id: 'fixture-connection', status });
+    let n=0; const account = (status) => ({ id: 'fixture-connection-'+(++n), status });
     const items = [
       { slug: 'active', isNoAuth: false, connection: { isActive: true, connectedAccount: account('ACTIVE') } },
       { slug: 'unlinked', isNoAuth: false, connection: { isActive: false } },
@@ -864,7 +864,7 @@ describe('Composio routes', () => {
         ['expired', false, 'disconnected'],
         ['missing', false, 'unknown'],
         ['unfamiliar', false, 'unknown'],
-        ['contradictory', true, 'unknown'],
+        ['contradictory', false, 'unknown'],
         ['public', false, 'no-auth'],
       ]);
     } finally { await app.close(); }
