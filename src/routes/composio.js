@@ -2,6 +2,8 @@ import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import { config } from '../config.js';
 import { requireOwner } from '../auth/roles.js';
+import { validateInstallationAccessToken } from '../auth/v2Session.js';
+import { validConnectionPrincipal } from './composioConnectionAttempts.js';
 import { Composio } from '@composio/core';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { getDb } from '../db/client.js';
@@ -10,7 +12,7 @@ import { compactComposioSearch, exactComposioSchema, isDiscoverableTool, explici
 import { classifyComposioSchemaSignal, composioReliabilityShadow, recognizedComposioToolkit } from '../gateway/composioReliabilityShadow.js';
 import { composioConnectShadow } from '../gateway/composioConnectShadow.js';
 import { createCatalogueCache } from './composioCatalogueCache.js';
-import { resolveVerifiedConnection, resolveVerifiedConnections, composioSessionId, scopeMismatch, assertPrivateSessionIdentity,
+import { resolveVerifiedConnection, resolveVerifiedConnections, hasMutationConnectionProof, composioSessionId, scopeMismatch, assertPrivateSessionIdentity,
   assertPrivateSession, toolkitConnectionState, exactToolkit, exactSlug, validToolkitCursor } from './composioConnectionProof.js';
 
 // These critical Gmail operations are still subject to the existing desktop
@@ -276,14 +278,16 @@ async function sessionFor(userId, sessions, sdk, handles) {
     try {
       assertPrivateSessionIdentity(created,userId,createdId);
       verifiedIdentity=true;
-      if(created.config?.instant!==false && typeof sdk.use==='function'){
-        // Record the verified ID before another provider call. Concurrent
-        // readers may adopt only an already private session at this stage.
+      // Durably record every verified candidate before final publication,
+      // even if already private. Unknown/no-ID create outcomes stay fenced.
+      {
         const checkpoint = await sessions.updateOne({...owned,'setupClaim.startedAt':setupClaim.startedAt,
           sessionId:saved?.sessionId??null},{$set:{'setupClaim.stage':'persist_session',
           'setupClaim.candidateSessionId':createdId,'setupClaim.updatedAt':new Date()}},SESSION_WRITE);
         if (!checkpoint.acknowledged || checkpoint.matchedCount !== 1) throw Object.assign(sessionSetupPending(setupClaim, { owner: userId }), { claimErrorReason: 'checkpoint_failed' });
         checkpointed=true;
+      }
+      if(created.config?.instant!==false && typeof sdk.use==='function'){
         // Some provider create responses may omit or lag the session policy.
         // Retrieve the exact same ID and verify the same owner; if needed
         // tighten only its Instant policy and read it back before adoption.
@@ -399,7 +403,8 @@ function readOnlyMetadata(metadata, tool) {
 
 export async function composioRoutes(fastify, { client: injectedClient,
   reliabilityShadow = config.gatewayDecisionShadowEnabled ? composioReliabilityShadow : null,
-  connectShadow = config.gatewayDecisionShadowEnabled ? composioConnectShadow : null, catalogueNow=Date.now } = {}) {
+  connectShadow = config.gatewayDecisionShadowEnabled ? composioConnectShadow : null, catalogueNow=Date.now,
+  connectionAttemptCapability=null, validateConnectionIdentity=token=>validateInstallationAccessToken(token,{requireVerifiedIdentity:true}) } = {}) {
   fastify.addHook('preHandler', async (request, reply) => {
     // Every response in this router is account-specific, including the
     // legacy raw tool search and errors. Do not allow cross-user HTTP caches.
@@ -418,9 +423,10 @@ export async function composioRoutes(fastify, { client: injectedClient,
         return reply.code(403).send({ error: 'Connected-app session ownership could not be verified.', code: err.code });
       }
       if (err?.code === 'COMPOSIO_SESSION_PENDING') {
-        request.log.info({ code: err.code }, 'Composio session setup pending');
+        request.log.info({ code: err.code, ...(err.claimRef?{claimRef:err.claimRef}:{}) }, 'Composio session setup pending');
         return reply.header('Retry-After', '2').code(503).send({
           error: 'The connected-app session is still being prepared. Try again shortly.', code: err.code,
+          ...(err.claimRef?{claimRef:err.claimRef}:{}),
         });
       }
       if (err?.code === 'COMPOSIO_SESSION_UNCONFIRMED') {
@@ -516,7 +522,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
         const accountId=proof?.accountId??null;
         const connectionState=proof?.status??'unknown';
         return { slug, name, logo, isNoAuth, connected: connectionState==='connected', accountId, connectionState,
-          ...(connectionState === 'connected' && exactSlug.test(slug) && {
+          ...(hasMutationConnectionProof(proof) && exactSlug.test(slug) && {
             disconnectMarker: disconnectMarker(owner, slug, accountId),
           }) };
       }), cursor: page.cursor || null, totalPages: page.totalPages };
@@ -658,24 +664,85 @@ export async function composioRoutes(fastify, { client: injectedClient,
     }, { metadataOnly: true });
   });
 
-  fastify.post('/v1/composio/connect', async (request, reply) => {
-    const toolkit = request.body?.toolkit;
-    if (typeof toolkit !== 'string' || !slug.test(toolkit)) return reply.code(400).send({ error: 'Invalid toolkit' });
-    return withSession(request, reply, async (session, owner) => {
-      let link;
-      // Never allow a caller or default policy to make a shared integration.
-      try { link = await session.authorize(toolkit, { experimental: { accountType: 'PRIVATE' } }, { signal: AbortSignal.timeout(10000), maxRetries: 0 }); }
-      catch (error) {
-        try {
-          const status = composioStatus(error);
-          if (Number.isInteger(status) && status >= 400 && status < 600) connectShadow?.requested({ owner, toolkit, verdict: 'rejected' });
-        } catch { /* Leave the original broker error unchanged. */ }
-        throw error;
+  // Old clients cannot start an unfenced OAuth link. A project-wide callback
+  // verifier requires independent staging and explicit rollout across products;
+  // no environment toggle enables it and no production callback is implemented
+  // here. Only an explicitly integrated server capability can issue links.
+  fastify.post('/v1/composio/connect', async (_request,reply)=>
+    reply.code(409).send({error:'Update the app to use verified connection attempts.',code:'COMPOSIO_CONNECT_UPGRADE_REQUIRED'}));
+  const verifierUnavailable=reply=>reply.code(503).send({
+    error:'Verified OAuth connection setup is not available. Contact support before reconnecting.',code:'COMPOSIO_CONNECTION_VERIFIER_REQUIRED'});
+  async function attemptPrincipal(request){
+    const user=request.user,authorization=request.headers.authorization;
+    if(user?.sessionVersion!=='v2'||typeof authorization!=='string'||!authorization.startsWith('Bearer ')||
+      Object.hasOwn(request.query??{},'token'))return null;
+    const live=await validateConnectionIdentity(authorization.slice(7));
+    if(live?.valid!==true||typeof live.verifiedAccountId!=='string'||live.accountId!==live.verifiedAccountId||
+       live.accountId!==user.accountId||live.installationId!==user.installationId||live.product!==user.product||
+       live.email?.toLowerCase()!==user.email?.toLowerCase())return null;
+    // Verified installation ID is the immutable login epoch (revocation is
+    // irreversible; token refresh retains it). Never derive from email/token.
+    const principal={owner:'aimagic_'+live.accountId,accountId:live.accountId,installationId:live.installationId,
+      sessionEpoch:live.installationId,product:live.product};
+    return validConnectionPrincipal(principal)?principal:null;
+  }
+  const hasAttemptCapability=()=>connectionAttemptCapability?.broker&&
+    typeof connectionAttemptCapability.broker.start==='function'&&typeof connectionAttemptCapability.broker.status==='function'&&
+    typeof connectionAttemptCapability.broker.confirmHandoff==='function'&&
+    typeof connectionAttemptCapability.registerCallback==='function';
+  fastify.post('/v1/composio/connect-attempt',async(request,reply)=>{
+    const body=request.body;
+    if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(k=>!['toolkit','clientRequestId'].includes(k))||
+      typeof body.toolkit!=='string'||!exactSlug.test(body.toolkit)||typeof body.clientRequestId!=='string'||
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(body.clientRequestId))
+      return reply.code(400).send({error:'Invalid connection attempt.',code:'INVALID_REQUEST'});
+    if(!hasAttemptCapability())return verifierUnavailable(reply);
+    const principal=await attemptPrincipal(request).catch(()=>null);
+    if(!principal)return reply.code(403).send({error:'Verified installation authorization required.',code:'COMPOSIO_REVIEW_REQUIRED'});
+    return withSession(request,reply,async(session,owner)=>{
+      if(owner!==principal.owner)return reply.code(403).send({error:'Connected-app ownership could not be verified.',code:'COMPOSIO_ACCOUNT_SCOPE_MISMATCH'});
+      const toolkit=body.toolkit, proof=await resolveVerifiedConnection({sdk:injectedClient??composio(),session,owner,toolkit});
+      const started=Date.now();
+      const result=await connectionAttemptCapability.broker.start({principal,toolkit,proof,clientRequestId:body.clientRequestId,
+        authorize:async()=>{
+          const link=await session.authorize(toolkit,{experimental:{accountType:'PRIVATE'}},{signal:AbortSignal.timeout(10000),maxRetries:0});
+          try{connectShadow?.requested({owner,toolkit,receipt:link,verdict:'issued'});}catch{}
+          return link;
+        }});
+      const {callbackNonce,...publicResult}=result;
+      if(publicResult.redirectUrl){
+        // This server-only callback host registrar must bind the nonce to the
+        // authenticated browser handoff. Never return it to the renderer.
+        let registered=false;
+        try{registered=await connectionAttemptCapability.registerCallback({principal,toolkit,attemptId:publicResult.attemptId,nonce:callbackNonce,expiresAt:publicResult.expiresAt})===true;}catch{}
+        const handoff=await connectionAttemptCapability.broker.confirmHandoff({principal,toolkit,
+          attemptId:publicResult.attemptId,nonce:callbackNonce,registered}).catch(()=>({state:'unknown'}));
+        if(!registered||handoff.state!=='callback_ready'){
+          const {redirectUrl,...safe}=publicResult;
+          return reply.code(503).send({...safe,state:'callback_registration_unconfirmed',code:'COMPOSIO_CONNECTION_VERIFIER_REQUIRED'});
+        }
+        publicResult.state=handoff.state;
       }
-      try { connectShadow?.requested({ owner, toolkit, receipt: link, verdict: 'issued' }); }
-      catch { /* Never retry or change an authorization flow to obtain telemetry. */ }
-      return { id: link.id, redirectUrl: link.redirectUrl, status: link.status };
-    }, { invalidate: true });
+      // Stable opaque reference, closed stage, bounded duration only. No
+      // provider identifiers, URL, nonce, email or tool contents in logs.
+      request.log.info({toolkit,state:publicResult.state,claimRef:publicResult.claimRef??null,elapsedMs:Date.now()-started},'Composio connection attempt');
+      return publicResult;
+    },{invalidate:true});
+  });
+  fastify.get('/v1/composio/connect-attempt',async(request,reply)=>{
+    if(!hasAttemptCapability())return verifierUnavailable(reply);
+    const {toolkit,attemptId}=request.query??{};
+    if(Object.keys(request.query??{}).some(k=>!['toolkit','attemptId'].includes(k))||
+       typeof toolkit!=='string'||!exactSlug.test(toolkit)||typeof attemptId!=='string')
+      return reply.code(400).send({error:'Invalid connection attempt.',code:'INVALID_REQUEST'});
+    const principal=await attemptPrincipal(request).catch(()=>null);
+    if(!principal)return reply.code(403).send({error:'Verified installation authorization required.',code:'COMPOSIO_REVIEW_REQUIRED'});
+    return withBrokerErrors(request,reply,async()=>{
+      const account=await accountFor(request.user.email,request.user.accountId);
+      if(account?.owner!==principal.owner)return reply.code(403).send({error:'Connected-app ownership could not be verified.',code:'COMPOSIO_ACCOUNT_SCOPE_MISMATCH'});
+      const result=await connectionAttemptCapability.broker.status({principal,toolkit,attemptId});
+      return result.state==='not_found'?reply.code(404).send(result):result;
+    });
   });
 
   // Slug-only clients must not be able to delete a different account than the one reviewed.
@@ -691,7 +758,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
       const sdk=injectedClient??composio();
       const proof=await resolveVerifiedConnection({sdk,session,owner,toolkit});
       if(proof.status==='disconnected')return {outcome:'already-disconnected'};
-      if(proof.status!=='connected')return review();
+      if(!hasMutationConnectionProof(proof))return review();
       const accountId=proof.accountId;
       const actual=disconnectMarker(owner,toolkit,accountId);
       if(!timingSafeEqual(Buffer.from(expected,'hex'),Buffer.from(actual,'hex')))return review();

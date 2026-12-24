@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import { EventEmitter } from 'node:events';
 import { ObjectId } from 'mongodb';
+import { randomUUID } from 'node:crypto';
 
 const state = vi.hoisted(() => ({ loseFinishAck: false, failPersist: false, saved: new Map(), users: new Map([['a@example.com', { _id: { toString: () => 'user-a' } }], ['b@example.com', { _id: { toString: () => 'user-b' } }]]) }));
 vi.mock('../../src/db/client.js', () => ({ getDb: async () => ({
@@ -61,7 +62,7 @@ async function appFor(sdk, options = {}) {
   app.addHook('preHandler', async (request) => {
     request.user = { accountId: request.headers['x-test-account-id'], email: request.headers['x-test-user'] ?? 'a@example.com',
       impersonated: !!request.headers['x-test-impersonated'],
-      product: request.headers['x-test-product'] ?? 'web', role: request.headers['x-test-role'], sessionVersion: request.headers['x-test-session-version'],
+      installationId: request.headers['x-test-installation'], product: request.headers['x-test-product'] ?? 'web', role: request.headers['x-test-role'], sessionVersion: request.headers['x-test-session-version'],
       supportSession: !!request.headers['x-test-support'], sessionClient: request.headers['x-test-client'] };
   });
   // Model SDK 0.33's config.user_id and account list for older catalogue
@@ -80,7 +81,7 @@ async function appFor(sdk, options = {}) {
           if (!account?.id) continue;
           records.set(item.slug + ':' + account.id, {
             id: account.id, toolkit: { slug: item.slug }, status: account.status,
-            isDisabled: false, experimental: { accountType: 'PRIVATE' },
+            isDisabled: false, updatedAt:'2026-12-24T00:00:00Z', experimental: { accountType: 'PRIVATE' },
           });
         }
         observedAccounts.set(owner, records);
@@ -372,34 +373,48 @@ describe('Composio routes', () => {
     } finally { await app.close(); }
   });
 
-  it('tracks one authorization receipt and observes existing exact status reads without adding broker calls', async () => {
+  it('denies legacy and unstaged OAuth; versioned attempt requires fresh binding and registers exact callback without leaking nonce', async()=>{
     state.saved.clear();
-    const account = 'fixture_account';
-    const connectShadow = { requested: vi.fn(), status: vi.fn() };
-    const session = { sessionId: 'fixture-connect', authorize: vi.fn(async () => ({
-      id: account, status: 'INITIATED', redirectUrl: 'https://fixture.invalid/connect',
-    })), toolkits: vi.fn(async () => ({ items: [{ slug: 'notion', isNoAuth: false,
-      connection: { isActive: true, connectedAccount: { id: account, status: 'ACTIVE' } },
-    }] })) };
-    const sdk = { create: async () => session, use: async () => session };
-    const app = await appFor(sdk, { connectShadow });
-    try {
-      const post = { method: 'POST', url: '/v1/composio/connect', payload: { toolkit: 'notion' } };
-      const start = await app.inject(post);
-      expect(start.json()).toMatchObject({ id: account, status: 'INITIATED' });
-      expect(session.authorize).toHaveBeenCalledExactlyOnceWith('notion', { experimental: { accountType: 'PRIVATE' } }, expect.objectContaining({ signal: expect.any(AbortSignal), maxRetries: 0 }));
-      expect(session.toolkits).not.toHaveBeenCalled();
-      const status = await app.inject('/v1/composio/toolkit-status?toolkit=notion');
-      expect(status.json()).toEqual({ toolkit: 'notion', connectionState: 'connected' });
-      expect(session.toolkits).toHaveBeenCalledTimes(1);
-      expect(connectShadow.requested).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        toolkit: 'notion', verdict: 'issued', receipt: expect.objectContaining({ id: account }),
-      }));
-      expect(connectShadow.status).toHaveBeenCalledExactlyOnceWith({ owner: 'aimagic_user-a', toolkit: 'notion', accountId: account, state: 'connected' });
-      session.authorize.mockRejectedValueOnce(Object.assign(new Error('fixture provider denial'), { status: 429 }));
-      expect((await app.inject(post)).statusCode).toBe(429);
-      expect(connectShadow.requested).toHaveBeenLastCalledWith(expect.objectContaining({ verdict: 'rejected' }));
-    } finally { await app.close(); }
+    const id='abcdefabcdefabcdefabcdef', email='fixture-connect@example.test', install='fixture-install';
+    state.users.set(email,{_id:new ObjectId(id),email});
+    const session={sessionId:'fixture-connect',authorize:vi.fn(async()=>({id:'ca_fixture',status:'INITIATED',redirectUrl:'https://connect.composio.dev/link/fixture'})),
+      toolkits:vi.fn(async()=>({items:[{slug:'notion',isNoAuth:false,connection:{isActive:false}}]}))};
+    const sdk={create:async()=>session,use:async()=>session};
+    const headers={'x-test-account-id':id,'x-test-user':email,'x-test-installation':install,'x-test-product':'flow','x-test-session-version':'v2',authorization:'Bearer synthetic'};
+    const payload={toolkit:'notion',clientRequestId:randomUUID()};
+    const post={method:'POST',url:'/v1/composio/connect-attempt',payload,headers};
+    const unstaged=await appFor(sdk);
+    try{
+      expect((await unstaged.inject({method:'POST',url:'/v1/composio/connect',payload:{toolkit:'notion'},headers})).json().code).toBe('COMPOSIO_CONNECT_UPGRADE_REQUIRED');
+      expect((await unstaged.inject(post)).json().code).toBe('COMPOSIO_CONNECTION_VERIFIER_REQUIRED');
+      expect(session.authorize).not.toHaveBeenCalled();
+    }finally{await unstaged.close();}
+    const attemptId=randomUUID(),nonce='synthetic-callback-nonce',claimRef='fixture-ref';
+    const broker={start:vi.fn(async({authorize})=>{const link=await authorize();return {state:'link_issued',attemptId,claimRef,
+      redirectUrl:link.redirectUrl,callbackNonce:nonce,expiresAt:'2026-12-24T00:00:00Z'};}),
+      status:vi.fn(async()=>({state:'callback_ready',attemptId,claimRef})),
+      confirmHandoff:vi.fn(async({registered})=>({state:registered?'callback_ready':'unknown'}))};
+    const registerCallback=vi.fn(async()=>true),connectShadow={requested:vi.fn(),status:vi.fn()};
+    let live={valid:true,accountId:id,verifiedAccountId:id,email,product:'flow',installationId:install};
+    const app=await appFor(sdk,{connectionAttemptCapability:{broker,registerCallback},connectShadow,validateConnectionIdentity:async()=>live});
+    try{
+      expect((await app.inject({...post,payload:{...payload,owner:'other'}})).statusCode).toBe(400);
+      live={...live,verifiedAccountId:'other'};
+      expect((await app.inject(post)).statusCode).toBe(403);
+      expect(broker.start).not.toHaveBeenCalled();
+      live={...live,verifiedAccountId:id};
+      const result=await app.inject(post);
+      expect(result.statusCode).toBe(200);
+      expect(result.json()).toMatchObject({state:'callback_ready',attemptId,redirectUrl:'https://connect.composio.dev/link/fixture'});
+      expect(JSON.stringify(result.json())).not.toContain(nonce);
+      expect(registerCallback).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({attemptId,nonce,toolkit:'notion',principal:expect.objectContaining({accountId:id,installationId:install})}));
+      expect(session.authorize).toHaveBeenCalledExactlyOnceWith('notion',{experimental:{accountType:'PRIVATE'}},expect.objectContaining({maxRetries:0}));
+      expect(connectShadow.requested).toHaveBeenCalledOnce();
+      expect((await app.inject({url:'/v1/composio/connect-attempt?toolkit=notion&attemptId='+attemptId,headers})).json().state).toBe('callback_ready');
+      registerCallback.mockResolvedValueOnce(false);
+      const failed=await app.inject(post);
+      expect(failed.statusCode).toBe(503);expect(failed.json().redirectUrl).toBeUndefined();expect(JSON.stringify(failed.json())).not.toContain(nonce);
+    }finally{await app.close();state.users.delete(email);}
   });
 
   it('observes proven schema lookup outcomes without changing what callers receive', async () => {
@@ -458,11 +473,12 @@ describe('Composio routes', () => {
       await app.inject(url.replace('view=flow','view=compact'));expect(searchCalls).toBe(3);
       clock+=12_001;await app.inject(url);expect(searchCalls).toBe(4);
       clock+=8000;await app.inject({url:schemaUrl,headers});expect(metadataCalls).toBe(4);
-      await app.inject({method:'POST',url:'/v1/composio/connect',payload:{toolkit:'gmail'}});
-      await app.inject(url);expect(searchCalls).toBe(5);
-      await app.inject({url:schemaUrl,headers});expect(metadataCalls).toBe(5);
+      // An unsupported legacy link has no side effects; clean cached reads survive.
+      expect((await app.inject({method:'POST',url:'/v1/composio/connect',payload:{toolkit:'gmail'}})).statusCode).toBe(409);
+      await app.inject(url);expect(searchCalls).toBe(4);
+      await app.inject({url:schemaUrl,headers});expect(metadataCalls).toBe(4);
       // Legacy raw catalogue contract remains uncached.
-      await app.inject(url.replace('&view=flow',''));await app.inject(url.replace('&view=flow',''));expect(searchCalls).toBe(7);
+      await app.inject(url.replace('&view=flow',''));await app.inject(url.replace('&view=flow',''));expect(searchCalls).toBe(6);
     }finally{await app.close();}
   });
 
@@ -1190,7 +1206,8 @@ describe('Composio routes', () => {
       expect(search.statusCode).toBe(200);
       expect(session.search).toHaveBeenCalledWith({ query: 'fetch mail' }, expect.objectContaining({ signal: expect.any(AbortSignal), maxRetries:0 }));
       const connect = await app.inject({ method: 'POST', url: '/v1/composio/connect', payload: { toolkit: 'gmail' } });
-      expect(connect.json().redirectUrl).toMatch(/^https:\/\//);
+      expect(connect.json().code).toBe('COMPOSIO_CONNECT_UPGRADE_REQUIRED');
+      expect(session.authorize).not.toHaveBeenCalled();
       const impersonated = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-impersonated': '1' } });
       expect(impersonated.statusCode).toBe(403);
       const action = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'GMAIL_FETCH_EMAILS', arguments: { limit: 2 } } });
@@ -1248,7 +1265,7 @@ describe('Composio ownership boundary across CoatCardAI and Flow', () => {
   const item = (id, slug = 'gmail') => ({ slug, name: slug, isNoAuth: false,
     connection: { isActive: true, connectedAccount: { id, status: 'ACTIVE' } } });
   const account = (id, slug = 'gmail', accountType = 'PRIVATE') => ({
-    id, toolkit: { slug }, status: 'ACTIVE', isDisabled: false, experimental: { accountType },
+    id, toolkit: { slug }, status: 'ACTIVE', isDisabled: false, updatedAt:'2026-12-24T00:00:00Z', experimental: { accountType },
   });
 
   it('reuses only the same authenticated identity across products and rejects foreign data or actions', async () => {
@@ -1328,8 +1345,9 @@ describe('Composio ownership boundary across CoatCardAI and Flow', () => {
       const newLink = await inject(flow, 'connect', auth(emailA, 'flow'), {
         toolkit: 'gmail', userId: ownerB, accountType: 'SHARED',
       });
-      expect(newLink.json().id).toBe('link-' + ownerA);
-      expect(sessions.get('session-' + ownerA).authorize).toHaveBeenCalledWith('gmail', { experimental: { accountType: 'PRIVATE' } }, expect.objectContaining({ signal: expect.any(AbortSignal), maxRetries: 0 }));
+      expect(newLink.statusCode).toBe(409);
+      expect(newLink.json().code).toBe('COMPOSIO_CONNECT_UPGRADE_REQUIRED');
+      expect(sessions.get('session-' + ownerA).authorize).not.toHaveBeenCalled();
       expect(list.mock.calls.every(([q]) => q.userIds.length === 1 && q.accountType === 'PRIVATE')).toBe(true);
       expect((await inject(web, 'toolkits', { ...auth(emailA), 'x-test-support': '1' })).statusCode).toBe(403);
       expect((await inject(web, 'toolkits', { ...auth(emailA), 'x-test-client': 'admin-mobile' })).statusCode).toBe(403);
@@ -1350,7 +1368,7 @@ describe('Composio ownership boundary across CoatCardAI and Flow', () => {
     try {
       for (const [path, payload] of [
         ['toolkits'], ['toolkit-status?toolkit=gmail'], ['search?q=gmail'],
-        ['connect', { toolkit: 'gmail' }], ['execute', { tool, arguments: {} }],
+        ['execute', { tool, arguments: {} }],
         ['disconnect-confirmed', { toolkit: 'gmail', disconnectMarker: 'a'.repeat(64) }],
       ]) {
         const response = await app.inject({ url: route + path, headers: auth(emailA),

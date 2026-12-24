@@ -103,10 +103,24 @@ function fingerprint(session) {
   };
   return createHash('sha256').update(JSON.stringify([session.configVersion??null,canonical(session.config)])).digest('hex');
 }
+function revision(value){
+  if(typeof value!=='string'||value.length>80||!/^\d{4}-\d{2}-\d{2}T/.test(value))return null;
+  const time=Date.parse(value);
+  return Number.isFinite(time)?new Date(time).toISOString():null;
+}
+// Mutation preparation requires an actual stable provider revision. Read-only
+// clients may still use a verified active account if the provider omits it.
+function hasMutationConnectionProof(proof){
+  return proof?.status==='connected'&&typeof proof.accountId==='string'&&
+    revision(proof.connectionRevision)!==null&&/^[a-f0-9]{64}$/.test(proof.sessionPolicyFingerprint??'');
+}
 function rowMatches(owner,item,row) {
   const account=item.connection?.connectedAccount;
   if(row?.id!==account?.id||row?.toolkit?.slug!==item.slug||row.status!==account.status||
-      row.isDisabled!==false||(row.experimental?.accountType!==undefined&&row.experimental.accountType!=='PRIVATE'))return false;
+      row.isDisabled!==false||
+      [row.is_disabled,row.authConfig?.isDisabled,row.auth_config?.is_disabled].some(v=>v!==undefined&&v!==false)||
+      [row.experimental?.accountType,row.experimental?.account_type].some(v=>v!==undefined&&v!=='PRIVATE')||
+      row.experimental?.aclConfigForShared!=null||row.experimental?.acl_config_for_shared!=null)return false;
   // The SDK currently deprecates returned user_id. The server-owned PRIVATE
   // and userIds query is the authoritative scope when omitted; contradictions
   // in either wire or transformed shape must never be ignored.
@@ -127,7 +141,12 @@ async function listProofs(sdk,owner,items,signal,activeOnly){
       const item=wanted.get(row?.id);
       if(!item)continue;
       if(seenIds.has(row.id)||!rowMatches(owner,item,row))bad.add(row.id);
-      else proofs.set(row.id,{revision:typeof row.updatedAt==='string'&&row.updatedAt.length<=80?row.updatedAt:null});
+      else {
+        const updated=revision(row.updatedAt);
+        // Contradictory raw/camel revision cannot authorize a mutation.
+        const exactRevision=row.updated_at===undefined||revision(row.updated_at)===updated?updated:null;
+        proofs.set(row.id,{revision:exactRevision});
+      }
       seenIds.add(row.id);
     }
     if(page.nextCursor==null||page.nextCursor===''){
@@ -189,5 +208,5 @@ async function resolveVerifiedConnection({sdk,session,owner,toolkit,expectedAcco
   return expectedAccountId!==undefined&&proof.accountId!==expectedAccountId?unknown():proof;
 }
 
-export {resolveVerifiedConnection,resolveVerifiedConnections,composioSessionId,scopeMismatch,assertPrivateSessionIdentity,
+export {resolveVerifiedConnection,resolveVerifiedConnections,hasMutationConnectionProof,composioSessionId,scopeMismatch,assertPrivateSessionIdentity,
   assertPrivateSession,toolkitConnectionState,exactToolkit,exactSlug,validToolkitCursor};
