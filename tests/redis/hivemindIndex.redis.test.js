@@ -1,36 +1,30 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Redis from 'ioredis';
 import { describe, expect, it, vi } from 'vitest';
-
 const url = process.env.TEST_HIVEMIND_INDEX_REDIS_URL;
-vi.mock('../../src/config.js', () => ({ config: {
-  hivemindRedisUrl: process.env.TEST_HIVEMIND_INDEX_REDIS_URL, hivemindTtlSecs: 120,
-  hivemindTopK: 3, hivemindMaxSnippetLen: 500,
-} }));
+vi.mock('../../src/config.js', () => ({ config: { hivemindRedisUrl: process.env.TEST_HIVEMIND_INDEX_REDIS_URL, hivemindTtlSecs: 120 } }));
 import { retrieveContext, storeContext, shutdownHivemind } from '../../src/services/hivemind.js';
 
-describe.skipIf(!url)('per-account context index on disposable Redis', () => {
-  it('caps index size, expires it, and reads only the requesting account', async () => {
+describe.skipIf(!url)('retired legacy context on disposable Redis', () => {
+  it('leaves pre-existing synthetic email-keyed data untouched and inaccessible even when the email is reused', async () => {
     const endpoint = new URL(url);
     if (endpoint.protocol !== 'redis:' || endpoint.hostname !== '127.0.0.1' || !endpoint.port || endpoint.username || endpoint.password) {
       throw new Error('Use a dedicated loopback Redis fixture');
     }
-    const reader = new Redis(endpoint.href, { connectTimeout: 1000, maxRetriesPerRequest: 0, retryStrategy: () => null });
-    const account = 'indexed-fixture@example.test';
-    const index = 'hm:v2:{' + createHash('sha256').update(account).digest('hex') + '}:index';
+    const reader = new Redis(endpoint.href, { connectTimeout:1000,maxRetriesPerRequest:0,retryStrategy:()=>null });
+    const email = `legacy-${randomUUID()}@example.invalid`;
+    const prefix = 'hm:v2:{' + createHash('sha256').update(email).digest('hex') + '}:';
+    const index = prefix+'index', entry = prefix+'entry:'+randomUUID();
+    const payload = JSON.stringify({t:'private retired fixture',v:[1,0],ts:Date.now()});
     try {
-      for (let i = 0; i < 101; i++) {
-        await expect(storeContext(account, 'account fixture ' + i, [1, 0])).resolves.toBe(true);
-      }
-      await expect(storeContext('different-fixture@example.test', 'unrelated fixture', [1, 0])).resolves.toBe(true);
-      expect(await reader.zcard(index)).toBe(96);
-      expect(await reader.ttl(index)).toBeGreaterThan(0);
-      const contexts = await retrieveContext(account, [1, 0]);
-      expect(contexts).toHaveLength(3);
-      expect(contexts.every(text => text.startsWith('account fixture '))).toBe(true);
-    } finally {
-      reader.disconnect();
-      await shutdownHivemind();
-    }
+      await reader.set(entry,payload,'EX',120);
+      await reader.zadd(index,Date.now(),entry);
+      await reader.expire(index,120);
+      expect(await retrieveContext(email,[1,0])).toEqual([]);
+      expect(await storeContext(email,'new owner fixture',[1,0])).toBe(false);
+      expect(await reader.zrange(index,0,-1)).toEqual([entry]);
+      expect(await reader.get(entry)).toBe(payload);
+      expect(await reader.ttl(entry)).toBeGreaterThan(0);
+    } finally { await reader.del(index,entry);reader.disconnect();await shutdownHivemind(); }
   });
 });

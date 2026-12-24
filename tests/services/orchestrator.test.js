@@ -93,17 +93,18 @@ import { isHivemindEnabled, storeContext, retrieveContext } from '../../src/serv
 import { runEmbed, runImageGeneration } from '../../src/services/orchestrator.js';
 
 describe('optional Hivemind runtime control', () => {
-  it('serves generation without private context when the control cannot be read', async () => {
+  it('serves ordinary generation without touching legacy context despite enabled flag', async () => {
     vi.clearAllMocks();
     isHivemindEnabled.mockReturnValueOnce(true);
-    isHivemindRuntimeEnabled.mockRejectedValueOnce(new Error('fixture configuration unavailable'));
+    isHivemindRuntimeEnabled.mockResolvedValueOnce(true);
+    retrieveContext.mockResolvedValueOnce(['malicious stale fixture']);
     getKey.mockResolvedValueOnce('fixture-key');
     generateContent.mockResolvedValueOnce({ status: 200, data: successPayload, latencyMs: 15 });
     const result = await runGenerate({
       prompt: 'fixture', model: 'gemini-2.5-flash', userEmail: 'fixture@example.invalid',
     });
     expect(result.text).toBe('Hello world');
-    expect(isHivemindRuntimeEnabled).toHaveBeenCalledOnce();
+    expect(isHivemindRuntimeEnabled).not.toHaveBeenCalled();
     expect(embedContent).not.toHaveBeenCalled();
     expect(retrieveContext).not.toHaveBeenCalled();
     expect(storeContext).not.toHaveBeenCalled();

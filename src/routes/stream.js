@@ -16,13 +16,7 @@ import { notifyAdminNoKeys } from '../services/notifications.js';
 import { imagesSchema, historySchema, filesSchema, validateGenerationInput } from './generate.js';
 import { parseFilesToContent } from '../services/fileParsers.js';
 import { maskKey } from '../services/orchestrator.js';
-import { recordFailureRateTick, isHivemindRuntimeEnabled } from '../redis/systemConfig.js';
-import { isHivemindEnabled, retrieveContext, storeContext, buildContextPrefix } from '../services/hivemind.js';
-import { withHivemindBudget } from '../services/hivemindBudget.js';
-import { runEmbed } from '../services/orchestrator.js';
-import { config as appConfig } from '../config.js';
-import { observeRetrievalEfficiency } from '../gateway/retrievalEfficiencyShadow.js';
-import { getRedis } from '../redis/client.js';
+import { recordFailureRateTick } from '../redis/systemConfig.js';
 import { waitForStreamDrain, watchStreamDisconnect } from './streamCancellation.js';
 import { createLegacySseUsageObserver, projectHiddenTerminalMetadata } from './legacySseUsage.js';
 import {
@@ -32,7 +26,6 @@ import {
   keyCooldownsTotal,
   model503Total,
   modelTimeoutsTotal,
-  hivemindEmbeddingsTotal,
 } from '../metrics/index.js';
 
 
@@ -178,39 +171,7 @@ export async function streamRoutes(fastify) {
       });
     }
 
-    // ── Hivemind: retrieve relevant prior context for this user ────────────
-    let hivemindRuntimeOn = false;
-    if (userEmail && prompt && isHivemindEnabled() && !signal.aborted) {
-      let embeddingPending = false;
-      const metric = status => {
-        try { hivemindEmbeddingsTotal.inc({ operation: 'retrieve', status }); } catch { /* metrics outage */ }
-      };
-      const lookup = await withHivemindBudget(signal, async contextSignal => {
-        const enabled = await isHivemindRuntimeEnabled();
-        contextSignal.throwIfAborted();
-        if (!enabled) return { enabled: false };
-        observeRetrievalEfficiency(appConfig.gatewayDecisionShadowEnabled, 'embedding_requested');
-        embeddingPending = true;
-        const embedResult = await runEmbed({ text: prompt, model: appConfig.hivemindEmbeddingModel, signal: contextSignal });
-        contextSignal.throwIfAborted();
-        embeddingPending = false;
-        metric(embedResult && !embedResult.error ? 'success' : 'failure');
-        const queryVector = embedResult?.embedding?.values;
-        const snippets = queryVector ? await retrieveContext(userEmail, queryVector, { signal: contextSignal }) : [];
-        contextSignal.throwIfAborted();
-        return { enabled: true, prefix: buildContextPrefix(snippets) };
-      });
-      if (embeddingPending && ['timeout', 'unavailable'].includes(lookup.status)) {
-        metric(lookup.status === 'timeout' ? 'timeout' : 'failure');
-      }
-      hivemindRuntimeOn = lookup.value?.enabled === true;
-      const prefix = lookup.value?.prefix;
-      if (prefix) {
-        options.systemInstruction = options.systemInstruction
-          ? prefix + '\n\n---\n\n' + options.systemInstruction : prefix;
-      }
-    }
-
+    // Legacy email-keyed memory is retired. Use current request context only.
     if (signal.aborted) return finishCancelled(model);
     // ── Model selection — mirrors orchestrator.js logic ──────────────────────
     const family = legacyGenerationFamily(responseModalities);
@@ -423,7 +384,6 @@ export async function streamRoutes(fastify) {
       res.write(': ok\n\n');
 
       let streamStatus = 'error';
-      let streamedText = '';  // Accumulate for hivemind storage
       let inThoughtBlock = false;
       const isGemma4 = currentModel.startsWith('gemma-4');
       const usage = createLegacySseUsageObserver();
@@ -547,18 +507,6 @@ export async function streamRoutes(fastify) {
             }
           }
 
-          // Capture text for hivemind (lightweight — only first 300 chars)
-          if (hivemindRuntimeOn && streamedText.length < 300) {
-            const str = outputChunk.toString();
-            // Extract text from SSE data lines: data: {"candidates":[{"content":{"parts":[{"text":"..."}]}}]}
-            const matches = str.matchAll(/"text"\s*:\s*"((?:[^"\\]|\\.)*)"/g);
-            for (const m of matches) {
-              if (streamedText.length < 300) {
-                try { streamedText += JSON.parse(`"${m[1]}"`); } catch { /* skip */ }
-              }
-            }
-          }
-
           // write() returns false when kernel send-buffer is full (backpressure).
           const ok = res.write(outputChunk);
           if (isGemma4) delivered.push(outputChunk);
@@ -611,33 +559,6 @@ export async function streamRoutes(fastify) {
         if (streamStatus === 'success') {
           void Promise.resolve().then(() => recordSuccess(currentModel, duration)).catch(() => {});
           void Promise.resolve().then(() => recordKeySuccess(lastKeyMasked)).catch(() => {});
-        }
-
-        // ── Hivemind: store prompt+response for future context (fire-and-forget)
-        if (hivemindRuntimeOn && isHivemindEnabled() && userEmail && prompt && streamedText && streamStatus === 'success') {
-          const snippet = prompt.slice(0, 200) + '\n---\n' + streamedText.slice(0, 300);
-          (async () => {
-            // Idempotency guard: BullMQ retries / client retries may resubmit
-            // the same logical request. SET-NX on requestId prevents duplicate
-            // hivemind entries with different UUIDs but identical content.
-            try {
-              const guardKey = `hm:store_guard:${requestId}`;
-              const acquired = await getRedis().set(guardKey, '1', 'EX', 600, 'NX');
-              if (acquired !== 'OK') return; // already stored for this requestId
-            } catch { /* Redis unreachable — degrade gracefully and proceed */ }
-            try {
-              const r = await runEmbed({ text: snippet, model: appConfig.hivemindEmbeddingModel });
-              if (r?.error) {
-                try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: 'failure' }); } catch { /* metrics outage */ }
-                return;
-              }
-              const stored = await storeContext(userEmail, snippet, r?.embedding?.values);
-              try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: stored ? 'success' : 'failure' }); }
-              catch { /* metrics outage */ }
-            } catch {
-              try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: 'failure' }); } catch { /* metrics outage */ }
-            }
-          })();
         }
 
         // Log to MongoDB so /v1/usage and /v1/logs include stream requests —

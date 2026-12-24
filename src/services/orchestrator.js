@@ -1,6 +1,5 @@
 import { randomUUID, createHash } from 'crypto';
 import { config } from '../config.js';
-import { observeRetrievalEfficiency } from '../gateway/retrievalEfficiencyShadow.js';
 import { getKey, returnKey, cooldownKey, disableKey, recordKeySuccess, recordKeyFailure, isPoolExhausted, classifyKeyFailure } from '../redis/keyPool.js';
 import { isCredentialError, settleCredentialError, CREDENTIALS_UNAVAILABLE_CODE, CREDENTIALS_UNAVAILABLE_MESSAGE } from '../credentials/credentialFailure.js';
 import { generateContent, embedContent, batchEmbedContents, generateImage } from './gemini.js';
@@ -11,9 +10,7 @@ import { LEGACY_REQUEST_OPERATIONS } from '../db/legacyRequestOperations.js';
 import { requestedLegacyModality } from '../db/legacyRequestModality.js';
 import { hasNativeSignedHistory, legacyGenerationFamily, legacyModelCandidates } from '../gateway/textModelSelection.js';
 import { notifyAdminNoKeys } from './notifications.js';
-import { recordFailureRateTick, isHivemindRuntimeEnabled } from '../redis/systemConfig.js';
-import { isHivemindEnabled, retrieveContext, storeContext, buildContextPrefix } from './hivemind.js';
-import { getRedis } from '../redis/client.js';
+import { recordFailureRateTick } from '../redis/systemConfig.js';
 import {
   requestsTotal,
   requestDuration,
@@ -21,7 +18,6 @@ import {
   keyCooldownsTotal,
   model503Total,
   modelTimeoutsTotal,
-  hivemindEmbeddingsTotal,
 } from '../metrics/index.js';
 
 const logGenerationRequest = entry => logRequest({ ...entry, operation: LEGACY_REQUEST_OPERATIONS.GENERATION });
@@ -262,29 +258,7 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
     };
   }
 
-  // ── Hivemind: retrieve relevant prior context for this user ────────────
-  const hivemindRuntimeOn = Boolean(userEmail && prompt && isHivemindEnabled()) &&
-    await isHivemindRuntimeEnabled().catch(() => false);
-  if (signal?.aborted) return finishCancelled();
-  if (hivemindRuntimeOn) {
-    try {
-      const embedResult = await _embedForHivemind(prompt);
-      if (signal?.aborted) return finishCancelled();
-      if (embedResult) {
-        const snippets = await retrieveContext(userEmail, embedResult);
-        const prefix = buildContextPrefix(snippets);
-        if (prefix) {
-          options.systemInstruction = options.systemInstruction
-            ? `${prefix}\n\n---\n\n${options.systemInstruction}`
-            : prefix;
-        }
-      }
-    } catch (err) {
-      // Non-critical — proceed without hivemind context
-      console.warn('[Hivemind] retrieve failed:', err.message);
-    }
-  }
-
+  // Legacy email-keyed memory is retired. Use current request context only.
   if (signal?.aborted) return finishCancelled();
 
   // No other model may see this signed history. Existing same-model key retries
@@ -503,23 +477,6 @@ export async function runGenerate({ prompt, model, options = {}, requestId, user
       model429Count = 0; // Success -> reset counter
       logGenerationRequest({ request_id: reqId, model: currentModel, api_key_masked: lastKeyMasked, latency_ms: result.latencyMs, status: 'success', retries, prompt_length: prompt?.length ?? 0, usage_metadata: result.data?.usageMetadata, user_email: userEmail });
       requestsTotal.inc({ model: currentModel, status: 'success' });
-
-      if (hivemindRuntimeOn && isHivemindEnabled() && userEmail && prompt && (responseText || audioData || functionCalls.length > 0)) {
-        const snippet = prompt.slice(0, 200) + '\n---\n' + (responseText || (functionCalls.length > 0 ? '[Function Call]' : '[Audio response]')).slice(0, 300);
-        // Idempotency guard: BullMQ retries can dispatch the same logical
-        // request twice. SET-NX on requestId prevents duplicate hivemind
-        // entries (different UUIDs but identical content) for the same reqId.
-        (async () => {
-          if (reqId) {
-            try {
-              const guardKey = `hm:store_guard:${reqId}`;
-              const acquired = await getRedis().set(guardKey, '1', 'EX', 600, 'NX');
-              if (acquired !== 'OK') return; // already stored for this requestId
-            } catch { /* Redis unreachable — degrade gracefully and proceed */ }
-          }
-          _embedAndStore(userEmail, snippet).catch(() => {});
-        })();
-      }
 
       return {
         text: responseText,
@@ -944,41 +901,4 @@ export async function runImageGeneration({ prompt, options = {}, requestId, user
     return { error: 'Request deadline exceeded', lastError, code: 'DEADLINE_EXCEEDED', request_id: reqId, httpStatus: 503 };
   }
   return { error: 'All retries exhausted', lastError, code: 'RETRIES_EXHAUSTED', request_id: reqId, httpStatus: 503 };
-}
-
-// ── Hivemind internal helpers (fire-and-forget, non-critical) ────────────────
-
-/**
- * Embed text for hivemind using the configured embedding model.
- * Uses internal key rotation via runEmbed.
- * @returns {Promise<number[]|null>} - Embedding vector or null on failure
- */
-async function _embedForHivemind(text) {
-  observeRetrievalEfficiency(config.gatewayDecisionShadowEnabled, 'embedding_requested');
-  const result = await runEmbed({ text, model: config.hivemindEmbeddingModel });
-  if (result.error) {
-    try { hivemindEmbeddingsTotal.inc({ operation: 'retrieve', status: 'failure' }); } catch { /* metrics outage */ }
-    return null;
-  }
-  try { hivemindEmbeddingsTotal.inc({ operation: 'retrieve', status: 'success' }); } catch { /* metrics outage */ }
-  return result.embedding?.values ?? null;
-}
-
-/**
- * Embed a snippet and store it in hivemind Redis (fire-and-forget).
- */
-async function _embedAndStore(userEmail, snippet) {
-  try {
-    const result = await runEmbed({ text: snippet, model: config.hivemindEmbeddingModel });
-    if (result.error) {
-      try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: 'failure' }); } catch { /* metrics outage */ }
-      return;
-    }
-    const stored = await storeContext(userEmail, snippet, result.embedding?.values);
-    try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: stored ? 'success' : 'failure' }); }
-    catch { /* metrics outage */ }
-  } catch (err) {
-    try { hivemindEmbeddingsTotal.inc({ operation: 'store', status: 'failure' }); } catch { /* metrics outage */ }
-    console.warn('[Hivemind] embedAndStore error:', err.message);
-  }
 }
