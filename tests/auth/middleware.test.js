@@ -168,6 +168,15 @@ describe('authenticate()', () => {
     expect(request.user.email).toBe('user@test.com');
   });
 
+  it('rejects query and support tokens at the bound recovery auth hook before generic lookup',async()=>{
+    request.url='/v2/ai/recovery/status';
+    const token=jwt.sign({email:'user@test.com',sessionId:'fixture'},SECRET);
+    request.query={token};await authenticate(request,reply);
+    expect(reply.status).toHaveBeenCalledWith(401);expect(reply._body.error).toBe('Query tokens are not accepted on AI routes');expect(getUser).not.toHaveBeenCalled();
+    reply=createMockReply();request.query={};request.headers.authorization='Bearer '+jwt.sign({email:'user@test.com',sessionId:'fixture',impersonated:true},SECRET);
+    await authenticate(request,reply);expect(reply.status).toHaveBeenCalledWith(403);expect(reply._body.error).toBe('Support sessions cannot use AI');expect(getUser).not.toHaveBeenCalled();
+  });
+
   it('should reject query tokens on new AI routes', async () => {
     const token = jwt.sign({ email: 'user@test.com', sessionId: 'sess1', role: 'user' }, SECRET, { expiresIn: '1h' });
     request.url = '/v1/ai/generate';

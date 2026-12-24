@@ -19,7 +19,7 @@ const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
  */
 export async function authenticate(request, reply) {
   const path = request.routeOptions?.url ?? request.url;
-  const isAiRoute = path?.startsWith('/v1/ai/');
+  const isAiRoute = path?.startsWith('/v1/ai/')||path==='/v2/ai/recovery/status';
   const isEnrollment = path === '/auth/v2/installations/session' || path === '/auth/v2/web/session';
   if ((isAiRoute || config.legacyQueryTokenDisabled) && Object.hasOwn(request.query ?? {}, 'token')) {
     return reply.status(401).send({
