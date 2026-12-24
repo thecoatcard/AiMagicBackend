@@ -164,6 +164,18 @@ describe('Composio owner claim reconciliation HTTP route', () => {
       expect(state.saved.get(owner).setupClaim).toBeUndefined();
     }finally{await app.close();}
   });
+  it('requires the exact known candidate when adopting and validates the provider ID before lookup',async()=>{
+    reset();
+    state.saved.set(owner,{setupClaim:{...old,stage:'persist_session',candidateSessionId:verified.sessionId}});
+    const use=vi.fn(async()=>verified),app=await appFor({use});
+    try{
+      expect((await app.inject({method:'POST',url,headers,payload:{...payload,sessionId:'not a valid id'}})).statusCode).toBe(400);
+      expect((await app.inject({method:'POST',url,headers,payload:{...payload,sessionId:'different-same-owner-id'}})).statusCode).toBe(409);
+      expect(use).not.toHaveBeenCalled();
+      expect((await app.inject({method:'POST',url,headers,payload})).statusCode).toBe(200);
+      expect(use).toHaveBeenCalledOnce();
+    }finally{await app.close();}
+  });
   it('does not clear a real in-flight setup claim or trigger a second provider create',async()=>{
     state.saved.clear();
     let release,entered;
@@ -1463,6 +1475,32 @@ describe('Composio verified known-ID recovery and immutable identity',()=>{
       state.users.get(email).deleted_at=new Date();
       expect((await app.inject({url:'/v1/composio/toolkits',headers:{'x-test-user':email,'x-test-account-id':String(a)}})).statusCode).toBe(401);
       expect(create).toHaveBeenCalledOnce();
+    }finally{await app.close();state.users.delete(email);state.users.delete(email.toUpperCase());}
+  });
+});
+
+describe('canonical schema metadata ownership',()=>{
+  it('binds a schema proof to the same immutable account as catalogue and rejects other duplicate-case owners',async()=>{
+    state.saved.clear();
+    const a=new ObjectId(),b=new ObjectId(),email='schema-owner@example.test',tool='GMAIL_FETCH_EMAILS';
+    state.users.set(email,{_id:a,email,status:'active'});
+    state.users.set(email.toUpperCase(),{_id:b,email:email.toUpperCase(),status:'active'});
+    const schema={type:'object',properties:{query:{type:'string'}}};
+    const sdk={create:async owner=>({sessionId:'schema-'+owner,config:{user_id:owner,instant:false},search:async()=>({success:true,results:[{primaryToolSlugs:[tool]}]})}),
+      tools:{getRawComposioToolBySlug:vi.fn(async slug=>({slug,version:'v1',tags:['readOnlyHint'],inputParameters:schema}))}};
+    const app=await appFor(sdk);
+    try{
+      const headers={'x-test-user':email,'x-test-account-id':String(b)};
+      const catalogue=await app.inject({url:'/v1/composio/search?q=mail&view=compact',headers});
+      expect(catalogue.statusCode).toBe(200);
+      const proof=catalogue.json().items[0].schemaProof;
+      const url='/v1/composio/tool-schema?tool='+tool;
+      expect((await app.inject({url,headers:{...headers,'x-composio-schema-proof':proof}})).json().schemaStatus).toBe('available');
+      expect((await app.inject({url,headers:{...headers,'x-test-account-id':String(a),'x-composio-schema-proof':proof}})).statusCode).toBe(428);
+      expect((await app.inject({url,headers:{'x-test-user':email,'x-composio-schema-proof':proof}})).statusCode).toBe(401);
+      state.users.get(email.toUpperCase()).deleted_at=new Date();
+      expect((await app.inject({url,headers:{...headers,'x-composio-schema-proof':proof}})).statusCode).toBe(401);
+      expect(sdk.tools.getRawComposioToolBySlug).toHaveBeenCalledTimes(1);
     }finally{await app.close();state.users.delete(email);state.users.delete(email.toUpperCase());}
   });
 });

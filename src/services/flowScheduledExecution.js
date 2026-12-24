@@ -137,10 +137,10 @@ function senderDomain(value) {
   const domain=value.match(/@([a-z0-9.-]+\.[a-z]{2,})(?:>|\s|$)/i)?.[1];
   return domain ? domain.toLowerCase().slice(0,100) : '';
 }
-function safeDate(value,now) {
+function safeDate(value,now,maxAgeMs=36*60*60_000,futureToleranceMs=5*60_000) {
   if(typeof value!=='string' || value.length>80)return '';
   const ms=Date.parse(value);
-  if(!Number.isFinite(ms)||ms>now+5*60_000||ms<now-36*60*60_000)return '';
+  if(!Number.isFinite(ms)||ms>now+futureToleranceMs||ms<now-maxAgeMs)return '';
   return new Date(ms).toISOString().replace('T',' ').slice(0,16)+' UTC';
 }
 function classifySubject(subject) {
@@ -174,7 +174,7 @@ function summarizeMessages(data,now,scope) {
       // outside the exact scope, even if the provider returns extras.
       if(!matches)continue;
     }
-    const subject=textField(item.subject,110),date=safeDate(item.messageTimestamp,now),domain=senderDomain(item.sender);
+    const subject=textField(item.subject,110),date=jobCheck?safeDate(item.messageTimestamp,now):safeDate(item.messageTimestamp,now,24*60*60_000,0),domain=senderDomain(item.sender);
     if(!subject||!date)continue;
     const kind=jobCheck?classifySubject(subject):'Matched email';
     rows.push({subject,date,domain,kind});

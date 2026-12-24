@@ -652,14 +652,11 @@ export async function composioRoutes(fastify, { client: injectedClient,
     reply.header('Cache-Control', 'private, no-store');
     const signal = watchStreamDisconnect(reply.raw, () => {});
     return withBrokerErrors(request, reply, async () => {
-      const email = request.user?.email;
-      if (!email) return reply.code(401).send({ error: 'Account unavailable', code: 'UNAUTHORIZED' });
-      const db = await getDb();
-      const account = await db.collection('users').findOne({ email }, { projection: { _id: 1 } });
+      const account = await accountFor(request.user?.email,request.user?.accountId);
       if (!account) return reply.code(401).send({ error: 'Account unavailable', code: 'UNAUTHORIZED' });
       if (signal.aborted) return;
       const discovery = request.headers['x-composio-schema-proof'];
-      const owner = `aimagic_${account._id.toString()}`;
+      const {owner} = account;
       const discoveryRequired = () => reply.code(428).send({ error: 'Search for this action again before requesting its schema.', code: 'COMPOSIO_SCHEMA_DISCOVERY_REQUIRED' });
       if (!validSchemaProof(discovery, owner, tool)) return discoveryRequired();
       // This SDK endpoint retrieves catalogue metadata only: no connected account, user data or router session.
@@ -994,11 +991,15 @@ async function reconcileComposioSessionClaim({ sessions, userId, claimId, action
   if (action === 'clear') {
     return { ok: false, status: 409, code: 'VERIFICATION_REQUIRED', error: 'Session absence cannot be verified safely. The setup claim remains fenced.' };
   }
-  if (action !== 'adopt' || !sessionId || typeof sdk?.use !== 'function') {
+  if (action !== 'adopt' || !validProviderSessionId(sessionId) || typeof sdk?.use !== 'function') {
     return { ok: false, status: 400, code: 'INVALID_REQUEST', error: 'A verifiable sessionId is required to adopt a claim.' };
   }
+  if (Object.hasOwn(claim,'candidateSessionId') && claim.candidateSessionId!==sessionId) {
+    return { ok:false,status:409,code:'COMPOSIO_CLAIM_MISMATCH',error:'The requested session does not match the recorded candidate.' };
+  }
   const owned = { _id: userId, 'setupClaim.id': claim.id, 'setupClaim.stage': claim.stage,
-    'setupClaim.startedAt': claim.startedAt, sessionId: saved.sessionId ?? null };
+    'setupClaim.startedAt': claim.startedAt, sessionId: saved.sessionId ?? null,
+    ...(Object.hasOwn(claim,'candidateSessionId')&&{'setupClaim.candidateSessionId':claim.candidateSessionId}) };
   const verified = await sdk.use(sessionId, undefined, { signal: AbortSignal.timeout(SETUP_TIMEOUT_MS), maxRetries: 0 });
   // Do not migrate or otherwise mutate the provider while reconciling: a
   // restrictive migration can be considered separately if needed.

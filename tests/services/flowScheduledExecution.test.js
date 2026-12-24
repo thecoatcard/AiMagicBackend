@@ -128,12 +128,13 @@ describe('configurable Gmail scope worker',()=>{
   it('enforces exact subject filter and suppresses provider rows outside scope',async()=>{
     const {gmailMetadataScope}=await import('../../src/services/flowScheduledCapabilities.js');
     const scope=gmailMetadataScope('subject','QA Report'), h=setup();
-    h.execute.mockResolvedValue({successful:true,data:{messages:[msg('1','QA Report complete'),msg('2','Unrelated confidential note')]}});
+    h.execute.mockResolvedValue({successful:true,data:{messages:[msg('1','QA Report complete'),msg('2','Unrelated confidential note'),msg('3','QA Report stale','fixture@example.test','2026-12-21T10:00:00Z'),msg('4','QA Report future','fixture@example.test','2026-12-22T11:31:00Z')]}});
     const res=await h.run({task:{...h.task,scope}});
     expect(res.status).toBe('succeeded');
     expect(h.execute).toHaveBeenCalledWith('GMAIL_FETCH_EMAILS',expect.objectContaining({arguments:{query:'newer_than:1d subject:"QA Report"',max_results:25,include_payload:false,verbose:false}}),expect.any(Object));
     expect(res.summary).toContain('QA Report complete');
     expect(res.summary).not.toContain('Unrelated confidential note');
+    expect(res.summary).not.toContain('QA Report stale');expect(res.summary).not.toContain('QA Report future');
     expect(res.summary).toContain('1 verified');
   });
   it('rejects mutated query, expanded limit or invalid sender before dispatch',async()=>{

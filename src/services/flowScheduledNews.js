@@ -84,7 +84,7 @@ async function researchNews({signal,now,fetchImpl,queryTopics=topics,publicLocal
     if(Buffer.byteLength([...lines,line].join('\n'))>maxSummary-100)continue;
     lines.push(line);shown++;
   }
-  if(!shown)return {status:'failed',summary:'Today’s India news entries could not be displayed within the result limit.',error:'FLOW_SCHEDULED_NEWS_UNAVAILABLE',retryable:true};
+  if(!shown)return {status:"failed",summary:"Today's "+label+" news entries could not be displayed within the result limit.",error:"FLOW_SCHEDULED_NEWS_UNAVAILABLE",retryable:true};
   if(shown<picked.length||result.some(r=>r.status!=='fulfilled'||!r.value.length)||shown<3)lines.push('Coverage is limited; this is not a comprehensive news briefing.');
   return {status:'succeeded',summary:lines.join('\n'),retryable:false};
 }
