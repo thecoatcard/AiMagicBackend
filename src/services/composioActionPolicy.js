@@ -48,6 +48,17 @@ function schemaHasUnsafePattern(node) {
   return Object.hasOwn(node,'pattern') || Object.hasOwn(node,'patternProperties') ||
     Object.values(node).some(schemaHasUnsafePattern);
 }
+const compiledSchemas=new Map();
+function compiledValidator(schema) {
+  const digest=actionHash(schema);
+  if(compiledSchemas.has(digest))return compiledSchemas.get(digest);
+  const ajv=new Ajv2020({strictSchema:true,strictTypes:false,strictTuples:false,validateFormats:false,
+    allErrors:false,coerceTypes:false,useDefaults:false,removeAdditional:false});
+  const validator=ajv.compile(schema);
+  if(compiledSchemas.size>=128)compiledSchemas.delete(compiledSchemas.keys().next().value);
+  compiledSchemas.set(digest,validator);
+  return validator;
+}
 function validScalar(value) {
   return value === null || typeof value === 'string' || typeof value === 'boolean' ||
     Array.isArray(value) && value.length <= 50 && value.every(x => typeof x === 'string');
@@ -70,9 +81,7 @@ export function canonicalMutation({ tool, metadata, args, pinnedVersion, macKey 
   const schema = exactComposioSchema(tool, metadata);
   if (schema.schemaStatus !== 'available' || schemaHasUnsafePattern(schema.inputSchema)) throw new Error('ACTION_SCHEMA_UNAVAILABLE');
   try {
-    const ajv = new Ajv2020({ strictSchema:true, strictTypes:false, strictTuples:false,
-      validateFormats:false, allErrors:false, coerceTypes:false, useDefaults:false, removeAdditional:false });
-    if (!ajv.compile(schema.inputSchema)(args)) throw new Error('ACTION_INPUT_INVALID');
+    if (!compiledValidator(schema.inputSchema)(args)) throw new Error('ACTION_INPUT_INVALID');
   } catch { throw new Error('ACTION_INPUT_INVALID'); }
   const argsDigest = actionMac(macKey,'exact-args-v1',args);
   return Object.freeze({
@@ -131,7 +140,6 @@ export function verifiedLegacyRead({tool,metadata,args}) {
       return typeof v!=='string'||v.length<=MAX_ARGS_BYTES;
     };
     if(!walk(args))return false;
-    return !!new Ajv2020({strictSchema:true,strictTypes:false,strictTuples:false,validateFormats:false,allErrors:false,useDefaults:false,coerceTypes:false,removeAdditional:false}).compile(schema.inputSchema)(args);
+    return !!compiledValidator(schema.inputSchema)(args);
   } catch {return false;}
 }
-

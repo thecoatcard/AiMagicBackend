@@ -67,6 +67,21 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
   const url=new URL(origin); if(url.protocol!=='https:'||url.origin!==origin||!(url.hostname===rpId||url.hostname.endsWith('.'+rpId))) throw fail('ACTION_SECURITY_UNAVAILABLE');
   await ensureComposioActionIndexes(db);
   const actions=db.collection(COLLECTION), credentials=db.collection(CREDENTIALS);
+  const security=db.collection('composio_action_security');
+  const namespaceId='fence-mac-v1';
+  const keyFingerprint=actionMac(macKey,'ledger-namespace-check-v1',['persistent-dedupe']);
+  const checkNamespace=async({initialize=false}={})=>{
+    let row=await security.findOne({_id:namespaceId},primary);
+    if(!row&&initialize){
+      // An older ledger with records but no namespace cannot be silently adopted.
+      if(await actions.countDocuments({},primary)>0)throw fail('ACTION_KEY_MIGRATION_REQUIRED');
+      try{await security.insertOne({_id:namespaceId,keyFingerprint},majority);}
+      catch(e){if(e?.code!==11000)throw e;}
+      row=await security.findOne({_id:namespaceId},primary);
+    }
+    if(!row||row.keyFingerprint!==keyFingerprint)throw fail('ACTION_KEY_MIGRATION_REQUIRED');
+  };
+  await checkNamespace({initialize:true});
   const lookup=(principal,actionId)=>({_id:actionId,'binding.principal':scope(principal)});
   const get=(principal,actionId)=>actions.findOne(lookup(principal,actionId),primary);
   function verifiedPolicy(principal,provider,policy) {
@@ -100,6 +115,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     if(await validateReviewSession({session,accountId,csrf,origin})!==true)throw fail('ACTION_REVIEW_SESSION_REQUIRED');
   }
   async function prepare({principal,provider,policy,clientActionId}) {
+    await checkNamespace();
     const b=verifiedPolicy(principal,provider,policy);
     if(!str(clientActionId))throw fail('ACTION_INPUT_INVALID');
     const credential=await credentials.findOne({accountId:b.principal.accountId,status:'active',independentEnrollment:true,algorithm:-7},primary);
@@ -151,6 +167,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     return safeStatus(await get(principal,actionId));
   }
   async function claim({principal,provider,policy,actionId}) {
+    await checkNamespace();
     const b=verifiedPolicy(principal,provider,policy);
     const row=await get(principal,actionId);
     if(!row||row.state!=='APPROVED'||row.expiresAt.getTime()<=now()||canonicalActionJSON(row.binding)!==canonicalActionJSON(b))throw fail('ACTION_BINDING_MISMATCH');
@@ -199,8 +216,22 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     // Confirmed completion only; never remove pending/unknown locks by age.
     await actions.updateMany({state:'SUCCEEDED',cooldownUntil:{$lte:time}},{$unset:{activeFenceKeys:''}},majority);
   }
+  // Browser authority starts from a separately authenticated account; the
+  // original native install is resolved from the server-owned action record.
+  async function resolveReviewPrincipal({accountId,actionId}) {
+    if(!id(accountId)||!str(actionId))throw fail('ACTION_REVIEW_UNAVAILABLE');
+    const row=await actions.findOne({_id:actionId,'binding.principal.accountId':accountId},primary);
+    if(!row)throw fail('ACTION_REVIEW_UNAVAILABLE');
+    return scope(row.binding.principal);
+  }
+  // Internal-only execution proposal. No client route may expose plaintext.
+  async function executionProposal({principal,actionId}) {
+    const row=await get(principal,actionId);
+    if(!row||row.state!=='APPROVED'||row.expiresAt.getTime()<=now())throw fail('ACTION_REVIEW_UNAVAILABLE');
+    const args=openEnvelope(keyring,row);
+    if(actionMac(macKey,'exact-args-v1',args)!==row.binding.policy.argsDigest)throw fail('ACTION_BINDING_MISMATCH');
+    return {tool:row.binding.policy.tool,args};
+  }
   async function status({principal,actionId}) { const row=await get(principal,actionId); if(!row)throw fail('ACTION_REVIEW_UNAVAILABLE'); return safeStatus(row); }
-  return Object.freeze({prepare,inspectReview,approve,claim,settle,cancel,status,maintenance});
+  return Object.freeze({prepare,inspectReview,approve,claim,settle,cancel,status,maintenance,resolveReviewPrincipal,executionProposal});
 }
-
-

@@ -1,3 +1,5 @@
+import Fastify from 'fastify';
+import { composioActionRoutes } from '../../src/routes/composioActionRoutes.js';
 import { createHash,generateKeyPairSync,randomBytes,randomUUID,sign } from 'node:crypto';
 import { MongoClient,ObjectId } from 'mongodb';
 import { afterAll,beforeAll,describe,expect,it } from 'vitest';
@@ -23,7 +25,7 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
   const tool='GMAIL_SEND_EMAIL';
   const metadata={slug:tool,toolkit:{slug:'gmail'},version:'v1',tags:['writeHint'],inputParameters:{type:'object',properties:{recipient_email:{type:'string'},subject:{type:'string'},body:{type:'string'},is_html:{type:'boolean'}},required:['recipient_email','subject','body'],additionalProperties:false}};
   const policy=(subject,over={})=>canonicalMutation({tool,metadata,pinnedVersion:'v1',macKey,args:{recipient_email:'fixture@example.invalid',subject,body:'Synthetic test only',...over}});
-  const make=()=>createComposioActionLedger({db,client,macKey,keyring,keyId,origin,rpId,now:()=>clock,
+  const make=(override={})=>createComposioActionLedger({db,client,macKey,keyring,keyId,origin,rpId,now:()=>clock,...override,
     validateReviewSession:async input=>input.session===browserSession&&input.csrf===csrf&&input.accountId===accountId&&input.origin===origin});
   function assertion(challenge,flags=5){
     const raw=Buffer.from(JSON.stringify({type:'webauthn.get',challenge,origin,crossOrigin:false}));
@@ -86,6 +88,7 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     const dispatchOwner=dispatch.actionId===first.actionId?principal:second;
     const row=await db.collection('composio_actions').findOne({_id:dispatch.actionId});
     expect(row.state).toBe('DISPATCHING'); expect(row.envelope).toBeUndefined();
+    await expect(make({macKey:randomBytes(32)})).rejects.toThrow('ACTION_KEY_MIGRATION_REQUIRED');
     ledger=await make();
     await ledger.settle({principal:dispatchOwner,actionId:dispatch.actionId,claimNonce:dispatch.claimNonce,outcome:'provider-429'});
     clock+=25*60*60*1000; await ledger.maintenance();
@@ -122,6 +125,43 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     try {await expect(claim(principal,pol,p.actionId)).rejects.toThrow('ACTION_REVIEW_PROOF_INVALID');}
     finally {await db.collection('composio_review_credentials').updateOne({id:credential.id},{$set:{publicKeyPem:credential.publicKeyPem}});}
   });
+  it('HTTPS review route enforces independent browser session, CSRF and exact claim before fake dispatch',async()=>{
+    let dispatches=0, drift=false;
+    const app=Fastify({trustProxy:true});
+    await app.register(composioActionRoutes,{ledger,reviewOrigin:origin,rpId,
+      authorizeNative:async req=>req.headers.authorization==='Bearer synthetic-native'?principal:null,
+      authorizeBrowserReview:async req=>req.headers.cookie==='review=synthetic-browser'?{accountId,browserSession,csrf}:null,
+      resolveActionContext:async({tool:requested,args})=>({provider:drift?{...provider,connectionRevision:'changed'}:provider,policy:canonicalMutation({tool:requested,metadata,pinnedVersion:'v1',macKey,args})}),
+      dispatchOnce:async({claim})=>{dispatches++;expect(claim.args.subject).toBe('route');return {verifiedCompleted:true};},
+    });
+    const headers={authorization:'Bearer synthetic-native'};
+    const browserHeaders={host:rpId,'x-forwarded-proto':'https',cookie:'review=synthetic-browser'};
+    const base='/v2/composio/actions';
+    try {
+      const forged=await app.inject({method:'POST',url:base+'/prepare',headers,payload:{clientActionId:randomUUID(),tool,arguments:policy('route').args,approved:true}});
+      expect(forged.statusCode).toBe(422);
+      const proposed=await app.inject({method:'POST',url:base+'/prepare',headers,payload:{clientActionId:randomUUID(),tool,arguments:policy('route').args}});
+      expect(proposed.statusCode).toBe(200);
+      const {actionId}=proposed.json(),reviewPath=base+'/review/'+actionId,executePath=base+'/'+actionId+'/execute';
+      expect((await app.inject({method:'POST',url:executePath,headers})).statusCode).toBe(409);
+      expect((await app.inject({method:'GET',url:reviewPath,headers:{...browserHeaders,authorization:'Bearer synthetic-native'}})).statusCode).toBe(403);
+      expect((await app.inject({method:'GET',url:reviewPath,headers:{...browserHeaders,host:'wrong.invalid'}})).statusCode).toBe(403);
+      expect((await app.inject({method:'GET',url:reviewPath,headers:{...browserHeaders,cookie:'wrong'}})).statusCode).toBe(403);
+      const view=await app.inject({method:'GET',url:reviewPath,headers:browserHeaders});
+      expect(view.statusCode).toBe(200); expect(view.body).toContain('Confirm exact action');
+      expect(view.headers['content-security-policy']).toContain("frame-ancestors 'none'");
+      const review=await inspect(principal,actionId),assert=assertion(review.challenge);
+      for(const h of [{...browserHeaders,origin:'https://wrong.invalid','x-review-csrf':csrf},{...browserHeaders,origin,'x-review-csrf':'wrong'}]){
+        expect((await app.inject({method:'POST',url:reviewPath+'/approve',headers:h,payload:{assertion:assert}})).statusCode).toBe(403);
+      }
+      const confirmed=await app.inject({method:'POST',url:reviewPath+'/approve',headers:{...browserHeaders,origin,'x-review-csrf':csrf},payload:{assertion:assert}});
+      expect(confirmed.json().state).toBe('APPROVED');expect(dispatches).toBe(0);
+      drift=true; expect((await app.inject({method:'POST',url:executePath,headers})).statusCode).toBe(409);expect(dispatches).toBe(0);
+      drift=false;
+      const results=await Promise.all([app.inject({method:'POST',url:executePath,headers}),app.inject({method:'POST',url:executePath,headers})]);
+      expect(results.filter(r=>r.statusCode===200)).toHaveLength(1);expect(dispatches).toBe(1);
+      const status=await app.inject({method:'GET',url:base+'/'+actionId+'/status',headers});
+      expect(status.json().state).toBe('SUCCEEDED');expect(status.body).not.toContain('Synthetic test only');
+    }finally{await app.close();}
+  });
 });
-
-
