@@ -8,9 +8,12 @@ const uri=process.env.GATEWAY_TEST_ACTION_MONGO_URL;
 describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
   let client,db,ledger,clock=Date.now();
   const accountId=String(new ObjectId());
-  const principal={accountId,installationId:randomUUID(),sessionEpoch:'fixture-epoch',product:'flow'};
-  const second={...principal,installationId:randomUUID()};
-  const third={...principal,installationId:randomUUID()};
+  const installId=randomUUID();
+  const principal={accountId,installationId:installId,sessionEpoch:installId,product:'flow'};
+  const secondId=randomUUID();
+  const second={...principal,installationId:secondId,sessionEpoch:secondId};
+  const thirdId=randomUUID();
+  const third={...principal,installationId:thirdId,sessionEpoch:thirdId};
   const origin='https://review.fixture.invalid',rpId='review.fixture.invalid';
   const macKey=randomBytes(32),keyring={fixture:randomBytes(32)},keyId='fixture';
   const keys=generateKeyPairSync('ec',{namedCurve:'prime256v1'});
@@ -109,4 +112,16 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     await expect(claim(principal,pol,p.actionId)).rejects.toThrow();
     const retry=await approved(principal,pol); expect(await claim(principal,pol,retry.actionId)).toMatchObject({args:pol.args});
   });
+  it('rejects forged epoch, unverified provider revision and replaced enrolled key',async()=>{
+    const pol=policy('key replacement');
+    await expect(prepare({...principal,sessionEpoch:'forged'},pol)).rejects.toThrow('ACTION_PRINCIPAL_REQUIRED');
+    await expect(ledger.prepare({principal,provider:{...provider,connectionRevision:null},policy:pol,clientActionId:randomUUID()})).rejects.toThrow('ACTION_POLICY_UNSUPPORTED');
+    const p=await approved(principal,pol);
+    const replacement=generateKeyPairSync('ec',{namedCurve:'prime256v1'}).publicKey.export({type:'spki',format:'pem'});
+    await db.collection('composio_review_credentials').updateOne({id:credential.id},{$set:{publicKeyPem:replacement}});
+    try {await expect(claim(principal,pol,p.actionId)).rejects.toThrow('ACTION_REVIEW_PROOF_INVALID');}
+    finally {await db.collection('composio_review_credentials').updateOne({id:credential.id},{$set:{publicKeyPem:credential.publicKeyPem}});}
+  });
 });
+
+

@@ -1,6 +1,6 @@
 import { createCipheriv,createDecipheriv,randomBytes,randomUUID } from 'node:crypto';
 import { ObjectId } from 'mongodb';
-import { actionMac,canonicalActionJSON,mutationFenceKeys,POLICY_REVISION } from '../services/composioActionPolicy.js';
+import { actionHash,actionMac,canonicalActionJSON,mutationFenceKeys,POLICY_REVISION } from '../services/composioActionPolicy.js';
 import { verifyActionAssertion } from '../services/composioActionReviewProof.js';
 
 const COLLECTION='composio_actions';
@@ -14,7 +14,7 @@ const str=(v,max=200)=>typeof v==='string'&&v.length>0&&v.length<=max&&!/[\x00-\
 const hex=(v)=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const id=(v)=>typeof v==='string'&&/^[a-f0-9]{24}$/.test(v);
 const scope=p=>{
-  if(!id(p?.accountId)||!str(p.installationId)||!str(p.sessionEpoch)||p.product!=='flow') throw fail('ACTION_PRINCIPAL_REQUIRED');
+  if(!id(p?.accountId)||!str(p.installationId)||p.sessionEpoch!==p.installationId||p.product!=='flow') throw fail('ACTION_PRINCIPAL_REQUIRED');
   return {accountId:p.accountId,installationId:p.installationId,sessionEpoch:p.sessionEpoch,product:p.product};
 };
 const binding=(principal,provider,policy)=>{
@@ -25,6 +25,7 @@ const binding=(principal,provider,policy)=>{
   return {principal:p,provider:Object.fromEntries(['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].map(k=>[k,provider[k]])),
     policy:Object.fromEntries(['toolkit','tool','risk','version','policyRevision','schemaDigest','argsDigest'].map(k=>[k,policy[k]]))};
 };
+const credentialFingerprint=c=>actionHash([c.id,c.accountId,c.algorithm,c.publicKeyPem,c.userHandle,c.independentEnrollment]);
 const safeStatus=row=>({actionId:row._id,state:row.state,expiresAt:row.expiresAt, ...(row.finalReason&&{reason:row.finalReason})});
 
 export async function ensureComposioActionIndexes(db) {
@@ -80,13 +81,16 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
   }
   // Writes in transaction serialize with existing revocation/account mutation
   // updates to these exact rows. Do not rely on Redis/middleware cache.
-  async function guard(session,p,token,credentialId) {
+  async function guard(session,p,token,credentialId,expectedFingerprint) {
     const install=await db.collection('installations').updateOne({installation_id:p.installationId,account_id:p.accountId,product:p.product,state:'active',revoked_at:null},
       {$set:{composio_action_guard:token}},{session});
     const user=await db.collection('users').updateOne({_id:new ObjectId(p.accountId),status:'active'},{$set:{composio_action_guard:token}},{session});
     if(install.matchedCount!==1||user.matchedCount!==1) throw fail('ACTION_PRINCIPAL_REVOKED');
     if(credentialId){
-      const credential=await credentials.updateOne({id:credentialId,accountId:p.accountId,status:'active',independentEnrollment:true},{$set:{actionGuard:token}},{session});
+      const filter={id:credentialId,accountId:p.accountId,status:'active',independentEnrollment:true,algorithm:-7};
+      const current=await credentials.findOne(filter,{session});
+      if(!current||credentialFingerprint(current)!==expectedFingerprint)throw fail('ACTION_REVIEW_PROOF_INVALID');
+      const credential=await credentials.updateOne({...filter,publicKeyPem:current.publicKeyPem,userHandle:current.userHandle},{$set:{actionGuard:token}},{session});
       if(credential.matchedCount!==1) throw fail('ACTION_REVIEW_PROOF_INVALID');
     }
   }
@@ -137,11 +141,11 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     const credential=await credentials.findOne({id:assertion?.id,accountId:p.accountId,status:'active',independentEnrollment:true},primary);
     const proof=verifyActionAssertion({assertion,credential,challenge:row.challenge,accountId:p.accountId,origin,rpId});
     await tx(async session=>{
-      await guard(session,p,actionId,proof.credentialId);
+      await guard(session,p,actionId,proof.credentialId,credentialFingerprint(credential));
       const counter=await credentials.updateOne({id:proof.credentialId,accountId:p.accountId,status:'active',independentEnrollment:true,signCount:proof.previousSignCount},{$set:{signCount:proof.signCount}},{session});
       if(counter.matchedCount!==1)throw fail('ACTION_REVIEW_PROOF_INVALID');
       const modified=await actions.updateOne({...lookup(principal,actionId),state:'PROPOSED',challenge:row.challenge,expiresAt:{$gt:new Date(now())}},
-        {$set:{state:'APPROVED',approvedAt:new Date(now()),credentialId:proof.credentialId},$unset:{challenge:''}},{session});
+        {$set:{state:'APPROVED',approvedAt:new Date(now()),credentialId:proof.credentialId,credentialFingerprint:credentialFingerprint(credential)},$unset:{challenge:''}},{session});
       if(modified.modifiedCount!==1)throw fail('ACTION_REVIEW_UNAVAILABLE');
     });
     return safeStatus(await get(principal,actionId));
@@ -156,7 +160,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     const claimNonce=randomUUID();
     try{
       await tx(async session=>{
-        await guard(session,b.principal,claimNonce,row.credentialId);
+        await guard(session,b.principal,claimNonce,row.credentialId,row.credentialFingerprint);
         const changed=await actions.updateOne({...lookup(principal,actionId),state:'APPROVED',expiresAt:{$gt:new Date(now())}},
           {$set:{state:'DISPATCHING',activeFenceKeys:fences,claimedAt:new Date(now()),claimNonce},$unset:{envelope:''}},{session});
         if(changed.modifiedCount!==1)throw fail('ACTION_ALREADY_CLAIMED');
@@ -198,4 +202,5 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
   async function status({principal,actionId}) { const row=await get(principal,actionId); if(!row)throw fail('ACTION_REVIEW_UNAVAILABLE'); return safeStatus(row); }
   return Object.freeze({prepare,inspectReview,approve,claim,settle,cancel,status,maintenance});
 }
+
 
