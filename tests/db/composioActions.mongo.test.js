@@ -176,9 +176,9 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
   it('actual reviewed Composio adapter uses fresh strict identity, private profile proof and positively confirmed SDK receipt once',async()=>{
     const owner='aimagic_'+accountId,sessionId='adapter-fixture-session',account='ca_synthetic_adapter',revision='2026-12-24T00:00:00.123456Z';
     await db.collection('composio_sessions').insertOne({_id:owner,sessionId});
-    let dispatches=0,authChecks=0,expireAfter=Infinity,version='v1',validLabel=true,positiveReceipt=true;
+    let dispatches=0,authChecks=0,expireAfter=Infinity,version='v1',validLabel=true,positiveReceipt=true,providerRevision=revision,driftDuringLabel=false,driftAfterClaim=false;
     const session={sessionId,config:{user_id:owner,instant:false,multi_account:{enable:false}},toolkits:async()=>({items:[{slug:'gmail',isNoAuth:false,connection:{isActive:true,connectedAccount:{id:account,status:'ACTIVE'}}}]})};
-    const sdk={use:async()=>session,connectedAccounts:{list:async()=>({items:[{id:account,toolkit:{slug:'gmail'},status:'ACTIVE',isDisabled:false,updatedAt:revision,experimental:{accountType:'PRIVATE'}}],nextCursor:null})},
+    const sdk={use:async()=>session,connectedAccounts:{list:async()=>({items:[{id:account,toolkit:{slug:'gmail'},status:'ACTIVE',isDisabled:false,updatedAt:providerRevision,experimental:{accountType:'PRIVATE'}}],nextCursor:null})},
       tools:{getRawComposioToolBySlug:async()=>({...metadata,version}),execute:async(tool,options,requestOptions)=>{
         dispatches++;expect(tool).toBe('GMAIL_SEND_EMAIL');expect(options.userId).toBe(owner);expect(options.connectedAccountId).toBe(account);expect(options.version).toBe('v1');expect(options.allowTracing).toBe(false);expect(requestOptions.maxRetries).toBe(0);
         return positiveReceipt?{successful:true,data:{id:'fixture-message-id'}}:{successful:true,data:{unverified:'payload'}};
@@ -191,9 +191,9 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
       if(authChecks>=expireAfter)return {valid:false};
       return {valid:true,accountId:p.account_id,verifiedAccountId:p.account_id,installationId:p.installation_id,product:p.product};
     };
-    const capability={ledger,macKey,reviewOrigin:origin,rpId,
+    const capability={ledger:{...ledger,claim:async input=>{const claimed=await ledger.claim(input);if(driftAfterClaim)providerRevision='2026-12-24T00:00:04.123456Z';return claimed;}},macKey,reviewOrigin:origin,rpId,
       authorizeBrowserReview:async req=>req.headers.cookie==='review=synthetic-browser'?{accountId,browserSession,csrf}:null,
-      verifiedMailboxIdentity:async({proof})=>({verified:validLabel,owner:proof.owner,accountId:proof.accountId,connectionRevision:proof.connectionRevision,email:'verified-adapter@example.invalid'})};
+      verifiedMailboxIdentity:async({proof})=>{if(driftDuringLabel)providerRevision='2026-12-24T00:00:03.123456Z';return {verified:validLabel,owner:proof.owner,accountId:proof.accountId,connectionRevision:proof.connectionRevision,email:'verified-adapter@example.invalid'};}};
     const app=Fastify({trustProxy:true});
     const adapter=createReviewedComposioAdapter({capability,client:sdk,dbLookup:async()=>db,validateIdentity,maintenance:async()=>false});
     await app.register(composioActionRoutes,adapter);
@@ -211,6 +211,7 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     const execute=actionId=>app.inject({method:'POST',url:base+'/'+actionId+'/execute',headers});
     try{
       validLabel=false;expect((await propose('unverified label')).statusCode).toBe(428);expect(dispatches).toBe(0);validLabel=true;
+      driftDuringLabel=true;expect((await propose('revision changed during label')).statusCode).toBe(409);expect(dispatches).toBe(0);driftDuringLabel=false;providerRevision=revision;
       const action=await reviewAction('adapter success');
       version='v2';expect((await execute(action)).statusCode).toBe(409);expect(dispatches).toBe(0);version='v1';
       const results=await Promise.all([execute(action),execute(action)]);
@@ -223,6 +224,8 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
       const expires=await reviewAction('authorization expires');expireAfter=authChecks+3;
       const result=await execute(expires);expect(result.json().state).toBe('NOT_DISPATCHED');expect(dispatches).toBe(2);
       expireAfter=Infinity;expect((await execute(expires)).statusCode).toBe(409);expect(dispatches).toBe(2);
+      const changed=await reviewAction('provider changed after durable claim');driftAfterClaim=true;
+      expect((await execute(changed)).json().state).toBe('NOT_DISPATCHED');expect(dispatches).toBe(2);driftAfterClaim=false;providerRevision=revision;
     }finally{await app.close();}
   });
 });

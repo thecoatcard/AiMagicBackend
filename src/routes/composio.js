@@ -367,28 +367,29 @@ export async function composioRoutes(fastify, { client: injectedClient,
   reliabilityShadow = config.gatewayDecisionShadowEnabled ? composioReliabilityShadow : null,
   connectShadow = config.gatewayDecisionShadowEnabled ? composioConnectShadow : null, catalogueNow=Date.now,
   connectionAttemptCapability=null, validateConnectionIdentity=token=>validateInstallationAccessToken(token,{requireVerifiedIdentity:true}) } = {}) {
-  fastify.addHook('preHandler', async (request, reply) => {
-    // Every response in this router is account-specific, including the
-    // legacy raw tool search and errors. Do not allow cross-user HTTP caches.
-    reply.header('Cache-Control', 'private, no-store');
-    if (request.user?.impersonated || request.user?.supportSession || request.user?.sessionClient === 'admin-mobile')
-      return reply.code(403).send({ error: 'This session cannot use Composio', code: 'FORBIDDEN' });
-    // Private provider accounts and catalogue/status are account-ID bound.
-    // Legacy email-only tokens cannot resolve a replacement account after
-    // retirement. Strict fresh authorization does not trust middleware cache.
-    const auth=request.headers.authorization,user=request.user;
-    if(user?.sessionVersion!=='v2'||typeof auth!=='string'||!/^Bearer [^\s]+$/.test(auth)||Object.hasOwn(request.query??{},'token'))
-      return reply.code(403).send({error:'Sign in again with a verified account installation to use connected apps.',code:'COMPOSIO_IDENTITY_UPGRADE_REQUIRED'});
+  async function authorizeConnected(request,reply){
+    const auth=request.headers?.authorization,user=request.user;
+    if(user?.impersonated||user?.supportSession||user?.sessionClient==='admin-mobile'){
+      reply.code(403).send({error:'This session cannot use Composio',code:'FORBIDDEN'});return false;
+    }
+    // Fresh immutable private identity; native or legacy email-only tokens
+    // cannot resolve a replacement account by an email lookup.
+    const denied=()=>{reply.code(403).send({error:'Sign in again with a verified account installation to use connected apps.',code:'COMPOSIO_IDENTITY_UPGRADE_REQUIRED'});return false;};
+    if(user?.sessionVersion!=='v2'||typeof auth!=='string'||!/^Bearer [^\s]+$/.test(auth)||Object.hasOwn(request.query??{},'token'))return denied();
     let live;
-    try{live=await validateConnectionIdentity(auth.slice(7));}catch{return reply.code(503).send({error:'Connected-app authorization is unavailable.',code:'COMPOSIO_AUTH_UNAVAILABLE'});}
+    try{live=await validateConnectionIdentity(auth.slice(7));}
+    catch{reply.code(503).send({error:'Connected-app authorization is unavailable.',code:'COMPOSIO_AUTH_UNAVAILABLE'});return false;}
     if(live?.valid!==true||typeof live.verifiedAccountId!=='string'||live.verifiedAccountId!==live.accountId||
         live.accountId!==user.accountId||live.installationId!==user.installationId||live.product!==user.product||
-        live.email?.toLowerCase()!==user.email?.toLowerCase())
-      return reply.code(403).send({error:'Sign in again with a verified account installation to use connected apps.',code:'COMPOSIO_IDENTITY_UPGRADE_REQUIRED'});
-    if (!injectedClient && !composio())
-      return reply.code(503).send({ error: 'Composio is not configured', code: 'COMPOSIO_UNAVAILABLE' });
+        live.email?.toLowerCase()!==user.email?.toLowerCase())return denied();
+    request.user={...user,role:live.role,plan:live.plan};
+    return true;
+  }
+  fastify.addHook('preHandler', async (request, reply) => {
+    reply.header('Cache-Control','private, no-store');
+    if(await authorizeConnected(request,reply)!==true)return;
+    if(!injectedClient&&!composio())return reply.code(503).send({error:'Composio is not configured',code:'COMPOSIO_UNAVAILABLE'});
   });
-
   async function withBrokerErrors(request, reply, operation) {
     try { return await operation(); }
     catch (err) {
@@ -725,6 +726,45 @@ export async function composioRoutes(fastify, { client: injectedClient,
   const approvalProtocolRequired=reply=>reply.code(428).send({error:'Use the independently verified connected-action approval protocol.',code:'COMPOSIO_APPROVAL_PROTOCOL_REQUIRED'});
   fastify.post('/v1/composio/disconnect',async(_request,reply)=>approvalProtocolRequired(reply));
   fastify.post('/v1/composio/disconnect-confirmed',async(_request,reply)=>approvalProtocolRequired(reply));
+  // Refresh provider-side session and exact selected account after earlier
+  // discovery and immediately before the data read. A changed revision or
+  // policy cannot silently substitute a different approved target.
+  async function refreshReadTarget({request,reply,sdk,session,owner,toolkit,selected,signal}){
+    if(await authorizeConnected(request,reply)!==true||signal.aborted)return null;
+    if(typeof sdk.use!=='function'){reply.code(428).send({error:'Current private read target cannot be confirmed.',code:'COMPOSIO_READ_TARGET_UNSUPPORTED'});return null;}
+    const current=await sdk.use(composioSessionId(session),undefined,{signal,maxRetries:0});
+    assertPrivateSession(current,owner,composioSessionId(session));
+    const proof=await resolveVerifiedConnection({sdk,session:current,owner,toolkit,signal});
+    if(signal.aborted)return null;
+    if(proof.status!=='connected'||['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].some(key=>proof[key]!==selected[key])){
+      reply.code(409).send({error:'Could not confirm the same private read connection.',code:'COMPOSIO_REVIEW_REQUIRED'});return null;
+    }
+    return current;
+  }
+  // SDK session.proxyExecute resolves by toolkit and cannot specify an account.
+  // A complete independent PRIVATE/ACTIVE listing and explicit single-account
+  // session policy must prove that the selected target is the only candidate.
+  async function solePrivateGithub(sdk,session,owner,selected,signal){
+    if(session.config?.multi_account?.enable!==false||session.config.multi_account.require_explicit_selection===true)return false;
+    let cursor;const seen=new Set();let found=false;
+    for(let pageNo=0;pageNo<3;pageNo++){
+      if(signal.aborted)return false;
+      const page=await sdk.connectedAccounts.list({userIds:[owner],accountType:'PRIVATE',toolkitSlugs:['github'],statuses:['ACTIVE'],limit:100,...(cursor?{cursor}:{})},{signal,maxRetries:0});
+      if(signal.aborted||!Array.isArray(page?.items)||page.items.length>100)return false;
+      for(const row of page.items){
+        if(found||row?.id!==selected.accountId||row?.toolkit?.slug!=='github'||row.status!=='ACTIVE'||row.isDisabled!==false||
+          [row.userId,row.user_id].some(v=>v!==undefined&&v!==owner)||
+          [row.experimental?.accountType,row.experimental?.account_type,row.accountType,row.account_type].some(v=>v!==undefined&&v!=='PRIVATE')||
+          [row.is_disabled,row.authConfig?.isDisabled,row.auth_config?.is_disabled].some(v=>v!==undefined&&v!==false)||row.experimental?.aclConfigForShared!=null||row.experimental?.acl_config_for_shared!=null)return false;
+        found=true;
+      }
+      cursor=page.nextCursor;
+      if(cursor==null||cursor==='')return found&&(!Number.isInteger(page.totalPages)||page.totalPages<=pageNo+1);
+      if(typeof cursor!=='string'||cursor.length>1024||seen.has(cursor))return false;
+      seen.add(cursor);
+    }
+    return false;
+  }
   // This is a fixed HTTP read, not an automatically approved version of a
   // remotely mutable catalogue action. Never accept a caller's URL or options.
   fastify.get('/v1/composio/github-repository-summary', async (request, reply) => {
@@ -747,10 +787,16 @@ export async function composioRoutes(fastify, { client: injectedClient,
       if (!validSchemaProof(proof, owner, GITHUB_REPO_LIST)) {
         return reply.code(428).send({ error: 'The repository list discovery expired.', code: 'COMPOSIO_SCHEMA_DISCOVERY_REQUIRED' });
       }
-      if (typeof session.proxyExecute !== 'function') {
+      const githubSdk=injectedClient??composio();
+      const freshSession=await refreshReadTarget({request,reply,sdk:githubSdk,session,owner,toolkit:'github',selected:connected,signal});
+      if(!freshSession)return;
+      if(!await solePrivateGithub(githubSdk,freshSession,owner,connected,signal))return reply.code(428).send({error:'GitHub repository summary requires a verified sole private account.',code:'COMPOSIO_READ_TARGET_UNSUPPORTED'});
+      if(await authorizeConnected(request,reply)!==true)return;
+      signal.throwIfAborted();
+      if (typeof freshSession.proxyExecute !== 'function') {
         return reply.code(503).send({ error: 'GitHub repository summary is unavailable', code: 'COMPOSIO_UNAVAILABLE' });
       }
-      const result = await session.proxyExecute({
+      const result = await freshSession.proxyExecute({
         toolkit: 'github', endpoint: 'https://api.github.com/user/repos', method: 'GET',
         parameters: [
           { in: 'query', name: 'per_page', value: REPO_LIMIT },
@@ -847,6 +893,8 @@ export async function composioRoutes(fastify, { client: injectedClient,
         const selected=await resolveVerifiedConnection({sdk,session,owner,toolkit,signal});
         if(signal.aborted)return;
         if(selected.status!=='connected')return connectionRequired();
+        const freshSession=await refreshReadTarget({request,reply,sdk,session,owner,toolkit,selected,signal});
+        if(!freshSession)return;
         let options;
         if(selected.status==='connected'){
           const accountId=selected.accountId;
@@ -858,10 +906,11 @@ export async function composioRoutes(fastify, { client: injectedClient,
           // single-account sessions. The direct API accepts both the stable owner
           // and the exact independently verified private connected account, plus a
           // concrete toolkit version. It never guesses a default account.
-          if (useExplicitLegacyExecution(session)) {
+          if (useExplicitLegacyExecution(freshSession)) {
             const version = metadata.version;
             if (typeof version !== 'string' || !/^[A-Za-z0-9._:-]{1,80}$/.test(version) || version.toLowerCase() === 'latest' || typeof sdk.tools.execute !== 'function')
               return reply.code(422).send({ error: 'The provider did not supply an executable tool version.', code: 'COMPOSIO_ACTION_REJECTED' });
+            if(await authorizeConnected(request,reply)!==true)return;
             signal.throwIfAborted();
             const outcome = await sdk.tools.execute(tool, { userId: owner, connectedAccountId: accountId, version, arguments: args, allowTracing: false }, { signal, maxRetries: 0 });
             return normalizedExecutionResult(outcome,{legacy:true,expectedReadMarker});
@@ -869,7 +918,12 @@ export async function composioRoutes(fastify, { client: injectedClient,
           options = { account: accountId };
         }
         if(expectedReadMarker!==undefined&&!options)return reviewRead();
-        const result = await session.execute(tool, args, options, { signal, maxRetries: 0 });
+        if(await authorizeConnected(request,reply)!==true)return;
+        signal.throwIfAborted();
+        // Compatibility exception: verified known semantic reads may use the
+        // session router, which cannot attest a pinned tool version. Never
+        // apply this exception to mutations or claim a reviewed version.
+        const result = await freshSession.execute(tool, args, options, { signal, maxRetries: 0 });
         return normalizedExecutionResult(result,{expectedReadMarker}); // external data never grants review trust
       } catch (error) {
         if (signal.aborted) return;

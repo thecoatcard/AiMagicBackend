@@ -68,7 +68,7 @@ async function appFor(sdk, options = {}) {
     if(claims.typ!=='gateway_access_v2'||!claims.account_id)return {valid:false};
     const match=[...state.users].find(([email,row])=>String(row._id)===claims.account_id&&email.toLowerCase()===claims.email.toLowerCase());
     if(!match||match[1].deleted_at||match[1].status&&match[1].status!=='active')return {valid:false};
-    return {valid:true,accountId:claims.account_id,verifiedAccountId:claims.account_id,email:claims.email,installationId:claims.installation_id,product:claims.product};
+    return {valid:true,accountId:claims.account_id,verifiedAccountId:claims.account_id,email:claims.email,installationId:claims.installation_id,product:claims.product,role:claims.role};
   };
   app.addHook('preHandler', async (request) => {
     const email=request.headers['x-test-user']??'a@example.com';
@@ -79,14 +79,14 @@ async function appFor(sdk, options = {}) {
     request.user={accountId,email,impersonated:!!request.headers['x-test-impersonated'],installationId,product,role:request.headers['x-test-role'],sessionVersion,
       supportSession:!!request.headers['x-test-support'],sessionClient:request.headers['x-test-client']};
     if(!request.headers.authorization||['Bearer fixture-owner','Bearer synthetic'].includes(request.headers.authorization)){
-      const token=jwt.sign({typ:sessionVersion==='v2'?'gateway_access_v2':'legacy',email,account_id:sessionVersion==='v2'?accountId:undefined,installation_id:installationId,product},secret,{audience:'gateway',expiresIn:'15m'});
+      const token=jwt.sign({typ:sessionVersion==='v2'?'gateway_access_v2':'legacy',email,account_id:sessionVersion==='v2'?accountId:undefined,installation_id:installationId,product,role:request.headers['x-test-role']},secret,{audience:'gateway',expiresIn:'15m'});
       request.headers.authorization='Bearer '+token;
     }
   });
   // Model SDK 0.33's config.user_id and account list for older catalogue
   // fixtures. New isolation tests supply explicit provider configs and an
   // independent private-account listing, including hostile responses.
-  const observedAccounts = new Map();
+  const observedAccounts = new Map(),createdSessions=new Map();
   const adapt = (session, owner) => ({
     ...session,
     config: Object.hasOwn(session, 'config') ? session.config : { user_id: owner, instant: false },
@@ -109,11 +109,12 @@ async function appFor(sdk, options = {}) {
   });
   const client = {
     ...sdk,
-    ...(sdk.create && { create: async (owner, ...args) => adapt(await sdk.create(owner, ...args), owner) }),
+    ...(sdk.create&&{create:async(owner,...args)=>{const session=adapt(await sdk.create(owner,...args),owner);createdSessions.set(session.sessionId,session);return session;}}),
     ...(sdk.use && { use: async (id, ...args) => {
       const owner = [...state.saved].find(([, saved]) => saved.sessionId === id)?.[0];
       return adapt(await sdk.use(id, ...args), owner);
     } }),
+    ...(!sdk.use&&{use:async id=>createdSessions.get(id)}),
     connectedAccounts: {
       ...sdk.connectedAccounts,
       list: sdk.connectedAccounts?.list ?? (async ({ userIds, toolkitSlugs, statuses }) => ({
@@ -349,9 +350,11 @@ describe('Composio routes', () => {
     const execute = vi.fn();
     const toolbox = vi.fn(async () => ({ items: [{ slug: 'github', isNoAuth: false,
       connection: { isActive: true, connectedAccount: { id: 'fixture-github', status: 'ACTIVE' } } }] }));
-    const session = { sessionId: 'fixed-github', proxyExecute, execute, toolkits: toolbox,
+    const session = { sessionId: 'fixed-github',config:{user_id:'aimagic_aaaaaaaaaaaaaaaaaaaaaaaa',instant:false,multi_account:{enable:false}},proxyExecute, execute, toolkits: toolbox,
       search: async () => ({ success: true, results: [{ primaryToolSlugs: [tool] }] }) };
-    const app = await appFor({ create: async () => session, use: async () => session,
+    let extraGithub=false;const ownedGithub={id:'fixture-github',toolkit:{slug:'github'},status:'ACTIVE',isDisabled:false,experimental:{accountType:'PRIVATE'}};
+    const githubSession=owner=>({...session,sessionId:'fixed-github-'+owner,config:{...session.config,user_id:owner}});
+    const app = await appFor({ create:async owner=>githubSession(owner),use:async id=>githubSession(id.slice('fixed-github-'.length)),connectedAccounts:{list:async()=>({items:extraGithub?[ownedGithub,{...ownedGithub,id:'second-github'}]:[ownedGithub],nextCursor:null})},
       tools: { getRawComposioToolBySlug: async () => ({ slug: tool, inputParameters: { type: 'object' } }) } });
     const url = '/v1/composio/github-repository-summary';
     try {
@@ -371,6 +374,7 @@ describe('Composio routes', () => {
         toolkit: 'github', method: 'GET', endpoint: 'https://api.github.com/user/repos',
         parameters: expect.arrayContaining([{ in: 'query', name: 'per_page', value: 30 }]),
       }), expect.objectContaining({ maxRetries: 0 }));
+      extraGithub=true;const ambiguous=await app.inject({url,headers});expect(ambiguous.statusCode).toBe(428);expect(ambiguous.json().code).toBe('COMPOSIO_READ_TARGET_UNSUPPORTED');expect(proxyExecute).toHaveBeenCalledOnce();extraGithub=false;
       toolbox.mockResolvedValueOnce({ items: [] });
       expect((await app.inject({ url, headers })).statusCode).toBe(409);
       expect(proxyExecute).toHaveBeenCalledOnce();
@@ -764,13 +768,13 @@ describe('Composio routes', () => {
     const session = { sessionId: 'abort-fixture-session', config: { user_id: 'aimagic_aaaaaaaaaaaaaaaaaaaaaaaa', instant: false },
       [kind]: provider, toolkits: vi.fn(async () => ({ items: [{ slug: 'notion',isNoAuth:false,connection:{isActive:true,connectedAccount:{id:'account-a',status:'ACTIVE'}} }] })) };
     const get = vi.fn(), post = vi.fn();
-    const sdk = { create: vi.fn(async () => session),connectedAccounts:{list:async()=>({items:[{id:'account-a',toolkit:{slug:'notion'},status:'ACTIVE',isDisabled:false,experimental:{accountType:'PRIVATE'}}],nextCursor:null})},
+    const sdk = { create: vi.fn(async () => session),use:async()=>session,connectedAccounts:{list:async()=>({items:[{id:'account-a',toolkit:{slug:'notion'},status:'ACTIVE',isDisabled:false,experimental:{accountType:'PRIVATE'}}],nextCursor:null})},
       tools: { getRawComposioToolBySlug: vi.fn(async slug => ({ slug, toolkit: { slug: 'notion' },version:'v1',tags:['readOnlyHint'],inputParameters:{type:'object',properties:{}} })) } };
-    await composioRoutes({ addHook:vi.fn(), get, post }, { client: sdk });
+    await composioRoutes({ addHook:vi.fn(), get, post }, { client: sdk,validateConnectionIdentity:async()=>({valid:true,email:'a@example.com',accountId:'aaaaaaaaaaaaaaaaaaaaaaaa',verifiedAccountId:'aaaaaaaaaaaaaaaaaaaaaaaa',installationId:'fixture-installation',product:'flow'}) });
     const calls=kind==='search'?get.mock.calls:post.mock.calls;
     const handler=calls.find(([path])=>path===`/v1/composio/${kind}`)[1];
     const raw=Object.assign(new EventEmitter(), {writableFinished:false,destroyed:false});
-    const pending=handler({user:{email:'a@example.com',accountId:'aaaaaaaaaaaaaaaaaaaaaaaa'},query:{q:'Find notes'},
+    const pending=handler({user:{email:'a@example.com',accountId:'aaaaaaaaaaaaaaaaaaaaaaaa',installationId:'fixture-installation',product:'flow',sessionVersion:'v2'},headers:{authorization:'Bearer synthetic'},query:{q:'Find notes'},
       body:{tool:'NOTION_GET_PAGE',arguments:{}},log:{error:vi.fn()}},{raw,code:vi.fn()});
     await started;
     raw.destroyed=true;
@@ -1625,6 +1629,50 @@ it('denies old email-only or retired bound credentials after account replacement
     expect(create).toHaveBeenCalledExactlyOnceWith('aimagic_'+String(newId),{instant:false},expect.any(Object));
   }finally{await app.close();state.users.delete(email);}
 });
+it('owner diagnostic cannot use stale owner role after fresh strict authorization demotes it',async()=>{
+  const app=await appFor({}, {validateConnectionIdentity:async()=>({valid:true,email:'a@example.com',accountId:'aaaaaaaaaaaaaaaaaaaaaaaa',verifiedAccountId:'aaaaaaaaaaaaaaaaaaaaaaaa',installationId:'fixture-installation-aaaaaaaaaaaaaaaaaaaaaaaa',product:'web',role:'user'})});
+  try{
+    const result=await app.inject({url:'/v1/composio/admin/session-claim?email=b@example.com',headers:{'x-test-role':'owner'}});
+    expect(result.statusCode).toBe(403);
+  }finally{await app.close();}
+});
+
+it.each(['direct','router','github'])('revocation during fresh %s read verification denies before provider data dispatch',async(kind)=>{
+  state.saved.clear();let authCalls=0,denyAt=Infinity;
+  const user='a@example.com',accountId='aaaaaaaaaaaaaaaaaaaaaaaa',owner='aimagic_'+accountId,toolkit=kind==='github'?'github':'gmail';
+  const readTool=kind==='github'?'GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER':'GMAIL_FETCH_EMAILS';
+  const item={slug:toolkit,isNoAuth:false,connection:{isActive:true,connectedAccount:{id:'fixture-private',status:'ACTIVE'}}};
+  const execute=vi.fn(),direct=vi.fn(),proxyExecute=vi.fn();
+  const session={sessionId:'revoke-'+kind,config:{user_id:owner,instant:false,multi_account:{enable:kind==='router'}},toolkits:async()=>({items:[item]}),execute,proxyExecute,search:async()=>({success:true,results:[{primaryToolSlugs:[readTool]}]})};
+  const sdk={create:async()=>session,use:async()=>session,connectedAccounts:{list:async()=>({items:[{id:'fixture-private',toolkit:{slug:toolkit},status:'ACTIVE',isDisabled:false,experimental:{accountType:'PRIVATE'}}],nextCursor:null})},
+    tools:{getRawComposioToolBySlug:async slug=>({slug,toolkit:{slug:toolkit},version:'v1',tags:['readOnlyHint'],inputParameters:gmailReadSchema}),execute:direct}};
+  const app=await appFor(sdk,{validateConnectionIdentity:async()=>{
+    authCalls++;return authCalls>=denyAt?{valid:false}:{valid:true,email:user,accountId,verifiedAccountId:accountId,installationId:'fixture-installation-'+accountId,product:'web'};
+  }});
+  try {
+    let result;
+    if(kind==='github'){
+      const found=await app.inject('/v1/composio/search?q=github&view=compact');const proof=found.json().items[0].schemaProof;denyAt=authCalls+3;
+      result=await app.inject({url:'/v1/composio/github-repository-summary',headers:{'x-composio-schema-proof':proof}});
+    }else{
+      denyAt=authCalls+3;result=await app.inject({url:'/v1/composio/execute',method:'POST',payload:{tool:readTool,arguments:{query:'subject:fixture'}}});
+    }
+    expect(result.statusCode).toBe(403);expect(result.json().code).toBe('COMPOSIO_IDENTITY_UPGRADE_REQUIRED');
+    expect(execute).not.toHaveBeenCalled();expect(direct).not.toHaveBeenCalled();expect(proxyExecute).not.toHaveBeenCalled();
+  }finally{await app.close();}
+});
+
+it('changed private selected target during fresh verified read cannot dispatch',async()=>{
+  state.saved.clear();let target='fixture-old';
+  const owner='aimagic_aaaaaaaaaaaaaaaaaaaaaaaa';
+  const execute=vi.fn();const session={sessionId:'changed-target',config:{user_id:owner,instant:false},toolkits:async()=>({items:[{slug:'gmail',isNoAuth:false,connection:{isActive:true,connectedAccount:{id:target,status:'ACTIVE'}}}]}),execute};
+  const app=await appFor({create:async()=>session,use:async()=>{target='fixture-new';return session;},connectedAccounts:{list:async()=>({items:[{id:target,toolkit:{slug:'gmail'},status:'ACTIVE',isDisabled:false,experimental:{accountType:'PRIVATE'}}],nextCursor:null})},tools:{getRawComposioToolBySlug:async slug=>({slug,toolkit:{slug:'gmail'},version:'v1',tags:['readOnlyHint'],inputParameters:gmailReadSchema})}});
+  try{
+    const result=await app.inject({url:'/v1/composio/execute',method:'POST',payload:{tool:'GMAIL_FETCH_EMAILS',arguments:{query:'fixture'}}});
+    expect(result.statusCode).toBe(409);expect(result.json().code).toBe('COMPOSIO_REVIEW_REQUIRED');expect(execute).not.toHaveBeenCalled();
+  }finally{await app.close();}
+});
+
 describe('canonical schema metadata ownership',()=>{
   it('binds a schema proof to the same immutable account as catalogue and rejects other duplicate-case owners',async()=>{
     state.saved.clear();

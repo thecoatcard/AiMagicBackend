@@ -53,7 +53,6 @@ export function createReviewedComposioAdapter({capability,client,dbLookup=getDb,
     assertPrivateSession(session,owner,saved.sessionId);
     if(!useExplicitLegacyExecution(session))throw fail('ACTION_POLICY_UNSUPPORTED');
     if(tool!=='GMAIL_SEND_EMAIL'&&tool!=='GMAIL_CREATE_EMAIL_DRAFT')throw fail('ACTION_POLICY_UNSUPPORTED');
-    const metadata=await service.tools.getRawComposioToolBySlug(tool,undefined,{signal,maxRetries:0});
     const proof=await resolveVerifiedConnection({sdk:service,session,owner,toolkit:'gmail',signal});
     if(!hasMutationConnectionProof(proof)||proof.owner!==owner||proof.sessionId!==saved.sessionId)throw fail('ACTION_POLICY_UNSUPPORTED');
     // Must be an independently verified account-bound profile read, supplied by
@@ -62,9 +61,17 @@ export function createReviewedComposioAdapter({capability,client,dbLookup=getDb,
     const label=await capability.verifiedMailboxIdentity({sdk:service,session,proof,signal});
     if(label?.verified!==true||label.owner!==owner||label.accountId!==proof.accountId||
         label.connectionRevision!==proof.connectionRevision||typeof label.email!=='string')throw fail('ACTION_POLICY_UNSUPPORTED');
+    // Independently re-read the exact session and target after the mailbox
+    // identity read. A reconnect or policy/version drift invalidates the proof.
+    const freshSession=await service.use(saved.sessionId,undefined,{signal,maxRetries:0});
+    assertPrivateSession(freshSession,owner,saved.sessionId);
+    if(!useExplicitLegacyExecution(freshSession))throw fail('ACTION_POLICY_UNSUPPORTED');
+    const fresh=await resolveVerifiedConnection({sdk:service,session:freshSession,owner,toolkit:'gmail',signal});
+    if(!hasMutationConnectionProof(fresh)||['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].some(key=>fresh[key]!==proof[key]))throw fail('ACTION_BINDING_MISMATCH');
+    const metadata=await service.tools.getRawComposioToolBySlug(tool,undefined,{signal,maxRetries:0});
     signal.throwIfAborted();
     const policy=canonicalMutation({tool,metadata,args,pinnedVersion:metadata.version,macKey:capability.macKey});
-    return Object.freeze({provider:Object.freeze({...proof,accountLabel:label.email}),policy});
+    return Object.freeze({provider:Object.freeze({...fresh,accountLabel:label.email}),policy});
   }
   async function dispatchOnce({principal,context,claim}) {
     scopedClaim(context,claim,capability.macKey);

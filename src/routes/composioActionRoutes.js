@@ -1,3 +1,4 @@
+import { canonicalActionJSON } from '../services/composioActionPolicy.js';
 import { REVIEW_HEADERS, renderExactReview } from '../services/composioActionReviewProof.js';
 
 const route='/v2/composio/actions';
@@ -31,6 +32,11 @@ form.addEventListener('submit',async event=>{
   } catch {notice.textContent='Approval could not be verified. No action was run here.';button.disabled=false;}
 });
 `;
+const contextIdentity=ctx=>canonicalActionJSON([
+  Object.fromEntries(['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint','accountLabel'].map(key=>[key,ctx.provider[key]])),
+  Object.fromEntries(['tool','toolkit','risk','version','policyRevision','schemaDigest','argsDigest'].map(key=>[key,ctx.policy[key]])),
+]);
+const samePrincipal=(a,b)=>!!a&&!!b&&a.accountId===b.accountId&&a.installationId===b.installationId&&a.sessionEpoch===b.sessionEpoch&&a.product===b.product;
 const statusFor=code=>['ACTION_PRINCIPAL_REQUIRED','ACTION_PRINCIPAL_REVOKED','ACTION_REVIEW_SESSION_REQUIRED','ACTION_REVIEW_PROOF_INVALID'].includes(code)?403:
   ['ACTION_REVIEW_ENROLLMENT_REQUIRED','ACTION_POLICY_UNSUPPORTED'].includes(code)?428:
   ['ACTION_INPUT_INVALID','ACTION_SCHEMA_UNAVAILABLE'].includes(code)?422:
@@ -113,18 +119,25 @@ export async function composioActionRoutes(fastify,{
     // cannot override args, provider account, nonce or reviewed schema.
     const ctx=await resolveActionContext({principal,tool:proposal.tool,args:proposal.args});
     const current=await native(request);
-    if(current.accountId!==principal.accountId||current.installationId!==principal.installationId||current.sessionEpoch!==principal.sessionEpoch)throw err('ACTION_PRINCIPAL_REQUIRED');
+    if(!samePrincipal(current,principal))throw err('ACTION_PRINCIPAL_REQUIRED');
     const claim=await ledger.claim({principal,provider:ctx.provider,policy:ctx.policy,actionId:id});
     let outcome='outcome-unknown';
     // Any provider-side status, network error or thrown SDK invocation is
     // uncertain. Only this local preflight before calling the adapter may
     // indicate definitely not-dispatched. No retries at this boundary.
-    let finalPrincipal;
-    try{finalPrincipal=await native(request);}catch{}
-    if(!finalPrincipal||finalPrincipal.accountId!==principal.accountId||finalPrincipal.installationId!==principal.installationId||finalPrincipal.sessionEpoch!==principal.sessionEpoch||request.raw.aborted||reply.raw.destroyed)outcome='broker-preflight-not-dispatched';
+    let finalPrincipal,postClaimContext;
+    try{
+      finalPrincipal=await native(request);
+      if(samePrincipal(finalPrincipal,principal)&&!request.raw.aborted&&!reply.raw.destroyed){
+        postClaimContext=await resolveActionContext({principal,tool:proposal.tool,args:proposal.args});
+        if(contextIdentity(postClaimContext)!==contextIdentity(ctx))postClaimContext=null;
+        finalPrincipal=await native(request);
+      }
+    }catch{postClaimContext=null;}
+    if(!postClaimContext||!samePrincipal(finalPrincipal,principal)||request.raw.aborted||reply.raw.destroyed)outcome='broker-preflight-not-dispatched';
     else {
       try {
-        const result=await dispatchOnce({principal,context:ctx,claim});
+        const result=await dispatchOnce({principal,context:postClaimContext,claim});
         if(result?.verifiedCompleted===true)outcome='verified-completed';
       }catch{}
     }
