@@ -17,12 +17,12 @@ const scope=p=>{
   if(!id(p?.accountId)||!str(p.installationId)||p.sessionEpoch!==p.installationId||p.product!=='flow') throw fail('ACTION_PRINCIPAL_REQUIRED');
   return {accountId:p.accountId,installationId:p.installationId,sessionEpoch:p.sessionEpoch,product:p.product};
 };
-const binding=(principal,provider,policy)=>{
+const binding=(principal,provider,policy,macKey)=>{
   const p=scope(principal);
   if(provider?.status!=='connected'||!['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].every(k=>str(provider[k],512)) ||
-    provider.toolkit!==policy?.toolkit || !str(policy.tool)||!str(policy.version)||policy.policyRevision!==POLICY_REVISION||
+    provider.toolkit!==policy?.toolkit || !str(provider.accountLabel,320) || !/^[^@\s<>]{1,128}@[^@\s<>]{1,190}$/.test(provider.accountLabel) || !str(policy.tool)||!str(policy.version)||policy.policyRevision!==POLICY_REVISION||
     !hex(policy.argsDigest)||!hex(policy.schemaDigest)||!str(policy.risk)) throw fail('ACTION_POLICY_UNSUPPORTED');
-  return {principal:p,provider:Object.fromEntries(['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].map(k=>[k,provider[k]])),
+  return {principal:p,provider:{...Object.fromEntries(['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].map(k=>[k,provider[k]])),labelDigest:actionMac(macKey,'provider-display-label-v1',provider.accountLabel)},
     policy:Object.fromEntries(['toolkit','tool','risk','version','policyRevision','schemaDigest','argsDigest'].map(k=>[k,policy[k]]))};
 };
 const credentialFingerprint=c=>actionHash([c.id,c.accountId,c.algorithm,c.publicKeyPem,c.userHandle,c.independentEnrollment]);
@@ -69,7 +69,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
   const actions=db.collection(COLLECTION), credentials=db.collection(CREDENTIALS);
   const security=db.collection('composio_action_security');
   const namespaceId='fence-mac-v1';
-  const keyFingerprint=actionMac(macKey,'ledger-namespace-check-v1',['persistent-dedupe']);
+  const keyFingerprint=actionMac(macKey,'ledger-namespace-check-v1',['persistent-dedupe-semantic-v2']);
   const checkNamespace=async({initialize=false}={})=>{
     let row=await security.findOne({_id:namespaceId},primary);
     if(!row&&initialize){
@@ -85,7 +85,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
   const lookup=(principal,actionId)=>({_id:actionId,'binding.principal':scope(principal)});
   const get=(principal,actionId)=>actions.findOne(lookup(principal,actionId),primary);
   function verifiedPolicy(principal,provider,policy) {
-    const b=binding(principal,provider,policy);
+    const b=binding(principal,provider,policy,macKey);
     if (actionMac(macKey,'exact-args-v1',policy.args)!==b.policy.argsDigest) throw fail('ACTION_BINDING_MISMATCH');
     return b;
   }
@@ -128,7 +128,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     };
     if(existing)return existingResult(existing);
     const row={_id:randomUUID(),clientActionId,binding:b,state:'PROPOSED',createdAt:new Date(now()),expiresAt:new Date(now()+ttl),challenge:randomBytes(32).toString('base64url')};
-    row.envelope=envelope(keyring,keyId,row,policy.args);
+    row.envelope=envelope(keyring,keyId,row,{args:policy.args,displayTarget:provider.accountLabel});
     try {
       await tx(async session=>{
         await guard(session,b.principal,row._id);
@@ -147,7 +147,9 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     await reviewSession(browserSession,p.accountId,csrf);
     const row=await get(principal,actionId);
     if(!row||row.state!=='PROPOSED'||row.expiresAt.getTime()<=now())throw fail('ACTION_REVIEW_UNAVAILABLE');
-    return {actionId,challenge:row.challenge,tool:row.binding.policy.tool,version:row.binding.policy.version,target:row.binding.provider.accountId,args:openEnvelope(keyring,row)};
+    const reviewed=openEnvelope(keyring,row);
+    if(actionMac(macKey,'provider-display-label-v1',reviewed.displayTarget)!==row.binding.provider.labelDigest)throw fail('ACTION_BINDING_MISMATCH');
+    return {actionId,challenge:row.challenge,tool:row.binding.policy.tool,version:row.binding.policy.version,target:reviewed.displayTarget,args:reviewed.args};
   }
   async function approve({principal,actionId,browserSession,csrf,assertion}) {
     const p=scope(principal);
@@ -171,7 +173,9 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     const b=verifiedPolicy(principal,provider,policy);
     const row=await get(principal,actionId);
     if(!row||row.state!=='APPROVED'||row.expiresAt.getTime()<=now()||canonicalActionJSON(row.binding)!==canonicalActionJSON(b))throw fail('ACTION_BINDING_MISMATCH');
-    const args=openEnvelope(keyring,row);
+    const reviewed=openEnvelope(keyring,row);
+    const args=reviewed.args;
+    if(actionMac(macKey,'provider-display-label-v1',reviewed.displayTarget)!==row.binding.provider.labelDigest)throw fail('ACTION_BINDING_MISMATCH');
     if(actionMac(macKey,'exact-args-v1',args)!==b.policy.argsDigest||!row.credentialId)throw fail('ACTION_BINDING_MISMATCH');
     const fences=mutationFenceKeys(macKey,principal,provider,{...policy,args});
     const claimNonce=randomUUID();
@@ -228,7 +232,9 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
   async function executionProposal({principal,actionId}) {
     const row=await get(principal,actionId);
     if(!row||row.state!=='APPROVED'||row.expiresAt.getTime()<=now())throw fail('ACTION_REVIEW_UNAVAILABLE');
-    const args=openEnvelope(keyring,row);
+    const reviewed=openEnvelope(keyring,row);
+    const args=reviewed.args;
+    if(actionMac(macKey,'provider-display-label-v1',reviewed.displayTarget)!==row.binding.provider.labelDigest)throw fail('ACTION_BINDING_MISMATCH');
     if(actionMac(macKey,'exact-args-v1',args)!==row.binding.policy.argsDigest)throw fail('ACTION_BINDING_MISMATCH');
     return {tool:row.binding.policy.tool,args};
   }

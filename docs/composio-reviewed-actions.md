@@ -23,19 +23,25 @@ passkey enrollment, review-origin deployment or live provider proof.
 - The narrowly supported initial policy is concrete, version-pinned, text-only
   Gmail draft/send, never attachment staging or account override. The actual
   provider adapter must re-resolve a verified private target and revision,
-  fetch current exact schema, and attest that the execution path pins the
+  fetch current exact schema and an independently verified human-readable
+  mailbox identity, and attest that the execution path pins the
   version without bypassing provider restrictions. If not possible, deny.
 - One durable Mongo record binds the exact action and unique semantic locks.
   Majority transactions and acknowledged readback are required. The broker
   calls the provider once, with retries disabled. A provider status or network
   error alone never proves that no action happened. Uncertain locks survive
   restart and expiry; do not infer non-delivery from a missing search result.
+  Same-content unknown sends are conservatively denied within the same owner
+  and toolkit even when a reconnect changes provider account ID. This may
+  block a deliberate repeated message to the same recipients from another
+  mailbox until the earlier outcome is independently resolved.
 - The MAC key is separate from envelope encryption keys and must remain stable
   across deployments. Its persisted keyed namespace fingerprint prevents silent
   rotation from bypassing unresolved dedupe locks. Rotation requires an audited
   migration preserving all active unknown/dispatching locks (or verified closure
   of those outcomes) and an explicit outage/rollback plan. Never overwrite the
-  namespace record or delete lock records to restore availability.
+  namespace record or delete lock records to restore availability. The same
+  migration rule applies to changes in semantic fence algorithms.
 - Envelope encryption has a separate AES-GCM keyring and key ID. Retain prior
   envelope keys until short-lived proposed/approved actions are expired or
   cancelled. No raw action payload is retained after claim. Run the bounded
@@ -52,4 +58,3 @@ approving its own action; it is not a guarantee against a compromised browser,
 OS or authenticator. Do not deploy these routes as an enabled mutation service
 without the independent enrollment, review-session and provider version-pinning
 gate, and separate operational review.
-

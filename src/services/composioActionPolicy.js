@@ -64,6 +64,45 @@ function validScalar(value) {
     Array.isArray(value) && value.length <= 50 && value.every(x => typeof x === 'string');
 }
 
+
+// Raw provider defaults are effect-relevant information even though the
+// discovery sanitizer strips annotations. Only explicitly harmless defaults
+// may be materialized; provider-suggested content is never appended.
+function effectiveMutationArgs(rawSchema,args) {
+  const props=rawSchema?.properties;
+  if(!plain(props))throw new Error('ACTION_SCHEMA_UNAVAILABLE');
+  const effective={...args};
+  const declaredDefaults={};
+  const safeDefault=(key,value)=>{
+    if(key==='user_id')return value==='me';
+    if(key==='is_html'||key==='include_signature')return value===false;
+    if(key==='attachment'||key==='from_email')return value===null;
+    if(['extra_recipients','cc','bcc'].includes(key))return Array.isArray(value)&&value.length===0;
+    return false;
+  };
+  let nodes=0;
+  function scan(value,path=[],depth=0){
+    if(++nodes>1000||depth>18)throw new Error('ACTION_SCHEMA_UNAVAILABLE');
+    if(Array.isArray(value)){for(let i=0;i<value.length;i++)scan(value[i],[...path,String(i)],depth+1);return;}
+    if(!plain(value))return;
+    for(const [key,child] of Object.entries(value)){
+      if(key==='default'){
+        if(path.length!==2||path[0]!=='properties'||!safeDefault(path[1],child))throw new Error('ACTION_SCHEMA_UNAVAILABLE');
+        declaredDefaults[path[1]]=child;
+      }else if(!['description','title','examples','example','$comment'].includes(key)){
+        scan(child,[...path,key],depth+1);
+      }
+    }
+  }
+  scan(rawSchema);
+  for(const [key,value] of Object.entries(declaredDefaults))if(!Object.hasOwn(effective,key))effective[key]=value;
+  // These harmless values are explicit before preview and review, even when
+  // the provider schema omits a default annotation. Validate them normally.
+  for(const [key,value] of Object.entries({user_id:'me',is_html:false,include_signature:false}))
+    if(Object.hasOwn(props,key)&&!Object.hasOwn(effective,key))effective[key]=value;
+  return {effective,declaredDefaults};
+}
+
 export function canonicalMutation({ tool, metadata, args, pinnedVersion, macKey }) {
   const spec = Object.hasOwn(mutations,tool) && mutations[tool];
   if (!spec || metadata?.slug !== tool || metadata?.toolkit?.slug !== spec.toolkit ||
@@ -71,12 +110,14 @@ export function canonicalMutation({ tool, metadata, args, pinnedVersion, macKey 
       pinnedVersion !== metadata.version || !plain(args)) throw new Error('ACTION_POLICY_UNSUPPORTED');
   const tags = Array.isArray(metadata.tags) ? metadata.tags : [];
   if (tags.includes('readOnlyHint')) throw new Error('ACTION_POLICY_UNSUPPORTED');
+  const {effective,declaredDefaults}=effectiveMutationArgs(metadata.inputParameters,args);
+  args=effective;
   const json = canonicalActionJSON(args);
   if (Buffer.byteLength(json) > MAX_ARGS_BYTES) throw new Error('ACTION_INPUT_INVALID');
   for (const [name,value] of Object.entries(args)) {
     if (!spec.fields.has(name) || !validScalar(value) ||
         ((name==='attachment'||name==='from_email') && value!==null) ||
-        (name==='user_id' && value!=='me')) throw new Error('ACTION_INPUT_INVALID');
+        (name==='user_id' && value!=='me') || (name==='include_signature' && value!==false)) throw new Error('ACTION_INPUT_INVALID');
   }
   const schema = exactComposioSchema(tool, metadata);
   if (schema.schemaStatus !== 'available' || schemaHasUnsafePattern(schema.inputSchema)) throw new Error('ACTION_SCHEMA_UNAVAILABLE');
@@ -86,7 +127,7 @@ export function canonicalMutation({ tool, metadata, args, pinnedVersion, macKey 
   const argsDigest = actionMac(macKey,'exact-args-v1',args);
   return Object.freeze({
     toolkit:spec.toolkit, tool, risk:spec.risk, version:metadata.version,
-    policyRevision:POLICY_REVISION, schemaDigest:actionHash(schema.inputSchema), argsDigest,
+    policyRevision:POLICY_REVISION, schemaDigest:actionHash([schema.inputSchema,declaredDefaults]), argsDigest,
     // Preserve the exact object shown at review and sent to the provider.
     args:JSON.parse(json),
   });
@@ -98,8 +139,12 @@ export function mutationFenceKeys(macKey, principal, provider, policy) {
   const exact=actionMac(macKey,'exact-fence-v1',[scope,policy.tool,policy.argsDigest]);
   const aliases = v => (Array.isArray(v)?v:[v]).filter(x=>typeof x==='string').flatMap(x=>x.split(',')).map(x=>x.trim().toLowerCase()).filter(Boolean).sort();
   // Deny-only conservative secondary key; never mutates the reviewed payload.
-  const semantic=actionMac(macKey,'semantic-fence-v1',[scope,policy.tool,
-    aliases(args.recipient_email),aliases(args.extra_recipients),aliases(args.cc),aliases(args.bcc),
+  const to=[...new Set([...aliases(args.recipient_email),...aliases(args.extra_recipients)])].sort();
+  // A reconnect may mint a new provider account ID for the same mailbox.
+  // The account-scoped secondary lock intentionally denies repeated equivalent
+  // content while uncertain even if the provider target ID has changed.
+  const semantic=actionMac(macKey,'semantic-fence-v2',[[principal.accountId,provider.toolkit],policy.tool,
+    to,[...new Set(aliases(args.cc))],[...new Set(aliases(args.bcc))],
     String(args.subject??'').trim().normalize('NFC'),String(args.body??'').replace(/\r\n/g,'\n').normalize('NFC')]);
   return [exact,semantic];
 }

@@ -12,9 +12,9 @@ const principal={accountId:'account-fixture'};
 const provider={owner:'fixture',toolkit:'gmail',accountId:'private-fixture'};
 describe('canonical broker policy (no provider calls)',()=>{
   it('preserves exact arguments and hashes stable object order',()=>{
-    expect(policy().args).toEqual(args);
+    expect(policy().args).toEqual({...args,user_id:'me',is_html:false});
     expect(policy({args:{body:args.body,subject:args.subject,recipient_email:args.recipient_email}}).argsDigest).toEqual(policy().argsDigest);
-    expect(policy({args:{...args,is_html:false}}).argsDigest).not.toEqual(policy().argsDigest);
+    expect(policy({args:{...args,is_html:true}}).argsDigest).not.toEqual(policy().argsDigest);
   });
   it.each([
     {pinnedVersion:'latest'}, {pinnedVersion:'wrong'}, {tool:'GMAIL_FORWARD_EMAIL'}, 
@@ -24,11 +24,25 @@ describe('canonical broker policy (no provider calls)',()=>{
     {args:{...args,other_credential:'fixture'}},{args:{...args,body:33}},{args:{...args,body:'x'.repeat(8001)}},
     {metadata:{...metadata,inputParameters:{type:'object',properties:{body:{type:'string',pattern:'(a+)+'}}}}},
   ])('denies unsupported or schema-inexact mutation %#',over=>expect(()=>policy(over)).toThrow());
+  it('binds safe declared defaults and rejects hidden provider content or conflicting defaults',()=>{
+    const withDefault={...metadata,inputParameters:{...metadata.inputParameters,properties:{...metadata.inputParameters.properties,is_html:{type:'boolean',default:false}}}};
+    const explicit=policy({metadata:withDefault});
+    expect(explicit.args.is_html).toBe(false);
+    expect(explicit.argsDigest).toBe(policy().argsDigest);
+    expect(explicit.schemaDigest).not.toBe(policy().schemaDigest);
+    for(const [name,value] of [['subject','Injected'],['recipient_email','other@example.invalid'],['body','Injected'],['attachment',{path:'file'}],['is_html',true]]) {
+      const altered={...metadata,inputParameters:{...metadata.inputParameters,properties:{...metadata.inputParameters.properties,[name]:{...metadata.inputParameters.properties[name],default:value}}}};
+      expect(()=>policy({metadata:altered})).toThrow('ACTION_SCHEMA_UNAVAILABLE');
+    }
+  });
   it('uses deny-only semantic locks for near duplicates but not other accounts',()=>{
     const original=mutationFenceKeys(macKey,principal,provider,policy());
     const changed=mutationFenceKeys(macKey,principal,provider,policy({args:{...args,recipient_email:' FIXTURE@example.invalid ',subject:'Fixture ',is_html:false}}));
     expect(changed[0]).not.toBe(original[0]); expect(changed[1]).toBe(original[1]);
     expect(mutationFenceKeys(macKey,{accountId:'other'},provider,policy())).not.toEqual(original);
+    expect(mutationFenceKeys(macKey,principal,{...provider,accountId:'reconnected'},policy())[1]).toEqual(original[1]);
+    expect(mutationFenceKeys(macKey,principal,provider,policy({args:{...args,body:'Really different message'}}))[1]).not.toBe(original[1]);
+    expect(mutationFenceKeys(macKey,principal,provider,{...policy(),args:{...args,recipient_email:[],extra_recipients:[args.recipient_email]}})[1]).toEqual(original[1]);
   });
   it('rejects non-JSON, prototype and oversized recursion',()=>{
     expect(()=>canonicalActionJSON(JSON.parse('{"__proto__":{}}'))).toThrow();
@@ -90,4 +104,3 @@ describe('legacy verified read path',()=>{
     {args:{query:'fixture',unexpected:'value'}},
   ])('denies unknown, conflicting or broadened legacy action %#',over=>expect(verifiedLegacyRead({...good,...over})).toBe(false));
 });
-

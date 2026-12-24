@@ -21,7 +21,7 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
   const keys=generateKeyPairSync('ec',{namedCurve:'prime256v1'});
   const credential={id:randomBytes(32).toString('base64url'),accountId,status:'active',algorithm:-7,independentEnrollment:true,signCount:0,userHandle:randomBytes(32).toString('base64url'),publicKeyPem:keys.publicKey.export({type:'spki',format:'pem'})};
   const browserSession=Object.freeze({synthetic:true}),csrf=randomUUID();
-  const provider={status:'connected',owner:'fixture-owner',sessionId:'fixture-session',toolkit:'gmail',accountId:'fixture-private',connectionRevision:'revision-1',sessionPolicyFingerprint:'fixture-fingerprint'};
+  const provider={status:'connected',owner:'fixture-owner',sessionId:'fixture-session',toolkit:'gmail',accountId:'fixture-private',accountLabel:'owner-fixture@example.invalid',connectionRevision:'revision-1',sessionPolicyFingerprint:'fixture-fingerprint'};
   const tool='GMAIL_SEND_EMAIL';
   const metadata={slug:tool,toolkit:{slug:'gmail'},version:'v1',tags:['writeHint'],inputParameters:{type:'object',properties:{recipient_email:{type:'string'},subject:{type:'string'},body:{type:'string'},is_html:{type:'boolean'}},required:['recipient_email','subject','body'],additionalProperties:false}};
   const policy=(subject,over={})=>canonicalMutation({tool,metadata,pinnedVersion:'v1',macKey,args:{recipient_email:'fixture@example.invalid',subject,body:'Synthetic test only',...over}});
@@ -33,12 +33,12 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     const signature=sign('sha256',Buffer.concat([data,createHash('sha256').update(raw).digest()]),keys.privateKey);
     return {id:credential.id,rawId:credential.id,type:'public-key',response:{clientDataJSON:raw.toString('base64url'),authenticatorData:data.toString('base64url'),signature:signature.toString('base64url'),userHandle:credential.userHandle}};
   }
-  const prepare=(p,pol,clientActionId=randomUUID())=>ledger.prepare({principal:p,provider,policy:pol,clientActionId});
+  const prepare=(p,pol,clientActionId=randomUUID(),prov=provider)=>ledger.prepare({principal:p,provider:prov,policy:pol,clientActionId});
   const inspect=(p,actionId)=>ledger.inspectReview({principal:p,actionId,browserSession,csrf});
-  async function approved(p,pol){
-    const {actionId}=await prepare(p,pol);
+  async function approved(p,pol,prov=provider){
+    const {actionId}=await prepare(p,pol,randomUUID(),prov);
     const review=await inspect(p,actionId);
-    expect(review.args).toEqual(pol.args);
+    expect(review.args).toEqual(pol.args);expect(review.target).toBe(prov.accountLabel);
     const proof=assertion(review.challenge);
     expect(await ledger.approve({principal:p,actionId,browserSession,csrf,assertion:proof})).toMatchObject({state:'APPROVED'});
     return {actionId,proof};
@@ -68,7 +68,7 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     await expect(ledger.inspectReview({principal,actionId:proposal.actionId,browserSession:'bearer',csrf})).rejects.toThrow('ACTION_REVIEW_SESSION_REQUIRED');
     await expect(inspect(second,proposal.actionId)).rejects.toThrow();
     const stored=await db.collection('composio_actions').findOne({_id:proposal.actionId});
-    expect(JSON.stringify(stored)).not.toContain(pol.args.body);
+    expect(JSON.stringify(stored)).not.toContain(pol.args.body);expect(JSON.stringify(stored)).not.toContain(provider.accountLabel);
     const review=await inspect(principal,proposal.actionId);
     await expect(ledger.approve({principal,actionId:proposal.actionId,browserSession,csrf,assertion:assertion(review.challenge,1)})).rejects.toThrow('ACTION_REVIEW_PROOF_INVALID');
     const proof=assertion(review.challenge);
@@ -76,6 +76,9 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     await expect(ledger.approve({principal,actionId:proposal.actionId,browserSession,csrf,assertion:proof})).rejects.toThrow();
     await expect(claim(principal,policy('changed'),proposal.actionId)).rejects.toThrow();
     await expect(claim(principal,pol,proposal.actionId,{...provider,connectionRevision:'changed'})).rejects.toThrow();
+    await expect(claim(principal,pol,proposal.actionId,{...provider,accountLabel:'different@example.invalid'})).rejects.toThrow();
+    const drifted=canonicalMutation({tool,metadata:{...metadata,inputParameters:{...metadata.inputParameters,properties:{...metadata.inputParameters.properties,is_html:{type:'boolean',default:false}}}},pinnedVersion:'v1',macKey,args:pol.args});
+    await expect(claim(principal,drifted,proposal.actionId)).rejects.toThrow('ACTION_BINDING_MISMATCH');
     await ledger.cancel({principal,actionId:proposal.actionId});
   });
   it('claims once across concurrent requests and devices; restart retains unknown fence',async()=>{
@@ -92,8 +95,9 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     ledger=await make();
     await ledger.settle({principal:dispatchOwner,actionId:dispatch.actionId,claimNonce:dispatch.claimNonce,outcome:'provider-429'});
     clock+=25*60*60*1000; await ledger.maintenance();
-    const next=await approved(principal,b);
-    await expect(claim(principal,b,next.actionId)).rejects.toThrow('ACTION_PREVIOUS_OUTCOME_PENDING');
+    const reconnected={...provider,accountId:'fixture-reconnected-private',connectionRevision:'revision-2'};
+    const next=await approved(principal,b,reconnected);
+    await expect(claim(principal,b,next.actionId,reconnected)).rejects.toThrow('ACTION_PREVIOUS_OUTCOME_PENDING');
   });
   it('revoked installation cannot claim; stale abandoned dispatch remains fenced',async()=>{
     const pol=policy('revoked');
@@ -119,6 +123,7 @@ describe.skipIf(!uri)('reviewed actions with disposable Mongo replica',()=>{
     const pol=policy('key replacement');
     await expect(prepare({...principal,sessionEpoch:'forged'},pol)).rejects.toThrow('ACTION_PRINCIPAL_REQUIRED');
     await expect(ledger.prepare({principal,provider:{...provider,connectionRevision:null},policy:pol,clientActionId:randomUUID()})).rejects.toThrow('ACTION_POLICY_UNSUPPORTED');
+    await expect(ledger.prepare({principal,provider:{...provider,accountLabel:null},policy:pol,clientActionId:randomUUID()})).rejects.toThrow('ACTION_POLICY_UNSUPPORTED');
     const p=await approved(principal,pol);
     const replacement=generateKeyPairSync('ec',{namedCurve:'prime256v1'}).publicKey.export({type:'spki',format:'pem'});
     await db.collection('composio_review_credentials').updateOne({id:credential.id},{$set:{publicKeyPem:replacement}});
