@@ -642,6 +642,7 @@ describe('Composio routes', () => {
     return { type: 'object', additionalProperties: false, required: ['recipient_email','body','subject'],
       properties: { recipient_email: { type: 'string', minLength: 1 }, body: { type: 'string' },
         subject: { type: 'string', minLength: 1 }, user_id: { type: 'string', default: 'me' },
+        cc: { type: 'string' }, bcc: { type: 'string' },
         attachment: { anyOf: [{ $ref: '#/$defs/File' }, { type: 'array', items: { $ref: '#/$defs/File' } }, { type: 'null' }] },
         is_html: { type: 'boolean' }, extra_recipients: { oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'null' }] } },
       $defs: { File: { type: 'object', file_uploadable: true, additionalProperties: false,
@@ -666,7 +667,8 @@ describe('Composio routes', () => {
         properties: { ...fixtureGmailWriteSchema().properties, user_id: { type: 'string' },
           attachment: { anyOf: [expectedFile, { type: 'array', items: expectedFile }, { type: 'null' }] } } });
       expect(exactComposioSchema(tool, { slug: tool, inputParameters }).schemaStatus).toBe('available');
-      const args = { recipient_email: 'recipient@example.test', body: 'Fixture only', subject: 'Fixture', user_id: 'me' };
+      const args = { recipient_email: 'recipient@example.test', body: 'Fixture only', subject: 'Fixture', user_id: 'me',
+        cc: 'cc@example.test', bcc: 'bcc@example.test', extra_recipients: ['other@example.test'] };
       const run = arguments_ => app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool, arguments: arguments_ } });
       for (const invalid of [
         { ...args, attachment: { s3key: 'fabricated' } }, { ...args, attachment: '/private/path' },
@@ -684,10 +686,28 @@ describe('Composio routes', () => {
         { account: 'ca_fixture' }, expect.objectContaining({ maxRetries: 0 }));
       inputParameters = { ...fixtureGmailWriteSchema(), properties: { recipient_email: { $ref: 'https://example.test/schema' } } };
       expect((await run(args)).json().code).toBe('COMPOSIO_ACTION_REJECTED');
+      // Even a permissive provider contract cannot grant opaque account or file arguments.
+      inputParameters = { type: 'object', additionalProperties: true };
+      for (const aliases of [
+        { file: 'c:/private/file' }, { fileUpload: 'https://example.test/a' },
+        { attachment_id: 'fabricated' }, { attachmentIds: [] }, { s3key: 'fabricated' },
+        { userId: 'other@example.test' }, { account: 'other@example.test' },
+        { mailbox: 'other@example.test' }, { auth_config: 'other' }, { from_email: 'other@example.test' },
+        { extra_recipients: [{ email: 'other@example.test', userId: 'other' }] },
+        { body: { content: 'Fixture', attachment: { s3key: 'fabricated' } } }
+      ]) expect((await run({ ...args, ...aliases })).statusCode).toBeGreaterThanOrEqual(400);
+      expect(execute).toHaveBeenCalledOnce();
+      const threading = tool === 'GMAIL_CREATE_EMAIL_DRAFT' ? { thread_id:'fixture-thread',timezone:'Asia/Kolkata' }
+        : { include_signature: true };
+      inputParameters = { ...fixtureGmailWriteSchema(), properties: { ...fixtureGmailWriteSchema().properties,
+        ...Object.fromEntries(Object.keys(threading).map(key => [key, { type: typeof threading[key] }])) } };
+      expect((await run({ ...args, ...threading })).statusCode).toBe(200);
+      expect(execute).toHaveBeenLastCalledWith(tool, { ...args, ...threading },
+        { account: 'ca_fixture' }, expect.objectContaining({ maxRetries: 0 }));
       inputParameters = fixtureGmailWriteSchema();
       version = 'latest';
       expect((await run(args)).json().code).toBe('COMPOSIO_ACTION_REJECTED');
-      expect(execute).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledTimes(2);
     } finally { await app.close(); }
   });
   it('rejects unsupported, cyclic, external and excessive refs rather than returning weakened schemas', async () => {
@@ -712,6 +732,20 @@ describe('Composio routes', () => {
     expect(normalize(schema({ $ref: '#/$defs/D0' }, defs)).schemaStatus).toBe('too_large');
     expect(normalize(schema({ anyOf: Array.from({length:120}, () => ({ $ref: '#/$defs/A' })) },
       { A: { type: 'string', enum: ['a'.repeat(500)] } })).schemaStatus).toBe('too_large');
+    const withFile = fixtureGmailWriteSchema();
+    // Allowed only under the literal optional properties.attachment subtree.
+    expect(normalize({ ...withFile, properties:{...withFile.properties,
+      attachment:{ anyOf:[{ $ref:'#/$defs/File',file_uploadable:true },{type:'null'}] } } }).schemaStatus).toBe('available');
+    for (const input of [
+      { ...withFile, required:[...withFile.required,'attachment'] },
+      { ...withFile, file_uploadable:true },
+      { ...withFile, properties:{...withFile.properties, body:{type:'string',file_uploadable:true}} },
+      { ...withFile, properties:{...withFile.properties, body:{ $ref:'#/$defs/File' }} },
+      { ...withFile, properties:{...withFile.properties, attachmentAlias:{ $ref:'#/$defs/File' }} },
+      { ...withFile, properties:{...withFile.properties, extra_recipients:{ type:'array',items:{ $ref:'#/$defs/File' } }} },
+      { ...withFile, patternProperties:{attachment:{ $ref:'#/$defs/File' }} },
+      { ...withFile, additionalProperties:{ $ref:'#/$defs/File' } }
+    ]) expect(normalize(input)).toEqual({tool,schemaStatus:'unsupported'});
     expect(normalize({ type:'object', properties:{ value:{ $ref:'#/definitions/Old' } },
       definitions:{ Old:{ type:'string',minLength:2 } } }).inputSchema).toEqual({ type:'object',properties:{value:{type:'string',minLength:2}} });
   });

@@ -14,14 +14,28 @@ import { createCatalogueCache } from './composioCatalogueCache.js';
 // These critical Gmail operations are still subject to the existing desktop
 // review flow. A fresh schema is independently enforced before provider dispatch.
 const gmailReviewedWrites = new Set(['GMAIL_CREATE_EMAIL_DRAFT', 'GMAIL_SEND_EMAIL']);
+// Public provider descriptors for these two text-only actions. Unknown aliases,
+// opaque nested structures and future fields need an explicit safety review
+// instead of trusting an accidentally permissive provider schema.
+const gmailCommonFields = ['recipient_email', 'extra_recipients', 'cc', 'bcc',
+  'body', 'subject', 'is_html', 'user_id', 'attachment'];
+const gmailReviewedFields = {
+  GMAIL_CREATE_EMAIL_DRAFT: new Set([...gmailCommonFields, 'timezone', 'thread_id']),
+  GMAIL_SEND_EMAIL: new Set([...gmailCommonFields, 'include_signature', 'from_email']),
+};
 function validGmailWriteInput(tool, metadata, args) {
   if (metadata?.toolkit?.slug !== 'gmail' || typeof metadata.version !== 'string' ||
       !/^[A-Za-z0-9._:-]{1,80}$/.test(metadata.version) || metadata.version.toLowerCase() === 'latest') return false;
   // No trusted attachment staging exists for these actions. Never accept a path,
   // remote URL, provider file identifier or mailbox override as a shortcut.
-  if ((Object.hasOwn(args, 'attachment') && args.attachment !== null) ||
-      Object.hasOwn(args, 'attachments') ||
-      (Object.hasOwn(args, 'user_id') && args.user_id !== 'me')) return false;
+  for (const [key, value] of Object.entries(args)) {
+    if (!gmailReviewedFields[tool].has(key) ||
+        ((key === 'attachment' || key === 'from_email') && value !== null) ||
+        (key === 'user_id' && value !== 'me')) return false;
+    // Text-only fields cannot carry arbitrary objects or nested account/file selectors.
+    if (value !== null && typeof value !== 'string' && typeof value !== 'boolean' &&
+        !(Array.isArray(value) && value.every(item => typeof item === 'string'))) return false;
+  }
   const { schemaStatus, inputSchema } = exactComposioSchema(tool, metadata);
   if (schemaStatus !== 'available' || Buffer.byteLength(JSON.stringify(args)) > 8_000) return false;
   try {
