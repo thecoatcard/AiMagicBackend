@@ -796,6 +796,9 @@ export async function composioRoutes(fastify, { client: injectedClient,
       if (typeof freshSession.proxyExecute !== 'function') {
         return reply.code(503).send({ error: 'GitHub repository summary is unavailable', code: 'COMPOSIO_UNAVAILABLE' });
       }
+      if (!validSchemaProof(proof, owner, GITHUB_REPO_LIST)) {
+        return reply.code(428).send({ error: 'The repository list discovery expired.', code: 'COMPOSIO_SCHEMA_DISCOVERY_REQUIRED' });
+      }
       const result = await freshSession.proxyExecute({
         toolkit: 'github', endpoint: 'https://api.github.com/user/repos', method: 'GET',
         parameters: [

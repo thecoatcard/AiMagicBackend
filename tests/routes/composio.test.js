@@ -352,9 +352,9 @@ describe('Composio routes', () => {
       connection: { isActive: true, connectedAccount: { id: 'fixture-github', status: 'ACTIVE' } } }] }));
     const session = { sessionId: 'fixed-github',config:{user_id:'aimagic_aaaaaaaaaaaaaaaaaaaaaaaa',instant:false,multi_account:{enable:false}},proxyExecute, execute, toolkits: toolbox,
       search: async () => ({ success: true, results: [{ primaryToolSlugs: [tool] }] }) };
-    let extraGithub=false;const ownedGithub={id:'fixture-github',toolkit:{slug:'github'},status:'ACTIVE',isDisabled:false,experimental:{accountType:'PRIVATE'}};
+    let extraGithub=false,listCalls=0,expireAtCall=Infinity,deadline=0,clockSpy;const ownedGithub={id:'fixture-github',toolkit:{slug:'github'},status:'ACTIVE',isDisabled:false,experimental:{accountType:'PRIVATE'}};
     const githubSession=owner=>({...session,sessionId:'fixed-github-'+owner,config:{...session.config,user_id:owner}});
-    const app = await appFor({ create:async owner=>githubSession(owner),use:async id=>githubSession(id.slice('fixed-github-'.length)),connectedAccounts:{list:async()=>({items:extraGithub?[ownedGithub,{...ownedGithub,id:'second-github'}]:[ownedGithub],nextCursor:null})},
+    const app = await appFor({ create:async owner=>githubSession(owner),use:async id=>githubSession(id.slice('fixed-github-'.length)),connectedAccounts:{list:async()=>{listCalls++;if(listCalls===expireAtCall)clockSpy=vi.spyOn(Date,'now').mockReturnValue(deadline);return {items:extraGithub?[ownedGithub,{...ownedGithub,id:'second-github'}]:[ownedGithub],nextCursor:null};}},
       tools: { getRawComposioToolBySlug: async () => ({ slug: tool, inputParameters: { type: 'object' } }) } });
     const url = '/v1/composio/github-repository-summary';
     try {
@@ -375,6 +375,8 @@ describe('Composio routes', () => {
         parameters: expect.arrayContaining([{ in: 'query', name: 'per_page', value: 30 }]),
       }), expect.objectContaining({ maxRetries: 0 }));
       extraGithub=true;const ambiguous=await app.inject({url,headers});expect(ambiguous.statusCode).toBe(428);expect(ambiguous.json().code).toBe('COMPOSIO_READ_TARGET_UNSUPPORTED');expect(proxyExecute).toHaveBeenCalledOnce();extraGithub=false;
+      deadline=Number(headers['x-composio-schema-proof'].split('.')[0])+1;expireAtCall=listCalls+3;
+      try{const expired=await app.inject({url,headers});expect(expired.statusCode).toBe(428);expect(expired.json().code).toBe('COMPOSIO_SCHEMA_DISCOVERY_REQUIRED');expect(proxyExecute).toHaveBeenCalledOnce();expect(clockSpy).toBeDefined();}finally{clockSpy?.mockRestore();expireAtCall=Infinity;}
       toolbox.mockResolvedValueOnce({ items: [] });
       expect((await app.inject({ url, headers })).statusCode).toBe(409);
       expect(proxyExecute).toHaveBeenCalledOnce();
