@@ -703,7 +703,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
       if(owner!==principal.owner)return reply.code(403).send({error:'Connected-app ownership could not be verified.',code:'COMPOSIO_ACCOUNT_SCOPE_MISMATCH'});
       const toolkit=body.toolkit, proof=await resolveVerifiedConnection({sdk:injectedClient??composio(),session,owner,toolkit});
       const started=Date.now();
-      const result=await connectionAttemptCapability.broker.start({principal,toolkit,proof,clientRequestId:body.clientRequestId,
+      const result=await connectionAttemptCapability.broker.start({principal,toolkit,proof,clientRequestId:body.clientRequestId,reauthorize:()=>attemptPrincipal(request),
         authorize:async()=>{
           const link=await session.authorize(toolkit,{experimental:{accountType:'PRIVATE'}},{signal:AbortSignal.timeout(10000),maxRetries:0});
           try{connectShadow?.requested({owner,toolkit,receipt:link,verdict:'issued'});}catch{}
@@ -716,7 +716,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
         let registered=false;
         try{registered=await connectionAttemptCapability.registerCallback({principal,toolkit,attemptId:publicResult.attemptId,nonce:callbackNonce,expiresAt:publicResult.expiresAt})===true;}catch{}
         const handoff=await connectionAttemptCapability.broker.confirmHandoff({principal,toolkit,
-          attemptId:publicResult.attemptId,nonce:callbackNonce,registered}).catch(()=>({state:'unknown'}));
+          attemptId:publicResult.attemptId,nonce:callbackNonce,registered,reauthorize:()=>attemptPrincipal(request)}).catch(()=>({state:'unknown'}));
         if(!registered||handoff.state!=='callback_ready'){
           const {redirectUrl,...safe}=publicResult;
           return reply.code(503).send({...safe,state:'callback_registration_unconfirmed',code:'COMPOSIO_CONNECTION_VERIFIER_REQUIRED'});

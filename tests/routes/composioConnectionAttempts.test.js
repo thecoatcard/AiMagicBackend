@@ -9,6 +9,8 @@ const accountId='abcdefabcdefabcdefabcdef', owner='aimagic_'+accountId;
 const installationId='fixture-installation-1';
 const principal={owner,accountId,installationId,sessionEpoch:installationId,product:'flow'};
 const toolkit='gmail', sessionId='trs_fixture', sessionPolicyFingerprint='a'.repeat(64);
+const reauthorize=async()=>principal;
+const reauthorizeBrowser=async()=>({principal,verifiedBrowserAccountId:principal.accountId});
 const disconnected={status:'disconnected',owner,toolkit,sessionId,sessionPolicyFingerprint};
 const active={...disconnected,status:'connected',accountId:'ca_fixture',connectionRevision:'2026-12-24T00:00:00.000Z'};
 const link={id:'ca_fixture',redirectUrl:'https://connect.composio.dev/link/fixture',status:'INITIATED'};
@@ -19,7 +21,7 @@ describe.skipIf(!loopback)('durable owner-specific connection attempts with disp
   beforeAll(async()=>{client=await MongoClient.connect(mongoUrl);db=client.db(dbName);collection=db.collection('attempts');});
   afterAll(async()=>{if(dbName.startsWith('flow_composio_attempt_test_'))await db?.dropDatabase();await client?.close();});
   beforeEach(async()=>{await collection.deleteMany({});clock=Date.now();broker=createConnectionAttemptBroker({collection,secret,now:()=>clock});});
-  const input=(more={})=>({principal,toolkit,proof:disconnected,clientRequestId:randomUUID(),...more});
+  const input=(more={})=>({principal,toolkit,proof:disconnected,clientRequestId:randomUUID(),reauthorize,...more});
   it('fences two replicas and two installations before issuing one provider link',async()=>{
     const other=createConnectionAttemptBroker({collection,secret,now:()=>clock});
     const authorize=vi.fn(async()=>link);
@@ -34,7 +36,7 @@ describe.skipIf(!loopback)('durable owner-specific connection attempts with disp
     expect(JSON.stringify(stored)).not.toContain(link.redirectUrl);
     expect(JSON.stringify(stored)).not.toContain(issued.callbackNonce);
     const stranger={...principal,installationId:'fixture-installation-2',sessionEpoch:'fixture-installation-2'};
-    expect(await other.start({...input({principal:stranger}),authorize})).toEqual({state:'busy'});
+    expect(await other.start({...input({principal:stranger,reauthorize:async()=>stranger}),authorize})).toEqual({state:'busy'});
     expect(await other.status({principal:stranger,toolkit,attemptId:issued.attemptId})).toEqual({state:'not_found'});
     expect(authorize).toHaveBeenCalledOnce();
   });
@@ -51,10 +53,10 @@ describe.skipIf(!loopback)('durable owner-specific connection attempts with disp
   });
   it('requires same owner, install, nonce, session evidence and exact account; callback consumed once',async()=>{
     const result=await broker.start({...input(),authorize:async()=>link});
-    expect((await broker.confirmHandoff({principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,registered:true})).state).toBe('callback_ready');
+    expect((await broker.confirmHandoff({principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,registered:true,reauthorize})).state).toBe('callback_ready');
     const verify=vi.fn(async()=>active);
     const activate=vi.fn(async()=>({accountId:'ca_fixture',toolkit}));
-    const callback={principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,proof:disconnected,activate,verify};
+    const callback={principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,proof:disconnected,activate,verify,reauthorize:reauthorizeBrowser};
     for(const bad of [{...callback,nonce:'wrong'},{...callback,principal:{...principal,installationId:'other',sessionEpoch:'other'}},
       {...callback,proof:{...disconnected,sessionId:'other'}}]){
       expect((await broker.completeCallback(bad)).state).toBe('not_found');
@@ -70,10 +72,10 @@ describe.skipIf(!loopback)('durable owner-specific connection attempts with disp
   });
   it('unverified wrong provider account and callback outcome stay unknown without repeat',async()=>{
     const result=await broker.start({...input(),authorize:async()=>link});
-    expect((await broker.confirmHandoff({principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,registered:true})).state).toBe('callback_ready');
+    expect((await broker.confirmHandoff({principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,registered:true,reauthorize})).state).toBe('callback_ready');
     const activate=vi.fn(async()=>({accountId:'ca_other',toolkit}));
     const verify=vi.fn(async()=>active);
-    const callback={principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,proof:disconnected,activate,verify};
+    const callback={principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,proof:disconnected,activate,verify,reauthorize:reauthorizeBrowser};
     expect((await broker.completeCallback(callback)).state).toBe('unknown');
     expect((await broker.completeCallback(callback)).state).toBe('unknown');
     expect(activate).toHaveBeenCalledOnce();expect(verify).not.toHaveBeenCalled();
@@ -95,7 +97,7 @@ describe.skipIf(!loopback)('durable owner-specific connection attempts with disp
     const req=input(),authorize=vi.fn(async()=>link);
     const result=await broker.start({...req,authorize});
     const activate=vi.fn(async()=>({accountId:'ca_fixture',toolkit}));
-    const callback={principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,proof:disconnected,activate,verify:async()=>active};
+    const callback={principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,proof:disconnected,activate,verify:async()=>active,reauthorize:reauthorizeBrowser};
     expect((await broker.completeCallback(callback)).state).toBe('link_issued'); // no handoff registered
     expect(activate).not.toHaveBeenCalled();
     expect((await broker.confirmHandoff({...callback,registered:false})).state).toBe('unknown');
@@ -103,14 +105,61 @@ describe.skipIf(!loopback)('durable owner-specific connection attempts with disp
     expect((await broker.start({...req,authorize})).state).toBe('unknown');
     expect(authorize).toHaveBeenCalledOnce();expect(activate).not.toHaveBeenCalled();
   });
-  it('provider-verified exact inactive account closes attempt; new consent may start another',async()=>{
+  it('only a fresh positively terminal provider result closes exact attempt; stale, reversible and foreign rows stay fenced',async()=>{
     const authorize=vi.fn(async()=>link);
     const result=await broker.start({...input(),authorize});
-    const close={principal,toolkit,attemptId:result.attemptId,proof:{...disconnected,accountId:'ca_fixture',connectionRevision:'2026-12-24T00:00:00.000Z'}};
-    expect((await broker.closeVerified({...close,proof:{...close.proof,accountId:'ca_other'}})).state).toBe('not_found');
-    expect((await broker.closeVerified(close)).state).toBe('closed_verified');
+    const close={principal,toolkit,attemptId:result.attemptId,reauthorize};
+    clock+=1; // provider terminal revision must positively postdate issuance
+    const terminal=()=>({...disconnected,accountId:'ca_fixture',providerStatus:'EXPIRED',
+      connectionRevision:new Date(clock).toISOString(),observedAt:clock});
+    for(const bad of [{...terminal(),accountId:'ca_other'},{...terminal(),providerStatus:'INACTIVE'},
+      {...terminal(),connectionRevision:new Date(clock-1).toISOString()},
+      {...terminal(),connectionRevision:new Date(clock-60000).toISOString()},{...terminal(),observedAt:clock-1}]){
+      expect((await broker.closeVerified({...close,resolveTerminal:async()=>bad})).state).toBe('not_found');
+    }
+    expect((await broker.start({...input(),authorize})).state).toBe('busy');
+    const resolver=vi.fn(async()=>terminal());
+    expect((await broker.closeVerified({...close,resolveTerminal:resolver})).state).toBe('closed_verified');
+    expect(resolver).toHaveBeenCalledExactlyOnceWith({toolkit,expectedAccountId:'ca_fixture'});
     expect((await broker.start({...input(),authorize})).state).toBe('link_issued');
     expect(authorize).toHaveBeenCalledTimes(2);
+  });
+  it('revoked/changed installation during durable link claim proves not-run, never calls provider',async()=>{
+    const authorize=vi.fn(async()=>link),fresh=vi.fn().mockResolvedValueOnce(principal).mockResolvedValueOnce(null);
+    const req=input({reauthorize:fresh});
+    expect((await broker.start({...req,authorize})).state).toBe('not_run');
+    expect(authorize).not.toHaveBeenCalled();
+    const status=await collection.findOne({});expect(status.reason).toBe('principal_unverified_before_dispatch');
+    // Another explicit, newly verified attempt is allowed after proven not-run.
+    expect((await broker.start({...input(),authorize})).state).toBe('link_issued');
+    expect(authorize).toHaveBeenCalledOnce();
+  });
+  it('expiry crossing a delayed Mongo link claim prevents provider dispatch',async()=>{
+    const proxy={findOne:(...a)=>collection.findOne(...a),insertOne:(...a)=>collection.insertOne(...a),
+      replaceOne:(...a)=>collection.replaceOne(...a),
+      updateOne:async(...a)=>{const result=await collection.updateOne(...a);if(a[1].$set.state==='link_requested')clock+=11*60_000;return result;}};
+    const delayed=createConnectionAttemptBroker({collection:proxy,secret,now:()=>clock}),authorize=vi.fn(async()=>link);
+    expect((await delayed.start({...input(),authorize})).state).toBe('not_run');
+    expect(authorize).not.toHaveBeenCalled();
+  });
+  it('expiry crossing delayed callback claim and revoked browser/installation never activate provider',async()=>{
+    const result=await broker.start({...input(),authorize:async()=>link});
+    expect((await broker.confirmHandoff({principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,registered:true,reauthorize})).state).toBe('callback_ready');
+    const activate=vi.fn(async()=>({accountId:'ca_fixture',toolkit})),verify=vi.fn(async()=>active);
+    const callback={principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,proof:disconnected,activate,verify};
+    expect((await broker.completeCallback({...callback,reauthorize:async()=>({principal,verifiedBrowserAccountId:'wrong'})})).state).toBe('not_found');
+    const fresh=vi.fn().mockResolvedValueOnce({principal,verifiedBrowserAccountId:principal.accountId}).mockResolvedValueOnce(null);
+    expect((await broker.completeCallback({...callback,reauthorize:fresh})).state).toBe('callback_not_run');
+    expect(activate).not.toHaveBeenCalled();expect(verify).not.toHaveBeenCalled();
+    expect((await broker.start({...input(),authorize:async()=>link})).state).toBe('busy');
+    await collection.deleteMany({});
+    const next=await broker.start({...input(),authorize:async()=>link});
+    await broker.confirmHandoff({principal,toolkit,attemptId:next.attemptId,nonce:next.callbackNonce,registered:true,reauthorize});
+    const proxy={findOne:(...a)=>collection.findOne(...a),
+      updateOne:async(...a)=>{const result=await collection.updateOne(...a);if(a[1].$set.state==='callback_processing')clock+=11*60_000;return result;}};
+    const delayed=createConnectionAttemptBroker({collection:proxy,secret,now:()=>clock});
+    expect((await delayed.completeCallback({...callback,attemptId:next.attemptId,nonce:next.callbackNonce,reauthorize:reauthorizeBrowser})).state).toBe('callback_not_run');
+    expect(activate).not.toHaveBeenCalled();expect(verify).not.toHaveBeenCalled();
   });
   it('no new OAuth for already-connected, unknown, foreign or malformed proof',async()=>{
     const authorize=vi.fn(async()=>link);
@@ -123,10 +172,10 @@ describe.skipIf(!loopback)('durable owner-specific connection attempts with disp
   });
   it('expired callback cannot dispatch; no automatic new link on elapsed time',async()=>{
     const result=await broker.start({...input(),authorize:async()=>link});
-    expect((await broker.confirmHandoff({principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,registered:true})).state).toBe('callback_ready');
+    expect((await broker.confirmHandoff({principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,registered:true,reauthorize})).state).toBe('callback_ready');
     clock+=11*60_000;
     const activate=vi.fn(async()=>({accountId:'ca_fixture',toolkit}));
-    expect((await broker.completeCallback({principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,proof:disconnected,activate,verify:async()=>active})).state).toBe('expired_unconfirmed');
+    expect((await broker.completeCallback({principal,toolkit,attemptId:result.attemptId,nonce:result.callbackNonce,proof:disconnected,activate,verify:async()=>active,reauthorize:reauthorizeBrowser})).state).toBe('expired_unconfirmed');
     expect(activate).not.toHaveBeenCalled();
     const authorize=vi.fn(async()=>link);
     expect((await broker.start({...input(),authorize})).state).toBe('busy');

@@ -390,7 +390,7 @@ describe('Composio routes', () => {
       expect(session.authorize).not.toHaveBeenCalled();
     }finally{await unstaged.close();}
     const attemptId=randomUUID(),nonce='synthetic-callback-nonce',claimRef='fixture-ref';
-    const broker={start:vi.fn(async({authorize})=>{const link=await authorize();return {state:'link_issued',attemptId,claimRef,
+    const broker={start:vi.fn(async({authorize,reauthorize})=>{expect((await reauthorize()).accountId).toBe(id);const link=await authorize();return {state:'link_issued',attemptId,claimRef,
       redirectUrl:link.redirectUrl,callbackNonce:nonce,expiresAt:'2026-12-24T00:00:00Z'};}),
       status:vi.fn(async()=>({state:'callback_ready',attemptId,claimRef})),
       confirmHandoff:vi.fn(async({registered})=>({state:registered?'callback_ready':'unknown'}))};

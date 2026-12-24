@@ -14,7 +14,7 @@ describe('canonical private connection evidence',()=>{
   it('returns immutable exact owner/session/account evidence and never retains credential data',async()=>{
     const f=fixture({account:{...row,state:{private:'synthetic-secret'}}});
     const result=await resolveVerifiedConnection(f);
-    expect(result).toMatchObject({status:'connected',owner,sessionId:'trs_fixture',toolkit,accountId,connectionRevision:new Date(row.updatedAt).toISOString()});
+    expect(result).toMatchObject({status:'connected',owner,sessionId:'trs_fixture',toolkit,accountId,connectionRevision:row.updatedAt});
     expect(result.sessionPolicyFingerprint).toMatch(/^[a-f0-9]{64}$/);
     expect(Object.isFrozen(result)).toBe(true);
     expect(JSON.stringify(result)).not.toContain('synthetic-secret');
@@ -31,6 +31,9 @@ describe('canonical private connection evidence',()=>{
   });
   it('allows strict active reads but never mutation without a real consistent provider revision',async()=>{
     expect(hasMutationConnectionProof(await resolveVerifiedConnection(fixture()))).toBe(true);
+    const precise='2026-12-24T00:00:00.123456Z';
+    expect((await resolveVerifiedConnection(fixture({account:{...row,updatedAt:precise,updated_at:precise}}))).connectionRevision).toBe(precise);
+    expect((await resolveVerifiedConnection(fixture({account:{...row,updatedAt:precise,updated_at:'2026-12-24T00:00:00.123457Z'}}))).connectionRevision).toBeNull();
     for(const account of [{...row,updatedAt:undefined},{...row,updatedAt:'not-a-date'},
       {...row,updated_at:'2026-01-01T00:00:00Z'}]){
       const proof=await resolveVerifiedConnection(fixture({account}));

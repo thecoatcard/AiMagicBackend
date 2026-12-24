@@ -104,9 +104,11 @@ function fingerprint(session) {
   return createHash('sha256').update(JSON.stringify([session.configVersion??null,canonical(session.config)])).digest('hex');
 }
 function revision(value){
-  if(typeof value!=='string'||value.length>80||!/^\d{4}-\d{2}-\d{2}T/.test(value))return null;
-  const time=Date.parse(value);
-  return Number.isFinite(time)?new Date(time).toISOString():null;
+  if(typeof value!=='string'||value.length>80||
+     !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value))return null;
+  // Preserve the provider's exact revision string, including sub-millisecond
+  // precision. Normalization via Date#toISOString would collapse revisions.
+  return Number.isFinite(Date.parse(value))?value:null;
 }
 // Mutation preparation requires an actual stable provider revision. Read-only
 // clients may still use a verified active account if the provider omits it.
@@ -145,7 +147,7 @@ async function listProofs(sdk,owner,items,signal,activeOnly){
         const updated=revision(row.updatedAt);
         // Contradictory raw/camel revision cannot authorize a mutation.
         const exactRevision=row.updated_at===undefined||revision(row.updated_at)===updated?updated:null;
-        proofs.set(row.id,{revision:exactRevision});
+        proofs.set(row.id,{revision:exactRevision,providerStatus:row.status,observedAt:Date.now()});
       }
       seenIds.add(row.id);
     }
@@ -193,7 +195,8 @@ async function resolveVerifiedConnections({sdk,session,owner,items,signal:outerS
     for(const {item,state,accountId} of group){
       if(!proof.has(accountId))continue;
       result.set(item.slug,immutable({status:state,owner,sessionId,toolkit:item.slug,accountId,
-        connectionRevision:proof.get(accountId).revision,sessionPolicyFingerprint}));
+        connectionRevision:proof.get(accountId).revision,providerStatus:proof.get(accountId).providerStatus,
+        observedAt:proof.get(accountId).observedAt,sessionPolicyFingerprint}));
     }
   }
   for(const slug of duplicates)result.set(slug,unknown());
