@@ -239,9 +239,11 @@ export async function validateInstallationAccessToken(token) {
     if (!isActiveUser(user) || !credentialMatchesAccount(receipt.accountId, user)) {
       return { valid: false, reason: 'account_unavailable' };
     }
+    const resolvedAccountId = credentialAccountId(user);
     const result = {
       valid: true, email: user.email, role: user.role ?? 'user', plan: user.plan ?? 'free',
       product: receipt.product, installationId: receipt.installationId,
+      ...(resolvedAccountId && { accountId: resolvedAccountId }),
     };
     if (shared && origin === 'db') {
       void Promise.resolve().then(() => getRedis().set(sharedKey, JSON.stringify(receipt), 'EX', SHARED_AUTH_TTL_SECONDS)).catch(() => {});

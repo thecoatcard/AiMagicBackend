@@ -24,6 +24,11 @@ function publicLimits(profile) {
   return {
     max_input_bytes: profile.maxInputBytes,
     max_output_tokens: profile.maxOutputTokens,
+    // The public profile limit is an upper bound, not a reservation or a
+    // guarantee of available slots. Admission remains authoritative.
+    ...(profile.kind === 'stream' && Number.isInteger(profile.limits?.concurrent) && profile.limits.concurrent > 0 && {
+      max_concurrent_requests: profile.limits.concurrent,
+    }),
     ...(profile.context && {
       max_history_turns: profile.context.maxHistoryTurns,
       max_attachments: profile.context.maxAttachments,

@@ -1,5 +1,6 @@
 import Ajv from 'ajv';
-import { FLOW_SCHEDULED_NEWS_SCOPE, researchScheduledIndiaNews } from './flowScheduledNews.js';
+import { researchScheduledIndiaNews, researchScheduledTopicNews } from './flowScheduledNews.js';
+import { SCHEDULED_JOB_EMAIL_SCOPE, validatedCloudScope } from './flowScheduledCapabilities.js';
 import { getDb } from '../db/client.js';
 import { getUser } from '../db/users.js';
 import { exactComposioSchema } from '../routes/composioDiscovery.js';
@@ -8,10 +9,7 @@ import { composio, assertPrivateSession, exactToolkit, toolkitConnectionState,
 
 // Cloud automations have an independent, explicit consent boundary. This is a
 // deliberately narrow deterministic reader, not an unattended chat/tool router.
-export const FLOW_SCHEDULED_GMAIL_SCOPE = Object.freeze({
-  kind: 'cloud_read', app: 'gmail', operation: 'check_job_application_emails',
-  query: 'newer_than:1d {subject:application subject:interview subject:assessment subject:recruiter}', limit: 25,
-});
+export const FLOW_SCHEDULED_GMAIL_SCOPE = SCHEDULED_JOB_EMAIL_SCOPE;
 const FETCH_TOOL = 'GMAIL_FETCH_EMAILS';
 const OWNER_ID = /^[a-f0-9]{24}$/;
 const CONNECTION_ID = /^[A-Za-z0-9_-]{1,256}$/;
@@ -33,10 +31,7 @@ const unavailable = () => fault('FLOW_SCHEDULED_UNAVAILABLE',
 const reviewRequired = () => fault('FLOW_SCHEDULED_REVIEW_REQUIRED',
   'This scheduled task cannot run unattended. Use the app to review the action. No mail was changed.');
 
-function isExactScope(scope,expected=FLOW_SCHEDULED_GMAIL_SCOPE) {
-  return plain(scope) && Object.keys(scope).length === Object.keys(expected).length
-    && Object.entries(expected).every(([key,value]) => own(scope,key) && scope[key] === value);
-}
+const validGmailScope=scope=>validatedCloudScope(scope)?.app==='gmail';
 function validOwner(accountId,email) {
   return typeof accountId === 'string' && OWNER_ID.test(accountId)
     && typeof email === 'string' && email.length <= 320 && email === email.toLowerCase().trim()
@@ -47,7 +42,7 @@ function checkAbort(signal) {
 }
 function validateScopedTask(task) {
   if (!task || !validOwner(task.accountId,task.accountEmail)) throw connectionRequired();
-  if (!isExactScope(task.scope)) throw reviewRequired();
+  if (!validGmailScope(task.scope)) throw reviewRequired();
   // Never silently select a replacement mailbox when a scheduled task was
   // authorized against a different connection or an old record lacks binding.
   if (typeof task.connectionId !== 'string' || !CONNECTION_ID.test(task.connectionId)) throw connectionRequired();
@@ -104,7 +99,8 @@ async function solePrivateGmail(sdk, owner, selected, signal) {
 function concreteVersion(value) {
   return typeof value==='string'&&/^[A-Za-z0-9._:-]{1,80}$/.test(value)&&value.toLowerCase()!=='latest';
 }
-function metadataOnlyArgs(metadata) {
+function metadataOnlyArgs(metadata,scope) {
+  if(!validGmailScope(scope))throw reviewRequired();
   if(metadata?.slug!==FETCH_TOOL || metadata?.toolkit?.slug!=='gmail'||!concreteVersion(metadata.version)
       || !readOnlyMetadata(metadata,FETCH_TOOL))throw reviewRequired();
   const exact=exactComposioSchema(FETCH_TOOL,metadata);
@@ -112,7 +108,7 @@ function metadataOnlyArgs(metadata) {
   if(exact.schemaStatus!=='available'||!plain(schema?.properties))throw reviewRequired();
   // Public Composio metadata-only Gmail fetch uses these exact fields.
   // Do not omit a redaction control or substitute a different tool/schema.
-  const args={query:FLOW_SCHEDULED_GMAIL_SCOPE.query,max_results:FLOW_SCHEDULED_GMAIL_SCOPE.limit,include_payload:false,verbose:false};
+  const args={query:scope.query,max_results:scope.limit,include_payload:false,verbose:false};
   if(!Object.keys(args).every(key=>own(schema.properties,key)))throw reviewRequired();
   if(Array.isArray(schema.required) && schema.required.includes('user_id') && own(schema.properties,'user_id'))args.user_id='me';
   let valid;
@@ -124,7 +120,7 @@ function metadataOnlyArgs(metadata) {
   return args;
 }
 
-const MAX_SUMMARY_BYTES=1500;
+const MAX_SUMMARY_BYTES=1150;
 const MAX_DISPLAY_ROWS=6;
 function textField(value,limit) {
   if(typeof value!=='string')return '';
@@ -152,13 +148,14 @@ function classifySubject(subject) {
   if(/\b(?:application|recruit(?:ing|ment|er))\b/i.test(subject))return 'Application-related';
   return 'Other matched subject';
 }
-function summarizeMessages(data,now) {
-  if(!plain(data)||!Array.isArray(data.messages)||data.messages.length>FLOW_SCHEDULED_GMAIL_SCOPE.limit)
+function summarizeMessages(data,now,scope) {
+  const jobCheck=scope.operation===FLOW_SCHEDULED_GMAIL_SCOPE.operation;
+  if(!plain(data)||!Array.isArray(data.messages)||data.messages.length>scope.limit)
     throw fault('FLOW_SCHEDULED_RESULT_UNKNOWN','Gmail returned an unrecognized response. The result could not be confirmed.',{status:'unknown'});
   const count=data.messages.length;
   if(count===0) {
     if(typeof data.nextPageToken==='string'&&data.nextPageToken)throw fault('FLOW_SCHEDULED_RESULT_UNKNOWN','Gmail returned an incomplete result. No conclusion can be confirmed.',{status:'unknown'});
-    return 'No potentially relevant application, interview, assessment or recruiter email matched the authorized last-day subject filter. No other mail was checked.';
+    return jobCheck?'No potentially relevant application, interview, assessment or recruiter email matched the authorized last-day subject filter. No other mail was checked.':'No Gmail metadata matched the authorized last-day filter. No other mail was checked.';
   }
   const rows=[],seen=new Set();
   for(const item of data.messages) {
@@ -168,21 +165,30 @@ function summarizeMessages(data,now) {
     const id=typeof item.messageId==='string'&&/^[a-zA-Z0-9_-]{1,160}$/.test(item.messageId)?item.messageId:null;
     if(!id||seen.has(id))continue;
     seen.add(id);
+    if(!jobCheck){
+      const subjectRaw=typeof item.subject==='string'?item.subject.toLowerCase():'';
+      const senderRaw=typeof item.sender==='string'?item.sender.toLowerCase():'';
+      const addresses=senderRaw.match(/[a-z0-9.+_-]+@[a-z0-9.-]+\.[a-z]{2,24}/gi)||[];
+      const matches=scope.filter==='subject'?subjectRaw.includes(scope.value.toLowerCase()):addresses.length===1&&addresses[0]===scope.value.toLowerCase();
+      // The provider query and local metadata must agree; do not disclose rows
+      // outside the exact scope, even if the provider returns extras.
+      if(!matches)continue;
+    }
     const subject=textField(item.subject,110),date=safeDate(item.messageTimestamp,now),domain=senderDomain(item.sender);
     if(!subject||!date)continue;
-    const kind=classifySubject(subject);
+    const kind=jobCheck?classifySubject(subject):'Matched email';
     rows.push({subject,date,domain,kind});
   }
   rows.sort((a,b)=>(a.kind==='Possible interview or assessment'?0:1)-(b.kind==='Possible interview or assessment'?0:1)||b.date.localeCompare(a.date));
-  const summary=['Gmail matched '+count+' potentially relevant email'+(count===1?'':'s')+' in the authorized last-day subject filter. This is a subject-level check, not confirmation of an interview, company match, or deadline.'];
+  const summary=[jobCheck?'Gmail matched '+count+' potentially relevant email'+(count===1?'':'s')+' in the authorized last-day subject filter. This is a subject-level check, not confirmation of an interview, company match, or deadline.':'Gmail returned '+count+' email metadata row'+(count===1?'':'s')+'; '+rows.length+' verified within the authorized last-day filter. Metadata only.'];
   let shown=0;
   for(const row of rows.slice(0,MAX_DISPLAY_ROWS)) {
     const line='- '+row.kind+': '+row.subject+' — '+(row.domain?row.domain+', ':'')+row.date;
-    if(Buffer.byteLength(summary.join('\n')+'\n'+line)>MAX_SUMMARY_BYTES-180)break;
+    if(Buffer.byteLength(summary.join('\n')+'\n'+line)>MAX_SUMMARY_BYTES-260)break;
     summary.push(line);shown++;
   }
-  if(rows.length<count)summary.push('Some provider metadata was incomplete; inspect Gmail for details.');
-  if(rows.length>shown || data.nextPageToken || count===FLOW_SCHEDULED_GMAIL_SCOPE.limit)summary.push('Only a bounded first page and summary are shown; more matches may exist.');
+  if(rows.length<count)summary.push(jobCheck?'Some provider metadata was incomplete; inspect Gmail for details.':'Some provider metadata was incomplete or outside the requested filter and was omitted.');
+  if(rows.length>shown || data.nextPageToken || count===scope.limit)summary.push('Only a bounded first page and summary are shown; more matches may exist.');
   summary.push('No email bodies were requested and no messages were sent, changed, or marked read.');
   return summary.join('\n');
 }
@@ -228,14 +234,15 @@ export function createFlowScheduledExecutor({
     checkAbort(signal);
     return {owner,sdk,session,sessionId:saved.sessionId,db,connectionId};
   }
-  async function resolveFlowScheduledGmailConnection({accountId,accountEmail,signal}={}) {
+  async function resolveFlowScheduledGmailConnection({accountId,accountEmail,scope=FLOW_SCHEDULED_GMAIL_SCOPE,signal}={}) {
+    if(!validGmailScope(scope))throw reviewRequired();
     const timeout=AbortSignal.timeout(TIMEOUT_MS);
     const combined=signal?AbortSignal.any([signal,timeout]):timeout;
     const {connectionId,sdk}=await resolveConnection({accountId,accountEmail,signal:combined});
     if(typeof sdk.tools?.getRawComposioToolBySlug!=='function'||typeof sdk.tools?.execute!=='function')throw unavailable();
     // Creation verifies tool capability and schema only; it never reads mail.
     const metadata=await sdk.tools.getRawComposioToolBySlug(FETCH_TOOL,undefined,{signal:combined,maxRetries:0});
-    checkAbort(combined);metadataOnlyArgs(metadata);
+    checkAbort(combined);metadataOnlyArgs(metadata,scope);
     return {connectionId};
   }
   async function executeFlowScheduledRun({task,run,signal,assertLease}={}) {
@@ -244,14 +251,15 @@ export function createFlowScheduledExecutor({
     const combined=signal?AbortSignal.any([signal,timeout]):timeout;
     try {
       if(!enabled())throw fault('FLOW_SCHEDULED_DISABLED','Cloud scheduled tasks are disabled.');
-      if(isExactScope(task?.scope,FLOW_SCHEDULED_NEWS_SCOPE)){
+      const scope=validatedCloudScope(task?.scope);
+      if(scope?.app==='web'){
         if(!validOwner(task.accountId,task.accountEmail)||task.connectionId!=null)throw reviewRequired();
         await checkLease(assertLease,combined);
         const account=await getAccount(task.accountEmail);
         if(!account||account.status!=='active'||String(account._id)!==task.accountId||String(account.email).toLowerCase()!==task.accountEmail)throw reviewRequired();
         await checkLease(assertLease,combined);
         let result;
-        try{result=await researchScheduledIndiaNews({signal:combined,now:now(),fetchImpl});}
+        try{result=scope.operation==='india_daily_news'?await researchScheduledIndiaNews({signal:combined,now:now(),fetchImpl}):await researchScheduledTopicNews({scope,signal:combined,now:now(),fetchImpl});}
         catch{checkAbort(combined);result={status:'failed',summary:'The public news feeds could not be verified.',error:'FLOW_SCHEDULED_NEWS_UNAVAILABLE',retryable:true};}
         await checkLease(assertLease,combined);
         return result;
@@ -264,7 +272,7 @@ export function createFlowScheduledExecutor({
       if(typeof sdk.tools?.getRawComposioToolBySlug!=='function'||typeof sdk.tools?.execute!=='function')throw unavailable();
       await checkLease(assertLease,combined);
       const metadata=await sdk.tools.getRawComposioToolBySlug(FETCH_TOOL,undefined,{signal:combined,maxRetries:0});
-      const args=metadataOnlyArgs(metadata);
+      const args=metadataOnlyArgs(metadata,scope);
       // Recheck the saved binding, active account and a fresh provider session
       // after metadata retrieval. A disconnect, replacement or policy change
       // during verification must not reach the mailbox.
@@ -278,7 +286,7 @@ export function createFlowScheduledExecutor({
       if(outcome?.successful===false)return {status:'failed',summary:'Gmail rejected the scheduled read. No mail was changed.',error:'FLOW_SCHEDULED_READ_FAILED',retryable:false};
       if(outcome?.successful!==true||(outcome.resultType!==undefined&&outcome.resultType!=='completed'))
         return {status:'unknown',summary:'Gmail did not confirm the read result. Check the mailbox in the app.',error:'FLOW_SCHEDULED_RESULT_UNKNOWN',retryable:false};
-      return {status:'succeeded',summary:summarizeMessages(outcome.data,now()),retryable:false};
+      return {status:'succeeded',summary:summarizeMessages(outcome.data,now(),scope),retryable:false};
     }catch(error) {
       // Never return/log provider error bodies, account objects, arguments or
       // message content. Cancellation is a closed outcome without another read.

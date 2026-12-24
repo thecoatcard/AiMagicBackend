@@ -172,6 +172,9 @@ describe('flow_voice live profile', () => {
     expect(voice.live.config.systemInstruction).toMatch(/before a confirmed result/);
     expect(voice.live.config.systemInstruction).toMatch(/only the native functions actually declared/);
     expect(voice.live.config.systemInstruction).toMatch(/Do not call a tool solely to obtain a skill/);
+    expect(voice.live.config.systemInstruction).toMatch(/confirmed download or failure/);
+      expect(voice.live.config.systemInstruction).toMatch(/PDF, DOCX, PPTX, XLSX, CSV, TXT or JSON/);
+      expect(voice.live.config.systemInstruction).toMatch(/Never claim a job started or finished without a desktop receipt/);
     expect(voice.live.config.systemInstruction).toMatch(/direct the user to main Flow chat/);
     expect(Buffer.byteLength(JSON.stringify(voice.live.config),'utf8')).toBeLessThan(voice.live.limits.maxMessageBytes);
     expect(voice.live.config.speechConfig).toEqual({voiceConfig:{prebuiltVoiceConfig:{voiceName:'Kore'}}});

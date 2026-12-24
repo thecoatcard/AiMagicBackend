@@ -75,6 +75,7 @@ export async function authenticate(request, reply) {
       plan: result.plan,
       product: result.product,
       installationId: result.installationId,
+      ...(result.accountId && { accountId: result.accountId }),
       sessionVersion: 'v2',
     };
     return;

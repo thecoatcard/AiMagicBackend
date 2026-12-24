@@ -123,3 +123,23 @@ describe('scheduled cloud metadata-only Gmail reader',()=>{
     const h=setup();h.list.mockRejectedValue(new Error('private network transport issue'));const result=await h.run();expect(result.retryable).toBe(true);expect(h.execute).not.toHaveBeenCalled();
   });
 });
+
+describe('configurable Gmail scope worker',()=>{
+  it('enforces exact subject filter and suppresses provider rows outside scope',async()=>{
+    const {gmailMetadataScope}=await import('../../src/services/flowScheduledCapabilities.js');
+    const scope=gmailMetadataScope('subject','QA Report'), h=setup();
+    h.execute.mockResolvedValue({successful:true,data:{messages:[msg('1','QA Report complete'),msg('2','Unrelated confidential note')]}});
+    const res=await h.run({task:{...h.task,scope}});
+    expect(res.status).toBe('succeeded');
+    expect(h.execute).toHaveBeenCalledWith('GMAIL_FETCH_EMAILS',expect.objectContaining({arguments:{query:'newer_than:1d subject:"QA Report"',max_results:25,include_payload:false,verbose:false}}),expect.any(Object));
+    expect(res.summary).toContain('QA Report complete');
+    expect(res.summary).not.toContain('Unrelated confidential note');
+    expect(res.summary).toContain('1 verified');
+  });
+  it('rejects mutated query, expanded limit or invalid sender before dispatch',async()=>{
+    const {gmailMetadataScope}=await import('../../src/services/flowScheduledCapabilities.js');
+    for(const scope of [{...gmailMetadataScope('sender','alerts@example.test'),query:'in:anywhere'},{...gmailMetadataScope('subject','QA'),limit:26},{...gmailMetadataScope('sender','alerts@example.test'),value:'bad sender'}]){
+      const h=setup();expect((await h.run({task:{...h.task,scope}})).status).toBe('failed');expect(h.getAccount).not.toHaveBeenCalled();expect(h.execute).not.toHaveBeenCalled();
+    }
+  });
+});

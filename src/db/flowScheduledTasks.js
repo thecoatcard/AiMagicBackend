@@ -1,9 +1,10 @@
 import { createHash,randomUUID } from 'node:crypto';
 import { nextOccurrence,previewSchedule,invalid } from '../services/flowSchedule.js';
+import { validatedCloudScope } from '../services/flowScheduledCapabilities.js';
 const TERMINAL = new Set(['succeeded','failed','cancelled','unknown','handed_off']);
 const ACTIVE = new Set(['pending','queued','running','waiting_device']);
 const MAX_ATTEMPTS=2, LEASE_MS=90_000, DEVICE_LEASE_MS=120_000, HEARTBEAT_MS=90_000, DEVICE_WAIT_MS=24*3600_000;
-const SAFE_OPS=new Set(['check_job_application_emails','india_daily_news']);
+const safeCloudScope=scope=>Boolean(validatedCloudScope(scope));
 const hash = (...xs) => createHash('sha256').update(JSON.stringify(xs)).digest('hex');
 const ISO=v=>v instanceof Date?v.toISOString():v??null;
 const err=(statusCode,code,message)=>Object.assign(new Error(message),{statusCode,code});
@@ -82,7 +83,7 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     let connectionId,deviceInstallationId;
     if(p.scope.kind==='device')deviceInstallationId=await deviceBinding();
     if(p.scope.kind==='cloud_read'&&p.scope.app==='gmail'){
-      try{connectionId=(await verifyConnection?.({accountId:owner.accountId,accountEmail:owner.accountEmail,signal:AbortSignal.timeout(15_000)}))?.connectionId;}catch{}
+      try{connectionId=(await verifyConnection?.({accountId:owner.accountId,accountEmail:owner.accountEmail,scope:p.scope,signal:AbortSignal.timeout(15_000)}))?.connectionId;}catch{}
       if(typeof connectionId!=='string'||!connectionId||connectionId.length>250)throw err(409,'PRIVATE_CONNECTION_REQUIRED','Connect one personal Gmail account before scheduling this check.');
     }
     const t={_id:id,id,accountId:owner.accountId,accountEmail:owner.accountEmail,clientRequestId,payloadHash,rev:0,
@@ -153,6 +154,7 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
       if(t.status==='deleted')throw err(409,'TASK_DELETED','This schedule was deleted and cannot run.');
       if(t.status!=='active')throw err(409,'TASK_NOT_ACTIVE','Resume this task before running it.');
       if(t.activeRun)throw err(409,'TASK_IN_PROGRESS','This task already has an unfinished run.');
+      if(t.scope.kind==='cloud_read'&&!safeCloudScope(t.scope))throw invalid('This saved task scope is invalid. Review it before running.');
       const r=makeRun(t,'manual:'+clientRequestId,now(),now());
       const next=await replace(t,{activeRun:r});if(next)return cleanRun(r);
       t=await owned(accountId,id);
@@ -172,7 +174,7 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
         let nextRunAt;
         try {
           if(!(when instanceof Date)||!Number.isFinite(+when)||!t.scope||
-             !(t.scope.kind==='cloud_read'&&SAFE_OPS.has(t.scope.operation)||t.scope.kind==='device'&&['review_reminder','review_handoff'].includes(t.scope.operation)))throw invalid('Stored task could not be verified.');
+             !(t.scope.kind==='cloud_read'&&safeCloudScope(t.scope)||t.scope.kind==='device'&&['review_reminder','review_handoff'].includes(t.scope.operation)))throw invalid('Stored task could not be verified.');
           nextRunAt=nextOccurrence(t.schedule,t.timezone,time);
         }catch{
           const failed=makeRun({...t,scope:t.scope??{kind:'cloud_read'}},'invalid-schedule:'+String(when),time,time);
@@ -185,11 +187,15 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
       }
       if(!t.activeRun)continue;
       let r=t.activeRun;
+      if(['pending','queued'].includes(r.status)&&t.scope?.kind==='cloud_read'&&!safeCloudScope(t.scope)){
+        await replace(t,{status:'paused',nextRunAt:null,activeRun:finishRun(r,{status:'failed',summary:'This saved task scope is invalid. It was paused without running.',error:'Review the schedule before enabling it again.'},time)});
+        continue;
+      }
       if(r.status==='waiting_device'&&r.waitUntil<=time){
         await replace(t,{activeRun:finishRun(r,{status:'failed',summary:'No signed-in device reviewed this reminder before it expired.',error:'Device review expired.'},time)});continue;
       }
       if(r.status==='running'&&r.leaseUntil<=time){
-        if(t.scope.kind==='cloud_read'&&SAFE_OPS.has(t.scope.operation)&&r.attempt<MAX_ATTEMPTS&&t.status==='active'){
+        if(t.scope.kind==='cloud_read'&&safeCloudScope(t.scope)&&r.attempt<MAX_ATTEMPTS&&t.status==='active'){
           r={...r,status:'pending',availableAt:time,publishAfter:null,leaseToken:null,leaseUntil:null};
           t=await replace(t,{activeRun:r})||null;if(!t)continue;
         }else{await replace(t,{activeRun:finishRun(r,{status:'unknown',summary:'Execution lease expired; result was not confirmed.'},time)});continue;}
@@ -207,7 +213,7 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     // Retry that CAS conflict, but never claim a different run or epoch.
     for(let i=0;i<8;i++){
       const t=await tasks.findOne({_id:candidate.taskId},read),r=t?.activeRun,time=now();
-      if(!r||t.status!=='active'||t.scope.kind!=='cloud_read'||!SAFE_OPS.has(t.scope.operation)||r.id!==candidate.runId||r.epoch!==candidate.epoch||!['pending','queued'].includes(r.status)||r.availableAt>time||r.attempt>=MAX_ATTEMPTS)return null;
+      if(!r||t.status!=='active'||t.scope.kind!=='cloud_read'||!safeCloudScope(t.scope)||r.id!==candidate.runId||r.epoch!==candidate.epoch||!['pending','queued'].includes(r.status)||r.availableAt>time||r.attempt>=MAX_ATTEMPTS)return null;
       const changed=await replace(t,{activeRun:{...r,status:'running',attempt:r.attempt+1,epoch:r.epoch+1,leaseToken:randomUUID(),leaseUntil:new Date(+time+LEASE_MS)}});
       if(changed)return {task:changed,run:changed.activeRun};
     }
@@ -220,7 +226,7 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
       const r=t.activeRun,time=now();
       if(!r||r.id!==run.id||r.status!=='running'||r.epoch!==run.epoch||r.leaseToken!==run.leaseToken||r.leaseUntil<=time)return null;
       done=true;
-      if(outcome?.retryable===true&&outcome.status==='failed'&&t.scope.kind==='cloud_read'&&SAFE_OPS.has(t.scope.operation)&&r.attempt<MAX_ATTEMPTS&&t.status==='active')return {activeRun:{...r,status:'pending',availableAt:new Date(+time+30_000),publishAfter:null,leaseToken:null,leaseUntil:null}};
+      if(outcome?.retryable===true&&outcome.status==='failed'&&t.scope.kind==='cloud_read'&&safeCloudScope(t.scope)&&r.attempt<MAX_ATTEMPTS&&t.status==='active')return {activeRun:{...r,status:'pending',availableAt:new Date(+time+30_000),publishAfter:null,leaseToken:null,leaseUntil:null}};
       return {activeRun:finishRun(r,outcome,time)};
     });return done;
   }

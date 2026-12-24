@@ -5,7 +5,7 @@ const TRACK = 5 * 60_000;
 const MAX_TRACKED = 2000;
 const MAX_EVENTS = 100_000;
 const MIN = 30;
-const GOOD = new Set(['gmail', 'notion', 'github']);
+const GOOD = new Set(['gmail', 'notion', 'github', 'googledrive', 'googlesheets', 'googledocs', 'googlecalendar', 'slack', 'outlook']);
 const id = /^[A-Za-z0-9_-]{1,160}$/;
 
 export function createComposioConnectShadow({ now = Date.now, secret = randomBytes(32) } = {}) {

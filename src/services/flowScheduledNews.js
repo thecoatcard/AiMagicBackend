@@ -1,8 +1,7 @@
 // Only these fixed public feeds may be fetched by an unattended task. Feed
 // text is untrusted metadata, not instructions. No publisher pages are fetched.
-export const FLOW_SCHEDULED_NEWS_SCOPE = Object.freeze({
-  kind:'cloud_read',app:'web',operation:'india_daily_news',region:'IN',period:'today',limit:6,
-});
+import { SCHEDULED_INDIA_NEWS_SCOPE, validatedCloudScope } from './flowScheduledCapabilities.js';
+export const FLOW_SCHEDULED_NEWS_SCOPE = SCHEDULED_INDIA_NEWS_SCOPE;
 const topics=[
   ['Politics','India national politics parliament'],
   ['Policy','India government policy economy'],
@@ -10,7 +9,7 @@ const topics=[
 ];
 const endpoint='https://news.google.com/rss/search';
 const maxBytes=750*1024;
-const maxSummary=1500;
+const maxSummary=1150;
 const ist=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'});
 const day=ms=>ist.format(new Date(ms));
 const india=/\b(india|indian|delhi|mumbai|bengaluru|hyderabad|chennai|kolkata|parliament|lok sabha|rajya sabha|modi|bjp|congress|uttar pradesh|maharashtra|bihar|karnataka|kerala|gujarat|tamil nadu|punjab|rajasthan|assam|telangana|andhra pradesh|odisha|west bengal|jammu|kashmir|rbi|sebi|niti aayog)\b/i;
@@ -26,7 +25,7 @@ function articleLink(raw) {
     url.hash='';url.search='';return url.href;
   }catch{return null;}
 }
-function parse(xml,topic,now) {
+function parse(xml,topic,now,{publicationDay=day,relevant=title=>india.test(title)}={}) {
   if(!/<rss\b/i.test(xml)||/<!DOCTYPE|<!ENTITY/i.test(xml))return [];
   const rows=[];
   for(const item of xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)){
@@ -34,7 +33,7 @@ function parse(xml,topic,now) {
     let title=publicText(tag(content,'title'),180);
     if(publisher&&title.endsWith(' - '+publisher))title=title.slice(0,-publisher.length-3).trim();
     const published=Date.parse(xmlText(tag(content,'pubDate')));
-    if(!url||!publisher||title.length<24||!Number.isFinite(published)||published>now+60_000||day(published)!==day(now)||!india.test(title)||/\b(latest news|all news|news headlines|news updates|live updates|top stories)\s*$/i.test(title))continue;
+    if(!url||!publisher||title.length<24||!Number.isFinite(published)||published>now+60_000||publicationDay(published)!==publicationDay(now)||!relevant(title)||/\b(latest news|all news|news headlines|news updates|live updates|top stories)\s*$/i.test(title))continue;
     rows.push({title,publisher,url,published,topic});
     if(rows.length>=12)break;
   }
@@ -61,14 +60,14 @@ function sameStory(a,b){
   const x=words(a.title),y=words(b.title);
   return Math.min(x.size,y.size)>2&&[...x].filter(w=>y.has(w)).length/Math.max(x.size,y.size)>=0.75;
 }
-export async function researchScheduledIndiaNews({signal,now=Date.now(),fetchImpl=globalThis.fetch}={}){
+async function researchNews({signal,now,fetchImpl,queryTopics=topics,publicLocale={hl:"en-IN",gl:"IN",ceid:"IN:en"},publicationDay=day,relevant,label="India",zone="IST"}){
   const timeout=AbortSignal.timeout(8000),combined=signal?AbortSignal.any([signal,timeout]):timeout;
   if(combined.aborted)throw Error('Feed cancelled');
-  const result=await Promise.allSettled(topics.map(async ([topic,query])=>{
+  const result=await Promise.allSettled(queryTopics.map(async ([topic,query])=>{
     const url=new URL(endpoint);
-    url.search=new URLSearchParams({q:query+' when:1d',hl:'en-IN',gl:'IN',ceid:'IN:en'}).toString();
+    url.search=new URLSearchParams({q:query+' when:1d',...publicLocale}).toString();
     const response=await fetchImpl(url.href,{signal:combined,redirect:'error',credentials:'omit',headers:{accept:'application/rss+xml, application/xml;q=0.9,text/xml;q=0.8'}});
-    return parse(await boundedText(response,combined),topic,now);
+    return parse(await boundedText(response,combined),topic,now,{publicationDay,relevant});
   }));
   if(signal?.aborted)throw Error('Feed cancelled');
   const picked=[],publishers=new Map();
@@ -78,8 +77,8 @@ export async function researchScheduledIndiaNews({signal,now=Date.now(),fetchImp
     const item=rows.find(r=>!picked.some(x=>sameStory(r,x))&&(publishers.get(r.publisher.toLowerCase())||0)<2);
     if(item){picked.push(item);const key=item.publisher.toLowerCase();publishers.set(key,(publishers.get(key)||0)+1);}
   }
-  if(!picked.length)return {status:'failed',summary:'No article-level India headlines dated today (IST) could be verified from the public news feeds. No current-news facts are asserted.',error:'FLOW_SCHEDULED_NEWS_UNAVAILABLE',retryable:true};
-  const lines=['India headlines for '+day(now)+' (IST), from dated publisher entries in Google News. Headlines only; article bodies were not fetched.'];let shown=0;
+  if(!picked.length)return {status:'failed',summary:'No article-level '+label+' headlines dated today ('+zone+') could be verified from the public news feeds. No current-news facts are asserted.',error:'FLOW_SCHEDULED_NEWS_UNAVAILABLE',retryable:true};
+  const lines=[label+' headlines for '+publicationDay(now)+' ('+zone+'), from dated publisher entries in Google News. Headlines only; article bodies were not fetched.'];let shown=0;
   for(const item of picked){
     const line='- '+item.topic+': '+item.title+' - '+item.publisher+' [Open article]('+item.url+')';
     if(Buffer.byteLength([...lines,line].join('\n'))>maxSummary-100)continue;
@@ -90,3 +89,25 @@ export async function researchScheduledIndiaNews({signal,now=Date.now(),fetchImp
   return {status:'succeeded',summary:lines.join('\n'),retryable:false};
 }
 
+
+export async function researchScheduledIndiaNews({signal,now=Date.now(),fetchImpl=globalThis.fetch}={}){
+  return researchNews({signal,now,fetchImpl});
+}
+const ignored=new Set(['the','of','and','in','for','about','industry','news','latest','recent','updates']);
+const utcDay=ms=>new Date(ms).toISOString().slice(0,10);
+export async function researchScheduledTopicNews({scope,signal,now=Date.now(),fetchImpl=globalThis.fetch}={}){
+  const verified=validatedCloudScope(scope);
+  if(verified?.operation!=='public_topic_news')throw Error('Unsupported public news scope');
+  const topic=verified.topic;
+  const words=[...new Set((topic.toLowerCase().match(/[a-z0-9]{2,}/g)||[]).filter(word=>!ignored.has(word)))];
+  // Topic terms must all occur in publisher headline metadata. No account
+  // data, URLs, article bodies or private connected data enter the query.
+  if(!words.length)throw Error('Public topic needs a meaningful subject');
+  const relevant=title=>{
+    const heading=new Set(title.toLowerCase().match(/[a-z0-9]{2,}/g)||[]);
+    return words.every(word=>heading.has(word));
+  };
+  const queryTopics=[['Headline',topic],['Developments',topic+' developments'],['Reports',topic+' reports']];
+  return researchNews({signal,now,fetchImpl,queryTopics,
+    publicLocale:{hl:'en-US',gl:'US',ceid:'US:en'},publicationDay:utcDay,relevant,label:topic,zone:'UTC'});
+}

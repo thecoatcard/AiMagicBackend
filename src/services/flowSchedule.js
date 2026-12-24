@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { SCHEDULED_JOB_EMAIL_SCOPE, SCHEDULED_INDIA_NEWS_SCOPE, matchAdditionalRead } from './flowScheduledCapabilities.js';
 const WEEKDAYS = ['sunday','monday','tuesday','wednesday','thursday','friday','saturday'];
 const PAD = n => String(n).padStart(2,'0');
 const dateString = d => d.toISOString().slice(0,10);
@@ -45,8 +46,8 @@ export function nextOccurrence(schedule,timezone,after=new Date()){
   }
   throw invalid('Could not calculate the next run.');
 }
-export const EMAIL_SCOPE=Object.freeze({kind:'cloud_read',app:'gmail',operation:'check_job_application_emails',query:'newer_than:1d {subject:application subject:interview subject:assessment subject:recruiter}',limit:25});
-export const NEWS_SCOPE=Object.freeze({kind:'cloud_read',app:'web',operation:'india_daily_news',region:'IN',period:'today',limit:6});
+export const EMAIL_SCOPE=SCHEDULED_JOB_EMAIL_SCOPE;
+export const NEWS_SCOPE=SCHEDULED_INDIA_NEWS_SCOPE;
 const DEVICE_SCOPE=Object.freeze({kind:'device',app:'device',operation:'review_reminder'});
 const HANDOFF_SCOPE=Object.freeze({kind:'device',app:'device',operation:'review_handoff'});
 const SENSITIVE=/\b(?:delete|erase|wipe|destroy|send|forward|reply|purchase|pay|transfer|password|credential|token|secret|private key|install|grant|permission|bank|credit card|medical|security|malware|execute|shell|terminal|command)\b/i;
@@ -109,21 +110,27 @@ export function previewSchedule(instruction, timezone, now=new Date()){
     }
   }
   let scope,title;
-  // Exact supported grammatical variants; no write or arbitrary tool commands.
-  if(/^(?:check|review|look for|find) (?:my )?(?:job application emails?|job application (?:email )?(?:updates|replies)|(?:gmail|emails?) (?:for|about) job applications?(?: emails?)?)$/i.test(action)){
+  // Normalize summary requests only for registered reads. Preserve device drafts verbatim.
+  const readAction=action.replace(/^please /i,'')
+    .replace(/(?:,? and (?:give|show|provide) me (?:a )?(?:brief )?summary|,? and summari[sz]e (?:them|the results|it))$/i,'')
+    .replace(/^(?:give|show) me (?:a )?(?:brief )?summary of /i,'summarize ');
+  const additional=matchAdditionalRead(readAction);
+  if(/^(?:check|review|look for|find|summari[sz]e|check and summari[sz]e) (?:my )?(?:job application emails?|job application (?:email )?(?:updates|replies)|(?:gmail|emails?) (?:for|about) job applications?(?: emails?)?)$/i.test(readAction)){
     scope={...EMAIL_SCOPE};title='Check job application emails';
-  }else if(/^(?:check|find|summari[sz]e|review|show me) (?:today['’]s )?(?:india|indian) news$/i.test(action)){
+  }else if(/^(?:check|find|summari[sz]e|review|show me) (?:today['’]s )?(?:(?:india|indian) news|news (?:from|in|about) india)$/i.test(readAction)){
     scope={...NEWS_SCOPE};title='India daily news';
+  }else if(additional){
+    ({scope,title}=additional);
   }else if(/^remind me to [a-z0-9][a-z0-9 ,.'!?()/\-]{1,150}$/i.test(action)){
     scope={...DEVICE_SCOPE};title='Reminder: '+action.slice(13);
   }else if(/^on my (?:pc|computer),? [a-z0-9][a-z0-9 ,.'!?()/\-]{1,150}$/i.test(action)){
     if(SENSITIVE.test(action))throw invalid('This sensitive or high-impact action requires direct manual review and cannot be saved as a scheduled task.');
     const resource=action.replace(/^on my (?:pc|computer),? /i,'');
     scope={...HANDOFF_SCOPE,resource};title='Device review: '+resource;
-  }else throw invalid('Supported tasks: job application email checks, India daily news, reminders, or explicit on-my-PC review drafts. Other web research and autonomous control are not supported.');
+  }else throw invalid('Supported tasks: job application email checks, Gmail checks with an explicit subject or sender, India news, public topic news, reminders, or explicit on-my-PC review drafts. Other web research and autonomous control are not supported.');
   const nextRunAt=nextOccurrence(schedule,zone,now);
   if(!nextRunAt)throw invalid('Choose a future time.');
   return {title,instruction:clean,timezone:zone,schedule,scope,nextRunAt:nextRunAt.toISOString(),
-    warnings:scope.kind==='device'?(scope.operation==='review_handoff'?['Requires a signed-in device and explicit review; only hands off the draft, never executes it.']:['Requires a signed-in device and explicit review; no automatic control.']):(scope.app==='web'?['Reads only public India news dated today in India; no arbitrary browsing.']:['Reads only matching job application emails; never sends or changes email.'])};
+    warnings:scope.kind==='device'?(scope.operation==='review_handoff'?['Requires a signed-in device and explicit review; only hands off the draft, never executes it.']:['Requires a signed-in device and explicit review; no automatic control.']):(scope.app==='web'?(scope.operation==='india_daily_news'?['Reads only public India news dated today in India; no arbitrary browsing.']:['Reads only dated (UTC) public headlines about the specified topic; title and publisher metadata, no article browsing. The public topic is sent to the news provider.']):(scope.operation==='check_job_application_emails'?['Reads only matching job application emails; never sends or changes email.']:['Reads only matching last-day Gmail metadata using the displayed subject or sender filter; never sends, modifies or reads email bodies.']))};
 }
 export function makeId(){return randomUUID();}

@@ -275,6 +275,34 @@ describe.skipIf(!uri)('account changes with disposable MongoDB', () => {
     } finally { ready.resolve(session); await Promise.all([first.close(), second.close()]); }
   });
 
+  it('adopts a durably recorded known Composio ID exactly once across two servers and never clears unknown legacy claims',async()=>{
+    const email='mongo-composio-recovery@example.invalid';
+    const {insertedId}=await db.collection('users').insertOne({email,status:'active'});
+    const owner='aimagic_'+String(insertedId),id='fixture-known-composio-session';
+    const sessions=db.collection('composio_sessions');
+    await sessions.insertOne({_id:owner,setupClaim:{id:randomUUID(),startedAt:new Date(0),stage:'persist_session',candidateSessionId:id}});
+    const create=vi.fn(),use=vi.fn(async()=>({sessionId:id,config:{user_id:owner,instant:false},toolkits:async()=>({items:[],cursor:null})}));
+    const open=async()=>{
+      const app=Fastify();app.addHook('onRequest',async request=>{request.user={email,accountId:String(insertedId)};});
+      await app.register(composioRoutes,{client:{create,use}});return app;
+    };
+    const a=await open(),b=await open();
+    try{
+      const results=await Promise.all([a.inject('/v1/composio/toolkits'),b.inject('/v1/composio/toolkits')]);
+      expect(results.map(x=>x.statusCode)).toEqual([200,200]);
+      const saved=await sessions.findOne({_id:owner});
+      expect(saved.sessionId).toBe(id);expect(saved.setupClaim).toBeUndefined();
+      expect(create).not.toHaveBeenCalled();
+      const pending={id:randomUUID(),startedAt:new Date(0)};
+      await sessions.updateOne({_id:owner},{$set:{setupClaim:pending}});
+      use.mockClear();
+      const blocked=await a.inject('/v1/composio/toolkits');
+      expect(blocked.statusCode).toBe(503);expect(blocked.json().code).toBe('COMPOSIO_SESSION_UNCONFIRMED');
+      expect((await sessions.findOne({_id:owner})).setupClaim).toEqual(pending);
+      expect(create).not.toHaveBeenCalled();expect(use).not.toHaveBeenCalled();
+    }finally{await Promise.all([a.close(),b.close()]);}
+  });
+
   it('retires stable and legacy credentials and never binds them to a replacement account', async () => {
     const users = db.collection('users');
     const email = 'retirement-fixture@example.invalid';

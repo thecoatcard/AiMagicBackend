@@ -39,3 +39,34 @@ describe('fixed scope scheduled public news',()=>{
  });
 });
 
+
+describe('public topical news scheduled executor',()=>{
+  it('queries only the requested public topic and accepts only relevant same-day headlines',async()=>{
+    const {publicTopicScope}=await import('../../src/services/flowScheduledCapabilities.js');
+    const h=setup(),scope=publicTopicScope('Java release');
+    h.fetchImpl.mockImplementation(async()=>feed(
+      entry('Java release brings tools and language updates','Tech Publisher A','j'),
+      entry('Java island weather warning unrelated','Other Publisher','k'),
+      entry('Java release from last week is out of date','Tech Publisher B','l','Mon, 21 Dec 2026 08:00:00 GMT')));
+    const result=await h.run({task:{...h.task,scope}});
+    expect(result.status).toBe('succeeded');
+    expect(result.summary).toContain('Java release brings tools');
+    expect(result.summary).not.toContain('weather warning');
+    expect(result.summary).not.toContain('last week');
+    expect(result.summary).toContain('UTC');
+    for(const [raw,options] of h.fetchImpl.mock.calls){
+      const url=new URL(raw);
+      expect(url.origin+url.pathname).toBe('https://news.google.com/rss/search');
+      expect(url.searchParams.get('q')).toMatch(/^Java release(?: developments| reports)? when:1d$/);
+      expect(raw).not.toContain(accountEmail);
+      expect(options).toMatchObject({redirect:'error',credentials:'omit'});
+    }
+    expect(h.getSdk).not.toHaveBeenCalled();
+  });
+  it('rejects altered scope, injected private topic and malicious URL before fetching',async()=>{
+    const {publicTopicScope}=await import('../../src/services/flowScheduledCapabilities.js');
+    for(const scope of [{...publicTopicScope('Java release'),limit:99},{...publicTopicScope('Java release'),topic:'my private credentials'},{...publicTopicScope('Java release'),topic:'https://private.example'}]){
+      const h=setup();expect((await h.run({task:{...h.task,scope}})).status).toBe('failed');expect(h.fetchImpl).not.toHaveBeenCalled();
+    }
+  });
+});

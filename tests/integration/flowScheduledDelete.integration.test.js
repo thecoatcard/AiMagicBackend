@@ -1,5 +1,6 @@
 import { describe,it,expect } from 'vitest';
-import { MongoClient } from 'mongodb';
+import { MongoClient, ObjectId } from 'mongodb';
+import { createFlowScheduledExecutor } from '../../src/services/flowScheduledExecution.js';
 import { Queue,Worker } from 'bullmq';
 import IORedis from 'ioredis';
 import { randomUUID } from 'node:crypto';
@@ -83,6 +84,73 @@ describe.skipIf(!mongoUrl||!redisUrl)('real MongoDB and Redis task deletion',()=
       await queue.close();
       qConn.disconnect();wConn.disconnect();
       await client.close();
+    }
+  },30000);
+});
+
+describe.skipIf(!mongoUrl||!redisUrl)('real queued configurable read-only scheduled task',()=>{
+  it('executes scoped Gmail and public topic reads once through MongoDB and BullMQ with restart, exact lease and account boundary', async()=>{
+    if(!loopback(mongoUrl,'mongodb')||!loopback(redisUrl,'redis'))throw Error('Use dedicated disposable loopback databases only.');
+    const id=randomUUID(),client=new MongoClient(mongoUrl,{serverSelectionTimeoutMS:5000});
+    const db=client.db('flow_task_scoped_test_'+id.replaceAll('-',''));
+    const qConn=new IORedis(redisUrl,{maxRetriesPerRequest:1}),wConn=new IORedis(redisUrl,{maxRetriesPerRequest:null});
+    const queue=new Queue('flow-scoped-test-'+id,{connection:qConn});
+    let worker;
+    try {
+      const member={accountId:String(new ObjectId()),accountEmail:'fixture-member@example.invalid'}, scopedOwner='aimagic_'+member.accountId, connection='ca_scoped_test';
+      const now=Date.parse('2099-12-22T07:00:00Z');
+      await db.collection('composio_sessions').insertOne({_id:scopedOwner,sessionId:'scope-session'});
+      const metadata={slug:'GMAIL_FETCH_EMAILS',toolkit:{slug:'gmail'},version:'20991222_01',tags:['readOnlyHint'],inputParameters:{type:'object',properties:{
+        query:{type:'string'},max_results:{type:'integer',maximum:25},include_payload:{type:'boolean'},verbose:{type:'boolean'}
+      },required:['query','max_results'],additionalProperties:false}};
+      const session={sessionId:'scope-session',config:{user_id:scopedOwner,instant:false,multi_account:{enable:false}},toolkits:async()=>({items:[{slug:'gmail',isNoAuth:false,connection:{isActive:true,connectedAccount:{id:connection,status:'ACTIVE'}}}],cursor:null})};
+      let reads=0,news=0;
+      const sdk={use:async()=>session,connectedAccounts:{list:async()=>({items:[{id:connection,toolkit:{slug:'gmail'},status:'ACTIVE',isDisabled:false,userId:scopedOwner,experimental:{accountType:'PRIVATE'}}],nextCursor:null})},tools:{
+        getRawComposioToolBySlug:async()=>metadata,
+        execute:async(tool,input)=>{
+          reads++;expect(tool).toBe('GMAIL_FETCH_EMAILS');
+          expect(input).toMatchObject({userId:scopedOwner,connectedAccountId:connection,arguments:{query:'newer_than:1d subject:"QA Report"',max_results:25,include_payload:false,verbose:false}});
+          return {successful:true,data:{messages:[{messageId:'qa1',subject:'QA Report complete',sender:'fixture@example.test',messageTimestamp:'2099-12-22T06:00:00Z'},{messageId:'bad',subject:'Other private item',sender:'fixture@example.test',messageTimestamp:'2099-12-22T06:00:00Z'}]}};
+        }
+      }};
+      const feed='<rss><channel><item><title>Java release delivers language changes - Example Press</title><source>Example Press</source><link>https://news.google.com/rss/articles/'+'x'.repeat(30)+'</link><pubDate>Tue, 22 Dec 2099 06:00:00 GMT</pubDate></item></channel></rss>';
+      const executor=createFlowScheduledExecutor({enabled:()=>true,getAccount:async()=>({_id:member.accountId,email:member.accountEmail,status:'active'}),getDatabase:async()=>db,getSdk:()=>sdk,now:()=>now,fetchImpl:async raw=>{news++;expect(new URL(raw).origin).toBe('https://news.google.com');return new Response(feed);}});
+      const options={getDb:async()=>db,now:()=>new Date(now),verifyConnection:executor.resolveFlowScheduledGmailConnection};
+      const createStore=createFlowScheduledStore(options),workerStore=createFlowScheduledStore(options);
+      await createStore.ensureIndexes();
+      const create=(key,instruction)=>createStore.create(member,{instruction,timezone:'UTC',confirmed:true,clientRequestId:key});
+      const gmail=await create('custom-gmail','Every day at 10 PM, check my Gmail for subject "QA Report"');
+      const topical=await create('custom-news','Find public news about Java release every day at 8 PM');
+      expect(reads).toBe(0);expect(news).toBe(0);
+      for(const task of [gmail,topical]){
+        const [a,b]=await Promise.all([createStore.runNow(member.accountId,task.id,'manual'),workerStore.runNow(member.accountId,task.id,'manual')]);
+        expect(a.id).toBe(b.id);
+      }
+      const pending=await createStore.reconcile();
+      expect(pending).toHaveLength(2);
+      for(const candidate of pending){
+        await queue.add('run',candidate,{jobId:candidate.runId});await createStore.markQueued(candidate);
+      }
+      // A fresh store/worker reads persisted operations; duplicate attempts
+      // are fenced by the exact run+epoch, not UI or process memory.
+      const complete=new Promise((resolve,reject)=>{
+        let finished=0;
+        worker=new Worker(queue.name,job=>processFlowTask(job.data,{store:workerStore,execute:executor.executeFlowScheduledRun}),{connection:wConn,autorun:false});
+        worker.on('completed',()=>{if(++finished===2)resolve();});
+        worker.once('error',reject);worker.once('failed',(_job,error)=>reject(error));
+      });
+      void worker.run().catch(()=>{});
+      await Promise.race([complete,new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('Scoped work did not complete')),12_000);t.unref();})]);
+      expect(reads).toBe(1);expect(news).toBe(3);
+      const gmailRuns=await workerStore.history(member.accountId,gmail.id),newsRuns=await workerStore.history(member.accountId,topical.id);
+      expect(gmailRuns[0]).toMatchObject({status:'succeeded',summary:expect.stringContaining('QA Report complete')});
+      expect(gmailRuns[0].summary).not.toContain('Other private item');
+      expect(newsRuns[0]).toMatchObject({status:'succeeded',summary:expect.stringContaining('Java release delivers language changes')});
+      expect(await processFlowTask(pending[0],{store:createStore,execute:executor.executeFlowScheduledRun})).toBe(false);
+      expect(await createStore.list(other.accountId)).toEqual([]);
+      expect(reads).toBe(1);expect(news).toBe(3);
+    }finally{
+      await worker?.close();await queue.close();qConn.disconnect();wConn.disconnect();await db.dropDatabase();await client.close();
     }
   },30000);
 });

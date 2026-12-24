@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import { EventEmitter } from 'node:events';
+import { ObjectId } from 'mongodb';
 
 const state = vi.hoisted(() => ({ loseFinishAck: false, saved: new Map(), users: new Map([['a@example.com', { _id: { toString: () => 'user-a' } }], ['b@example.com', { _id: { toString: () => 'user-b' } }]]) }));
 vi.mock('../../src/db/client.js', () => ({ getDb: async () => ({
   collection: (name) => name === 'users' ? {
-    findOne: async ({ email }) => state.users.get(email),
+    findOne: async ({ email, _id }) => _id?[...state.users.values()].find(row=>String(row._id)===String(_id)):state.users.get(email),
+    find: ({email}) => ({limit:n=>({toArray:async()=>[...state.users].filter(([key])=>key.toLowerCase()===email).slice(0,n).map(([,row])=>row)})}),
   } : {
     findOne: async ({ _id }) => state.saved.get(_id),
     updateOne: async (filter, { $set, $unset }, { upsert } = {}) => {
@@ -13,10 +15,21 @@ vi.mock('../../src/db/client.js', () => ({ getDb: async () => ({
       const existing = state.saved.get(_id);
       const matches = existing && (!Object.hasOwn(filter, 'sessionId') || (existing.sessionId ?? null) === filter.sessionId)
         && (!filter.setupClaim || !existing.setupClaim)
-        && (!filter['setupClaim.id'] || existing.setupClaim?.id === filter['setupClaim.id']);
+        && (!filter['setupClaim.id'] || existing.setupClaim?.id === filter['setupClaim.id'])
+        && (!Object.hasOwn(filter, 'setupClaim.stage') || existing.setupClaim?.stage === filter['setupClaim.stage'])
+        && (!Object.hasOwn(filter, 'setupClaim.startedAt') || +existing.setupClaim?.startedAt === +filter['setupClaim.startedAt'])
+        && (!Object.hasOwn(filter, 'setupClaim.candidateSessionId') || existing.setupClaim?.candidateSessionId === filter['setupClaim.candidateSessionId']);
       if (!matches && !upsert) return { acknowledged: true, matchedCount: 0, upsertedCount: 0 };
       if (!matches && existing) throw Object.assign(new Error('Fixture duplicate'), { code: 11000 });
       const record = { ...existing, ...$set };
+      if ($set && Object.hasOwn($set, 'setupClaim.stage') && record.setupClaim) {
+        record.setupClaim = { ...record.setupClaim, stage: $set['setupClaim.stage'] };
+        delete record['setupClaim.stage'];
+      }
+      if ($set && Object.hasOwn($set, 'setupClaim.candidateSessionId') && record.setupClaim) {
+        record.setupClaim={...record.setupClaim,candidateSessionId:$set['setupClaim.candidateSessionId']};
+        delete record['setupClaim.candidateSessionId'];
+      }
       if ($unset?.setupClaim !== undefined) delete record.setupClaim;
       state.saved.set(_id, record);
       if (state.loseFinishAck && $set?.sessionId) {
@@ -35,9 +48,9 @@ const { composioRoutes } = await import('../../src/routes/composio.js');
 async function appFor(sdk, options = {}) {
   const app = Fastify();
   app.addHook('preHandler', async (request) => {
-    request.user = { email: request.headers['x-test-user'] ?? 'a@example.com',
+    request.user = { accountId: request.headers['x-test-account-id'], email: request.headers['x-test-user'] ?? 'a@example.com',
       impersonated: !!request.headers['x-test-impersonated'],
-      product: request.headers['x-test-product'] ?? 'web',
+      product: request.headers['x-test-product'] ?? 'web', role: request.headers['x-test-role'], sessionVersion: request.headers['x-test-session-version'],
       supportSession: !!request.headers['x-test-support'], sessionClient: request.headers['x-test-client'] };
   });
   // Model SDK 0.33's config.user_id and account list for older catalogue
@@ -83,6 +96,215 @@ async function appFor(sdk, options = {}) {
   await app.register(composioRoutes, { client, ...options });
   return app;
 }
+
+describe('Composio owner claim reconciliation HTTP route', () => {
+  const owner = 'aimagic_user-a';
+  const old = { id: 'claim-1', startedAt: new Date(0), stage: 'provider_create' };
+  const url = '/v1/composio/admin/reconcile-session';
+  const headers = { authorization: 'Bearer fixture-owner', 'x-test-role': 'owner' };
+  const payload = { email: 'a@example.com', claimId: old.id, action: 'adopt', sessionId: 'sess-verified', reason: 'verified fixture' };
+  const verified = { sessionId: 'sess-verified', config: { user_id: owner, instant: false } };
+  const reset = () => { state.saved.clear(); state.saved.set(owner, { setupClaim: { ...old } }); };
+  it('rejects non-owner, support, mobile, v2 and query credentials before any upstream lookup', async () => {
+    reset();
+    const use = vi.fn(async () => verified);
+    const app = await appFor({ use });
+    try {
+      for (const metadata of [{ 'x-test-role': 'admin' }, {'x-test-role':'user'}, {'x-test-impersonated':'1'}, {'x-test-support':'1'},
+        {'x-test-client':'admin-mobile'}, {'x-test-session-version':'v2'}, {authorization:'not-bearer'}]) {
+        expect((await app.inject({ method:'POST', url, headers:{ ...headers, ...metadata }, payload })).statusCode).toBe(403);
+      }
+      expect((await app.inject({ method:'POST', url:url+'?token=fixture', headers, payload })).statusCode).toBe(403);
+      expect(use).not.toHaveBeenCalled();
+      expect(state.saved.get(owner).setupClaim).toEqual(old);
+    } finally { await app.close(); }
+  });
+  it('rejects fresh and unknown-stage claims, and boolean absence even for a stopped claim', async () => {
+    reset();
+    const use = vi.fn(async () => verified);
+    const app = await appFor({ use });
+    try {
+      for(const claim of [{...old,startedAt:new Date()}, {...old,stage:undefined}]){
+        state.saved.set(owner,{setupClaim:claim});
+        for(const action of ['adopt','clear']){
+          const res=await app.inject({method:'POST',url,headers,payload:{...payload,action,providerVerifiedAbsent:true}});
+          expect(res.statusCode).toBe(409);expect(res.json().code).toBe('COMPOSIO_CLAIM_NOT_RECONCILABLE');
+        }
+      }
+      reset();
+      for(const flag of [false,true]){
+        const res=await app.inject({method:'POST',url,headers,payload:{...payload,action:'clear',providerVerifiedAbsent:flag}});
+        expect(res.statusCode).toBe(409);expect(res.json().code).toBe('VERIFICATION_REQUIRED');
+      }
+      expect(use).not.toHaveBeenCalled();expect(state.saved.get(owner).setupClaim).toEqual(old);
+    } finally { await app.close(); }
+  });
+  it('requires provider ID, exact private ownership, exact claim and CAS after lookup', async () => {
+    reset();
+    const use=vi.fn(async()=>verified);
+    const app=await appFor({use});
+    try{
+      for(const reply of [{...verified,config:{user_id:owner}}, {...verified,sessionId:'wrong'}, {...verified,config:{user_id:'aimagic_user-b',instant:false}},
+        {...verified,config:{user_id:owner,instant:false,connected_accounts:{gmail:['foreign']}}}, {...verified,config:{user_id:owner,instant:true}}]){
+        use.mockResolvedValueOnce(reply);
+        expect((await app.inject({method:'POST',url,headers,payload})).statusCode).toBe(403);
+      }
+      expect((await app.inject({method:'POST',url,headers,payload:{...payload,claimId:'other'}})).statusCode).toBe(409);
+      expect((await app.inject({method:'POST',url,headers,payload:{...payload,email:'b@example.com'}})).statusCode).toBe(409);
+      for(const change of [{stage:'persist_session'}, {startedAt:new Date(1)}, {id:'replace'}]){
+        reset();
+        use.mockImplementationOnce(async()=>{state.saved.set(owner,{setupClaim:{...old,...change}});return verified;});
+        expect((await app.inject({method:'POST',url,headers,payload})).statusCode).toBe(409);
+        expect(state.saved.get(owner).setupClaim).toEqual({...old,...change});
+      }
+      reset();
+      const response=await app.inject({method:'POST',url,headers,payload});
+      expect(response.statusCode).toBe(200);
+      expect(state.saved.get(owner)).toMatchObject({sessionId:'sess-verified',lastReconciliation:{action:'adopt',claimId:old.id,claimStage:old.stage,actor:'a@example.com',reason:payload.reason}});
+      expect(state.saved.get(owner).setupClaim).toBeUndefined();
+    }finally{await app.close();}
+  });
+  it('does not clear a real in-flight setup claim or trigger a second provider create',async()=>{
+    state.saved.clear();
+    let release,entered;
+    const began=new Promise(resolve=>{entered=resolve;});
+    const use=vi.fn(async()=>verified);
+    const create=vi.fn(async()=>{entered();return new Promise(resolve=>{release=resolve;});});
+    const first=await appFor({use,create}),second=await appFor({use,create});
+    try{
+      const original=first.inject('/v1/composio/toolkits');
+      await began;
+      const claim=state.saved.get(owner).setupClaim;
+      const result=await second.inject({method:'POST',url,headers,payload:{...payload,claimId:claim.id,action:'clear',providerVerifiedAbsent:true}});
+      expect(result.statusCode).toBe(409);
+      expect((await second.inject('/v1/composio/toolkits')).json().code).toBe('COMPOSIO_SESSION_PENDING');
+      expect(create).toHaveBeenCalledOnce();
+      release({...verified,toolkits:async()=>({items:[]})});
+      expect((await original).statusCode).toBe(200);
+      expect(state.saved.get(owner).setupClaim).toBeUndefined();
+    }finally{release?.({...verified,toolkits:async()=>({items:[]})});await Promise.all([first.close(),second.close()]);}
+  });
+});
+
+describe('Composio multi-user identity & duplicate-case safety', () => {
+  it('resolves mixed-case emails case-insensitively and fails closed on ambiguous duplicates or inactive accounts', async () => {
+    const { getDb } = await import('../../src/db/client.js');
+    const origCollection = (await getDb()).collection;
+    const origFindOne = state.users.get.bind(state.users);
+    // Reuse existing mock: uppercase variant resolves to the same user-a record.
+    state.users.set('nonowner@example.com', { _id: { toString: () => 'user-nonowner' }, status: 'active' });
+    state.users.set('inactive@example.com', { _id: { toString: () => 'user-inactive' }, status: 'blocked' });
+    state.saved.clear();
+    const create = vi.fn(async (owner) => ({
+      sessionId: `sess_${owner}`,
+      config: { user_id: owner, instant: false },
+      toolkits: async () => ({ items: [], cursor: null, totalPages: 1 }),
+    }));
+    const use = vi.fn(async (id) => ({
+      sessionId: id,
+      config: { user_id: id.replace('sess_', ''), instant: false },
+      toolkits: async () => ({ items: [], cursor: null, totalPages: 1 }),
+    }));
+    const app = await appFor({ create, use });
+    try {
+      const invalid = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-account-id': 'invalid-id' } });
+      expect(invalid.statusCode).toBe(401);
+      expect(create).not.toHaveBeenCalled();
+      // Fresh non-owner with uppercase email normalizes to the same account and creates its own isolated session.
+      const nonOwnerRes = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'NonOwner@Example.com' } });
+      expect(nonOwnerRes.statusCode).toBe(200);
+      expect(create).toHaveBeenCalledWith('aimagic_user-nonowner', { instant: false }, expect.any(Object));
+      // Subsequent lowercase request reuses the exact same session without calling create again.
+      const okRes = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'nonowner@example.com' } });
+      expect(okRes.statusCode).toBe(200);
+      expect(create).toHaveBeenCalledTimes(1);
+      // Inactive user is refused before any Composio SDK call.
+      const blockedRes = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'inactive@example.com' } });
+      expect(blockedRes.statusCode).toBe(401);
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+      state.users.delete('nonowner@example.com');
+      state.users.delete('inactive@example.com');
+      void origCollection; void origFindOne;
+    }
+  });
+  it('demonstrates existing owner success vs fresh non-owner setup failure stages and safe 429 recovery', async () => {
+    state.saved.clear();
+    state.saved.set('aimagic_user-a', { sessionId: 'owner-existing-session' });
+    state.users.set('fresh-timeout@example.com', { _id: { toString: () => 'user-timeout' }, status: 'active' });
+    state.users.set('fresh-instant@example.com', { _id: { toString: () => 'user-instant' }, status: 'active' });
+    state.users.set('fresh-429@example.com', { _id: { toString: () => 'user-429' }, status: 'active' });
+    const create = vi.fn(async (owner) => {
+      if (owner === 'aimagic_user-timeout') throw new Error('Simulated upstream timeout');
+      if (owner === 'aimagic_user-instant') {
+        return {
+          sessionId: 'sess-instant',
+          config: { user_id: owner, instant: { toolkits: {} } },
+          toolkits: async () => ({ items: [], cursor: null, totalPages: 1 }),
+        };
+      }
+      if (owner === 'aimagic_user-429' && create.mock.calls.filter(([u]) => u === owner).length === 1) {
+        throw Object.assign(new Error('Rate limited'), { status: 429 });
+      }
+      return {
+        sessionId: `sess-${owner}`,
+        config: { user_id: owner, instant: false },
+        toolkits: async () => ({ items: [], cursor: null, totalPages: 1 }),
+      };
+    });
+    const use = vi.fn(async (id) => ({
+      sessionId: id,
+      config: { user_id: 'aimagic_user-a', instant: false },
+      toolkits: async () => ({
+        items: [{ slug: 'gmail', name: 'Gmail', isNoAuth: false, connection: { isActive: true, connectedAccount: { id: 'ca_owner', status: 'ACTIVE' } } }],
+        cursor: null, totalPages: 1,
+      }),
+    }));
+    const app = await appFor({ create, use });
+    try {
+      // 1. Existing owner with saved session lists connected apps immediately (never calls create).
+      const ownerRes = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'a@example.com' } });
+      expect(ownerRes.statusCode).toBe(200);
+      expect(ownerRes.json().items[0].connected).toBe(true);
+      expect(create).not.toHaveBeenCalled();
+
+      // 2. Fresh non-owner hitting ambiguous timeout stays fenced and persists provider_create stage.
+      const timeoutFirst = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'fresh-timeout@example.com' } });
+      expect(timeoutFirst.statusCode).toBe(503);
+      expect(timeoutFirst.json().code).toBe('COMPOSIO_SESSION_UNCONFIRMED');
+      expect(state.saved.get('aimagic_user-timeout').setupClaim.stage).toBe('provider_create');
+      // Subsequent call within 20s reports PENDING; after 20s reports UNCONFIRMED (neither calls create again).
+      const timeoutPending = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'fresh-timeout@example.com' } });
+      expect(timeoutPending.statusCode).toBe(503);
+      expect(timeoutPending.json().code).toBe('COMPOSIO_SESSION_PENDING');
+      state.saved.get('aimagic_user-timeout').setupClaim.startedAt = new Date(Date.now() - 25_000);
+      const timeoutSecond = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'fresh-timeout@example.com' } });
+      expect(timeoutSecond.statusCode).toBe(503);
+      expect(timeoutSecond.json().code).toBe('COMPOSIO_SESSION_UNCONFIRMED');
+      expect(create.mock.calls.filter(([u]) => u === 'aimagic_user-timeout')).toHaveLength(1);
+
+      // 3. Fresh non-owner receiving instant policy object fails closed with assert_private_session stage.
+      const instantFirst = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'fresh-instant@example.com' } });
+      expect(instantFirst.statusCode).toBe(403);
+      expect(instantFirst.json().code).toBe('COMPOSIO_ACCOUNT_SCOPE_MISMATCH');
+      expect(state.saved.get('aimagic_user-instant').setupClaim.stage).toBe('assert_private_session');
+
+      // 4. Fresh non-owner hitting definitive 429 clears claim safely and succeeds on retry.
+      const rateLimited = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'fresh-429@example.com' } });
+      expect(rateLimited.statusCode).toBe(429);
+      expect(state.saved.get('aimagic_user-429').setupClaim).toBeUndefined();
+      const retryOk = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'fresh-429@example.com' } });
+      expect(retryOk.statusCode).toBe(200);
+      expect(create.mock.calls.filter(([u]) => u === 'aimagic_user-429')).toHaveLength(2);
+    } finally {
+      await app.close();
+      state.users.delete('fresh-timeout@example.com');
+      state.users.delete('fresh-instant@example.com');
+      state.users.delete('fresh-429@example.com');
+    }
+  });
+});
 
 describe('Composio routes', () => {
 
@@ -1175,5 +1397,72 @@ describe('Composio ownership boundary across CoatCardAI and Flow', () => {
       expect(session.execute).not.toHaveBeenCalled();
       expect(remove).not.toHaveBeenCalled();
     } finally { await app.close(); }
+  });
+});
+
+describe('Composio verified known-ID recovery and immutable identity',()=>{
+  it('recovers only a finished claim with an exact verified provider ID and never creates twice',async()=>{
+    state.saved.clear();
+    const owner='aimagic_user-a',candidate='session-exact';
+    state.saved.set(owner,{setupClaim:{id:'known',startedAt:new Date(),stage:'persist_session',candidateSessionId:candidate}});
+    const verified={sessionId:candidate,config:{user_id:owner,instant:false},toolkits:async()=>({items:[],cursor:null})};
+    const use=vi.fn(async()=>verified),create=vi.fn();
+    const app=await appFor({use,create});
+    try{
+      expect((await app.inject('/v1/composio/toolkits')).statusCode).toBe(200);
+      expect(state.saved.get(owner).sessionId).toBe(candidate);
+      expect(state.saved.get(owner).setupClaim).toBeUndefined();
+      expect(create).not.toHaveBeenCalled();
+      expect(use).toHaveBeenCalledExactlyOnceWith(candidate,undefined,expect.objectContaining({maxRetries:0}));
+      expect((await app.inject('/v1/composio/toolkits')).statusCode).toBe(200);
+      expect(use).toHaveBeenCalledOnce();
+    }finally{await app.close();}
+  });
+  it('never reconciles foreign, pinned, uncertain create, or legacy claims by age',async()=>{
+    state.saved.clear();
+    const owner='aimagic_user-a',candidate='session-foreign';
+    const create=vi.fn(),use=vi.fn(async()=>({sessionId:candidate,config:{user_id:'aimagic_user-b',instant:false}}));
+    const app=await appFor({use,create});
+    try{
+      for(const stage of ['persist_session','assert_private_session','provider_create',undefined]){
+        state.saved.set(owner,{setupClaim:{id:'uncertain',startedAt:new Date(0),stage,candidateSessionId:candidate}});
+        expect((await app.inject('/v1/composio/toolkits')).statusCode).toBe(503);
+        expect(state.saved.get(owner).setupClaim.id).toBe('uncertain');
+      }
+      expect(use).toHaveBeenCalledTimes(2);
+      expect(create).not.toHaveBeenCalled();
+    }finally{await app.close();}
+  });
+  it('recovers stale create policy with a fresh exact private readback before allowing a non-owner',async()=>{
+    state.saved.clear();
+    const owner='aimagic_user-b',id='session-new-owner';
+    const create=vi.fn(async()=>({sessionId:id,config:{user_id:owner}}));
+    const use=vi.fn(async()=>({sessionId:id,config:{user_id:owner,instant:false},toolkits:async()=>({items:[],cursor:null})}));
+    const app=await appFor({create,use});
+    try{
+      expect((await app.inject({url:'/v1/composio/toolkits',headers:{'x-test-user':'b@example.com'}})).statusCode).toBe(200);
+      expect(state.saved.get(owner).sessionId).toBe(id);
+      expect(state.saved.get(owner).setupClaim).toBeUndefined();
+      expect(create).toHaveBeenCalledOnce();expect(use).toHaveBeenCalledOnce();
+    }finally{await app.close();}
+  });
+  it('uses exact Mongo ObjectId for v2 even when case duplicates exist; legacy duplicate fails closed, mismatched or retired account never reaches provider',async()=>{
+    state.saved.clear();
+    const a=new ObjectId(),b=new ObjectId();
+    const email='tokenowner@example.test';
+    state.users.set(email,{_id:a,email,status:'active'});
+    state.users.set(email.toUpperCase(),{_id:b,email:email.toUpperCase(),status:'active'});
+    const create=vi.fn(async owner=>({sessionId:'sess-'+owner,config:{user_id:owner,instant:false},toolkits:async()=>({items:[],cursor:null})}));
+    const app=await appFor({create});
+    try{
+      expect((await app.inject({url:'/v1/composio/toolkits',headers:{'x-test-user':email}})).statusCode).toBe(401);
+      expect(create).not.toHaveBeenCalled();
+      expect((await app.inject({url:'/v1/composio/toolkits',headers:{'x-test-user':email,'x-test-account-id':String(a)}})).statusCode).toBe(200);
+      expect(create).toHaveBeenCalledWith('aimagic_'+String(a),{instant:false},expect.any(Object));
+      expect((await app.inject({url:'/v1/composio/toolkits',headers:{'x-test-user':'different@example.test','x-test-account-id':String(b)}})).statusCode).toBe(401);
+      state.users.get(email).deleted_at=new Date();
+      expect((await app.inject({url:'/v1/composio/toolkits',headers:{'x-test-user':email,'x-test-account-id':String(a)}})).statusCode).toBe(401);
+      expect(create).toHaveBeenCalledOnce();
+    }finally{await app.close();state.users.delete(email);state.users.delete(email.toUpperCase());}
   });
 });

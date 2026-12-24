@@ -86,6 +86,11 @@ describe('GET /v1/ai/models and GET /v1/ai/status', () => {
     expect(body.product).toBe(product);
     expect(body.operations.map(op => op.operation).sort()).toEqual([...expectedOps].sort());
     expect(modelsRes.body).not.toContain('gemini-');
+    if (product === 'flow') {
+      const chat = body.operations.find(op => op.operation === 'flow_chat');
+      expect(chat.limits.max_concurrent_requests).toBe(2);
+      expect(body.operations.find(op => op.operation === 'flow_voice').limits).not.toHaveProperty('max_concurrent_requests');
+    }
 
     const statusRes = await appEnabled.inject({ method: 'GET', url: '/v1/ai/status', headers: { authorization: `Bearer ${token}` } });
     expect(statusRes.statusCode).toBe(200);

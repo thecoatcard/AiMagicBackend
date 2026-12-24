@@ -433,3 +433,59 @@ it('deleting an already claimed device review preserves its valid lease and prio
  expect(await h.store.claimDevice(owner,'device-a',t.id,second.id)).toBeNull();await h.store.finishDevice(owner,'device-a',{taskId:t.id,runId:second.id,leaseToken:active.leaseToken,status:'succeeded',summary:'Second review finished'});await h.store.reconcile();
  expect((await h.store.history(owner.accountId,t.id)).map(r=>r.summary).sort()).toEqual(['First review','Second review finished']);expect((await h.store.listDeleted(owner.accountId))[0].status).toBe('deleted');
 });
+
+describe('read-only summary grammar',()=>{
+  it.each([
+    'Every day at 10 PM, check my job application emails and give me a summary.',
+    'Please summarize my job application emails daily at 22:00',
+    'At 10 PM give me a brief summary of my job application emails every day',
+  ])('keeps the approved scope and local clock for %s',instruction=>{
+    const now=new Date('2026-01-01T16:00:00Z');
+    const plan=previewSchedule(instruction,'Asia/Kolkata',now);
+    expect(plan.scope).toEqual(previewSchedule('Check job application emails daily at 10 PM','Asia/Kolkata',now).scope);
+    expect(plan.nextRunAt).toBe('2026-01-01T16:30:00.000Z');
+  });
+  it('keeps public summaries regional and refuses extra actions',()=>{
+    expect(previewSchedule('Daily at 8 am review news from India and summarize it','UTC').scope.app).toBe('web');
+    expect(()=>previewSchedule('Daily at 8 am check job application emails and forward them','UTC')).toThrow();
+  });
+});
+
+describe('registered configurable schedule capabilities',()=>{
+  it('previews explicit scoped Gmail and topical news in either phrase order and rejects ambiguous or unsafe inputs',()=>{
+    const t=new Date('2026-12-22T13:00Z'),zone='Asia/Kolkata';
+    const prompts=['Every day at 10 PM, check my Gmail for subject "QA Report" and give me a summary.','Check my Gmail for subject "QA Report" and give me a summary every day at 10 PM.'];
+    for(const instruction of prompts){
+      const p=previewSchedule(instruction,zone,t);
+      expect(p.schedule).toEqual({kind:'daily',time:'22:00'});
+      expect(p.scope).toEqual({kind:'cloud_read',app:'gmail',operation:'check_gmail_metadata',filter:'subject',value:'QA Report',query:'newer_than:1d subject:"QA Report"',limit:25});
+    }
+    expect(previewSchedule('Every Monday at 20:00, check emails from alerts@example.test',zone,t).scope.query).toBe('newer_than:1d from:"alerts@example.test"');
+    expect(previewSchedule('Find public news about Java release every day at 8 PM',zone,t).scope).toEqual({kind:'cloud_read',app:'web',operation:'public_topic_news',topic:'Java release',period:'today_utc',limit:6});
+    for(const instruction of [
+      'Check my Gmail for subject "QA" OR in:anywhere every day at 8 PM',
+      'Check my Gmail for subject "QA" and send emails every day at 8 PM',
+      'Find news about my customer email every day at 8 PM',
+      'Find news about https://private.example every day at 8 PM',
+      'Find news about any stocks every day at 8 PM'
+    ])expect(()=>previewSchedule(instruction,zone,t)).toThrow();
+  });
+  it('pins configured Gmail scope at create and passes exact validated scope through queued worker',async()=>{
+    const h=fixture(),prompt='Every day at 10 PM, check my Gmail for subject "QA Report"';
+    const item=await h.create(owner,prompt,'custom-gmail');
+    expect(h.verify).toHaveBeenCalledWith(expect.objectContaining({scope:item.scope,accountId:owner.accountId}));
+    const run=await h.store.runNow(owner.accountId,item.id,'run-custom');
+    const [candidate]=await h.store.reconcile();
+    expect(candidate.runId).toBe(run.id);
+    const locked=await h.store.lock(candidate);
+    expect(locked.task.scope).toEqual(item.scope);
+    // A malicious persisted scope never qualifies as an authorized executor.
+    const h2=fixture(),item2=await h2.create(owner,prompt,'custom-tampered');
+    await h2.store.runNow(owner.accountId,item2.id,'run-custom-tampered');
+    const row=h2.db.collection('flow_scheduled_tasks').docs.get(item2.id);
+    row.scope.query='in:anywhere';
+    expect(await h2.store.reconcile()).toEqual([]);
+    expect(h2.db.collection('flow_scheduled_tasks').docs.get(item2.id).status).toBe('paused');
+    expect(h2.db.collection('flow_scheduled_tasks').docs.get(item2.id).activeRun.status).toBe('failed');
+  });
+});
