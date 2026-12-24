@@ -76,7 +76,9 @@ vi.mock('../../src/db/users.js', () => ({
 
 import { clearInstallationAuthCache, createInstallationSession, logoutInstallationSession, rotateInstallationSession, validateInstallationAccessToken } from '../../src/auth/v2Session.js';
 import { config } from '../../src/config.js';
-import { revokeInstallation } from '../../src/db/installations.js';
+import { revokeInstallation, createInstallation } from '../../src/db/installations.js';
+import { issueRefreshToken } from '../../src/db/refreshTokens.js';
+import jwt from 'jsonwebtoken';
 import { revokeRefreshTokensForInstallation } from '../../src/db/refreshTokens.js';
 import { getMaxSessionsUser } from '../../src/redis/systemConfig.js';
 
@@ -86,29 +88,38 @@ beforeEach(() => {
   state.failRefreshInsert = false;
   state.sharedRead.mockReset().mockResolvedValue(null);
   state.users.clear();
-  state.users.set('user@example.test', { email: 'user@example.test', role: 'user', plan: 'free', status: 'active' });
+  state.users.set('user@example.test', { email: 'user@example.test', _id:'fixture-account', role: 'user', plan: 'free', status: 'active',has_retirement:false });
 });
 
+// Simulate credentials issued before account binding was introduced. These
+// legacy rows remain readable/refreshable but new enrollment cannot issue them.
+async function seedLegacySession(input){
+  const installation=await createInstallation({...input,accountId:undefined});
+  const refresh=await issueRefreshToken({accountEmail:input.accountEmail,installationId:installation.installation_id});
+  const accessToken=jwt.sign({typ:'gateway_access_v2',email:input.accountEmail,role:input.role,plan:input.plan,product:input.product,installation_id:installation.installation_id},config.jwtSecret,{audience:'gateway',expiresIn:900});
+  return {installation,accessToken,refreshToken:refresh.token};
+}
 describe('v2 installation session lifecycle', () => {
   it('rejects cached old credentials after the same email is assigned to a different account', async () => {
     const email = 'user@example.test';
     const original = state.users.get(email);
     state.users.set(email, { ...original, _id: 'fixture-original' });
     const session = await createInstallationSession({
-      accountEmail: email, product: 'web', platform: 'web', version: 'fixture',
+      accountEmail: email, expectedAccountId:'fixture-original', product: 'web', platform: 'web', version: 'fixture',
     });
     expect((await validateInstallationAccessToken(session.accessToken)).valid).toBe(true);
     state.users.set(email, { ...original, _id: 'fixture-new', has_retirement: true });
     expect(await validateInstallationAccessToken(session.accessToken)).toMatchObject({ valid: false });
     expect(await rotateInstallationSession(session.refreshToken, { web: true })).toEqual({ status: 'revoked' });
     const replacement = await createInstallationSession({
-      accountEmail: email, product: 'web', platform: 'web', version: 'fixture',
+      accountEmail: email, expectedAccountId:'fixture-new', product: 'web', platform: 'web', version: 'fixture',
     });
     expect((await validateInstallationAccessToken(replacement.accessToken)).valid).toBe(true);
   });
 
   const input = {
     accountEmail: 'user@example.test',
+    expectedAccountId:'fixture-account',
     role: 'user',
     plan: 'free',
     product: 'web',
@@ -139,7 +150,7 @@ describe('v2 installation session lifecycle', () => {
     config.fastPathFor = () => true;
     clearInstallationAuthCache();
     try {
-      const session = await createInstallationSession(input);
+      const session = await seedLegacySession(input);
       state.sharedRead.mockClear().mockResolvedValue(JSON.stringify({
         valid: true, email: input.accountEmail, role: 'user', plan: 'free', product: 'web',
         installationId: session.installation.installation_id,
@@ -160,7 +171,7 @@ describe('v2 installation session lifecycle', () => {
     config.fastPathFor = () => true;
     clearInstallationAuthCache();
     try {
-      const session = await createInstallationSession(input);
+      const session = await seedLegacySession(input);
       state.sharedRead.mockResolvedValue(JSON.stringify({
         valid: true, email: input.accountEmail, role: 'admin', plan: 'premium', product: 'web',
         installationId: session.installation.installation_id,
@@ -189,8 +200,8 @@ describe('v2 installation session lifecycle', () => {
 
   it('keeps the stored mixed-case account usable through issuance and refresh', async () => {
     const email = 'Legacy@Example.test';
-    state.users.set(email, { email, status: 'active', role: 'user' });
-    const session = await createInstallationSession({ ...input, accountEmail: email });
+    state.users.set(email, { email, _id:'fixture-mixed-account',status: 'active', role: 'user' });
+    const session = await createInstallationSession({ ...input, accountEmail: email, expectedAccountId:'fixture-mixed-account' });
     expect(await validateInstallationAccessToken(session.accessToken)).toMatchObject({ valid: true, email });
     const second = await rotateInstallationSession(session.refreshToken, { web: true });
     expect(await validateInstallationAccessToken(second.accessToken)).toMatchObject({ valid: true, email });
@@ -279,7 +290,7 @@ describe('v2 installation session lifecycle', () => {
 });
 
 describe('per product session limit', () => {
-  const login = (product, email = 'user@example.test') => createInstallationSession({ accountEmail: email, role: 'user', product, platform: product === 'web' ? 'web' : 'windows', version: '1.0.0' });
+  const login = (product, email = 'user@example.test') => createInstallationSession({ accountEmail: email, expectedAccountId:'fixture-account', role: 'user', product, platform: product === 'web' ? 'web' : 'windows', version: '1.0.0' });
 
   it('keeps a new installation usable if a saved session limit is below one', async () => {
     getMaxSessionsUser.mockResolvedValueOnce(-2);
@@ -321,15 +332,78 @@ describe('per product session limit', () => {
 
 describe('refresh token retry after a lost response', () => {
   it('keeps the session when the same token is retried right away', async () => {
-    const session = await createInstallationSession({ accountEmail: 'user@example.test', role: 'user', product: 'dictation', platform: 'android', version: '1.0.0' });
+    const session = await createInstallationSession({ accountEmail: 'user@example.test', expectedAccountId:'fixture-account', role: 'user', product: 'dictation', platform: 'android', version: '1.0.0' });
     expect((await rotateInstallationSession(session.refreshToken)).status).toBe('rotated');
     expect((await rotateInstallationSession(session.refreshToken)).status).toBe('rotated');
   });
 
   it('still treats a late replay as theft and revokes the family', async () => {
-    const session = await createInstallationSession({ accountEmail: 'user@example.test', role: 'user', product: 'dictation', platform: 'android', version: '1.0.0' });
+    const session = await createInstallationSession({ accountEmail: 'user@example.test', expectedAccountId:'fixture-account', role: 'user', product: 'dictation', platform: 'android', version: '1.0.0' });
     await rotateInstallationSession(session.refreshToken);
     state.refreshTokens.forEach(record => { if (record.used_at) record.used_at = new Date(Date.now() - 120_000); });
     expect((await rotateInstallationSession(session.refreshToken)).status).toBe('replay');
+  });
+});
+
+
+describe('verified immutable account identity contract',()=>{
+  const email='user@example.test', first='65c0a10123456789abcdef01', second='65c0a10123456789abcdef02';
+  const input={accountEmail:email,role:'user',plan:'free',product:'flow',platform:'windows',version:'fixture'};
+  it('returns identical verified accountId on installation login, refresh, and strict fresh access validation',async()=>{
+    state.users.set(email,{...state.users.get(email),_id:first,has_retirement:false});
+    const login=await createInstallationSession({...input,expectedAccountId:first});
+    expect(login.user).toEqual({email,role:'user',plan:'free',accountId:first});
+    expect(login.installation.account_id).toBe(first);
+    const verified=await validateInstallationAccessToken(login.accessToken,{requireVerifiedIdentity:true});
+    expect(verified).toMatchObject({valid:true,accountId:first,verifiedAccountId:first,installationId:login.installation.installation_id});
+    const refreshed=await rotateInstallationSession(login.refreshToken,{web:false,installationId:login.installation.installation_id});
+    expect(refreshed.user).toEqual(login.user);
+    expect(refreshed.installation.installation_id).toBe(login.installation.installation_id);
+  });
+  it('old unbound v2 credentials preserve legacy reads and refresh but cannot obtain verified immutable identity',async()=>{
+    const login=await seedLegacySession(input);
+    state.users.set(email,{...state.users.get(email),_id:first,has_retirement:false});
+    expect(await validateInstallationAccessToken(login.accessToken)).toMatchObject({valid:true});
+    expect((await validateInstallationAccessToken(login.accessToken)).verifiedAccountId).toBeUndefined();
+    expect(await validateInstallationAccessToken(login.accessToken,{requireVerifiedIdentity:true})).toEqual({valid:false,reason:'identity_unverified'});
+    const refreshed=await rotateInstallationSession(login.refreshToken,{web:false,installationId:login.installation.installation_id});
+    expect(refreshed.status).toBe('rotated');
+    expect(refreshed.user).toEqual({email,role:'user',plan:'free'});
+  });
+  it('fails old unbound, stale and malformed enrollment after reusable email retirement, accepts positively bound fresh replacement',async()=>{
+    state.users.set(email,{...state.users.get(email),_id:second,has_retirement:true});
+    for(const expectedAccountId of [null,undefined,' ',['wrong']]){
+      await expect(createInstallationSession({...input,expectedAccountId})).rejects.toThrow('IDENTITY_REAUTH_REQUIRED');
+    }
+    await expect(createInstallationSession({...input,expectedAccountId:first})).rejects.toThrow('ACCOUNT_UNAVAILABLE');
+    expect(state.installations).toHaveLength(0);
+    expect((await createInstallationSession({...input,expectedAccountId:second})).user.accountId).toBe(second);
+  });
+  it('refuses unbound enrollment even for a never-retired or multiply represented email; fresh bound auth works',async()=>{
+    state.users.set(email,{...state.users.get(email),_id:first,has_retirement:false});
+    await expect(createInstallationSession({...input,expectedAccountId:null})).rejects.toThrow('IDENTITY_REAUTH_REQUIRED');
+    state.users.set(email.toUpperCase(),{...state.users.get(email),email:email.toUpperCase(),_id:second});
+    await expect(createInstallationSession({...input,expectedAccountId:undefined})).rejects.toThrow('IDENTITY_REAUTH_REQUIRED');
+    expect(state.installations).toHaveLength(0);
+    expect((await createInstallationSession({...input,expectedAccountId:first})).user.accountId).toBe(first);
+  });
+  it('strict verified identity bypasses a warmed installation cache and refuses immediate external revocation',async()=>{
+    state.users.set(email,{...state.users.get(email),_id:first,has_retirement:false});
+    const login=await createInstallationSession({...input,expectedAccountId:first});
+    const id=login.installation.installation_id;
+    vi.stubEnv('AUTH_CACHE_TTL_MS','15000');clearInstallationAuthCache();
+    try {
+      expect((await validateInstallationAccessToken(login.accessToken)).valid).toBe(true);
+      await revokeInstallation(id,'fixture-other-worker');
+      expect((await validateInstallationAccessToken(login.accessToken)).valid).toBe(true);
+      expect(await validateInstallationAccessToken(login.accessToken,{requireVerifiedIdentity:true})).toEqual({valid:false,reason:'installation_revoked'});
+    } finally {vi.unstubAllEnvs();clearInstallationAuthCache();}
+  });
+  it('verified account identity from an older session cannot cross replacement account or mismatch installation',async()=>{
+    state.users.set(email,{...state.users.get(email),_id:first,has_retirement:false});
+    const login=await createInstallationSession({...input,expectedAccountId:first}),id=login.installation.installation_id;
+    state.users.set(email,{...state.users.get(email),_id:second,has_retirement:true});
+    expect(await validateInstallationAccessToken(login.accessToken,{requireVerifiedIdentity:true})).toMatchObject({valid:false});
+    expect(await rotateInstallationSession(login.refreshToken,{web:false,installationId:id})).toEqual({status:'revoked'});
   });
 });

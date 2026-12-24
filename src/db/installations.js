@@ -42,13 +42,13 @@ export async function createInstallation({ accountEmail, accountId, product, pla
   return installation;
 }
 
-export async function getActiveInstallation(installationId) {
+export async function getActiveInstallation(installationId, { authoritative = false } = {}) {
   const id = requireValue(installationId, 'installationId', 100);
   return (await getDb()).collection(COLLECTION).findOne({
     installation_id: id,
     state: 'active',
     revoked_at: null,
-  });
+  }, authoritative ? { readPreference: 'primary', readConcern: { level: 'majority' }, timeoutMS: 3000 } : undefined);
 }
 
 /** Support authorization never uses the ordinary installation cache. */

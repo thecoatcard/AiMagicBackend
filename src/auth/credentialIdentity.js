@@ -8,3 +8,9 @@ export function credentialMatchesAccount(boundId, account) {
 export function credentialAccountId(account) {
   return account?._id != null ? String(account._id) : undefined;
 }
+
+// Immutable database IDs are opaque bounded identifiers, not account aliases.
+// Keep existing legacy resolution semantics separate from verified identity.
+export function isCanonicalAccountId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+}

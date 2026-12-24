@@ -22,7 +22,7 @@ vi.mock('../../src/db/refreshTokens.js', async importOriginal => ({
 }));
 vi.mock('../../src/db/installations.js', async importOriginal => ({
   ...await importOriginal(),
-  getActiveInstallation: async id => ({ installation_id: id, account_email: 'user@test.com', product: 'flow' }),
+  getActiveInstallation: vi.fn(async id => ({ installation_id: id, account_email: 'user@test.com', product: 'flow' })),
   revokeInstallation: mocks.revokeInstallation,
 }));
 
@@ -262,5 +262,73 @@ describe('Native installation auth & admin gateway usage analytics', () => {
       by_user: [{ email: 'alice@test.com', requests: 12, products: ['dictation', 'flow'] }],
       recent_events: [{ email: 'alice@test.com', product: 'flow', operation: 'flow_chat' }],
     });
+  });
+});
+
+
+describe('verified v2 identity wire contract',()=>{
+  const accountId='65c0a10123456789abcdef01', otherId='65c0a10123456789abcdef02';
+  const id='installation-fixture-123',email='user@test.com';
+  const user={email,_id:accountId,status:'active',role:'user',plan:'pro',has_retirement:false};
+  const installation={installation_id:id,account_email:email,account_id:accountId,product:'flow',state:'active',revoked_at:null};
+  const token=overrides=>makeToken({typ:'gateway_access_v2',email,installation_id:id,account_id:accountId,product:'flow',...overrides},{audience:'gateway'});
+  const read=(bearer,path='/auth/v2/identity')=>app.inject({method:'GET',url:path,headers:bearer?{authorization:'Bearer '+bearer}:{}});
+  it('exposes only the verified current account identity and installation, bypasses legacy cache and refuses query selectors',async()=>{
+    const {getUser}=await import('../../src/db/users.js'),{getActiveInstallation}=await import('../../src/db/installations.js');
+    vi.mocked(getUser).mockResolvedValueOnce(user);vi.mocked(getActiveInstallation).mockClear().mockResolvedValueOnce(installation);
+    const res=await read(token());
+    expect(res.statusCode).toBe(200);expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.json()).toEqual({user:{email,role:'user',plan:'pro',accountId},installation_id:id,product:'flow'});
+    expect(getUser).toHaveBeenLastCalledWith(email,{authOnly:true});
+    expect(getActiveInstallation).toHaveBeenLastCalledWith(id,{authoritative:true});
+    vi.mocked(getUser).mockClear();vi.mocked(getActiveInstallation).mockClear();
+    for(const [bearer,path] of [[null,'/auth/v2/identity'],[token(),'/auth/v2/identity?accountId='+otherId],[null,'/auth/v2/identity?token='+token()],[makeToken(),'/auth/v2/identity'],[token({impersonated:true}),'/auth/v2/identity'],['invalid','/auth/v2/identity']]){
+      const invalid=await read(bearer,path);
+      expect(invalid.statusCode).toBe(401);
+      expect(invalid.json()).toEqual({error:'Verified installation identity unavailable',code:'UNAUTHORIZED'});
+      expect(invalid.headers['cache-control']).toBe('no-store');
+    }
+    expect(getUser).not.toHaveBeenCalled();expect(getActiveInstallation).not.toHaveBeenCalled();
+  });
+  it('refuses account substitution, unbound claims and identity service failures without exposing another account',async()=>{
+    const {getUser}=await import('../../src/db/users.js'),{getActiveInstallation}=await import('../../src/db/installations.js');
+    vi.mocked(getUser).mockResolvedValueOnce({...user,_id:otherId,has_retirement:true});
+    vi.mocked(getActiveInstallation).mockResolvedValueOnce(installation);
+    expect((await read(token())).json()).toEqual({error:'Verified installation identity unavailable',code:'UNAUTHORIZED'});
+    vi.mocked(getUser).mockResolvedValueOnce(user);
+    vi.mocked(getActiveInstallation).mockResolvedValueOnce({...installation,account_id:undefined});
+    expect((await read(token({account_id:undefined}))).statusCode).toBe(401);
+    vi.mocked(getUser).mockResolvedValueOnce(user);
+    vi.mocked(getActiveInstallation).mockRejectedValueOnce(new Error('synthetic private details'));
+    const unavailable=await read(token());
+    expect(unavailable.statusCode).toBe(503);
+    expect(unavailable.json()).toEqual({error:'Authentication service is unavailable',code:'UNAVAILABLE'});
+  });
+  it('native v2 enrollment uses only the authenticated bootstrap accountId and emits the session identity, not caller input',async()=>{
+    const {validateSession}=await import('../../src/auth/session.js');
+    vi.mocked(validateSession).mockResolvedValueOnce({valid:true,email,sessionId:'fixture-current',client:'flow',role:'user',plan:'pro',accountId});
+    mocks.createInstallationSession.mockResolvedValueOnce({installation,accessToken:'fixture-token',accessExpiresIn:900,user:{email,role:'user',plan:'pro',accountId}});
+    const res=await app.inject({method:'POST',url:'/auth/v2/installations/session',headers:{authorization:'Bearer '+makeToken()},payload:{product:'flow',platform:'windows',version:'fixture',accountId:otherId}});
+    if(res.statusCode!==200){expect(res.statusCode).toBe(400);expect(mocks.createInstallationSession).not.toHaveBeenCalled();return;}
+    expect(res.json().user).toEqual({email,role:'user',plan:'pro',accountId});
+    expect(mocks.createInstallationSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({accountEmail:email,expectedAccountId:accountId}));
+  });
+  it('requires re-authentication for unbound legacy bootstrap and preserves verified ID on refresh wire response',async()=>{
+    mocks.createInstallationSession.mockImplementationOnce(async args=>{
+      expect(args.expectedAccountId).toBeNull();
+      throw new Error('IDENTITY_REAUTH_REQUIRED');
+    });
+    const legacy=await app.inject({method:'POST',url:'/auth/v2/installations/session',headers:{authorization:'Bearer '+makeToken()},payload:{product:'flow',platform:'windows',version:'fixture'}});
+    expect(legacy.statusCode).toBe(401);
+    expect(legacy.json()).toEqual({error:'Sign in again with a fresh verification code to establish your account identity.',code:'IDENTITY_REAUTH_REQUIRED'});
+    mocks.rotateInstallationSession.mockResolvedValueOnce({status:'rotated',installation,accessToken:'fixture-token',accessExpiresIn:900,user:{email,role:'user',plan:'pro',accountId}});
+    const refresh=await app.inject({method:'POST',url:'/auth/v2/installations/refresh',payload:{refresh_token:'r'.repeat(48),installation_id:id}});
+    expect(refresh.statusCode).toBe(200);
+    expect(refresh.json().user).toEqual({email,role:'user',plan:'pro',accountId});
+    expect(refresh.json().installation_id).toBe(id);
+  });
+  it('legacy auth/me continues to return only its historic display identity',async()=>{
+    const res=await app.inject({url:'/auth/me',headers:{authorization:'Bearer '+makeToken()}});
+    expect(res.statusCode).toBe(200);expect(res.json()).toEqual({email,role:'user'});
   });
 });

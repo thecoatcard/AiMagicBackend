@@ -1,6 +1,6 @@
 import jwt from 'jsonwebtoken';
 import { createInstallationVerdictCache } from './installationVerdictCache.js';
-import { credentialAccountId, credentialMatchesAccount } from './credentialIdentity.js';
+import { credentialAccountId, credentialMatchesAccount, isCanonicalAccountId } from './credentialIdentity.js';
 import { config } from '../config.js';
 import { getUser, getUserForLogin } from '../db/users.js';
 import { getRedis } from '../redis/client.js';
@@ -79,6 +79,19 @@ function isActiveUser(user) {
   return Boolean(user && user.status === 'active');
 }
 
+function verifiedAccountId(user, binding) {
+  const id = credentialAccountId(user);
+  return isCanonicalAccountId(id) && binding === id ? id : undefined;
+}
+function identityUser(user, installation, role = user.role ?? 'user', plan = user.plan ?? 'free') {
+  const accountId = verifiedAccountId(user, installation.account_id);
+  return { email: user.email, role, plan, ...(accountId && { accountId }) };
+}
+function enrollmentMatches(expectedAccountId, user) {
+  return isCanonicalAccountId(expectedAccountId) && verifiedAccountId(user, expectedAccountId) === expectedAccountId;
+}
+
+
 /**
  * Keeps at most the role's session limit (1 user, 3 admin or owner) of active installations for
  * this account and product. Older ones are revoked and their refresh tokens die with them, so the
@@ -98,10 +111,13 @@ async function enforceInstallationLimit({ accountEmail, accountId, includeLegacy
   return stale.length;
 }
 
-export async function createInstallationSession({ accountEmail, role, plan = 'free', product, platform, version, publicKey = null }) {
+export async function createInstallationSession({ accountEmail, role, plan = 'free', product, platform, version, publicKey = null, expectedAccountId }) {
+  // New bindings require a server-signed account ID. Older unbound tokens
+  // cannot prove historical account continuity, even without a retirement row.
+  if (!isCanonicalAccountId(expectedAccountId)) throw new Error('IDENTITY_REAUTH_REQUIRED');
   const user = await getUser(accountEmail, { authOnly: true });
-  if (!isActiveUser(user)) throw new Error('ACCOUNT_UNAVAILABLE');
-  const accountId = credentialAccountId(user);
+  if (!isActiveUser(user) || !enrollmentMatches(expectedAccountId,user)) throw new Error('ACCOUNT_UNAVAILABLE');
+  const accountId = verifiedAccountId(user, expectedAccountId);
   const installation = await createInstallation({ accountEmail: user.email, accountId, product, platform, version, publicKey });
   try {
     const refresh = await issueRefreshToken({
@@ -112,7 +128,15 @@ export async function createInstallationSession({ accountEmail, role, plan = 'fr
     });
     const superseded = await enforceInstallationLimit({ accountEmail: user.email, accountId,
       includeLegacy: user.has_retirement !== true, role: role ?? user.role ?? 'user', product, keep: installation });
-    if (accountId && !credentialMatchesAccount(accountId, await getUser(user.email, { authOnly: true }))) {
+    const [freshUser, activeInstallation] = await Promise.all([
+      getUser(user.email, { authOnly: true }),
+      getActiveInstallation(installation.installation_id, { authoritative: true }),
+    ]);
+    if (!isActiveUser(freshUser) || !credentialMatchesAccount(accountId, freshUser) ||
+        !enrollmentMatches(expectedAccountId, freshUser) || !activeInstallation ||
+        activeInstallation.account_email !== user.email.toLowerCase() || activeInstallation.product !== product ||
+        (activeInstallation.account_id ?? null) !== (accountId ?? null) ||
+        (accountId && accountId !== installation.account_id)) {
       throw new Error('ACCOUNT_UNAVAILABLE');
     }
     return {
@@ -122,6 +146,7 @@ export async function createInstallationSession({ accountEmail, role, plan = 'fr
       refreshToken: refresh.token,
       refreshExpiresAt: refresh.record.expires_at,
       installation,
+      user: identityUser(freshUser, installation, role ?? freshUser.role ?? 'user', plan),
     };
   } catch (error) {
     // Do not leave an apparently active installation behind when the session
@@ -158,7 +183,7 @@ export async function rotateInstallationSession(refreshToken, binding) {
   if (rotated.status !== 'rotated') return rotated;
 
   const [installation, user] = await Promise.all([
-    getActiveInstallation(rotated.previous.installation_id),
+    getActiveInstallation(rotated.previous.installation_id, { authoritative: true }),
     getUser(rotated.previous.account_email, { authOnly: true }),
   ]);
   if (!installation || !isActiveUser(user) || installation.account_email !== user.email.toLowerCase() ||
@@ -179,11 +204,11 @@ export async function rotateInstallationSession(refreshToken, binding) {
     refreshToken: rotated.token,
     refreshExpiresAt: rotated.record.expires_at,
     installation,
-    user: { email: user.email, role: user.role ?? 'user', plan: user.plan ?? 'free' },
+    user: identityUser(user, installation),
   };
 }
 
-export async function validateInstallationAccessToken(token) {
+export async function validateInstallationAccessToken(token, { requireVerifiedIdentity = false } = {}) {
   let payload;
   try {
     payload = jwt.verify(token, config.jwtSecret, { audience: 'gateway' });
@@ -191,19 +216,20 @@ export async function validateInstallationAccessToken(token) {
     return { valid: false, reason: error.name === 'TokenExpiredError' ? 'token_expired' : 'invalid_token' };
   }
   if (payload.typ !== 'gateway_access_v2' || !payload.installation_id ||
-      typeof payload.email !== 'string' || !payload.email || !payload.product) {
+      typeof payload.email !== 'string' || !payload.email || !payload.product ||
+      (requireVerifiedIdentity && (payload.impersonated || payload.supportSession))) {
     return { valid: false, reason: 'invalid_token' };
   }
   const accountEmail = payload.email.toLowerCase();
   const cacheKey = authKey(payload.installation_id, accountEmail, payload.product);
   const sharedKey = `gateway:auth:v1:${cacheKey}`;
-  const shared = config.fastPathFor?.(accountEmail);
+  const shared = !requireVerifiedIdentity && config.fastPathFor?.(accountEmail);
   const bound = value => value?.valid === true && value.installationId === payload.installation_id &&
     value.product === payload.product && typeof value.email === 'string' && value.email.toLowerCase() === accountEmail &&
     (value.accountId ?? null) === (payload.account_id ?? null);
 
   async function installationBinding() {
-    const cached = validAuthCache.get(cacheKey);
+    const cached = requireVerifiedIdentity ? null : validAuthCache.get(cacheKey);
     if (bound(cached)) return { receipt: cached, origin: 'local' };
     if (shared) {
       try {
@@ -212,7 +238,7 @@ export async function validateInstallationAccessToken(token) {
         if (bound(receipt)) return { receipt, origin: 'redis' };
       } catch { /* Unavailable or unreadable shared entries do not establish a binding. */ }
     }
-    const installation = await getActiveInstallation(payload.installation_id);
+    const installation = await getActiveInstallation(payload.installation_id, requireVerifiedIdentity ? { authoritative: true } : undefined);
     if (!installation || installation.account_email !== accountEmail || installation.product !== payload.product ||
         (payload.account_id != null && payload.account_id !== installation.account_id)) {
       return { receipt: null, missing: !installation };
@@ -240,15 +266,18 @@ export async function validateInstallationAccessToken(token) {
       return { valid: false, reason: 'account_unavailable' };
     }
     const resolvedAccountId = credentialAccountId(user);
+    const boundAccountId = payload.account_id === receipt.accountId ? verifiedAccountId(user, receipt.accountId) : undefined;
+    if (requireVerifiedIdentity && !boundAccountId) return { valid: false, reason: 'identity_unverified' };
     const result = {
       valid: true, email: user.email, role: user.role ?? 'user', plan: user.plan ?? 'free',
       product: receipt.product, installationId: receipt.installationId,
       ...(resolvedAccountId && { accountId: resolvedAccountId }),
+      ...(boundAccountId && { verifiedAccountId: boundAccountId }),
     };
     if (shared && origin === 'db') {
       void Promise.resolve().then(() => getRedis().set(sharedKey, JSON.stringify(receipt), 'EX', SHARED_AUTH_TTL_SECONDS)).catch(() => {});
     }
-    if (origin !== 'local') validAuthCache.set(cacheKey, receipt);
+    if (!requireVerifiedIdentity && origin !== 'local') validAuthCache.set(cacheKey, receipt);
     return result;
   } catch {
     return { valid: false, reason: 'auth_store_unavailable' };

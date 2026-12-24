@@ -57,7 +57,7 @@ export async function getUserForLogin(email) {
  * 
  * Returns the persisted user document.
  */
-export async function getOrCreateUser(email, referralCode = null) {
+export async function getOrCreateUser(email, referralCode = null, { includeAccountId = false } = {}) {
   const db = await getDb();
   const col = db.collection('users');
 
@@ -92,14 +92,17 @@ export async function getOrCreateUser(email, referralCode = null) {
       gift_count:     0,
     } }, { upsert: true, writeConcern: { w: 'majority' } });
 
-    user = await col.findOne({ email }, { projection: { _id: 0 } });
+    user = await col.findOne({ email }, includeAccountId ? {} : { projection: { _id: 0 } });
   } else {
-    await col.updateOne({ email }, { $set: { last_login: new Date() } });
+    // The authentication path must retain the same persisted account if an
+    // email is concurrently retired and reused. Never substitute another row.
+    const filter = includeAccountId && user._id != null ? { _id: user._id, email } : { email };
+    await col.updateOne(filter, { $set: { last_login: new Date() } });
     if (!user.referral_code) {
       const referralCode = await generateUniqueReferralCode(col);
-      await col.updateOne({ email, referral_code: null }, { $set: { referral_code: referralCode } });
+      await col.updateOne({ ...filter, referral_code: null }, { $set: { referral_code: referralCode } });
     }
-    user = await col.findOne({ email }, { projection: { _id: 0 } });
+    user = await col.findOne(filter, includeAccountId ? {} : { projection: { _id: 0 } });
   }
 
   return user;

@@ -387,3 +387,17 @@ describe('Coatcard desktop OTP capability', () => {
     expect(persistOtp).toHaveBeenLastCalledWith(payload.email, '123456');
   });
 });
+
+
+describe('fresh OTP immutable bootstrap',()=>{
+  it('passes only the verified persisted database account ID to new session signing',async()=>{
+    const {getOrCreateUser}=await import('../../src/db/users.js');
+    const {createSession}=await import('../../src/auth/session.js');
+    const _id='65c0a10123456789abcdef01',email='user@test.com';
+    vi.mocked(getOrCreateUser).mockResolvedValueOnce({_id,email,status:'active',role:'user',plan:'free'});
+    const res=await app.inject({method:'POST',url:'/auth/verify',payload:{email,otp:'123456',client:'flow',accountId:'caller-injected'}});
+    expect(res.statusCode).toBe(200);
+    expect(createSession).toHaveBeenLastCalledWith(email,'user','free','flow',{accountId:_id});
+    expect(res.json().accountId).toBeUndefined();
+  });
+});

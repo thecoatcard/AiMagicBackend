@@ -90,6 +90,18 @@ describe('getOrCreateUser()', () => {
     expect(mockDb.collection('users').updateOne).toHaveBeenCalled();
   });
 
+  it('authentication bootstrap reads the original database ID and refuses a replacement row for a reused email', async () => {
+    const users=mockDb.collection('users'),email='fixture@example.invalid',_id=new ObjectId();
+    const account={_id,email,role:'user',referral_code:'FIXTURE'};
+    users.findOne.mockResolvedValueOnce(account).mockResolvedValueOnce(account);
+    expect(await getOrCreateUser(email,null,{includeAccountId:true})).toEqual(account);
+    expect(users.findOne).toHaveBeenLastCalledWith({_id,email},{});
+    expect(users.updateOne).toHaveBeenCalledWith({_id,email},expect.any(Object));
+    users.findOne.mockResolvedValueOnce(account).mockResolvedValueOnce(null);
+    expect(await getOrCreateUser(email,null,{includeAccountId:true})).toBeNull();
+    expect(users.findOne).toHaveBeenLastCalledWith({_id,email},{});
+  });
+
   it('stores the referral link with the account without making a second counter write', async () => {
     const users = mockDb.collection('users');
     const email = 'referred@example.test';

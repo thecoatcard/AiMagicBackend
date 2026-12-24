@@ -20,6 +20,7 @@ const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 export async function authenticate(request, reply) {
   const path = request.routeOptions?.url ?? request.url;
   const isAiRoute = path?.startsWith('/v1/ai/');
+  const isEnrollment = path === '/auth/v2/installations/session' || path === '/auth/v2/web/session';
   if ((isAiRoute || config.legacyQueryTokenDisabled) && Object.hasOwn(request.query ?? {}, 'token')) {
     return reply.status(401).send({
       error: isAiRoute ? 'Query tokens are not accepted on AI routes' : 'Query tokens are disabled',
@@ -62,7 +63,7 @@ export async function authenticate(request, reply) {
   }
 
   if (rawPayload.typ === 'gateway_access_v2') {
-    const result = await validateInstallationAccessToken(token);
+    const result = await validateInstallationAccessToken(token, isEnrollment ? { requireVerifiedIdentity: true } : undefined);
     if (!result.valid) {
       if (result.reason === 'auth_store_unavailable') {
         return reply.status(503).send({ error: 'Authentication service is unavailable', code: 'UNAVAILABLE' });
@@ -76,6 +77,7 @@ export async function authenticate(request, reply) {
       product: result.product,
       installationId: result.installationId,
       ...(result.accountId && { accountId: result.accountId }),
+      ...(result.verifiedAccountId && { verifiedAccountId: result.verifiedAccountId }),
       sessionVersion: 'v2',
     };
     return;
@@ -179,6 +181,7 @@ export async function authenticate(request, reply) {
     email:     result.email,
     sessionId: result.sessionId,
     sessionClient: result.client ?? null,
+    ...(isEnrollment && result.accountId && { bootstrapAccountId: result.accountId }),
     plan: userDoc.plan ?? 'free',
     role,
   };

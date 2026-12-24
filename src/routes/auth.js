@@ -6,6 +6,7 @@ import { sendEmail } from '../services/email.js';
 
 import { notifyNewDeviceLogin, notifySessionInvalidated } from '../services/notifications.js';
 import { authenticate } from '../auth/middleware.js';
+import { credentialAccountId, isCanonicalAccountId } from '../auth/credentialIdentity.js';
 import { getOrCreateUser, getUserForLogin, updatePreviousOtp } from '../db/users.js';
 import { config } from '../config.js';
 import { liveStageShadow } from '../gateway/liveStageShadow.js';
@@ -15,7 +16,7 @@ import { getRedis } from '../redis/client.js';
 import { exchangeSupportGrant, revokeSupportSession } from '../auth/supportImpersonation.js';
 import { recordAuditLog } from '../db/auditLog.js';
 import jwt from 'jsonwebtoken';
-import { createInstallationSession, logoutAccessSession, logoutInstallationSession, rotateInstallationSession } from '../auth/v2Session.js';
+import { createInstallationSession, logoutAccessSession, logoutInstallationSession, rotateInstallationSession, validateInstallationAccessToken } from '../auth/v2Session.js';
 
 
 /**
@@ -80,8 +81,11 @@ function signInFailure(error, reply) {
   if (error.message === 'SESSION_SUPERSEDED') {
     return reply.code(409).send({ error: 'Another device signed in', code: 'SESSION_SUPERSEDED' });
   }
+  if (error.message === 'IDENTITY_REAUTH_REQUIRED') {
+    return reply.code(401).send({ error: 'Sign in again with a fresh verification code to establish your account identity.', code: 'IDENTITY_REAUTH_REQUIRED' });
+  }
   if (error.message === 'ACCOUNT_UNAVAILABLE') {
-    return reply.code(403).send({ error: 'Account unavailable for installation sign-in', code: 'ACCOUNT_UNAVAILABLE' });
+    return reply.code(403).send({ error: 'Account unavailable for installation sign-in. Sign in again.', code: 'ACCOUNT_UNAVAILABLE' });
   }
   return reply.code(503).send({ error: 'Sign-in temporarily unavailable', code: 'UNAVAILABLE' });
 }
@@ -90,6 +94,24 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
   stageShadow = config.gatewayDecisionShadowEnabled ? liveStageShadow : null } = {}) {
   const canCheckCoatcardLive = user => Boolean(user?.email && !user.impersonated &&
     !user.supportSession && user.sessionClient !== ADMIN_MOBILE_CLIENT && user.sessionVersion !== 'v2');
+
+  // Unlike legacy read routes, this identity lease never accepts a query
+  // token, an unbound session, a cached installation or support impersonation.
+  fastify.get('/auth/v2/identity', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const header = request.headers.authorization;
+    if(typeof header !== 'string' || !header.startsWith('Bearer ') ||
+       !header.slice(7).trim() || Object.keys(request.query ?? {}).length) {
+      return reply.code(401).send({ error: 'Verified installation identity unavailable', code: 'UNAUTHORIZED' });
+    }
+    const result = await validateInstallationAccessToken(header.slice(7), { requireVerifiedIdentity: true });
+    if(!result.valid || !isCanonicalAccountId(result.verifiedAccountId) || result.verifiedAccountId !== result.accountId) {
+      if(result.reason === 'auth_store_unavailable') return reply.code(503).send({error:'Authentication service is unavailable',code:'UNAVAILABLE'});
+      return reply.code(401).send({error:'Verified installation identity unavailable',code:'UNAUTHORIZED'});
+    }
+    return {user:{email:result.email,role:result.role,plan:result.plan,accountId:result.verifiedAccountId},
+      installation_id:result.installationId,product:result.product};
+  });
 
   // Passive compatibility discovery: no account, policy or installation state is exposed.
   fastify.get('/auth/capabilities', async (_request, reply) => {
@@ -113,10 +135,14 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       },
     },
   }, async (request, reply) => {
+    if(request.user?.impersonated || request.user?.supportSession) {
+      return reply.code(403).send({ error: 'Support sessions cannot register installations', code: 'FORBIDDEN' });
+    }
     let session;
     try {
       session = await createInstallationSession({
         accountEmail: request.user.email,
+        expectedAccountId: request.user.verifiedAccountId ?? request.user.bootstrapAccountId ?? null,
         role: request.user.role,
         plan: request.user.plan,
         product: 'web',
@@ -131,7 +157,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       access_expires_in: session.accessExpiresIn,
       refresh_token: session.refreshToken,
       refresh_expires_at: session.refreshExpiresAt,
-      user: { email: request.user.email, role: request.user.role, plan: request.user.plan },
+      user: session.user ?? { email: request.user.email, role: request.user.role, plan: request.user.plan },
     };
   });
 
@@ -212,6 +238,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     try {
       const session = await createInstallationSession({
         accountEmail: request.user.email,
+        expectedAccountId: request.user.verifiedAccountId ?? request.user.bootstrapAccountId ?? null,
         role: request.user.role,
         plan: request.user.plan,
         product: request.body.product,
@@ -233,7 +260,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
         access_expires_in: session.accessExpiresIn,
         refresh_token: session.refreshToken,
         refresh_expires_at: session.refreshExpiresAt,
-        user: { email: request.user.email, role: request.user.role, plan: request.user.plan },
+        user: session.user ?? { email: request.user.email, role: request.user.role, plan: request.user.plan },
       };
     } catch (error) {
       observeEnrollment(false);
@@ -492,7 +519,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     }
 
     // Upsert user document — creates with role:'user' if first login
-    const userDoc = await getOrCreateUser(email, referralCode);
+    const userDoc = await getOrCreateUser(email, referralCode, { includeAccountId:true });
     if (!userDoc) return reply.code(503).send({ error: 'Sign-in temporarily unavailable', code: 'UNAVAILABLE' });
     if (userDoc.status === 'blocked') return reply.code(403).send({ error: 'Account blocked', code: 'ACCOUNT_BLOCKED' });
     const accountEmail = userDoc.email;
@@ -506,7 +533,8 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     if (!role) return reply.code(403).send({ error: 'A staff account is required', code: 'FORBIDDEN' });
 
     // Create new session. The limit (1 for user, 3 for admin/owner) applies per client app.
-    const { token, wasSuperseded } = await createSession(accountEmail, role, userDoc.plan ?? 'free', client ?? null);
+    const accountId = credentialAccountId(userDoc);
+    const { token, wasSuperseded } = await createSession(accountEmail, role, userDoc.plan ?? 'free', client ?? null, ...(isCanonicalAccountId(accountId)?[{accountId}]:[]));
 
     if (wasSuperseded) {
       notifySessionInvalidated(accountEmail);

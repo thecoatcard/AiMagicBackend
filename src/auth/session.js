@@ -2,6 +2,7 @@ import { randomBytes } from 'crypto';
 import jwt from 'jsonwebtoken';
 import { getRedis } from '../redis/client.js';
 import { config } from '../config.js';
+import { isCanonicalAccountId } from './credentialIdentity.js';
 import { getMaxSessionsUser, getMaxSessionsAdmin } from '../redis/systemConfig.js';
 
 const SESSION_PREFIX = 'sessions:v2:'; // Using v2 prefix to avoid collisions with old session keys
@@ -48,7 +49,7 @@ const CREATE_SESSION_LUA = `
  * @param {string|null} [client] app slot (web, flow, dictation, ...); null keeps the shared slot
  * @returns {{ token: string, wasSuperseded: boolean }}
  */
-export async function createSession(email, role = 'user', plan = 'free', client = null) {
+export async function createSession(email, role = 'user', plan = 'free', client = null, { accountId } = {}) {
   const ttlSeconds = parseDurationToSeconds(config.jwtExpiresIn);
   const redis = getRedis();
   const sessionId = randomBytes(32).toString('hex');
@@ -70,7 +71,8 @@ export async function createSession(email, role = 'user', plan = 'free', client 
   const removedCount = await redis.eval(CREATE_SESSION_LUA, 1, key, score, sessionId, ttlSeconds, limit);
 
   const token = jwt.sign(
-    { email, sessionId, role, plan, ...(app ? { client: app } : {}) },
+    { email, sessionId, role, plan, ...(app ? { client: app } : {}),
+      ...(isCanonicalAccountId(accountId) && { account_id: accountId }) },
     config.jwtSecret,
     { expiresIn: ttlSeconds }
   );
@@ -105,7 +107,8 @@ export async function validateSession(token) {
   // Optional: update timestamp to keep session at the "top" of the stack (sliding window)
   // await getRedis().zadd(key, Date.now(), sessionId);
 
-  return { valid: true, email, sessionId, client: normalizeClient(client), role: role ?? 'user', plan: plan ?? 'free' };
+  return { valid: true, email, sessionId, client: normalizeClient(client), role: role ?? 'user', plan: plan ?? 'free',
+    ...(isCanonicalAccountId(payload.account_id) && { accountId: payload.account_id }) };
 }
 
 /**

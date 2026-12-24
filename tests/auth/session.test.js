@@ -175,3 +175,16 @@ it('uses different authenticated session keys for ordinary Coatcard, Flow and un
     'sessions:v2:member@example.test:coatcard', 'sessions:v2:member@example.test:flow', 'sessions:v2:member@example.test',
   ]);
 });
+
+
+describe('immutable bootstrap identity',()=>{
+  it('signs the verified database identity in new legacy-slot OTP session tokens and validates it without changing old token shape',async()=>{
+    const accountId='65c0a10123456789abcdef01';
+    mockRedis.zscore.mockResolvedValue('1');
+    const {token}=await createSession('user@test.com','user','free','flow',{accountId});
+    expect(jwt.verify(token,SECRET).account_id).toBe(accountId);
+    expect(await validateSession(token)).toMatchObject({valid:true,accountId});
+    const old=await createSession('user@test.com','user','free','flow');
+    expect((await validateSession(old.token)).accountId).toBeUndefined();
+  });
+});
