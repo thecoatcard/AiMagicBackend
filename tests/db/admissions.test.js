@@ -380,3 +380,23 @@ describe('ensureAdmissionIndexes()', () => {
     ]);
   });
 });
+it('bound recovery admissions cannot replay an old unbound receipt or another account with same email/install/key',async()=>{
+ const unbound={...input,product:'flow',operation:'flow_chat',idempotencyKey:'bound-fixture-key'};
+ const bound={...unbound,recoveryAccountId:'a'.repeat(24)};
+ const first=await createOrGetAdmission(bound);expect(first.status).toBe('created');
+ expect(first.admission.recovery_account_id).toBe(bound.recoveryAccountId);
+ expect((await createOrGetAdmission(bound)).status).toBe('replayed');
+ expect((await createOrGetAdmission({...bound,recoveryAccountId:'b'.repeat(24)})).status).toBe('conflict');
+ expect((await createOrGetAdmission(unbound)).status).toBe('conflict');
+ expect((await findGatewayAdmissionReplay({...bound,recoveryAccountId:'b'.repeat(24)})).status).toBe('conflict');
+});
+it('bound recovery proof is written only in the exact account terminal transition, with no response bytes',async()=>{
+ const bound={...input,product:'flow',operation:'flow_chat',idempotencyKey:'proof-key',recoveryAccountId:'a'.repeat(24)};
+ const first=await createOrGetAdmission(bound);const requestId=first.admission.request_id;
+ await claimAdmissionReservationAndDispatch({requestId,leaseToken});
+ const proof={version:1,kind:'text',digest:'b'.repeat(64),event_count:2,byte_count:3};
+ const other=await transitionAdmission({requestId,from:'DISPATCHING',to:'SUCCEEDED',recoveryAccountId:'c'.repeat(24),recoveryProof:proof});expect(other.status).toBe('not_found_or_state_changed');
+ await expect(transitionAdmission({requestId,from:'DISPATCHING',to:'SUCCEEDED',recoveryAccountId:bound.recoveryAccountId,recoveryProof:{...proof,text:'private'}})).rejects.toThrow();
+ const done=await transitionAdmission({requestId,from:'DISPATCHING',to:'SUCCEEDED',recoveryAccountId:bound.recoveryAccountId,recoveryProof:proof});expect(done.admission.recovery_output_proof).toEqual(proof);
+ expect((await createOrGetAdmission(bound)).status).toBe('replayed');expect(state.admissions).toHaveLength(1);
+});

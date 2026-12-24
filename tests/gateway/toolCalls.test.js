@@ -383,3 +383,12 @@ describe('control proposal shape', () => {
     expect(parseControlProposal(value)).toBeNull();
   });
 });
+it('SSE recovery proof is exact text-frame metadata, never raw output or tool-call recovery',async()=>{
+ const {createHash}=await import('node:crypto');
+ const signal=new AbortController().signal,limits={maxEvents:20,maxEventBytes:65536,maxStreamBytes:1<<20,drainTimeoutMs:1000};
+ const make=()=>{const res=new PassThrough();res.writeHead=vi.fn();res.resume();return {raw:res,hijack(){},getHeaders:()=>({})};};
+ const requestId='7eb7fae2-ad22-4106-831a-8a4945814aa2',sse=createSseStream({reply:make(),signal,limits,recoveryProofEnabled:true});
+ await sse.start(requestId,'fixture');await sse.delta('One');await sse.delta('Two');
+ const proof=sse.recoveryProof();expect(proof).toEqual({version:1,kind:'text',digest:createHash('sha256').update(JSON.stringify([requestId,2,'One'])+'\n').update(JSON.stringify([requestId,3,'Two'])+'\n').digest('hex'),event_count:3,byte_count:6});
+ expect(JSON.stringify(proof)).not.toContain('One');await sse.toolCall({id:'c',name:'read',args:{}});expect(sse.recoveryProof()).toBeNull();await sse.finish('completed',{state:'SUCCEEDED'});
+});

@@ -182,4 +182,19 @@ describe('Flow chat provider interruptions over HTTP', () => {
       expect(res.body).not.toContain('event: completed');
     } finally {await fastify.close();}
   });
+});it('bound recovery stream validates fresh identity before admission and provider work; no legacy fallback',async()=>{
+ const ACCOUNT='a'.repeat(24),id='7eb7fae2-ad22-4106-831a-8a4945814aa2';
+ const principal={valid:true,verifiedAccountId:ACCOUNT,accountId:ACCOUNT,email:'fixture@example.invalid',installationId:'fixture-install',product:'flow'};
+ const headers={'idempotency-key':id,'x-flow-recovery':'1',authorization:'Bearer fixture-token'};
+ const payload={operation:'flow_chat',model:'text_fast',input:{text:'fixture'}};
+ for(const valid of [false,true]){
+  const fastify=Fastify();const prepare=vi.fn(async()=>({reservation:{},limits:{maxEvents:20,maxEventBytes:4096,maxStreamBytes:65536,drainTimeoutMs:1000},createDispatch:()=>async()=>({status:'CANCELLED'})}));
+  fastify.addHook('preHandler',async request=>{request.user={...principal,sessionVersion:'v2'};});
+  await fastify.register(gatewayInferenceRoutes,{prepareStream:prepare,validateRecoveryIdentity:async()=>valid?principal:{...principal,verifiedAccountId:null}});
+  try{mocks.execute.mockResolvedValue({status:'replayed',requestId:id,state:'SUCCEEDED'});
+   const res=await fastify.inject({method:'POST',url:'/v1/ai/stream',headers,payload});
+   if(!valid){expect(res.statusCode).toBe(403);expect(prepare).not.toHaveBeenCalled();expect(mocks.execute).not.toHaveBeenCalled();}
+   else{expect(res.statusCode).toBe(200);expect(res.headers['x-flow-recovery']).toBe('1');expect(mocks.execute.mock.calls.at(-1)[0].request.recoveryAccountId).toBe(ACCOUNT);expect(res.json()).toEqual({request_id:id,state:'SUCCEEDED'});}
+  }finally{await fastify.close();}
+ }
 });

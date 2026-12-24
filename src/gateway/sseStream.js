@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { waitForStreamDrain } from '../routes/streamCancellation.js';
 
 const POSITIVE_LIMITS = ['maxEvents', 'maxEventBytes', 'maxStreamBytes', 'drainTimeoutMs'];
@@ -12,7 +13,7 @@ function limitError(code, message) {
  * drain (with a timeout), so a slow reader stops the provider read loop.
  * Headers are sent by start(), so earlier failures can still be plain JSON.
  */
-export function createSseStream({ reply, signal, limits, modelAlias, onStarted = () => {} }) {
+export function createSseStream({ reply, signal, limits, modelAlias, onStarted = () => {},recoveryProofEnabled=false }) {
   for (const name of POSITIVE_LIMITS) {
     if (!Number.isSafeInteger(limits?.[name]) || limits[name] < 1) {
       throw new TypeError(`${name} must be a positive safe integer`);
@@ -26,6 +27,7 @@ export function createSseStream({ reply, signal, limits, modelAlias, onStarted =
   let requestId = null;
   let providerModel = null;
   let broken = false;
+  const recoveryHash=createHash('sha256');let recoveryBytes=0,recoveryText=false,recoveryTool=false;
 
   function isOpen() {
     return !res.destroyed && !res.writableEnded && !signal.aborted;
@@ -45,6 +47,10 @@ export function createSseStream({ reply, signal, limits, modelAlias, onStarted =
     }
     lastId = id;
     bytes += size;
+    if(recoveryProofEnabled){
+      if(type==='tool_call')recoveryTool=true;
+      if(type==='delta'){recoveryText=true;recoveryBytes+=Buffer.byteLength(data.text,'utf8');recoveryHash.update(JSON.stringify([requestId,id,data.text])+'\n');}
+    }
     if (res.write(frame)) return;
     try {
       await waitForStreamDrain(res, signal, limits.drainTimeoutMs);
@@ -58,6 +64,8 @@ export function createSseStream({ reply, signal, limits, modelAlias, onStarted =
     get started() { return started; },
     get providerModel() { return providerModel; },
     get lastEventId() { return lastId; },
+    recoveryProof(){return recoveryProofEnabled&&started&&recoveryText&&!recoveryTool&&!broken&&lastId>=2&&lastId<=4096&&recoveryBytes>0&&recoveryBytes<=1024*1024?
+      {version:1,kind:'text',digest:recoveryHash.copy().digest('hex'),event_count:lastId,byte_count:recoveryBytes}:null;},
     isOpen,
 
     async start(id, model) {

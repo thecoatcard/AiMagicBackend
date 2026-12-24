@@ -1,11 +1,28 @@
 import { getGatewayRequestStatus } from '../db/gatewayRequestStatus.js';
 import { fastReadStatus } from '../gateway/fast/fastStore.js';
 
+import {getBoundGatewayRecoveryStatus} from '../db/gatewayRecoveryStatus.js';
+import {boundRecoveryPrincipal,defaultRecoveryIdentity,RECOVERY_UUID,RECOVERY_DIGEST} from '../gateway/recoveryContract.js';
 import { projectGatewayStatus } from '../gateway/requestStatusPolicy.js';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-export async function gatewayStatusRoutes(fastify, { profiles, now = Date.now } = {}) {
+export async function gatewayStatusRoutes(fastify, { profiles, now = Date.now,validateRecoveryIdentity=defaultRecoveryIdentity,readRecoveryStatus=getBoundGatewayRecoveryStatus } = {}) {
+  fastify.get('/v2/ai/recovery/status',async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    try{
+      const principal=await boundRecoveryPrincipal(request,validateRecoveryIdentity);
+      if(!principal)return reply.code(403).send({code:'RECOVERY_IDENTITY_REQUIRED',error:'Verified original installation required'});
+      const idempotencyKey=request.headers['idempotency-key'],payloadDigest=request.headers['x-flow-request-digest'],requestId=request.headers['x-flow-request-id']??null;
+      if(!RECOVERY_UUID.test(idempotencyKey??'')||!RECOVERY_DIGEST.test(payloadDigest??'')||requestId!==null&&!RECOVERY_UUID.test(requestId))
+        return reply.code(400).send({code:'INVALID_REQUEST',error:'Exact recovery key and digest required'});
+      const status=await readRecoveryStatus({...principal,idempotencyKey,payloadDigest,requestId});
+      const still=await boundRecoveryPrincipal(request,validateRecoveryIdentity);
+      if(!still||still.accountId!==principal.accountId||still.installationId!==principal.installationId)return reply.code(403).send({code:'RECOVERY_IDENTITY_REQUIRED',error:'Verified original installation required'});
+      if(!status)return reply.code(404).send({code:'RECOVERY_UNAVAILABLE',error:'No verified recovery receipt available'});
+      return projectGatewayStatus(status,'flow',{profiles,now:now()});
+    }catch{return reply.code(503).send({code:'GATEWAY_UNAVAILABLE',error:'Recovery status temporarily unavailable'});}
+  });
   fastify.get('/v1/ai/requests/:requestId', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     const user = request.user;

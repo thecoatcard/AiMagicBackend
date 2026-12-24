@@ -79,6 +79,7 @@ export async function findLegacyFastAdmissionReplay(request, { maxProviderMs } =
       scope.product !== request.product || scope.operation !== request.operation || scope.idempotency_key !== request.idempotencyKey) {
     throw new Error('Fast admission receipt could not be verified');
   }
+  if(request.recoveryAccountId!==undefined)return {status:'conflict',requestId:null};
   // A legacy pointer is evidence of acceptance, not a new dispatch claim.
   await ensureGatewayExecutionIndexes();
   const imported = await adoptGatewayFastReceipt(request, { requestId, payloadHash, state, createdMs: Number(createdMs) });

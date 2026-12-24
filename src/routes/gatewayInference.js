@@ -7,6 +7,7 @@ import { parseControlProposal } from '../gateway/controlAction.js';
 import { parseGenerateInput } from '../gateway/requestContract.js';
 import { abortablePreparation } from '../gateway/abortablePreparation.js';
 import { getSharedAccountQuota } from '../gateway/sharedAccountQuota.js';
+import {boundRecoveryPrincipal,defaultRecoveryIdentity,RECOVERY_UUID} from '../gateway/recoveryContract.js';
 import { findGatewayAdmissionReplay } from '../db/admissions.js';
 import { findFastAdmissionReplay, findLegacyFastAdmissionReplay } from '../gateway/fast/fastStore.js';
 
@@ -146,12 +147,12 @@ function serializeResult(reply, result, kind, payload, profile) {
  * credential selection, and adapter. Preparation performs no provider I/O.
  */
 export async function gatewayInferenceRoutes(fastify, {
-  profiles = GATEWAY_CAPABILITY_PROFILES, prepare, prepareEmbed, prepareStream, prepareSpeak, generationAdmissionProblem,
+  profiles = GATEWAY_CAPABILITY_PROFILES, prepare, prepareEmbed, prepareStream, prepareSpeak, generationAdmissionProblem,validateRecoveryIdentity=defaultRecoveryIdentity,
 } = {}) {
-  registerOperation(fastify, 'generate', profiles, prepare, generationAdmissionProblem);
-  registerOperation(fastify, 'embed', profiles, prepareEmbed, generationAdmissionProblem);
-  registerOperation(fastify, 'stream', profiles, prepareStream, generationAdmissionProblem);
-  registerOperation(fastify, 'speak', profiles, prepareSpeak, generationAdmissionProblem);
+  registerOperation(fastify, 'generate', profiles, prepare, generationAdmissionProblem,validateRecoveryIdentity);
+  registerOperation(fastify, 'embed', profiles, prepareEmbed, generationAdmissionProblem,validateRecoveryIdentity);
+  registerOperation(fastify, 'stream', profiles, prepareStream, generationAdmissionProblem,validateRecoveryIdentity);
+  registerOperation(fastify, 'speak', profiles, prepareSpeak, generationAdmissionProblem,validateRecoveryIdentity);
 }
 
 // Shared by every operation: session, idempotency key, body and capability policy.
@@ -208,10 +209,24 @@ function streamErrorEvent(result) {
   }
 }
 
-function registerOperation(fastify, kind, profiles, prepare, generationAdmissionProblem) {
+function registerOperation(fastify, kind, profiles, prepare, generationAdmissionProblem,validateRecoveryIdentity) {
   fastify.post(`/v1/ai/${kind}`, { bodyLimit: kind === 'embed' || kind === 'speak' ? EMBED_BODY_LIMIT : INLINE_BODY_LIMIT }, async (request, reply) => {
     const admitted = admitRequest(request, reply, kind, profiles, prepare);
     if (!admitted) return reply;
+    const recoveryHeader=request.headers['x-flow-recovery'];
+    if(recoveryHeader!==undefined){
+      if(recoveryHeader!=='1'||kind!=='stream'||admitted.input.operation!=='flow_chat'||!RECOVERY_UUID.test(admitted.admissionRequest.idempotencyKey))
+        return sendProblem(reply,400,'INVALID_REQUEST','Unsupported recovery request');
+      let principal;
+      try{principal=await boundRecoveryPrincipal(request,validateRecoveryIdentity);}
+      catch{return sendProblem(reply,503,'GATEWAY_UNAVAILABLE','Recovery identity unavailable');}
+      if(!principal)return sendProblem(reply,403,'RECOVERY_IDENTITY_REQUIRED','Verified original installation required');
+      admitted.admissionRequest.recoveryAccountId=principal.accountId;
+      // Bound recovery always uses the durable authority, not an unbound
+      // transient fast-path import. Old receipt conflicts remain fenced.
+      admitted.fastPathEnabled=false;
+      reply.header('X-Flow-Recovery','1');
+    }
     const generationProblem = await generationAdmissionProblem?.();
     if (generationProblem) return sendProblem(reply, 503, generationProblem.code, generationProblem.error);
     const { user, input, profile, admissionRequest, fastPathEnabled } = admitted;
@@ -258,13 +273,31 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       if (kind === 'stream') {
         // The prepared context owns the byte, event and drain bounds.
         const { createDispatch, limits, retry, ...rest } = prepared;
-        sse = createSseStream({ reply, signal: controller.signal, limits, modelAlias: admissionRequest.payload.model,
+        const proofEnabled=!!admissionRequest.recoveryAccountId&&!input.input.toolProfile&&!input.input.images?.length&&!input.input.files?.length&&!input.tools.length;
+        sse = createSseStream({ reply, signal: controller.signal, limits, modelAlias: admissionRequest.payload.model,recoveryProofEnabled:proofEnabled,
           onStarted: () => { firstOutputMs = Math.round(performance.now() - began); } });
-        execution = { ...rest, dispatch: createDispatch(sse),
+        const withProof=dispatch=>async context=>{
+          if(admissionRequest.recoveryAccountId){
+            try{
+              const live=await boundRecoveryPrincipal(request,validateRecoveryIdentity);
+              if(!live||live.accountId!==admissionRequest.recoveryAccountId||context.signal?.aborted)return {status:'CANCELLED',usage:null};
+            }catch{return {status:'CANCELLED',usage:null};}
+          }
+          const outcome=await dispatch(context);
+          let proof=outcome?.status==='SUCCEEDED'&&outcome.finishReason!=='MAX_TOKENS'?sse.recoveryProof():null;
+          if(proof&&admissionRequest.recoveryAccountId){
+            // Revocation suppresses any new recovery proof, without altering
+            // the actual provider outcome or its authoritative usage receipt.
+            try{const live=await boundRecoveryPrincipal(request,validateRecoveryIdentity);if(!live||live.accountId!==admissionRequest.recoveryAccountId)proof=null;}
+            catch{proof=null;}
+          }
+          return proof?{...outcome,recoveryProof:proof}:outcome;
+        };
+        execution = { ...rest, dispatch: withProof(createDispatch(sse)),
           ...(retry && { retry: async details => {
             if (sse.started) return null;
             const next = await retry(details);
-            return next && { credentialId: next.credentialId, dispatch: next.createDispatch(sse),
+            return next && { credentialId: next.credentialId, dispatch: withProof(next.createDispatch(sse)),
               ...(next.credentialExcludeIds?.length && { credentialExcludeIds: next.credentialExcludeIds }) };
           } }),
         };
@@ -291,6 +324,7 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
             model_used: admissionRequest.payload.model, model_alias: admissionRequest.payload.model,
             provider_model: sse.providerModel, state: 'SUCCEEDED', usage: result.usage ?? null,
             ...(result.finishReason === 'MAX_TOKENS' && { truncated: true }),
+            ...(result.recoveryProof&&{output_proof:result.recoveryProof}),
           });
         }
         return await sse.finish('error', streamErrorEvent(result));

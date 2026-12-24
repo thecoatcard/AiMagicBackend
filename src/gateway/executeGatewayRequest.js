@@ -288,7 +288,8 @@ export async function executeGatewayRequest({
         continue;
       }
       lap('persist');
-      assertTransition(await transitionAdmission({ requestId, from: STATE.DISPATCHING, to: outcome.status }));
+      assertTransition(await transitionAdmission({ requestId, from: STATE.DISPATCHING, to: outcome.status,
+        ...(admission.recovery_account_id&&outcome.status===STATE.SUCCEEDED&&outcome.recoveryProof&&{recoveryAccountId:admission.recovery_account_id,recoveryProof:outcome.recoveryProof}) }));
       lap('finish');
       knownOutcomeCommitted = outcome.status !== STATE.UNRESOLVED;
       disconnectedOutcomeCommitted = outcome.status === STATE.UNRESOLVED &&
@@ -296,7 +297,8 @@ export async function executeGatewayRequest({
       if (outcome.status === STATE.SUCCEEDED) {
         const usage = normalizeGatewayUsage(outcome.usage);
         return { status: 'succeeded', requestId, value: outcome.value, ...(usage && { usage }),
-          ...(outcome.finishReason === 'MAX_TOKENS' && { finishReason: 'MAX_TOKENS' }) };
+          ...(outcome.finishReason === 'MAX_TOKENS' && { finishReason: 'MAX_TOKENS' }),
+          ...(admission.recovery_account_id&&outcome.recoveryProof&&{recoveryProof:outcome.recoveryProof}) };
       }
       return { status: outcome.preparationDeadline ? 'unavailable' : outcome.status.toLowerCase(), requestId, ...(outcome.status === STATE.FAILED && outcome.partialProviderFailure === true && { partialProviderFailure: true }) };
     }

@@ -55,3 +55,19 @@ describe('getGatewayRequestStatus()', () => {
     expect(await getGatewayRequestStatus({ ...scope, accountEmail: 'other@test.com' })).toBeNull();
   });
 });
+it('bound recovery store reads exact account, installation, public key and input digest without exposing old records',async()=>{
+ const {getBoundGatewayRecoveryStatus}=await import('../../src/db/gatewayRecoveryStatus.js');
+ const accountId='a'.repeat(24),idempotencyKey='7eb7fae2-ad22-4106-831a-8a4945814aa2',requestId='8eb7fae2-ad22-4106-831a-8a4945814aa2',payloadDigest='c'.repeat(64);
+ const proof={version:1,kind:'text',digest:'b'.repeat(64),event_count:2,byte_count:7};
+ const identity={accountId,accountEmail:'user@test.com',installationId:'i1',product:'flow',idempotencyKey,payloadDigest,requestId};
+ rows.gateway_requests.splice(0,rows.gateway_requests.length,{request_id:requestId,account_email:'user@test.com',recovery_account_id:accountId,recovery_version:1,installation_id:'i1',product:'flow',operation:'flow_chat',idempotency_key:idempotencyKey,payload_hash:payloadDigest,state:'SUCCEEDED',created_at:1,updated_at:2,recovery_output_proof:proof});
+ rows.gateway_usage_events.splice(0,rows.gateway_usage_events.length,{request_id:requestId,account_email:'user@test.com',product:'flow',status:'SUCCEEDED',usage:{total_tokens:7},occurred_at:2,_id:'r'});
+ const status=await getBoundGatewayRecoveryStatus(identity);expect(status.output_proof).toEqual(proof);expect(status.usage).toEqual({total_tokens:7});expect(status).not.toHaveProperty('payload_hash');expect(status).not.toHaveProperty('idempotency_key');
+ expect(await getBoundGatewayRecoveryStatus({...identity,accountId:'d'.repeat(24)})).toBeNull();
+ expect(await getBoundGatewayRecoveryStatus({...identity,installationId:'i2'})).toBeNull();expect(await getBoundGatewayRecoveryStatus({...identity,payloadDigest:'d'.repeat(64)})).toBeNull();
+ expect(await getGatewayRequestStatus({requestId,accountEmail:'user@test.com',installationId:'i1',product:'flow'})).toBeNull();
+ rows.gateway_requests[0].state='CANCELLED';delete rows.gateway_requests[0].recovery_output_proof;
+ expect((await getBoundGatewayRecoveryStatus(identity)).dispatch_status).toBe('not_dispatched');
+ rows.gateway_requests[0].dispatch_claimed_at=new Date();expect((await getBoundGatewayRecoveryStatus(identity)).dispatch_status).toBe('unconfirmed');
+ delete rows.gateway_requests[0].recovery_account_id;expect(await getBoundGatewayRecoveryStatus(identity)).toBeNull();
+});
