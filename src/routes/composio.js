@@ -3,6 +3,7 @@ import { ObjectId } from 'mongodb';
 import { config } from '../config.js';
 import { requireOwner } from '../auth/roles.js';
 import { Composio } from '@composio/core';
+import Ajv2020 from 'ajv/dist/2020.js';
 import { getDb } from '../db/client.js';
 import { watchStreamDisconnect } from './streamCancellation.js';
 import { compactComposioSearch, exactComposioSchema, isDiscoverableTool, explicitReadDiscovery, scopedReadCatalogue } from './composioDiscovery.js';
@@ -10,6 +11,27 @@ import { classifyComposioSchemaSignal, composioReliabilityShadow, recognizedComp
 import { composioConnectShadow } from '../gateway/composioConnectShadow.js';
 import { createCatalogueCache } from './composioCatalogueCache.js';
 
+// These critical Gmail operations are still subject to the existing desktop
+// review flow. A fresh schema is independently enforced before provider dispatch.
+const gmailReviewedWrites = new Set(['GMAIL_CREATE_EMAIL_DRAFT', 'GMAIL_SEND_EMAIL']);
+function validGmailWriteInput(tool, metadata, args) {
+  if (metadata?.toolkit?.slug !== 'gmail' || typeof metadata.version !== 'string' ||
+      !/^[A-Za-z0-9._:-]{1,80}$/.test(metadata.version) || metadata.version.toLowerCase() === 'latest') return false;
+  // No trusted attachment staging exists for these actions. Never accept a path,
+  // remote URL, provider file identifier or mailbox override as a shortcut.
+  if ((Object.hasOwn(args, 'attachment') && args.attachment !== null) ||
+      Object.hasOwn(args, 'attachments') ||
+      (Object.hasOwn(args, 'user_id') && args.user_id !== 'me')) return false;
+  const { schemaStatus, inputSchema } = exactComposioSchema(tool, metadata);
+  if (schemaStatus !== 'available' || Buffer.byteLength(JSON.stringify(args)) > 8_000) return false;
+  try {
+    // JSON Schema 2020-12 treats format as annotation by default. The provider
+    // remains responsible for enforcing provider-specific formats as before.
+    const ajv = new Ajv2020({ strictSchema: true, strictTypes: false, strictTuples: false,
+      validateFormats: false, allErrors: false });
+    return ajv.compile(inputSchema)(args);
+  } catch { return false; }
+}
 let client;
 function composio() {
   if (!process.env.COMPOSIO_API_KEY) return null;
@@ -871,10 +893,12 @@ export async function composioRoutes(fastify, { client: injectedClient,
           code: 'COMPOSIO_CONNECTION_REQUIRED',
         });
         if (metadata?.slug !== tool || typeof toolkit !== 'string' || !exactSlug.test(toolkit)) return connectionRequired();
+        if (gmailReviewedWrites.has(tool) && !validGmailWriteInput(tool, metadata, args))
+          return reply.code(422).send({ error: 'The Gmail action input could not be verified against its current schema.', code: 'COMPOSIO_ACTION_REJECTED' });
         if(expectedReadMarker!==undefined&&(!READ_PROVENANCE_TOOLKITS.has(toolkit)||toolkit!==tool.split('_')[0].toLowerCase()||!readOnlyMetadata(metadata,tool)))return reviewRead();
         const selected = await exactToolkit(session, toolkit, { signal });
         if (signal.aborted) return;
-        if (!selected) return connectionRequired();
+        if (!selected || (gmailReviewedWrites.has(tool) && selected.isNoAuth === true)) return connectionRequired();
         let options;
         // No-auth tools are public catalogue functionality; they do not use
         // a connected integration. No implicit account choice for private apps.

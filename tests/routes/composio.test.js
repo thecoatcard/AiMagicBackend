@@ -636,6 +636,85 @@ describe('Composio routes', () => {
       expect(use).not.toHaveBeenCalled();
     } finally { await app.close(); }
   });
+  // Public Gmail descriptors enumerate an optional single/list/none attachment.
+  // This reproduces that shape with synthetic local definitions, never live mail.
+  function fixtureGmailWriteSchema() {
+    return { type: 'object', additionalProperties: false, required: ['recipient_email','body','subject'],
+      properties: { recipient_email: { type: 'string', minLength: 1 }, body: { type: 'string' },
+        subject: { type: 'string', minLength: 1 }, user_id: { type: 'string', default: 'me' },
+        attachment: { anyOf: [{ $ref: '#/$defs/File' }, { type: 'array', items: { $ref: '#/$defs/File' } }, { type: 'null' }] },
+        is_html: { type: 'boolean' }, extra_recipients: { oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'null' }] } },
+      $defs: { File: { type: 'object', file_uploadable: true, additionalProperties: false,
+        properties: { s3key: { type: 'string' } }, required: ['s3key'] } } };
+  }
+  it.each(['GMAIL_CREATE_EMAIL_DRAFT','GMAIL_SEND_EMAIL'])('returns and rechecks the exact composed %s schema without uploading or accessing mail', async tool => {
+    state.saved.clear();
+    const { exactComposioSchema } = await import('../../src/routes/composioDiscovery.js');
+    let inputParameters = fixtureGmailWriteSchema();
+    let version = 'fixture-v1';
+    const metadata = vi.fn(async slug => ({ slug, toolkit: { slug: 'gmail' }, version, inputParameters }));
+    const execute = vi.fn(async () => ({ resultType: 'completed', data: { fixture: true } }));
+    const session = { sessionId: 'gmail-schema-fixture', toolkits: async () => ({ items: [{ slug: 'gmail', isNoAuth: false,
+      connection: { isActive: true, connectedAccount: { id: 'ca_fixture', status: 'ACTIVE' } } }] }), execute };
+    const app = await appFor({ create: async () => session, use: async () => session, tools: { getRawComposioToolBySlug: metadata } });
+    try {
+      const meta = (await app.inject('/v1/composio/tool-meta?tool='+tool)).json();
+      const expectedFile = { type: 'object', additionalProperties: false, properties: { s3key: { type: 'string' } }, required: ['s3key'] };
+      expect(meta.schemaStatus).toBe('available');
+      const { $defs: ignoredDefinitionMap, ...base } = fixtureGmailWriteSchema();
+      expect(meta.inputSchema).toEqual({ ...base,
+        properties: { ...fixtureGmailWriteSchema().properties, user_id: { type: 'string' },
+          attachment: { anyOf: [expectedFile, { type: 'array', items: expectedFile }, { type: 'null' }] } } });
+      expect(exactComposioSchema(tool, { slug: tool, inputParameters }).schemaStatus).toBe('available');
+      const args = { recipient_email: 'recipient@example.test', body: 'Fixture only', subject: 'Fixture', user_id: 'me' };
+      const run = arguments_ => app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool, arguments: arguments_ } });
+      for (const invalid of [
+        { ...args, attachment: { s3key: 'fabricated' } }, { ...args, attachment: '/private/path' },
+        { ...args, attachment: [{ s3key: 'fabricated' }] }, { ...args, attachments: [] },
+        { ...args, attachment: 'https://example.test/file' }, { ...args, user_id: 'other@example.test' },
+        { ...args, body: 123 }, { ...args, subject: '' }, { ...args, invented_field: true },
+        { ...args, extra_recipients: ['allowed@example.test', 3] }, { ...args, body: 'a'.repeat(8000) },
+        { recipient_email: args.recipient_email, body: args.body }
+      ]) expect((await run(invalid)).json().code).toBe('COMPOSIO_ACTION_REJECTED');
+      expect(execute).not.toHaveBeenCalled();
+      const before = metadata.mock.calls.length;
+      expect((await run({ ...args, attachment: null })).statusCode).toBe(200);
+      expect(metadata.mock.calls.length).toBe(before + 1); // execution uses fresh metadata
+      expect(execute).toHaveBeenCalledExactlyOnceWith(tool, { ...args, attachment: null },
+        { account: 'ca_fixture' }, expect.objectContaining({ maxRetries: 0 }));
+      inputParameters = { ...fixtureGmailWriteSchema(), properties: { recipient_email: { $ref: 'https://example.test/schema' } } };
+      expect((await run(args)).json().code).toBe('COMPOSIO_ACTION_REJECTED');
+      inputParameters = fixtureGmailWriteSchema();
+      version = 'latest';
+      expect((await run(args)).json().code).toBe('COMPOSIO_ACTION_REJECTED');
+      expect(execute).toHaveBeenCalledOnce();
+    } finally { await app.close(); }
+  });
+  it('rejects unsupported, cyclic, external and excessive refs rather than returning weakened schemas', async () => {
+    const { exactComposioSchema } = await import('../../src/routes/composioDiscovery.js');
+    const tool = 'GMAIL_SEND_EMAIL';
+    const normalize = inputParameters => exactComposioSchema(tool,{ slug: tool, inputParameters });
+    const schema = (property, defs) => ({ type: 'object', properties: { value: property }, $defs: defs });
+    for (const value of [
+      schema({ $ref: 'https://example.test/schema' }, {}),
+      schema({ $ref: '#/$defs/Missing' }, {}),
+      schema({ $ref: '#/$defs/A' }, { A: { $ref: '#/$defs/A' } }),
+      schema({ $ref: '#/$defs/A' }, { A: { $ref: '#/$defs/B' }, B: { $ref: '#/$defs/A' } }),
+      schema({ $ref: '#/$defs/A', minLength: 3 }, { A: { type: 'string' } }),
+      schema({ $ref: '#/$defs/A' }, { A: { unknownKeyword: true } }),
+      schema({ $ref: '#/$defs/../A' }, { A: { type: 'string' } }),
+      schema({ type: 'string', file_uploadable: 'yes' }, {}),
+      schema({ $ref: '#/$defs/constructor' }, { constructor: { type: 'string' } })
+    ]) expect(normalize(value)).toEqual({ tool, schemaStatus: 'unsupported' });
+    expect(exactComposioSchema('OTHER_FILE_ACTION', { slug: 'OTHER_FILE_ACTION',
+      inputParameters: schema({ type:'object', file_uploadable:true }, {}) }).schemaStatus).toBe('unsupported');
+    const defs = Object.fromEntries(Array.from({ length: 16 }, (_,i) => ['D'+i, i === 15 ? { type: 'string' } : { $ref: '#/$defs/D'+(i+1) }]));
+    expect(normalize(schema({ $ref: '#/$defs/D0' }, defs)).schemaStatus).toBe('too_large');
+    expect(normalize(schema({ anyOf: Array.from({length:120}, () => ({ $ref: '#/$defs/A' })) },
+      { A: { type: 'string', enum: ['a'.repeat(500)] } })).schemaStatus).toBe('too_large');
+    expect(normalize({ type:'object', properties:{ value:{ $ref:'#/definitions/Old' } },
+      definitions:{ Old:{ type:'string',minLength:2 } } }).inputSchema).toEqual({ type:'object',properties:{value:{type:'string',minLength:2}} });
+  });
   it.each(['search','execute'])('CA10 aborts the owned SDK %s wait when the response socket closes', async (kind) => {
     state.saved.clear();
     let observed, check;
