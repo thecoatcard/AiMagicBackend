@@ -470,6 +470,46 @@ describe('registered configurable schedule capabilities',()=>{
       'Find news about any stocks every day at 8 PM'
     ])expect(()=>previewSchedule(instruction,zone,t)).toThrow();
   });
+  it('supports each alias, on <weekday> next-occurrence once (with DST), and trailing exclamation mark',()=>{
+    // Tuesday 2026-12-22 13:00Z = 18:30 IST
+    const t=new Date('2026-12-22T13:00Z'),zone='Asia/Kolkata';
+    expect(previewSchedule('Each day at 9 AM, check my job application emails!',zone,t)).toMatchObject({
+      schedule:{kind:'daily',time:'09:00'},
+      scope:{kind:'cloud_read',app:'gmail',operation:'check_job_application_emails'},
+    });
+    expect(previewSchedule('Each Monday at 8 PM, summarize today\'s India news!',zone,t)).toMatchObject({
+      schedule:{kind:'weekly',dayOfWeek:1,time:'20:00'},
+      scope:{kind:'cloud_read',app:'web',operation:'india_daily_news'},
+    });
+    // Same-day future (Tuesday 18:30 IST -> Tuesday 22:00 IST)
+    expect(previewSchedule('On Tuesday at 10 PM, remind me to rest!',zone,t)).toMatchObject({
+      schedule:{kind:'once',localDate:'2026-12-22',time:'22:00'},
+      nextRunAt:'2026-12-22T16:30:00.000Z',
+    });
+    // Same-day past (Tuesday 18:30 IST -> next Tuesday 2026-12-29 09:00 IST)
+    expect(previewSchedule('On Tuesday at 9 AM, remind me to rest!',zone,t)).toMatchObject({
+      schedule:{kind:'once',localDate:'2026-12-29',time:'09:00'},
+      nextRunAt:'2026-12-29T03:30:00.000Z',
+    });
+    // Next weekday (Wednesday 2026-12-23)
+    expect(previewSchedule('On Wednesday at 9 AM, remind me to rest.',zone,t)).toMatchObject({
+      schedule:{kind:'once',localDate:'2026-12-23',time:'09:00'},
+      nextRunAt:'2026-12-23T03:30:00.000Z',
+    });
+    // DST spring-forward gap: America/New_York Sunday 2026-03-08 02:30 -> 07:00Z
+    expect(previewSchedule('On Sunday at 02:30, remind me to rest','America/New_York',new Date('2026-03-08T00:00Z'))).toMatchObject({
+      schedule:{kind:'once',localDate:'2026-03-08',time:'02:30'},
+      nextRunAt:'2026-03-08T07:00:00.000Z',
+    });
+    // DST fall-back repeated minute: America/New_York Sunday 2026-11-01 01:30 -> earliest 05:30Z
+    expect(previewSchedule('On Sunday at 01:30, remind me to rest','America/New_York',new Date('2026-11-01T00:00Z'))).toMatchObject({
+      schedule:{kind:'once',localDate:'2026-11-01',time:'01:30'},
+      nextRunAt:'2026-11-01T05:30:00.000Z',
+    });
+    // Unsafe/write clauses stay rejected with each / on <weekday>.
+    for(const bad of ['Each day at 9 AM, send an email','On Monday at 9 AM, check my emails and delete them','On Monday at 9, remind me to rest','Each Monday at 9 AM, remind me to rest every Tuesday'])
+      expect(()=>previewSchedule(bad,zone,t),bad).toThrow();
+  });
   it('pins configured Gmail scope at create and passes exact validated scope through queued worker',async()=>{
     const h=fixture(),prompt='Every day at 10 PM, check my Gmail for subject "QA Report"';
     const item=await h.create(owner,prompt,'custom-gmail');

@@ -3,7 +3,7 @@ import Fastify from 'fastify';
 import { EventEmitter } from 'node:events';
 import { ObjectId } from 'mongodb';
 
-const state = vi.hoisted(() => ({ loseFinishAck: false, saved: new Map(), users: new Map([['a@example.com', { _id: { toString: () => 'user-a' } }], ['b@example.com', { _id: { toString: () => 'user-b' } }]]) }));
+const state = vi.hoisted(() => ({ loseFinishAck: false, failPersist: false, saved: new Map(), users: new Map([['a@example.com', { _id: { toString: () => 'user-a' } }], ['b@example.com', { _id: { toString: () => 'user-b' } }]]) }));
 vi.mock('../../src/db/client.js', () => ({ getDb: async () => ({
   collection: (name) => name === 'users' ? {
     findOne: async ({ email, _id }) => _id?[...state.users.values()].find(row=>String(row._id)===String(_id)):state.users.get(email),
@@ -19,6 +19,9 @@ vi.mock('../../src/db/client.js', () => ({ getDb: async () => ({
         && (!Object.hasOwn(filter, 'setupClaim.stage') || existing.setupClaim?.stage === filter['setupClaim.stage'])
         && (!Object.hasOwn(filter, 'setupClaim.startedAt') || +existing.setupClaim?.startedAt === +filter['setupClaim.startedAt'])
         && (!Object.hasOwn(filter, 'setupClaim.candidateSessionId') || existing.setupClaim?.candidateSessionId === filter['setupClaim.candidateSessionId']);
+      if (state.failPersist && $set?.sessionId) {
+        return { acknowledged: false, matchedCount: 0, upsertedCount: 0 };
+      }
       if (!matches && !upsert) return { acknowledged: true, matchedCount: 0, upsertedCount: 0 };
       if (!matches && existing) throw Object.assign(new Error('Fixture duplicate'), { code: 11000 });
       const record = { ...existing, ...$set };
@@ -29,6 +32,14 @@ vi.mock('../../src/db/client.js', () => ({ getDb: async () => ({
       if ($set && Object.hasOwn($set, 'setupClaim.candidateSessionId') && record.setupClaim) {
         record.setupClaim={...record.setupClaim,candidateSessionId:$set['setupClaim.candidateSessionId']};
         delete record['setupClaim.candidateSessionId'];
+      }
+      if ($set && Object.hasOwn($set, 'setupClaim.updatedAt') && record.setupClaim) {
+        record.setupClaim = { ...record.setupClaim, updatedAt: $set['setupClaim.updatedAt'] };
+        delete record['setupClaim.updatedAt'];
+      }
+      if ($set && Object.hasOwn($set, 'setupClaim.lastErrorReason') && record.setupClaim) {
+        record.setupClaim = { ...record.setupClaim, lastErrorReason: $set['setupClaim.lastErrorReason'] };
+        delete record['setupClaim.lastErrorReason'];
       }
       if ($unset?.setupClaim !== undefined) delete record.setupClaim;
       state.saved.set(_id, record);
@@ -296,11 +307,15 @@ describe('Composio multi-user identity & duplicate-case safety', () => {
       expect(timeoutSecond.json().code).toBe('COMPOSIO_SESSION_UNCONFIRMED');
       expect(create.mock.calls.filter(([u]) => u === 'aimagic_user-timeout')).toHaveLength(1);
 
-      // 3. Fresh non-owner receiving instant policy object fails closed with assert_private_session stage.
+      // 3. Fresh non-owner receiving instant policy object fails closed while preserving persist_session checkpoint.
       const instantFirst = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'fresh-instant@example.com' } });
       expect(instantFirst.statusCode).toBe(403);
       expect(instantFirst.json().code).toBe('COMPOSIO_ACCOUNT_SCOPE_MISMATCH');
-      expect(state.saved.get('aimagic_user-instant').setupClaim.stage).toBe('assert_private_session');
+      expect(state.saved.get('aimagic_user-instant').setupClaim).toMatchObject({
+        stage: 'persist_session',
+        candidateSessionId: 'sess-instant',
+        lastErrorReason: 'scope_mismatch',
+      });
 
       // 4. Fresh non-owner hitting definitive 429 clears claim safely and succeeds on retry.
       const rateLimited = await app.inject({ url: '/v1/composio/toolkits', headers: { 'x-test-user': 'fresh-429@example.com' } });
@@ -1184,10 +1199,10 @@ describe('Composio routes', () => {
       expect(action.json()).toMatchObject({ resultType:'completed', successful:true, reviewedExecution:null });
       const metadata = await app.inject({ url: '/v1/composio/tool-meta?tool=GMAIL_FETCH_EMAILS' });
       expect(metadata.json()).toMatchObject({ version: 'v1', readOnly: true });
-      sdk.tools.getRawComposioToolBySlug.mockResolvedValueOnce({ version: 'v1', tags: ['readOnlyHint', 'updateHint'] });
+      sdk.tools.getRawComposioToolBySlug.mockResolvedValueOnce({ slug: 'GMAIL_SEND_EMAIL', version: 'v1', tags: ['readOnlyHint', 'updateHint'] });
       const unsafeMetadata = await app.inject({ url: '/v1/composio/tool-meta?tool=GMAIL_SEND_EMAIL' });
       expect(unsafeMetadata.json()).toMatchObject({ readOnly: false });
-      sdk.tools.getRawComposioToolBySlug.mockResolvedValueOnce({ version: 'v1', tags: ['readOnlyHint'] });
+      sdk.tools.getRawComposioToolBySlug.mockResolvedValueOnce({ slug: 'GITHUB_DELETE_REPO', version: 'v1', tags: ['readOnlyHint'] });
       const misleadingMetadata = await app.inject({ url: '/v1/composio/tool-meta?tool=GITHUB_DELETE_REPO' });
       expect(misleadingMetadata.json()).toMatchObject({ readOnly: false });
       const trusted = await app.inject({ method: 'POST', url: '/v1/composio/execute', payload: { tool: 'GMAIL_FETCH_EMAILS', arguments: {}, trustedVersion: 'v1' } });
@@ -1631,5 +1646,198 @@ describe('canonical schema metadata ownership',()=>{
       expect((await app.inject({url,headers:{...headers,'x-composio-schema-proof':proof}})).statusCode).toBe(401);
       expect(sdk.tools.getRawComposioToolBySlug).toHaveBeenCalledTimes(1);
     }finally{await app.close();state.users.delete(email);state.users.delete(email.toUpperCase());}
+  });
+});
+
+describe('Wave 2 Bug A & B regressions (Composio claims, instant:true, diagnostics, tool-meta)', () => {
+  const owner = 'aimagic_user-a';
+
+  it('writes initial create_started claim with updatedAt and emits opaque claimRef on UNCONFIRMED', async () => {
+    state.saved.clear();
+    let observedClaim;
+    const create = vi.fn(async () => {
+      observedClaim = structuredClone(state.saved.get(owner)?.setupClaim);
+      throw new Error('Simulated timeout');
+    });
+    const app = await appFor({ create });
+    try {
+      const res = await app.inject('/v1/composio/toolkits');
+      expect(res.statusCode).toBe(503);
+      const body = res.json();
+      expect(body.code).toBe('COMPOSIO_SESSION_UNCONFIRMED');
+      expect(body.claimRef).toMatch(/^[a-f0-9]{16}$/);
+      expect(observedClaim.stage).toBe('create_started');
+      expect(observedClaim.updatedAt).toBeInstanceOf(Date);
+      const saved = state.saved.get(owner).setupClaim;
+      expect(saved.stage).toBe('provider_create');
+      expect(saved.lastErrorReason).toBe('provider_timeout');
+      expect(res.body).not.toContain(saved.id);
+    } finally { await app.close(); }
+  });
+
+  it('tightens boolean instant: true via update + mandatory fresh readback, failing closed if readback stays true or type is unknown', async () => {
+    state.saved.clear();
+    state.saved.set(owner, { sessionId: 'sess-bool-instant' });
+    let current = { user_id: owner, instant: true };
+    const update = vi.fn(async (patch) => {
+      if (patch.instant === false) current = { user_id: owner, instant: false };
+    });
+    const use = vi.fn(async () => ({ sessionId: 'sess-bool-instant', config: current, configVersion: 2, update, toolkits: async () => ({ items: [] }) }));
+    const appOk = await appFor({ use });
+    try {
+      const ok = await appOk.inject('/v1/composio/toolkits');
+      expect(ok.statusCode).toBe(200);
+      expect(update).toHaveBeenCalledExactlyOnceWith({ instant: false, expectedConfigVersion: 2 }, expect.objectContaining({ maxRetries: 0 }));
+      expect(use).toHaveBeenCalledTimes(2);
+    } finally { await appOk.close(); }
+
+    // Fresh app instance (no warm handle cache) verifies readback-stays-true, unknown types, and missing update fail closed.
+    const appFail = await appFor({ use });
+    try {
+      // Readback stays true -> fail closed
+      current = { user_id: owner, instant: true };
+      const stuckUpdate = vi.fn(async () => {});
+      use.mockImplementation(async () => ({ sessionId: 'sess-bool-instant', config: current, update: stuckUpdate, toolkits: async () => ({ items: [] }) }));
+      const blocked = await appFail.inject('/v1/composio/toolkits');
+      expect(blocked.statusCode).toBe(403);
+      expect(blocked.json().code).toBe('COMPOSIO_ACCOUNT_SCOPE_MISMATCH');
+      expect(stuckUpdate).toHaveBeenCalledOnce();
+
+      // Unknown type (null / array / string) or missing update -> fail closed without calling update
+      for (const badInstant of [null, [], 'yes']) {
+        const badUpdate = vi.fn();
+        use.mockResolvedValue({ sessionId: 'sess-bool-instant', config: { user_id: owner, instant: badInstant }, update: badUpdate, toolkits: async () => ({ items: [] }) });
+        const denied = await appFail.inject('/v1/composio/toolkits');
+        expect(denied.statusCode).toBe(403);
+        expect(badUpdate).not.toHaveBeenCalled();
+      }
+      use.mockResolvedValue({ sessionId: 'sess-bool-instant', config: { user_id: owner, instant: true }, toolkits: async () => ({ items: [] }) });
+      expect((await appFail.inject('/v1/composio/toolkits')).statusCode).toBe(403);
+    } finally { await appFail.close(); }
+  });
+
+  it('preserves persist_session stage and candidateSessionId after checkpoint failure and recovers immediately when tightenable', async () => {
+    state.saved.clear();
+    const id = 'sess-checkpoint-recover';
+    const create = vi.fn(async () => ({ sessionId: id, config: { user_id: owner, instant: true } }));
+    const update = vi.fn(async () => {});
+    const use = vi.fn()
+      .mockResolvedValueOnce({ sessionId: id, config: { user_id: owner, instant: true }, update: async () => { throw new Error('boom'); } })
+      .mockResolvedValueOnce({ sessionId: id, config: { user_id: owner, instant: true }, update: async () => { throw new Error('still boom'); } })
+      .mockResolvedValueOnce({ sessionId: id, config: { user_id: owner, instant: true }, update })
+      .mockResolvedValueOnce({ sessionId: id, config: { user_id: owner, instant: false }, toolkits: async () => ({ items: [] }) });
+    const app = await appFor({ create, use });
+    try {
+      const first = await app.inject('/v1/composio/toolkits');
+      expect(first.statusCode).toBe(403);
+      const claim = state.saved.get(owner).setupClaim;
+      expect(claim.stage).toBe('persist_session');
+      expect(claim.candidateSessionId).toBe(id);
+      expect(claim.lastErrorReason).toBe('policy_refresh_failed');
+      // Immediate retry (t+0s, well under 40s) tightens and recovers without calling create again.
+      const recovered = await app.inject('/v1/composio/toolkits');
+      expect(recovered.statusCode).toBe(200);
+      expect(state.saved.get(owner).sessionId).toBe(id);
+      expect(state.saved.get(owner).setupClaim).toBeUndefined();
+      expect(create).toHaveBeenCalledOnce();
+      expect(update).toHaveBeenCalledOnce();
+    } finally { await app.close(); }
+  });
+
+  it('does not tighten wrong-owner or untightenable instant claims during persist_session recovery', async () => {
+    state.saved.clear();
+    const id = 'sess-bad-recover';
+    const update = vi.fn();
+    const use = vi.fn();
+    const app = await appFor({ use });
+    try {
+      for (const config of [{ user_id: 'aimagic_user-b', instant: true }, { user_id: owner, instant: null }, { user_id: owner, instant: 'yes' }]) {
+        state.saved.set(owner, { setupClaim: { id: 'claim-bad', startedAt: new Date(), stage: 'persist_session', candidateSessionId: id } });
+        use.mockResolvedValueOnce({ sessionId: id, config, update });
+        const res = await app.inject('/v1/composio/toolkits');
+        expect(res.statusCode).toBe(503);
+        expect(res.json().code).toBe('COMPOSIO_SESSION_PENDING');
+        expect(update).not.toHaveBeenCalled();
+        expect(state.saved.get(owner).setupClaim.stage).toBe('persist_session');
+      }
+    } finally { await app.close(); }
+  });
+
+  it('returns COMPOSIO_SESSION_PENDING (and claimRef once expired) if persist_session final save fails', async () => {
+    state.saved.clear();
+    state.failPersist = true;
+    const id = 'sess-persist-ack-lost';
+    const session = { sessionId: id, config: { user_id: owner, instant: false }, toolkits: async () => ({ items: [] }) };
+    const create = vi.fn(async () => session);
+    const use = vi.fn(async () => session);
+    const app = await appFor({ create, use });
+    try {
+      const pending = await app.inject('/v1/composio/toolkits');
+      expect(pending.statusCode).toBe(503);
+      expect(pending.json().code).toBe('COMPOSIO_SESSION_PENDING');
+      const savedClaim = state.saved.get(owner).setupClaim;
+      expect(savedClaim.stage).toBe('persist_session');
+      expect(savedClaim.candidateSessionId).toBe(id);
+      expect(savedClaim.lastErrorReason).toBe('persist_failed');
+      // Age claim past 20s and break use() so recovery fails -> UNCONFIRMED with opaque claimRef.
+      savedClaim.startedAt = new Date(Date.now() - 25_000);
+      use.mockRejectedValueOnce(new Error('temporary outage'));
+      const unconfirmed = await app.inject('/v1/composio/toolkits');
+      expect(unconfirmed.statusCode).toBe(503);
+      expect(unconfirmed.json().code).toBe('COMPOSIO_SESSION_UNCONFIRMED');
+      expect(unconfirmed.json().claimRef).toMatch(/^[a-f0-9]{16}$/);
+      expect(unconfirmed.body).not.toContain(savedClaim.id);
+      expect(unconfirmed.body).not.toContain(id);
+    } finally { state.failPersist = false; await app.close(); }
+  });
+
+  it('exposes owner-only read-only session-claim diagnostic without secrets or raw IDs', async () => {
+    state.saved.clear();
+    const url = '/v1/composio/admin/session-claim?email=a@example.com';
+    const ownerHeaders = { authorization: 'Bearer fixture-owner', 'x-test-role': 'owner' };
+    const app = await appFor({});
+    try {
+      // Auth guards
+      for (const h of [{ 'x-test-role': 'admin' }, { 'x-test-role': 'user' }, { 'x-test-impersonated': '1' }, { 'x-test-support': '1' }, { 'x-test-client': 'admin-mobile' }, { 'x-test-session-version': 'v2' }, { authorization: 'basic x' }]) {
+        expect((await app.inject({ url, headers: { ...ownerHeaders, ...h } })).statusCode).toBe(403);
+      }
+      expect((await app.inject({ url: url + '&token=x', headers: ownerHeaders })).statusCode).toBe(403);
+      expect((await app.inject({ url, headers: ownerHeaders })).json()).toEqual({ hasClaim: false });
+      const rawClaimId = 'secret-claim-uuid-1234';
+      const rawCandidate = 'sess-secret-candidate-9999';
+      state.saved.set(owner, {
+        setupClaim: { id: rawClaimId, startedAt: new Date(Date.now() - 5000), stage: 'persist_session', candidateSessionId: rawCandidate, lastErrorReason: 'policy_refresh_failed' },
+      });
+      const res = await app.inject({ url, headers: ownerHeaders });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body).toMatchObject({ hasClaim: true, stage: 'persist_session', hasCandidateId: true, lastErrorReason: 'policy_refresh_failed' });
+      expect(body.claimRef).toMatch(/^[a-f0-9]{16}$/);
+      expect(body.ageMs).toBeGreaterThanOrEqual(4000);
+      expect(res.body).not.toContain(rawClaimId);
+      expect(res.body).not.toContain(rawCandidate);
+    } finally { await app.close(); }
+  });
+
+  it('maps /v1/composio/tool-meta not-found, schema-invalid, and slug mismatch cleanly matching /tool-schema', async () => {
+    state.saved.clear();
+    const getRawComposioToolBySlug = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('missing'), { name: 'ComposioToolNotFoundError' }))
+      .mockRejectedValueOnce(Object.assign(new Error('bad schema'), { name: 'ComposioToolSchemaInvalidError' }))
+      .mockResolvedValueOnce({ slug: 'DIFFERENT_TOOL', version: 'v1', tags: ['readOnlyHint'], inputParameters: { type: 'object' } });
+    const app = await appFor({ tools: { getRawComposioToolBySlug } });
+    try {
+      const notFound = await app.inject('/v1/composio/tool-meta?tool=GMAIL_MISSING_TOOL');
+      expect(notFound.statusCode).toBe(200);
+      expect(notFound.json()).toEqual({ tool: 'GMAIL_MISSING_TOOL', schemaStatus: 'not_found' });
+
+      const invalid = await app.inject('/v1/composio/tool-meta?tool=GMAIL_BAD_SCHEMA');
+      expect(invalid.statusCode).toBe(200);
+      expect(invalid.json()).toEqual({ tool: 'GMAIL_BAD_SCHEMA', schemaStatus: 'unsupported' });
+
+      const mismatch = await app.inject('/v1/composio/tool-meta?tool=GMAIL_REQUESTED_TOOL');
+      expect(mismatch.statusCode).toBe(200);
+      expect(mismatch.json()).toEqual({ tool: 'GMAIL_REQUESTED_TOOL', schemaStatus: 'unsupported' });
+    } finally { await app.close(); }
   });
 });

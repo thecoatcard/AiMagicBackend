@@ -55,7 +55,7 @@ const SENSITIVE=/\b(?:delete|erase|wipe|destroy|send|forward|reply|purchase|pay|
 // recurrence/date and explicit clock must appear exactly once, at the edges
 // of the action or together before/after it. Accept the same intent in any
 // of the six orderings, never infer omitted clock or recurrence values.
-const SCHEDULE_WHEN = `(?<when>every (?:day|morning|evening|night|${WEEKDAYS.join('|')})|daily|weekly on (?:${WEEKDAYS.join('|')})|on \\d{4}-\\d{2}-\\d{2}|tomorrow|today)`;
+const SCHEDULE_WHEN = `(?<when>(?:every|each) (?:day|morning|evening|night|${WEEKDAYS.join('|')})|daily|weekly on (?:${WEEKDAYS.join('|')})|on (?:\\d{4}-\\d{2}-\\d{2}|${WEEKDAYS.join('|')})|tomorrow|today)`;
 const SCHEDULE_CLOCK = '(?:at\\s+)?(?<h>\\d{1,2})(?::(?<m>\\d{2}))?\\s*(?<ap>am|pm)?';
 const SCHEDULE_ACTION = '(?<action>.+?)';
 const SCHEDULE_SEPARATOR = '(?:\\s*,\\s*|\\s+)';
@@ -68,12 +68,12 @@ const SCHEDULE_ORDERS = [
   [SCHEDULE_CLOCK,SCHEDULE_ACTION,SCHEDULE_WHEN]
 ].map(order=>new RegExp('^'+order.join(SCHEDULE_SEPARATOR)+'$','i'));
 function splitSchedule(clean){
-  const text=clean.replace(/\.$/,'').trim();
+  const text=clean.replace(/[.!]$/,'').trim();
   const candidates=new Map();
   for(const pattern of SCHEDULE_ORDERS){
     const parts=pattern.exec(text)?.groups;
     if(!parts)continue;
-    const candidate={action:parts.action.trim().replace(/,$/,'').trim(),when:parts.when.toLowerCase(),h:parts.h,m:parts.m,ap:parts.ap?.toLowerCase()};
+    const candidate={action:parts.action.trim().replace(/,$/,'').trim(),when:parts.when.toLowerCase().replace(/^each /,'every '),h:parts.h,m:parts.m,ap:parts.ap?.toLowerCase()};
     candidates.set(JSON.stringify(candidate),candidate);
   }
   if(candidates.size>1)throw invalid('Specify one clear task, recurrence and time.');
@@ -98,6 +98,10 @@ export function previewSchedule(instruction, timezone, now=new Date()){
   if(/^(daily|every (?:day|morning|evening|night))$/.test(when)){
     if((when.endsWith('morning')&&hour>=12)||(when.endsWith('evening')&&(hour<17||hour>23))||(when.endsWith('night')&&hour>=6&&hour<20))throw invalid('The time conflicts with the requested part of day.');
     schedule={kind:'daily',time};
+  }else if(when.startsWith('on ')&&WEEKDAYS.includes(when.slice(3))){
+    const upcoming=nextOccurrence({kind:'weekly',dayOfWeek:WEEKDAYS.indexOf(when.slice(3)),time},zone,now);
+    const upParts=parts(upcoming,zone);
+    schedule={kind:'once',time,localDate:`${upParts.year}-${upParts.month}-${upParts.day}`};
   }else{
     const weekday=WEEKDAYS.findIndex(day=>when.endsWith(day));
     if(weekday!==-1)schedule={kind:'weekly',dayOfWeek:weekday,time};

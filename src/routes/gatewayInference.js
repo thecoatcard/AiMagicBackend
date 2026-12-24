@@ -101,17 +101,35 @@ function serializeResult(reply, result, kind, payload, profile) {
       return sendProblem(reply, 409, 'OUTCOME_UNKNOWN', 'The original request outcome is unknown', requestId);
     case 'conflict':
       return sendProblem(reply, 409, 'IDEMPOTENCY_CONFLICT', 'This key was already used with a different payload', requestId);
-    case 'denied':
+    case 'denied': {
       if (result.reason === 'hour_changed') {
         return sendProblem(reply.header('Retry-After', '1'), 503, 'GATEWAY_UNAVAILABLE', 'Gateway quota is resetting', requestId);
       }
-      if (result.reason === 'concurrent') reply.header('Retry-After', '1');
+      const isPreAdmissionConcurrent = result.reason === 'concurrent' && !requestId;
+      const limitReason = result.reason === 'concurrent' ? 'concurrent'
+        : result.reason === 'requests' || result.reason === 'tokens' ? 'quota'
+          : result.reason === 'recovering' ? 'recovering' : undefined;
+      const retryAfter = result.reason === 'concurrent' || result.reason === 'recovering' ? 1
+        : Number.isSafeInteger(result.retryAfterSeconds) && result.retryAfterSeconds > 0 ? result.retryAfterSeconds : undefined;
+      if (retryAfter !== undefined) reply.header('Retry-After', String(retryAfter));
+      // Preserve the exact 3-field pre-admission concurrent contract required by
+      // deployed/desktop clients (`code`, `error`, `quota_reason` + `Retry-After: 1`).
+      if (isPreAdmissionConcurrent) {
+        return reply.code(429).send({
+          code: 'QUOTA_EXCEEDED',
+          error: 'Gateway quota exceeded for this request',
+          quota_reason: 'concurrent',
+        });
+      }
       return reply.code(429).send({
         code: 'QUOTA_EXCEEDED',
         error: 'Gateway quota exceeded for this request',
         ...(requestId && { request_id: requestId }),
         ...(QUOTA_REASONS.has(result.reason) && { quota_reason: result.reason }),
+        ...(limitReason && { limit_reason: limitReason }),
+        ...(retryAfter !== undefined && { retry_after: retryAfter }),
       });
+    }
     case 'failed':
       return sendProblem(reply, 502, 'PROVIDER_FAILED', 'The provider could not complete the request', requestId);
     case 'cancelled':

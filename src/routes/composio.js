@@ -56,10 +56,41 @@ const SETUP_TIMEOUT_MS = 10_000;
 const SESSION_WRITE = { writeConcern: { w: 'majority' }, timeoutMS: 5000 };
 const SESSION_READ = { readPreference: 'primary', readConcern: { level: 'majority' }, timeoutMS: 5000 };
 
-function sessionSetupPending(claim) {
+const CLAIM_ERROR_REASONS = new Set([
+  'provider_timeout',
+  'provider_error',
+  'missing_session_id',
+  'scope_mismatch',
+  'instant_enabled',
+  'instant_policy_unknown',
+  'policy_refresh_failed',
+  'checkpoint_failed',
+  'persist_failed',
+]);
+
+function classifyClaimError(err) {
+  if (err?.scopeReason === 'instant_enabled') return 'instant_enabled';
+  if (err?.scopeReason === 'instant_policy_unknown') return 'instant_policy_unknown';
+  if (err?.scopeReason === 'legacy_policy_migration_unconfirmed') return 'policy_refresh_failed';
+  if (err?.code === 'COMPOSIO_ACCOUNT_SCOPE_MISMATCH') return 'scope_mismatch';
+  if (err?.name === 'TimeoutError' || err?.name === 'AbortError' || /timeout|aborted/i.test(err?.message ?? '')) return 'provider_timeout';
+  return 'provider_error';
+}
+
+function claimReference(owner, claimId) {
+  if (typeof claimId !== 'string' || !claimId || typeof owner !== 'string' || !owner) return null;
+  return createHmac('sha256', config.jwtSecret)
+    .update(JSON.stringify(['composio-claim-ref:v1', owner, claimId]))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function sessionSetupPending(claim, { claimId = claim?.id, owner } = {}) {
   const active = claim?.startedAt instanceof Date && Date.now() - claim.startedAt.getTime() <= 2 * SETUP_TIMEOUT_MS;
+  const claimRef = claimReference(owner, claimId);
   return Object.assign(new Error('Composio session setup is not confirmed'), {
     code: active ? 'COMPOSIO_SESSION_PENDING' : 'COMPOSIO_SESSION_UNCONFIRMED',
+    ...(claimRef ? { claimRef } : {}),
   });
 }
 
@@ -112,7 +143,11 @@ async function prepareSavedPrivateSession(session, owner, expectedId, sdk) {
   if (instant === false) return assertPrivateSession(session, owner, expectedId);
   // Missing Instant metadata is unverified, not implicit permission. Only
   // a restrictive update and independent read-back can establish policy.
-  if ((instant !== undefined && (!instant || typeof instant !== 'object' || Array.isArray(instant))) || typeof session.update !== 'function')
+  // Permit boolean instant === true so it is tightened to false via update + readback;
+  // continue failing closed on null/arrays/other types or missing update().
+  const instantTightenable = instant === true || instant === undefined ||
+    (instant !== null && typeof instant === 'object' && !Array.isArray(instant));
+  if (!instantTightenable || typeof session.update !== 'function')
     throw scopeMismatch('instant_policy_unknown');
   const version = session.configVersion;
   try {
@@ -185,7 +220,12 @@ async function recoverKnownSessionClaim(userId, saved, sessions, sdk) {
   let verified;
   try {
     verified=await sdk.use(id,undefined,{signal:AbortSignal.timeout(SETUP_TIMEOUT_MS),maxRetries:0});
-    if (claim.stage === 'assert_private_session' || Date.now()-claim.startedAt.getTime() > 4*SETUP_TIMEOUT_MS) {
+    const instant = verified?.config?.instant;
+    const tightenable = instant === true || instant === undefined ||
+      (instant !== null && typeof instant === 'object' && !Array.isArray(instant));
+    if (claim.stage === 'assert_private_session' ||
+        (claim.stage === 'persist_session' && verified?.config?.user_id === userId && tightenable) ||
+        Date.now()-claim.startedAt.getTime() > 4*SETUP_TIMEOUT_MS) {
       verified = await prepareSavedPrivateSession(verified,userId,id,sdk);
     } else assertPrivateSession(verified,userId,id);
   }catch{return null;}
@@ -205,7 +245,7 @@ async function sessionFor(userId, sessions, sdk, handles) {
       handles.delete(userId);
       const recovered=await recoverKnownSessionClaim(userId,saved,sessions,sdk);
       if(recovered)return keepSession(handles,userId,recovered);
-      throw Object.assign(sessionSetupPending(saved.setupClaim), { setupStage: saved.setupClaim.stage || 'existing_claim' });
+      throw Object.assign(sessionSetupPending(saved.setupClaim, { owner: userId }), { setupStage: saved.setupClaim.stage || 'existing_claim' });
     }
     const cached = handles.get(userId);
     if (cached && cached.expires > Date.now() && composioSessionId(cached.session) === saved?.sessionId) {
@@ -220,7 +260,8 @@ async function sessionFor(userId, sessions, sdk, handles) {
       }
       catch (err) { if (composioStatus(err) !== 404) throw err; }
     }
-    const setupClaim = { id: randomUUID(), startedAt: new Date() };
+    const claimedAt = new Date();
+    const setupClaim = { id: randomUUID(), startedAt: claimedAt, updatedAt: claimedAt, stage: 'create_started' };
     const scoped = {
       _id: userId, setupClaim: { $exists: false },
       sessionId: saved?.sessionId ?? null,
@@ -236,9 +277,14 @@ async function sessionFor(userId, sessions, sdk, handles) {
     if (claim.matchedCount !== 1 && claim.upsertedCount !== 1) continue;
 
     const owned = { _id: userId, 'setupClaim.id': setupClaim.id };
-    const markClaimStage = async (stage,candidate) => {
-      await sessions.updateOne(owned, { $set: { 'setupClaim.stage': stage,
-        ...(validProviderSessionId(candidate)&&{'setupClaim.candidateSessionId':candidate}) } }, SESSION_WRITE).catch(() => {});
+    const markClaimStage = async (stage, candidate, errorReason) => {
+      const fields = {
+        'setupClaim.updatedAt': new Date(),
+        ...(stage ? { 'setupClaim.stage': stage } : {}),
+        ...(validProviderSessionId(candidate) ? { 'setupClaim.candidateSessionId': candidate } : {}),
+        ...(CLAIM_ERROR_REASONS.has(errorReason) ? { 'setupClaim.lastErrorReason': errorReason } : {}),
+      };
+      await sessions.updateOne(owned, { $set: fields }, SESSION_WRITE).catch(() => {});
     };
     let created;
     try {
@@ -251,17 +297,18 @@ async function sessionFor(userId, sessions, sdk, handles) {
         await sessions.updateOne(owned, { $unset: { setupClaim: '' } }, SESSION_WRITE).catch(() => {});
         throw err;
       }
-      await markClaimStage('provider_create');
-      throw Object.assign(sessionSetupPending(null), { setupStage: 'provider_create' });
+      await markClaimStage('provider_create', undefined, classifyClaimError(err));
+      throw Object.assign(sessionSetupPending(null, { claimId: setupClaim.id, owner: userId }), { setupStage: 'provider_create' });
     }
     const createdId = composioSessionId(created);
     if (!validProviderSessionId(createdId)) {
-      await markClaimStage('missing_session_identifier');
-      throw Object.assign(sessionSetupPending(null), { setupStage: 'missing_session_identifier' });
+      await markClaimStage('missing_session_identifier', undefined, 'missing_session_id');
+      throw Object.assign(sessionSetupPending(null, { claimId: setupClaim.id, owner: userId }), { setupStage: 'missing_session_identifier' });
     }
     // A mismatched/unknown provider session must never be persisted as this
     // user's session. Leave the setup claim in place for safe reconciliation.
     let verifiedIdentity=false;
+    let checkpointed=false;
     try {
       assertPrivateSessionIdentity(created,userId,createdId);
       verifiedIdentity=true;
@@ -270,8 +317,9 @@ async function sessionFor(userId, sessions, sdk, handles) {
         // readers may adopt only an already private session at this stage.
         const checkpoint = await sessions.updateOne({...owned,'setupClaim.startedAt':setupClaim.startedAt,
           sessionId:saved?.sessionId??null},{$set:{'setupClaim.stage':'persist_session',
-          'setupClaim.candidateSessionId':createdId}},SESSION_WRITE);
-        if (!checkpoint.acknowledged || checkpoint.matchedCount !== 1) throw sessionSetupPending(setupClaim);
+          'setupClaim.candidateSessionId':createdId,'setupClaim.updatedAt':new Date()}},SESSION_WRITE);
+        if (!checkpoint.acknowledged || checkpoint.matchedCount !== 1) throw Object.assign(sessionSetupPending(setupClaim, { owner: userId }), { claimErrorReason: 'checkpoint_failed' });
+        checkpointed=true;
         // Some provider create responses may omit or lag the session policy.
         // Retrieve the exact same ID and verify the same owner; if needed
         // tighten only its Instant policy and read it back before adoption.
@@ -279,7 +327,17 @@ async function sessionFor(userId, sessions, sdk, handles) {
         created=await prepareSavedPrivateSession(fresh,userId,createdId,sdk);
       }
       assertPrivateSession(created,userId,createdId);
-    }catch(err){await markClaimStage('assert_private_session',verifiedIdentity?createdId:undefined);throw err;}
+    }catch(err){
+      const reason = err?.claimErrorReason ?? classifyClaimError(err);
+      if (checkpointed) {
+        // Keep stage === 'persist_session' and candidateSessionId intact after
+        // the checkpoint so recoverKnownSessionClaim can tighten and adopt it.
+        await markClaimStage(undefined, createdId, reason);
+      } else {
+        await markClaimStage('assert_private_session', verifiedIdentity ? createdId : undefined, reason);
+      }
+      throw err;
+    }
 
     const update = { $set: { sessionId: createdId, updatedAt: new Date() }, $unset: { setupClaim: '' } };
     for (let save = 0; save < 2; save++) {
@@ -289,8 +347,8 @@ async function sessionFor(userId, sessions, sdk, handles) {
       if (current?.sessionId === createdId && !current.setupClaim) return keepSession(handles, userId, created);
       if (current?.setupClaim?.id !== setupClaim.id) break;
     }
-    await markClaimStage('persist_session',createdId);
-    throw Object.assign(sessionSetupPending(null), { setupStage: 'persist_session' });
+    await markClaimStage('persist_session', createdId, 'persist_failed');
+    throw Object.assign(sessionSetupPending(setupClaim, { owner: userId }), { setupStage: 'persist_session' });
   }
   throw sessionSetupPending({ startedAt: new Date() });
 }
@@ -356,6 +414,9 @@ async function privateAccountMatches(sdk, owner, items, { activeOnly = false, si
       limit: 100, ...(cursor ? { cursor } : {}),
     }, { signal, maxRetries: 0 });
     if (signal.aborted || !Array.isArray(page?.items)) return new Map();
+    // Live contract check required before relaxing `isDisabled !== false`:
+    // confirm @composio/core connectedAccounts.list always emits boolean isDisabled
+    // for active private accounts (never omit/undefined). Keep strict until proven.
     for (const account of page.items) {
       const toolkit = account?.toolkit?.slug;
       const accountType = account?.experimental?.accountType;
@@ -500,9 +561,15 @@ export async function composioRoutes(fastify, { client: injectedClient,
         });
       }
       if (err?.code === 'COMPOSIO_SESSION_UNCONFIRMED') {
-        request.log.warn({ code: err.code, stage: err.setupStage || 'existing_claim' }, 'Composio session setup unconfirmed');
+        request.log.warn({
+          code: err.code,
+          stage: err.setupStage || 'existing_claim',
+          ...(err.claimRef ? { claimRef: err.claimRef } : {}),
+        }, 'Composio session setup unconfirmed');
         return reply.code(503).send({
-          error: 'Connected-app setup could not be confirmed. Contact support before reconnecting.', code: err.code,
+          error: 'Connected-app setup could not be confirmed. Contact support before reconnecting.',
+          code: err.code,
+          ...(err.claimRef ? { claimRef: err.claimRef } : {}),
         });
       }
       const status = composioStatus(err);
@@ -528,6 +595,9 @@ export async function composioRoutes(fastify, { client: injectedClient,
     return metadataFlight.read({owner,key:tool,signal,useCache:false,loader:async sharedSignal=>{
       const metadata=await (injectedClient ?? composio()).tools.getRawComposioToolBySlug(tool, undefined,
         {signal:AbortSignal.any([sharedSignal,AbortSignal.timeout(10_000)]),maxRetries:0});
+      if (metadata?.slug !== tool) {
+        throw Object.assign(new Error('Composio returned mismatched tool metadata'), { name: 'ComposioToolSchemaInvalidError' });
+      }
       return {tool,version:typeof metadata.version==='string'&&/^[A-Za-z0-9._:-]{1,80}$/.test(metadata.version)?metadata.version:null,versionPinning:false,readOnly:readOnlyMetadata(metadata,tool),...exactComposioSchema(tool,metadata)};
     }});
   }
@@ -741,7 +811,12 @@ export async function composioRoutes(fastify, { client: injectedClient,
     const signal=watchStreamDisconnect(reply.raw,()=>{});
     return withSession(request, reply, async (_session,owner) => {
       try { return await catalogueMetadata(owner,tool,signal); }
-      catch(error){if(!signal.aborted)throw error;}
+      catch(error){
+        if(signal.aborted)return;
+        if(error?.name==='ComposioToolNotFoundError')return {tool,schemaStatus:'not_found'};
+        if(error?.name==='ComposioToolSchemaInvalidError')return {tool,schemaStatus:'unsupported'};
+        throw error;
+      }
     }, { metadataOnly: true });
   });
 
@@ -975,6 +1050,27 @@ export async function composioRoutes(fastify, { client: injectedClient,
     });
   });
 
+  // Owner-only, read-only diagnostic endpoint exposing non-secret claim state
+  // (never raw claim IDs, candidate session IDs, or provider credentials).
+  fastify.get('/v1/composio/admin/session-claim', async (request, reply) => {
+    if (!request.user?.email || !request.headers.authorization?.startsWith('Bearer ') || Object.hasOwn(request.query ?? {}, 'token') || request.user?.sessionVersion === 'v2' || request.user?.impersonated || request.user?.supportSession || request.user?.sessionClient === 'admin-mobile') {
+      return reply.code(403).send({ error: 'Owner web authorization required.', code: 'FORBIDDEN' });
+    }
+    await requireOwner(request, reply);
+    if (reply.sent) return reply;
+    const targetEmail = typeof request.query?.email === 'string' ? request.query.email.trim().toLowerCase() : '';
+    if (!targetEmail) return reply.code(400).send({ error: 'email query parameter is required.', code: 'INVALID_REQUEST' });
+    return withBrokerErrors(request, reply, async () => {
+      const target = await accountFor(targetEmail);
+      if (!target) return reply.code(404).send({ error: 'Account not found.', code: 'NOT_FOUND' });
+      const diagnostic = await diagnoseComposioSessionClaim({
+        sessions: target.db.collection('composio_sessions'),
+        userId: target.owner,
+      });
+      return reply.code(200).send(diagnostic);
+    });
+  });
+
   // Explicit, owner-only, auditable reconciliation for orphaned setupClaim records.
   // Never clears a claim based on elapsed time alone: `adopt` verifies exact
   // provider ownership and private policy via sdk.use(); `clear` stays fenced without
@@ -1062,5 +1158,20 @@ async function reconcileComposioSessionClaim({ sessions, userId, claimId, action
   return { ok: true, action: 'adopt', sessionId, claimStage: claim.stage };
 }
 
+async function diagnoseComposioSessionClaim({ sessions, userId, now = Date.now() }) {
+  const saved = await sessions.findOne({ _id: userId }, SESSION_READ);
+  const claim = saved?.setupClaim;
+  if (!claim) return { hasClaim: false };
+  const claimRef = claimReference(userId, claim.id);
+  return {
+    hasClaim: true,
+    ...(claimRef ? { claimRef } : {}),
+    stage: typeof claim.stage === 'string' && claim.stage ? claim.stage : 'unknown',
+    ageMs: claim.startedAt instanceof Date && Number.isFinite(claim.startedAt.getTime()) ? Math.max(0, now - claim.startedAt.getTime()) : null,
+    hasCandidateId: validProviderSessionId(claim.candidateSessionId),
+    lastErrorReason: CLAIM_ERROR_REASONS.has(claim.lastErrorReason) ? claim.lastErrorReason : null,
+  };
+}
+
 // Internal, reusable broker policy checks. They expose no HTTP endpoint.
-export { composio, assertPrivateSession, exactToolkit, toolkitConnectionState, useExplicitLegacyExecution, readOnlyMetadata, composioStatus, reconcileComposioSessionClaim };
+export { composio, assertPrivateSession, exactToolkit, toolkitConnectionState, useExplicitLegacyExecution, readOnlyMetadata, composioStatus, reconcileComposioSessionClaim, diagnoseComposioSessionClaim };
