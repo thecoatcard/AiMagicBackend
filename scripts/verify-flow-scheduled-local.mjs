@@ -27,7 +27,7 @@ async function waitFor(fn,label) {
 try {
   await client.connect();
   const db=client.db(dbName);
-  const makeStore=()=>createFlowScheduledStore({getDb:async()=>db,now:()=>new Date(clock),verifyGrant:async()=>true,verifyConnection:async()=>({connectionId:'synthetic-private-connection',sessionId:'synthetic-session',connectionRevision:'2026-12-22T00:00:00Z',sessionPolicyFingerprint:'a'.repeat(64),toolVersion:'v1',schemaDigest:'b'.repeat(64)})});
+  const makeStore=()=>createFlowScheduledStore({getDb:async()=>db,now:()=>new Date(clock),verifyGrant:async()=>true,guardTransition:async(t,next)=>(await db.collection('flow_scheduled_tasks').replaceOne({_id:t._id,accountId:t.accountId,rev:t.rev},next)).modifiedCount===1?next:null,verifyConnection:async()=>({connectionId:'synthetic-private-connection',sessionId:'synthetic-session',connectionRevision:'2026-12-22T00:00:00Z',sessionPolicyFingerprint:'a'.repeat(64),toolVersion:'v1',schemaDigest:'b'.repeat(64)})});
   let store=makeStore(); await store.ensureIndexes();
   const p=await store.preview(owner,{instruction:'Check my job application emails every evening at 8 PM',timezone:'Asia/Kolkata'});
   const confirm={previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId:'synthetic-create'};

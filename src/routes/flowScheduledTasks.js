@@ -4,6 +4,7 @@ import { config } from '../config.js';
 import { validateInstallationAccessToken } from '../auth/v2Session.js';
 import { getActiveInstallation } from '../db/installations.js';
 import { ObjectId } from 'mongodb';
+import { createScheduledGrantTransition } from '../db/flowScheduledGrantTransition.js';
 const unauthorized=()=>Object.assign(new Error('An active account session is required.'),{statusCode:401,code:'UNAUTHORIZED'});
 const invalid=()=>Object.assign(new Error('Invalid request.'),{statusCode:400,code:'INVALID_REQUEST'});
 function validId(id){return typeof id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(id);}
@@ -32,7 +33,7 @@ async function verifyScheduledGrant(task){
   const db=await getDb(),owner=await db.collection('users').findOne({_id:new ObjectId(task.accountId),status:'active',email:task.accountEmail},{readPreference:'primary',readConcern:{level:'majority'},timeoutMS:5000});
   return !!owner&&!owner.deleted_at;
 }
-export const flowScheduledStore=createFlowScheduledStore({getDb,verifyGrant:verifyScheduledGrant,verifyConnection:async args=>(await import('../services/flowScheduledExecution.js')).resolveFlowScheduledGmailConnection(args)});
+export const flowScheduledStore=createFlowScheduledStore({getDb,guardTransition:createScheduledGrantTransition({getDb}),verifyGrant:verifyScheduledGrant,verifyConnection:async args=>(await import('../services/flowScheduledExecution.js')).resolveFlowScheduledGmailConnection(args)});
 export async function flowScheduledTaskRoutes(fastify,{enabled=()=>config.flowScheduledTasksEnabled,store=flowScheduledStore,ownerFor=currentScheduledOwner,deviceFor=currentScheduledDevice}={}){
   fastify.addHook('onRequest',async(_request,reply)=>{if(!enabled())return reply.code(404).send({ok:false,code:'TASKS_DISABLED',error:'Scheduled tasks are disabled.'});});
   const route=(method,url,handler)=>fastify.route({method,url,bodyLimit:8192,handler:async(request,reply)=>{

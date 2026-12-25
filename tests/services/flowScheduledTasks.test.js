@@ -49,7 +49,7 @@ function fixture(){
   const db=memory();let time=Date.parse('2026-12-22T13:00:00Z');
   const clock={get:()=>new Date(time),advance:ms=>time+=ms};
   const verify=vi.fn(async()=>({connectionId:'owned-private',sessionId:'synthetic-session',connectionRevision:'2026-12-22T00:00:00Z',sessionPolicyFingerprint:'a'.repeat(64),toolVersion:'v1',schemaDigest:'b'.repeat(64)}));
-  const options={getDb:async()=>db,now:clock.get,verifyConnection:verify,verifyGrant:async()=>true};
+  const options={getDb:async()=>db,now:clock.get,verifyConnection:verify,verifyGrant:async()=>true,guardTransition:async(t,next)=>(await db.collection('flow_scheduled_tasks').replaceOne({_id:t._id,accountId:t.accountId,rev:t.rev},next)).modifiedCount===1?next:null};
   const store=createFlowScheduledStore(options);
   const issued=new Map();
   const create=async(o=owner,i=instruction,clientRequestId='test-1',installation=o.installationId)=>{const principal={...o,installationId:installation},key=JSON.stringify([principal,i,clientRequestId]);let p=issued.get(key);if(!p){p=await store.preview(principal,{instruction:i,timezone:'Asia/Kolkata'});issued.set(key,p);}return store.confirmPreview(principal,{previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId},{resolveDevice:async()=>installation,reauthorize:async()=>principal});};

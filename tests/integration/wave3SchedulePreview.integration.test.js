@@ -31,7 +31,7 @@ describe.skipIf(!local)('Wave3 durable exact schedule preview and dispatch with 
  });
  it('uses durable dispatch CAS, rejects duplicate start and expired unknown replay across fresh stores',async()=>{
   let time=Date.parse('2026-12-25T00:00:00Z');const owner={accountId:String(new ObjectId()),accountEmail:'runner@fixture.invalid',installationId:'install-run',product:'flow'};
-  const options={getDb:async()=>db,now:()=>new Date(time),verifyGrant:async()=>true},a=createFlowScheduledStore(options),b=createFlowScheduledStore(options);
+  const options={getDb:async()=>db,now:()=>new Date(time),verifyGrant:async()=>true,guardTransition:async(t,next)=>(await db.collection('flow_scheduled_tasks').replaceOne({_id:t._id,accountId:t.accountId,rev:t.rev},next)).modifiedCount===1?next:null},a=createFlowScheduledStore(options),b=createFlowScheduledStore(options);
   const p=await a.preview(owner,{instruction:'Find public news about Java release every day at 8 PM',timezone:'UTC'});
   const task=await a.confirmPreview(owner,{previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId:'runner-1'},{reauthorize:async()=>owner});
   const r=await a.runNow(owner.accountId,task.id,'first'),candidate=(await a.reconcile()).find(c=>c.runId===r.id),locked=await a.lock(candidate);

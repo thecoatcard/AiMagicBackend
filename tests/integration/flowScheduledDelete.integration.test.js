@@ -26,7 +26,7 @@ describe.skipIf(!mongoUrl||!redisUrl)('real MongoDB and Redis task deletion',()=
     let worker,app;
     try {
       const time={ms:Date.parse('2099-12-22T07:00:00Z')};
-      const options={getDb:async()=>db,now:()=>new Date(time.ms),verifyGrant:async()=>true};
+      const options={getDb:async()=>db,now:()=>new Date(time.ms),verifyGrant:async()=>true,guardTransition:async(t,next)=>(await db.collection('flow_scheduled_tasks').replaceOne({_id:t._id,accountId:t.accountId,rev:t.rev},next)).modifiedCount===1?next:null};
       const a=createFlowScheduledStore(options),b=createFlowScheduledStore(options);
       await a.ensureIndexes();
       const create=async(key,query=instruction)=>{const p=await a.preview(owner,{instruction:query,timezone:'UTC'});return a.confirmPreview(owner,{previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId:key},{resolveDevice:async()=> 'test-device',reauthorize:async()=>owner});};
@@ -115,7 +115,7 @@ describe.skipIf(!mongoUrl||!redisUrl)('real queued configurable read-only schedu
       }};
       const feed='<rss><channel><item><title>Java release delivers language changes - Example Press</title><source>Example Press</source><link>https://news.google.com/rss/articles/'+'x'.repeat(30)+'</link><pubDate>Tue, 22 Dec 2099 06:00:00 GMT</pubDate></item></channel></rss>';
       const executor=createFlowScheduledExecutor({enabled:()=>true,getAccount:async()=>({_id:member.accountId,email:member.accountEmail,status:'active'}),getDatabase:async()=>db,getSdk:()=>sdk,now:()=>now,fetchImpl:async raw=>{news++;expect(new URL(raw).origin).toBe('https://news.google.com');return new Response(feed);}});
-      const options={getDb:async()=>db,now:()=>new Date(now),verifyConnection:executor.resolveFlowScheduledGmailConnection,verifyGrant:async()=>true};
+      const options={getDb:async()=>db,now:()=>new Date(now),verifyConnection:executor.resolveFlowScheduledGmailConnection,verifyGrant:async()=>true,guardTransition:async(t,next)=>(await db.collection('flow_scheduled_tasks').replaceOne({_id:t._id,accountId:t.accountId,rev:t.rev},next)).modifiedCount===1?next:null};
       const createStore=createFlowScheduledStore(options),workerStore=createFlowScheduledStore(options);
       await createStore.ensureIndexes();
       const create=async(key,instruction)=>{const p=await createStore.preview(member,{instruction,timezone:'UTC'});return createStore.confirmPreview(member,{previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId:key},{reauthorize:async()=>member});};

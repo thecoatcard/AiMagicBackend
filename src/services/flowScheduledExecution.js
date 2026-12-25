@@ -186,7 +186,7 @@ function summarizeMessages(data,now,scope) {
   const summary=[jobCheck?'Gmail matched '+rows.length+' potentially relevant email'+(rows.length===1?'':'s')+' in the authorized last-day subject filter. This is a subject-level check, not confirmation of an interview, company match, or deadline.':'Gmail returned '+count+' email metadata row'+(count===1?'':'s')+'; '+rows.length+' verified within the authorized last-day filter. Metadata only.'];
   let shown=0;
   for(const row of rows.slice(0,MAX_DISPLAY_ROWS)) {
-    const line='- '+row.kind+': '+row.subject+' â€” '+(row.domain?row.domain+', ':'')+row.date;
+    const line='- '+row.kind+': '+row.subject+'  -  '+(row.domain?row.domain+', ':'')+row.date;
     if(Buffer.byteLength(summary.join('\n')+'\n'+line)>MAX_SUMMARY_BYTES-260)break;
     summary.push(line);shown++;
   }

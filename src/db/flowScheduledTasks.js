@@ -28,7 +28,7 @@ function finishRun(r,outcome,now){
   return {...r,status,summary:safeText(outcome?.summary)||'No confirmed result.',error:safeText(outcome?.error,500)||null,
     finishedAt:new Date(now),unread:true,leaseToken:null,leaseUntil:null,deviceId:null};
 }
-export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnection,verifyGrant}){
+export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnection,verifyGrant,guardTransition}){
   const coll=async()=>{const db=await getDb();return {tasks:db.collection('flow_scheduled_tasks'),runs:db.collection('flow_scheduled_runs'),devices:db.collection('flow_scheduled_devices'),previews:db.collection('flow_scheduled_previews')}};
   const owned=async(accountId,id)=>{const {tasks}=await coll();const t=await tasks.findOne({_id:id,accountId},read);if(!t)throw err(404,'TASK_NOT_FOUND','Task not found.');return t;};
   // Each task has exactly one durable active occurrence/outbox. Every state
@@ -267,17 +267,28 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     }
     return null;
   }
+  async function guardedReplace(t,changes){
+    if(typeof guardTransition!=='function')return null;
+    const next={...t,...changes,rev:t.rev+1,updatedAt:now()};
+    return guardTransition(t,next,now);
+  }
   async function complete(task,run,outcome){
-    let done=false;
-    await change(task.accountId,task.id,async t=>{
-      done=false;
-      const r=t.activeRun,time=now();
-      if(!r||r.id!==run.id||r.status!=='running'||r.epoch!==run.epoch||r.leaseToken!==run.leaseToken||r.leaseUntil<=time)return null;
-      done=true;
-      if(!hasGrant(t,time)||await verifyGrant?.(t)!==true)return {activeRun:finishRun(r,{status:r.dispatchState==='started'?'unknown':'cancelled',summary:'Task authorization changed. No private result was retained.'},time)};
-      if(r.dispatchState==='not_dispatched'&&outcome?.retryable===true&&outcome.status==='failed'&&t.scope.kind==='cloud_read'&&safeCloudScope(t.scope)&&r.attempt<MAX_ATTEMPTS&&t.status==='active')return {activeRun:{...r,status:'pending',availableAt:new Date(+time+30_000),publishAfter:null,leaseToken:null,leaseUntil:null}};
-      return {activeRun:finishRun(r,t.status==='active'&&r.coalesced&&outcome?.summary?{...outcome,summary:'Missed recurring slots were coalesced into one current-window check. '+outcome.summary}:t.status==='active'?outcome:(r.dispatchState==='started'?{status:'unknown',summary:'The task was paused or deleted after dispatch; the result was not retained.'}:{status:'cancelled',summary:'The task was paused or deleted before dispatch.'}),time)};
-    });return done;
+    const t=await owned(task.accountId,task.id),r=t.activeRun,time=now();
+    if(!r||r.id!==run.id||r.status!=='running'||r.epoch!==run.epoch||r.leaseToken!==run.leaseToken||r.leaseUntil<=time)return false;
+    const denied=()=>finishRun(r,{status:r.dispatchState==='started'?'unknown':'cancelled',summary:'Task authorization changed. No private result was retained.'},now());
+    if(t.status!=='active'||!hasGrant(t,time)||await verifyGrant?.(t)!==true)return !!await replace(t,{activeRun:denied()});
+    if(r.dispatchState==='not_dispatched'&&outcome?.retryable===true&&outcome.status==='failed'&&t.scope.kind==='cloud_read'&&safeCloudScope(t.scope)&&r.attempt<MAX_ATTEMPTS){
+      const next=await guardedReplace(t,{activeRun:{...r,status:'pending',availableAt:new Date(+time+30_000),publishAfter:null,leaseToken:null,leaseUntil:null}});
+      return !!next;
+    }
+    const safeOutcome=r.coalesced&&outcome?.summary?{...outcome,summary:'Missed recurring slots were coalesced into one current-window check. '+outcome.summary}:outcome;
+    if(await guardedReplace(t,{activeRun:finishRun(r,safeOutcome,time)}))return true;
+    // The authorization transaction did not positively commit. Never write the
+    // private result outside it. If the original lease still exists, retain a
+    // neutral outcome only. Ambiguous committed receipts are not overwritten.
+    const current=await owned(task.accountId,task.id),active=current.activeRun;
+    if(!sameLease(current,active,run))return false;
+    return !!await replace(current,{activeRun:finishRun(active,{status:active.dispatchState==='started'?'unknown':'cancelled',summary:'Task authorization or publication could not be confirmed. No private result was retained.'},now())});
   }
   const sameLease=(t,r,run)=>t.status==='active'&&r?.status==='running'&&r.id===run.id&&r.epoch===run.epoch&&r.leaseToken===run.leaseToken&&r.leaseUntil>now();
   async function assertLease(task,run){
@@ -288,8 +299,11 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     if(!await assertLease(task,run))return false;
     const t=await owned(task.accountId,task.id),r=t.activeRun;
     if(!sameLease(t,r,run)||r.dispatchState!=='not_dispatched'||!hasGrant(t,now()))return false;
-    const changed=await replace(t,{activeRun:{...r,dispatchState:'started',dispatchAt:now()}});
-    return !!changed;
+    const changed=await guardedReplace(t,{activeRun:{...r,dispatchState:'started',dispatchAt:now()}});
+    if(!changed)return false;
+    const fresh=await owned(task.accountId,task.id),active=fresh.activeRun;
+    if(fresh.rev!==changed.rev||!sameLease(fresh,active,run)||active.dispatchState!=='started'||!hasGrant(fresh,now()))return false;
+    return await verifyGrant?.(fresh)===true&&sameLease(fresh,active,run)&&hasGrant(fresh,now());
   }
   async function heartbeat(owner,installationId){
     const {devices,tasks}=await coll(),expiresAt=new Date(+now()+HEARTBEAT_MS);
