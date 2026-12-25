@@ -289,7 +289,7 @@ export async function runDailyRotation() {
     const result = await redis.set(lockKey, lockToken, 'EX', 3600, 'NX');
     acquired = result === 'OK';
   } catch (err) {
-    console.warn('[DailySnapshot] leader lock unavailable, skipping rotation', err?.message);
+    console.warn('[DailySnapshot] leader lock unavailable, skipping rotation');
     return { skipped: true, reason: 'leader_lock_unavailable' };
   }
   if (!acquired) {
@@ -372,7 +372,7 @@ export async function runDailyRotation() {
       return 0
     `;
     await redis.eval(unlock, 1, lockKey, lockToken).catch(err => {
-      console.warn('[DailySnapshot] leader lock release failed', err?.message);
+      console.warn('[DailySnapshot] leader lock release failed');
     });
   }
 }
@@ -431,7 +431,7 @@ export async function hydrateFromMongoIfNeeded() {
       keyStatsEmpty = exists === 0;
     }
   } catch (err) {
-    console.warn('[DailySnapshot] hydrate: gemini_key_stats check failed', err?.message);
+    console.warn('[DailySnapshot] hydrate: gemini_key_stats check failed');
   }
 
   if (!modelHealthEmpty && !keyStatsEmpty) {
@@ -477,7 +477,7 @@ export async function hydrateFromMongoIfNeeded() {
         }
       }
     } catch (err) {
-      console.warn('[DailySnapshot] hydrate: gemini_key_stats restore failed', err?.message);
+      console.warn('[DailySnapshot] hydrate: gemini_key_stats restore failed');
     }
   }
 
@@ -506,7 +506,7 @@ export async function hydrateFromMongoIfNeeded() {
         unconfirmed += snapshot.model_health.length - restoredModels;
       }
     } catch (err) {
-      console.warn('[DailySnapshot] hydrate: model_health restore failed', err?.message);
+      console.warn('[DailySnapshot] hydrate: model_health restore failed');
     }
   }
 
@@ -535,3 +535,4 @@ export async function listSnapshots(limit = 30) {
     .limit(limit)
     .toArray();
 }
+

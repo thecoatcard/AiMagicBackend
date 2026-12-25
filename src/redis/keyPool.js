@@ -490,7 +490,7 @@ export async function syncApiKeysWithDb(client) {
   try {
     keys = await getAllApiKeys();
   } catch (err) {
-    console.error('[keyPool] MongoDB query failed during sync, keeping existing Redis state:', err.message);
+    console.error('[keyPool] MongoDB query failed during sync, keeping existing Redis state');
     return false;
   }
 
@@ -640,3 +640,4 @@ export async function getAllKeyStats(redis = getRedis()) {
   }
   return result;
 }
+

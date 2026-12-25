@@ -11,7 +11,7 @@ import { config } from '../config.js';
 export async function warmupRedis(url) {
   if (!url) return;
   
-  console.info(`[Sync] Warming up Redis: ${url.split('@').pop()}`); // Log only host part for security
+  console.info("[Sync] Warming up Redis");
   
   const tempClient = new Redis(url, {
     maxRetriesPerRequest: 1,
@@ -27,9 +27,9 @@ export async function warmupRedis(url) {
     ]);
     const failed = results.find(result => result.status === 'rejected');
     if (failed) throw failed.reason;
-    console.info(`[Sync] Warmup complete for ${url.split('@').pop()}`);
+    console.info("[Sync] Warmup complete");
   } catch (err) {
-    console.error(`[Sync] Failed to warmup ${url.split('@').pop()}:`, err.message);
+    console.error("[Sync] Warmup failed");
     throw err;
   } finally {
     await tempClient.quit().catch(() => {});
@@ -59,3 +59,4 @@ export async function syncAllBackups() {
     throw new AggregateError(failures, `Redis synchronization failed for ${failures.length} of ${urls.length} targets`);
   }
 }
+

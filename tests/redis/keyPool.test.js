@@ -259,3 +259,9 @@ describe('clearAllCooldowns()', () => {
     expect(count).toBe(3);
   });
 });
+it('database sync failure log contains no arbitrary exception details and preserves existing state',async()=>{
+ const {getAllApiKeys}=await import('../../src/db/apiKeys.js'),{syncApiKeysWithDb}=await import('../../src/redis/keyPool.js');
+ const error=vi.spyOn(console,'error').mockImplementation(()=>{});
+ try{getAllApiKeys.mockRejectedValueOnce(Error('PRIVATE-DB-ERROR'));await expect(syncApiKeysWithDb(mockRedis)).resolves.toBe(false);expect(JSON.stringify(error.mock.calls)).not.toContain('PRIVATE');}
+ finally{error.mockRestore();}
+});

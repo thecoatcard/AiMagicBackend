@@ -216,3 +216,11 @@ describe('runDailyRotation()', () => {
     expect(stores.collection.findOne).not.toHaveBeenCalled();
   });
 });
+it('snapshot lock and hydration failure diagnostics omit underlying database/Redis error detail',async()=>{
+ vi.clearAllMocks();const warn=vi.spyOn(console,'warn').mockImplementation(()=>{});
+ try{mockRedis.set.mockRejectedValueOnce(Error('PRIVATE-LOCK-ERROR'));await expect(runDailyRotation()).resolves.toEqual({skipped:true,reason:'leader_lock_unavailable'});
+ mockRedis.scan.mockRejectedValueOnce(Error('PRIVATE-SCAN-ERROR'));mockRedis.hlen=vi.fn().mockRejectedValueOnce(Error('PRIVATE-HYDRATION-ERROR'));
+ await expect(hydrateFromMongoIfNeeded()).resolves.toMatchObject({hydrated:false});expect(warn).toHaveBeenCalled();expect(JSON.stringify(warn.mock.calls)).not.toContain('PRIVATE');}
+ finally{warn.mockRestore();}
+});
+

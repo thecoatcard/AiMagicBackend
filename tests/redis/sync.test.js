@@ -78,3 +78,11 @@ describe('syncAllBackups()', () => {
     expect(loadSystemConfigFromDb).toHaveBeenCalledTimes(2);
   });
 });
+it('warmup diagnostics omit Redis endpoint and database failure details on both success and failure',async()=>{
+ const info=vi.spyOn(console,'info').mockImplementation(()=>{}),error=vi.spyOn(console,'error').mockImplementation(()=>{});
+ try{const endpoint='redis://PRIVATE-USER:PRIVATE-PASS@private-host.invalid:6379';
+ await warmupRedis(endpoint);loadSystemConfigFromDb.mockRejectedValueOnce(Error('PRIVATE-DB-ERROR'));
+ await expect(warmupRedis(endpoint)).rejects.toThrow('PRIVATE-DB-ERROR');
+ expect(JSON.stringify([...info.mock.calls,...error.mock.calls])).not.toMatch(/private/i);
+ }finally{info.mockRestore();error.mockRestore();}
+});
