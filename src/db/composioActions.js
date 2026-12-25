@@ -62,13 +62,14 @@ function openEnvelope(keyring,row) {
 // API adapters must pass authenticated, non-impersonated header-only V2
 // principals, current verified provider proof and canonical server policy.
 // Neither this ledger nor the SDK accepts a client approval boolean.
-export async function createComposioActionLedger({db,client,macKey,keyring,keyId,origin,rpId,validateReviewSession,reviewCredentialScope,reviewSessionReference,validateApprovedReviewSession,now=Date.now}) {
+export async function createComposioActionLedger({db,client,macKey,keyring,keyId,origin,rpId,validateReviewSession,reviewCredentialScope,reviewSessionReference,validateApprovedReviewSession,stageCurrent,now=Date.now}) {
   if(!db||!client||!Buffer.isBuffer(macKey)||macKey.length!==32||!Buffer.isBuffer(keyring?.[keyId])||keyring[keyId].length!==32||
       typeof validateReviewSession!=='function'||!str(origin)||!str(rpId)) throw fail('ACTION_SECURITY_UNAVAILABLE');
   const url=new URL(origin); if(url.protocol!=='https:'||url.origin!==origin||!(url.hostname===rpId||url.hostname.endsWith('.'+rpId))) throw fail('ACTION_SECURITY_UNAVAILABLE');
-  const stage=reviewCredentialScope!==undefined||reviewSessionReference!==undefined||validateApprovedReviewSession!==undefined;
-  if(stage&&(!reviewCredentialScope||!str(reviewCredentialScope.reviewStageId,80)||reviewCredentialScope.reviewOrigin!==origin||reviewCredentialScope.reviewRpId!==rpId||Object.keys(reviewCredentialScope).length!==3||typeof reviewSessionReference!=='function'||typeof validateApprovedReviewSession!=='function'))throw fail('ACTION_SECURITY_UNAVAILABLE');
+  const stage=reviewCredentialScope!==undefined||reviewSessionReference!==undefined||validateApprovedReviewSession!==undefined||stageCurrent!==undefined;
+  if(stage&&(!reviewCredentialScope||!str(reviewCredentialScope.reviewStageId,80)||reviewCredentialScope.reviewOrigin!==origin||reviewCredentialScope.reviewRpId!==rpId||Object.keys(reviewCredentialScope).length!==3||typeof reviewSessionReference!=='function'||typeof validateApprovedReviewSession!=='function'||typeof stageCurrent!=='function'||stageCurrent()!==true))throw fail('ACTION_SECURITY_UNAVAILABLE');
   const credentialScope=stage?Object.freeze({...reviewCredentialScope}):{};
+  const stageAlive=()=>{try{return !stage||stageCurrent()===true;}catch{return false;}};
   await ensureComposioActionIndexes(db);
   const actions=db.collection(COLLECTION), credentials=db.collection(CREDENTIALS);
   const security=db.collection('composio_action_security');
@@ -96,7 +97,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
   }
   async function tx(fn) {
     const session=client.startSession();
-    try { return await session.withTransaction(()=>fn(session),{readPreference:'primary',readConcern:{level:'snapshot'},writeConcern:{w:'majority'},maxCommitTimeMS:5000}); }
+    try { return await session.withTransaction(async()=>{if(!stageAlive())throw fail('ACTION_SECURITY_UNAVAILABLE');const value=await fn(session);if(!stageAlive())throw fail('ACTION_SECURITY_UNAVAILABLE');return value;},{readPreference:'primary',readConcern:{level:'snapshot'},writeConcern:{w:'majority'},maxCommitTimeMS:5000}); }
     finally { await session.endSession(); }
   }
   // Writes in transaction serialize with existing revocation/account mutation
@@ -120,6 +121,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     if(await validateReviewSession({session,accountId,csrf,origin,...(dbSession&&{dbSession})})!==true)throw fail('ACTION_REVIEW_SESSION_REQUIRED');
   }
   async function prepare({principal,provider,policy,clientActionId}) {
+    if(!stageAlive())throw fail('ACTION_SECURITY_UNAVAILABLE');
     await checkNamespace();
     const b=verifiedPolicy(principal,provider,policy);
     if(!str(clientActionId))throw fail('ACTION_INPUT_INVALID');
@@ -157,6 +159,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     return {actionId,challenge:row.challenge,tool:row.binding.policy.tool,version:row.binding.policy.version,target:reviewed.displayTarget,args:reviewed.args};
   }
   async function approve({principal,actionId,browserSession,csrf,assertion}) {
+    if(!stageAlive())throw fail('ACTION_SECURITY_UNAVAILABLE');
     const p=scope(principal);
     await reviewSession(browserSession,p.accountId,csrf);
     const row=await get(principal,actionId);
@@ -176,6 +179,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     return safeStatus(await get(principal,actionId));
   }
   async function claim({principal,provider,policy,actionId}) {
+    if(!stageAlive())throw fail('ACTION_SECURITY_UNAVAILABLE');
     await checkNamespace();
     const b=verifiedPolicy(principal,provider,policy);
     const row=await get(principal,actionId);
@@ -189,7 +193,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     try{
       await tx(async session=>{
         await guard(session,b.principal,claimNonce,row.credentialId,row.credentialFingerprint);
-        if(stage&&(!hex(row.reviewSessionRef)||await validateApprovedReviewSession({sessionRef:row.reviewSessionRef,accountId:b.principal.accountId,origin,dbSession:session})!==true))throw fail('ACTION_REVIEW_SESSION_REQUIRED');
+        if(stage){const review=hex(row.reviewSessionRef)&&await validateApprovedReviewSession({sessionRef:row.reviewSessionRef,accountId:b.principal.accountId,origin,dbSession:session});if(review?.valid!==true||!Number.isSafeInteger(review.expiresAt)||review.expiresAt<=now())throw fail('ACTION_REVIEW_SESSION_REQUIRED');}
         const changed=await actions.updateOne({...lookup(principal,actionId),state:'APPROVED',expiresAt:{$gt:new Date(now())}},
           {$set:{state:'DISPATCHING',activeFenceKeys:fences,claimedAt:new Date(now()),claimNonce},$unset:{envelope:''}},{session});
         if(changed.modifiedCount!==1)throw fail('ACTION_ALREADY_CLAIMED');
@@ -199,22 +203,24 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     if(durable?.state!=='DISPATCHING'||durable.claimNonce!==claimNonce||canonicalActionJSON(durable.activeFenceKeys)!==canonicalActionJSON(fences))throw fail('ACTION_SECURITY_UNAVAILABLE');
     // Only this caller receives exact args after an acknowledged durable claim.
     // Its adapter dispatches once, without SDK retries or auth refresh.
-    return Object.freeze({actionId,claimNonce,args,tool:policy.tool,version:policy.version});
+    return Object.freeze({actionId,claimNonce,args,tool:policy.tool,version:policy.version,...(stage&&{dispatchExpiresAt:durable.expiresAt.getTime()})});
   }
   async function validateDispatchClaim({principal,actionId,claimNonce}) {
-    if(!stage)return true;const p=scope(principal);
-    try{return await tx(async session=>{
+    if(!stage)return true;if(!stageAlive())return false;const p=scope(principal);
+    try{const deadline=await tx(async session=>{
       const filter={...lookup(principal,actionId),state:'DISPATCHING',claimNonce};
-      const row=await actions.findOne(filter,{session});
+      const row=await actions.findOne({...filter,expiresAt:{$gt:new Date(now())}},{session});
       if(!row||!hex(row.reviewSessionRef)||!row.credentialId)throw fail('ACTION_REVIEW_SESSION_REQUIRED');
       // Last authority boundary: fresh writes serialize all exact revocation
       // rows and the claimed action before the synchronous SDK invocation.
       const guardNonce=randomUUID();await guard(session,p,guardNonce,row.credentialId,row.credentialFingerprint);
-      if(await validateApprovedReviewSession({sessionRef:row.reviewSessionRef,accountId:p.accountId,origin,dbSession:session})!==true)throw fail('ACTION_REVIEW_SESSION_REQUIRED');
-      const result=await actions.updateOne(filter,{$set:{dispatchGuard:guardNonce}},{session});if(result.matchedCount!==1)throw fail('ACTION_ALREADY_CLAIMED');
-      return true;
-    });}catch{return false;}
+      const review=await validateApprovedReviewSession({sessionRef:row.reviewSessionRef,accountId:p.accountId,origin,dbSession:session});if(review?.valid!==true||!Number.isSafeInteger(review.expiresAt)||review.expiresAt<=now())throw fail('ACTION_REVIEW_SESSION_REQUIRED');
+      if(!stageAlive())throw fail('ACTION_SECURITY_UNAVAILABLE');
+      const result=await actions.updateOne({...filter,expiresAt:{$gt:new Date(now())}},{$set:{dispatchGuard:guardNonce}},{session});if(result.matchedCount!==1)throw fail('ACTION_ALREADY_CLAIMED');
+      return Math.min(row.expiresAt.getTime(),review.expiresAt);
+    });return stageAlive()&&Number.isSafeInteger(deadline)&&deadline>now()?Object.freeze({ok:true,claimNonce,expiresAt:deadline}):false;}catch{return false;}
   }
+  function validateDispatchDeadline(claim,proof) { return !stage||stageAlive()&&proof?.ok===true&&proof.claimNonce===claim?.claimNonce&&Number.isSafeInteger(proof.expiresAt)&&Number.isSafeInteger(claim?.dispatchExpiresAt)&&proof.expiresAt<=claim.dispatchExpiresAt&&proof.expiresAt>now(); }
   async function settle({principal,actionId,claimNonce,outcome}) {
     // Outcome is broker-generated, never provider status/code or client
     // receipt alone. Unproved outcomes are retained indefinitely as fences.
@@ -261,5 +267,5 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     return {tool:row.binding.policy.tool,args};
   }
   async function status({principal,actionId}) { const row=await get(principal,actionId); if(!row)throw fail('ACTION_REVIEW_UNAVAILABLE'); return safeStatus(row); }
-  return Object.freeze({prepare,inspectReview,approve,claim,settle,cancel,status,maintenance,resolveReviewPrincipal,executionProposal,validateDispatchClaim});
+  return Object.freeze({prepare,inspectReview,approve,claim,settle,cancel,status,maintenance,resolveReviewPrincipal,executionProposal,validateDispatchClaim,validateDispatchDeadline});
 }

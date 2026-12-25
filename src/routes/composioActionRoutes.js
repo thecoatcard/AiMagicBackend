@@ -125,7 +125,7 @@ export async function composioActionRoutes(fastify,{
     // Any provider-side status, network error or thrown SDK invocation is
     // uncertain. Only this local preflight before calling the adapter may
     // indicate definitely not-dispatched. No retries at this boundary.
-    let finalPrincipal,postClaimContext;
+    let finalPrincipal,postClaimContext,dispatchProof;
     try{
       finalPrincipal=await native(request);
       if(samePrincipal(finalPrincipal,principal)&&!request.raw.aborted&&!reply.raw.destroyed){
@@ -133,10 +133,10 @@ export async function composioActionRoutes(fastify,{
         if(contextIdentity(postClaimContext)!==contextIdentity(ctx))postClaimContext=null;
         finalPrincipal=await native(request);
         // No unrelated await after the last durable stage revocation check.
-        if(postClaimContext&&samePrincipal(finalPrincipal,principal)&&typeof ledger.validateDispatchClaim==='function'&&await ledger.validateDispatchClaim({principal,actionId:id,claimNonce:claim.claimNonce})!==true)postClaimContext=null;
+        if(postClaimContext&&samePrincipal(finalPrincipal,principal)&&typeof ledger.validateDispatchClaim==='function'){dispatchProof=await ledger.validateDispatchClaim({principal,actionId:id,claimNonce:claim.claimNonce});if(dispatchProof!==true&&dispatchProof?.ok!==true)postClaimContext=null;}
       }
     }catch{postClaimContext=null;}
-    if(!postClaimContext||!samePrincipal(finalPrincipal,principal)||request.raw.aborted||reply.raw.destroyed)outcome='broker-preflight-not-dispatched';
+    if(!postClaimContext||!samePrincipal(finalPrincipal,principal)||request.raw.aborted||reply.raw.destroyed||typeof ledger.validateDispatchDeadline==='function'&&ledger.validateDispatchDeadline(claim,dispatchProof)!==true)outcome='broker-preflight-not-dispatched';
     else {
       try {
         const result=await dispatchOnce({principal,context:postClaimContext,claim});

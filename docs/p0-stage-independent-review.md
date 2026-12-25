@@ -85,7 +85,11 @@ writes transaction guards to the actual session and credential, alongside the
 existing account/installation guards. Final post-claim check denies revoked
 review sessions before any provider invocation; a definite broker preflight
 non-dispatch releases only that claim. After a dispatch claim, outcome uncertainty
-continues to fence repeat action. No blind retry. There is no atomic transaction
+continues to fence repeat action. No blind retry. The final transaction uses the action's exact expiry, and the
+last synchronous pre-dispatch check requires the earlier of action and browser
+session expiry plus the host's signed-stage `stageCurrent` guard. Browser
+enrollment and review transactions also check the signed-stage guard.
+There is no atomic transaction
 across external provider network and Mongo; real provider proof and effect
 reconciliation remain required before real acceptance.
 
