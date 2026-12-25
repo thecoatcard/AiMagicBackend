@@ -28,7 +28,7 @@ it('only signed exact local stage descriptor, key separation, strong JWT, TLS SA
  const env=process.env.NODE_ENV;
  try{
   config.mongodbName='aimagic_stage_guardtest';config.mongodbUri='mongodb://127.0.0.1:37151/?replicaSet=rs0&directConnection=true';config.jwtSecret=randomBytes(48).toString('hex');
-  const fixture=localStageFixture({dbName:config.mongodbName,uri:config.mongodbUri,replicaSet:'rs0',jwtSecret:config.jwtSecret});
+  const fixture=localStageFixture({dbName:config.mongodbName,uri:config.mongodbUri,replicaSet:'rs0',jwtSecret:config.jwtSecret,sdk:{use:async()=>{},create:async()=>{},connectedAccounts:{list:async()=>{}},tools:{execute:async()=>{},getRawComposioToolBySlug:async()=>{}}}});
   const binding=verifyLocalStageBootstrap(fixture.input);expect(binding?.stage.id).toBe('guardtest');
   expect(exactStageRequest(binding,{raw:{socket:{remoteAddress:'127.0.0.1'}},protocol:'https',headers:{host:fixture.descriptor.rpId}})).toBe(true);
   for(const headers of [{host:'attacker.invalid'},{host:fixture.descriptor.rpId,'x-forwarded-proto':'https'},{host:fixture.descriptor.rpId,forwarded:''}])expect(exactStageRequest(binding,{raw:{socket:{remoteAddress:'127.0.0.1'}},protocol:'https',headers})).toBe(false);
@@ -74,7 +74,7 @@ describe.skipIf(!uri)('actual local HTTPS buildServer with signed Stage1 proof a
    await closeDb();config.mongodbName=dbName;config.mongodbUri=uri;config.jwtSecret=randomBytes(48).toString('hex');
    const sdk={use:async()=>{calls++;throw Error('No real provider');},create:async()=>{calls++;throw Error('No real provider');},connectedAccounts:{list:async()=>{calls++;throw Error('No real provider');}},tools:{execute:async()=>{calls++;throw Error('No real provider');},getRawComposioToolBySlug:async()=>{calls++;throw Error('No real provider');}}};
    const fixture=localStageFixture({dbName,uri,replicaSet:parsed.searchParams.get('replicaSet'),jwtSecret:config.jwtSecret,sdk});
-   const input={...fixture.input,provider:{...fixture.input.provider,proveBinding:async (scope,actualSdk)=>{expect(actualSdk).toBe(sdk);verifyCount++;return fixture.proof(scope);}}};
+   const input={...fixture.input,provider:{...fixture.input.provider,proveBinding:async (scope,actualSdk)=>{expect(actualSdk).not.toBe(sdk);expect(typeof actualSdk.tools.execute).toBe('function');verifyCount++;return fixture.proof(scope);}}};
    db=await getDb();expect(db.databaseName).toBe(dbName);
    const make=async()=>{const result=buildServer({staging:input});await result.listen({port:0,host:'127.0.0.1'});return result;};
    const invoke=(path,opts)=>call(server,input.tls,fixture.descriptor.rpId,path,opts);
@@ -164,4 +164,24 @@ describe.skipIf(!uri)('actual combined Stage1 browser and native protocol over d
    expect((await form(bSession,links.get(B.owner))).status).toBe(200);expect((await status(B)).json().connectionState).toBe('connected');expect(dispatches).toHaveLength(1);
   }finally{await server?.close();if(db?.databaseName===name&&/^aimagic_stage_[a-f0-9]{24}$/.test(name))await db.dropDatabase();await closeDb();Object.assign(config,old);}
  },45000);
+});
+
+it('stage deadline blocks every direct and nested provider operation and rejects a late result',async()=>{
+ const {guardStageSdk}=await import('../../src/services/localStagingTrust.js');
+ const old={mongodbName:config.mongodbName,mongodbUri:config.mongodbUri,jwtSecret:config.jwtSecret};
+ const {vi}=await import('vitest');let now=Date.now(),calls=[],release;
+ const clock=vi.spyOn(Date,'now').mockImplementation(()=>now);
+ try{
+  config.mongodbName='aimagic_stage_deadline';config.mongodbUri='mongodb://127.0.0.1:37151/?replicaSet=qa14&directConnection=true';config.jwtSecret=randomBytes(48).toString('hex');
+  const method=name=>async()=>{calls.push(name);return {ok:true};};
+  const session={sessionId:'fixture-private',config:{user_id:'fixture',instant:false},toolkits:method('toolkits'),authorize:method('authorize'),search:method('search'),update:method('update'),execute:method('session-execute'),proxyExecute:method('proxy')};
+  const sdk={use:async()=>{calls.push('use');return session;},create:async()=>{calls.push('create');return session;},connectedAccounts:{list:method('list')},tools:{getRawComposioToolBySlug:method('schema'),execute:async()=>{calls.push('execute');await new Promise(r=>release=r);return {successful:true};}}};
+  const f=localStageFixture({dbName:config.mongodbName,uri:config.mongodbUri,replicaSet:'qa14',jwtSecret:config.jwtSecret,sdk});
+  const binding=verifyLocalStageBootstrap(f.input),guarded=guardStageSdk(binding),opts={maxRetries:0};
+  const nested=await guarded.use('fixture',undefined,opts);expect(nested.sessionId).toBe(session.sessionId);expect(nested.config).toEqual(session.config);expect(nested).not.toBe(session);
+  await expect(guarded.tools.execute('fixture',{}, {maxRetries:1})).rejects.toThrow('Local staging security');
+  const pending=guarded.tools.execute('fixture',{},opts);expect(calls).toEqual(['use','execute']);now=f.descriptor.expiresAt+1;
+  for(const operation of [()=>guarded.use('fixture',undefined,opts),()=>guarded.create('fixture',{},opts),()=>guarded.connectedAccounts.list({},opts),()=>guarded.tools.getRawComposioToolBySlug('fixture',undefined,opts),()=>guarded.tools.execute('fixture',{},opts),...['toolkits','authorize','search','update','execute','proxyExecute'].map(name=>()=>nested[name]({},opts))])await expect(operation()).rejects.toThrow('Local staging security');
+  release();await expect(pending).rejects.toThrow('Local staging security');expect(calls).toEqual(['use','execute']);
+ }finally{clock.mockRestore();Object.assign(config,old);}
 });

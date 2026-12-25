@@ -1,6 +1,6 @@
 import {validateInstallationAccessToken} from '../auth/v2Session.js';
 import {createReviewedComposioAdapter} from '../routes/composioReviewedAdapter.js';
-import {exactStageRequest,openLocalStageDatabase,proveStageProvider,reauthorizeStageInstallation,stageCurrent,stageMaintenance} from './localStagingTrust.js';
+import {exactStageRequest,openLocalStageDatabase,proveStageProvider,reauthorizeStageInstallation,stageCurrent,stageMaintenance,guardStageSdk} from './localStagingTrust.js';
 
 const unavailable=reply=>reply.code(503).header('Cache-Control','no-store').send({code:'COMPOSIO_STAGING_UNAVAILABLE',error:'Local staging security capability unavailable.'});
 const denied=reply=>reply.code(403).header('Cache-Control','no-store').send({code:'COMPOSIO_STAGING_PRINCIPAL_REQUIRED',error:'Verified local staging installation required.'});
@@ -8,12 +8,12 @@ const fail=()=>Object.assign(Error('Local staging security capability unavailabl
 
 export async function composeLocalStaging(binding){
  if(!stageCurrent(binding))return null;
- const {stage,provider}=binding,{sdk}=provider;
+ const {stage}=binding,sdk=guardStageSdk(binding);
  const {db,client}=await openLocalStageDatabase(binding);
  // The explicit process-provided provider adapter must prove its independently
  // pinned stage project before any connection/review ledger becomes reachable.
  if(typeof sdk.use!=='function'||typeof sdk.tools?.execute!=='function'||typeof sdk.tools?.getRawComposioToolBySlug!=='function')throw fail();
- await proveStageProvider(binding,{purpose:'project-binding',sdkContract:'composio-0.33'});
+ await proveStageProvider(binding,{purpose:'project-binding',sdkContract:'composio-0.33'},sdk);
  const [{createIndependentReviewAuthority},{createStagingReviewedCapability},{createStagingConnectionCapability},{composioConnectionCallbackRoutes}]=await Promise.all([
   import('./composioReviewEnrollment.js'),import('./composioStagingReview.js'),import('../routes/composioStagingConnectionAdapter.js'),import('../routes/composioConnectionCallbackRoutes.js')
  ]);
@@ -45,12 +45,12 @@ export async function composeLocalStaging(binding){
   if(!await allowsConnectedProof(proof))return null;
   const scope={purpose:'mailbox',owner:proof.owner,sessionId:proof.sessionId,toolkit:proof.toolkit,accountId:proof.accountId,connectionRevision:proof.connectionRevision,sessionPolicyFingerprint:proof.sessionPolicyFingerprint};
   if(scope.toolkit!=='gmail'||Object.values(scope).some(value=>typeof value!=='string'||!value))return null;
-  const claim=await proveStageProvider(binding,scope);
+  const claim=await proveStageProvider(binding,scope,sdk);
   if(!await allowsConnectedProof(proof))return null;
   return {verified:true,owner:scope.owner,sessionId:scope.sessionId,toolkit:scope.toolkit,accountId:scope.accountId,connectionRevision:scope.connectionRevision,sessionPolicyFingerprint:scope.sessionPolicyFingerprint,email:claim.email,profileTool:claim.profileTool,profileVersion:claim.profileVersion,profileSchemaDigest:claim.profileSchemaDigest};
  };
  review=await createStagingReviewedCapability({db,client,stageId:stage.id,reviewOrigin:stage.reviewOrigin,rpId:stage.rpId,authority,
-  macKey:binding.macKey,keyring:binding.keyring,keyId:binding.keyId,reviewSessionKey:binding.reviewSessionKey,verifiedMailboxIdentity,allowsConnectedProof,mailboxProfileTool:stage.mailboxProfileTool,mailboxProfileVersion:stage.mailboxProfileVersion,mailboxProfileSchemaDigest:stage.mailboxProfileSchemaDigest});
+  macKey:binding.macKey,keyring:binding.keyring,keyId:binding.keyId,reviewSessionKey:binding.reviewSessionKey,verifiedMailboxIdentity,allowsConnectedProof,stageCurrent:()=>stageCurrent(binding),mailboxProfileTool:stage.mailboxProfileTool,mailboxProfileVersion:stage.mailboxProfileVersion,mailboxProfileSchemaDigest:stage.mailboxProfileSchemaDigest});
  if(!review?.actionCapability||typeof review.authorizeBrowserReview!=='function'||typeof review.reviewAuthRoutes!=='function'||!review.reviewAuthOptions)throw fail();
  const adapter=createReviewedComposioAdapter({capability:review.actionCapability,client:sdk,dbLookup:()=>db,validateIdentity,maintenance});
  if(!adapter.ledger||typeof adapter.authorizeNative!=='function'||typeof adapter.dispatchOnce!=='function'||!stageCurrent(binding))throw fail();

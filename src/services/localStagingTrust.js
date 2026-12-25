@@ -97,14 +97,41 @@ export async function stageMaintenance(binding,db){
  const marker=await db.collection('aimagic_staging_identity').findOne({_id:'local-stage-v1'},majority);
  return !stageCurrent(binding)||!matchesMarker(marker,binding.stage)||marker.maintenance!==false;
 }
-export async function proveStageProvider(binding,scope={}){
+// A signed stage may expire between any of the route's awaited checks. Only
+// this narrow SDK facade reaches the injected provider; check expiry immediately
+// before invocation and reject a response arriving after expiry as uncertain.
+// Ordinary/default composition never receives this facade.
+export function guardStageSdk(binding){
+ if(!stageCurrent(binding))throw fail();
+ const raw=binding.provider.sdk;
+ const method=(receiver,name,transform)=>{
+  const fn=receiver?.[name];if(typeof fn!=='function')return undefined;
+  return async(...args)=>{
+   if(!stageCurrent(binding)||args.at(-1)?.maxRetries!==0)throw fail();
+   const value=await Reflect.apply(fn,receiver,args);
+   if(!stageCurrent(binding))throw fail();
+   return transform?transform(value):value;
+  };
+ };
+ const methods=(receiver,names)=>Object.fromEntries(names.flatMap(name=>{const guarded=method(receiver,name);return guarded?[[name,guarded]]:[];}));
+ const wrapSession=session=>{
+  if(!session||typeof session!=='object'||!stageCurrent(binding))throw fail();
+  return Object.freeze({id:session.id,sessionId:session.sessionId,configVersion:session.configVersion,config:structuredClone(session.config),
+   ...methods(session,['toolkits','authorize','search','update','execute','proxyExecute'])});
+ };
+ const facade=Object.freeze({use:method(raw,'use',wrapSession),create:method(raw,'create',wrapSession),
+  connectedAccounts:Object.freeze(methods(raw?.connectedAccounts,['list'])),tools:Object.freeze(methods(raw?.tools,['getRawComposioToolBySlug','execute']))});
+ if(typeof facade.use!=='function'||typeof facade.create!=='function'||typeof facade.connectedAccounts.list!=='function'||typeof facade.tools.getRawComposioToolBySlug!=='function'||typeof facade.tools.execute!=='function')throw fail();
+ return facade;
+}
+export async function proveStageProvider(binding,scope={},sdk=guardStageSdk(binding)){
  if(!stageCurrent(binding))throw fail();const d=binding.stage,nonce=randomBytes(32).toString('base64url');
  const expected=Object.freeze({...scope,stageId:d.id,providerProjectId:d.providerProjectId,issuer:d.issuer,nonce,profileTool:d.mailboxProfileTool,profileVersion:d.mailboxProfileVersion,profileSchemaDigest:d.mailboxProfileSchemaDigest});
  const mailbox=scope.purpose==='mailbox';
  if(!mailbox&&scope.purpose!=='project-binding')throw fail();
  // The pinned provider-verification host receives the exact bound SDK
  // reference and per-call challenge; no actual provider credential is echoed.
- const response=await (mailbox?binding.provider.proveMailbox(expected,binding.provider.sdk):binding.provider.proveBinding(expected,binding.provider.sdk));
+ const response=await (mailbox?binding.provider.proveMailbox(expected,sdk):binding.provider.proveBinding(expected,sdk));
  const claim=response?.claim,keys=[...Object.keys(expected),'issuedAt','expiresAt',...(mailbox?['email']:[])];
  if(!stageCurrent(binding)||!exact(claim,keys)||!Object.entries(expected).every(([k,v])=>claim[k]===v)||!validWindow(claim.issuedAt,claim.expiresAt)||claim.expiresAt-claim.issuedAt>60_000||!verifySigned(binding.providerKey,claim,response.signature))throw fail();
  if(mailbox&&(!/^[A-Za-z0-9.!#$%&'*+/=?^_{}|~-]{1,128}@[A-Za-z0-9.-]{1,190}$/.test(claim.email)||!claim.email.toLowerCase().endsWith('.invalid')))throw fail();
