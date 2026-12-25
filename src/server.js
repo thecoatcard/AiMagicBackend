@@ -60,6 +60,8 @@ import { composioRoutes } from './routes/composio.js';
 import { composioActionRoutes } from './routes/composioActionRoutes.js';
 import { createReviewedComposioAdapter } from './routes/composioReviewedAdapter.js';
 import { safeNotFoundHandler, safeRouterErrors } from './logging/routingErrors.js';
+import { verifyLocalStageBootstrap } from './services/localStagingTrust.js';
+import { composeLocalStaging, localStageBoundary, stagingCapabilityRoutes } from './services/localStagingComposition.js';
 
 
 function corsPath(request) {
@@ -81,18 +83,48 @@ function corsPath(request) {
 }
 
 // When provided, isReady gates enabled /v1 and Developer API routes until startup completes.
-export function buildServer({ gateway, developerApi, isReady } = {}) {
+export function buildServer({ gateway, developerApi, isReady, staging } = {}) {
+  const stageRequested=staging!==undefined;
+  const stageBinding=verifyLocalStageBootstrap(staging);
   mkdirSync('uploads/payments', { recursive: true });
   mkdirSync('uploads/tickets', { recursive: true });
 
   const fastify = Fastify({
     logger: buildLoggerOptions(),
+    ...(stageBinding&&{https:stageBinding.tls,trustProxy:false}),
     routerOptions: safeRouterErrors,
     // 1 MiB default; routes that accept base64 attachments set their own larger bodyLimit
     bodyLimit: 1024 * 1024,
   });
 
   fastify.setNotFoundHandler(safeNotFoundHandler);
+
+  if(stageRequested){
+    // Explicit local Stage1 host surface only. Do not register ordinary auth,
+    // generation, scheduled jobs, health dependency probes, or ambient provider
+    // fallback. A failed staging proof leaves every stage route blocked.
+    fastify.register(async stageRoutes=>{
+      let stageComposition=null;
+      if(stageBinding){try{stageComposition=await composeLocalStaging(stageBinding);}catch{stageComposition=null;}}
+      stageRoutes.addHook('onRequest',localStageBoundary(stageBinding,stageComposition));
+      stageRoutes.setErrorHandler((_error,_request,reply)=>reply.code(503).header('Cache-Control','no-store').send({code:'COMPOSIO_STAGING_UNAVAILABLE',error:'Local staging security capability unavailable.'}));
+      stageRoutes.register(sensible);
+      stageRoutes.register(composioActionRoutes,stageComposition?.adapter??createReviewedComposioAdapter());
+      stageRoutes.register(stagingCapabilityRoutes,{composition:stageComposition});
+      stageRoutes.get('/health',async()=>({status:'ok',stage:'local'}));
+      if(stageComposition){
+        stageRoutes.register(stageComposition.reviewAuthRoutes,stageComposition.reviewAuthOptions);
+        stageRoutes.register(stageComposition.composioConnectionCallbackRoutes,stageComposition.callbackRoutesOptions);
+        stageRoutes.register(async connected=>{
+          connected.addHook('preHandler',stageComposition.authenticateNative);
+          connected.register(composioRoutes,stageComposition.connectionOptions);
+        });
+        stageRoutes.get('/auth/v2/identity',{preHandler:stageComposition.authenticateNative},async(request,reply)=>reply.header('Cache-Control','no-store').send({user:{email:request.user.email,role:request.user.role,plan:request.user.plan,accountId:request.user.accountId},installation_id:request.user.installationId,product:'flow'}));
+      }
+    });
+    return fastify;
+  }
+
 
   if (isReady) {
     const readinessGate = createReadinessGate(isReady);
@@ -120,6 +152,7 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
   fastify.register(cors, {
     delegator(request, done) {
       const path = corsPath(request);
+      if (path.startsWith('/v2/composio/') || path === '/v1/composio/staging-capabilities') return done(null, { origin: false });
       if (path === '/api/v1/openapi.json' || path === '/api/v1/openapi.yaml') return done(null, { origin: '*', methods: ['GET', 'HEAD'] });
       if (path === '/api/v1' || path.startsWith('/api/v1/')) return done(null, { origin: false });
       return done(null, appCors);
@@ -134,6 +167,7 @@ export function buildServer({ gateway, developerApi, isReady } = {}) {
   // this route plugin, not by the generic bearer-only group. Disabled unless
   // an independently audited server capability is explicitly configured.
   fastify.register(composioActionRoutes,createReviewedComposioAdapter());
+  fastify.register(stagingCapabilityRoutes);
   const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring({ getAssignedModel }) : {});
   let liveRelay;
   const acceptsLiveTraffic = () => (!isReady || isReady()) && liveRelay && !liveRelay.isDraining();

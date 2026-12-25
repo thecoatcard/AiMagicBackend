@@ -14,9 +14,12 @@ export function serializeRequestForLog(request) {
     for (const name of new Set(parsed.searchParams.keys())) {
       if (name.toLowerCase() === 'token') parsed.searchParams.set(name, 'REDACTED');
     }
-    url = `${parsed.pathname}${parsed.search}`;
+    const normalizedPath=parsed.pathname.replace(/%([0-9a-f]{2})/gi,(_,hex)=>String.fromCharCode(parseInt(hex,16)));
+    // Connected callbacks/review URLs may contain opaque correlation, auth
+    // provider state or credential material. Log only the namespace.
+    url = /^\/v[12]\/composio(?:\/|$)/i.test(normalizedPath)?'/composio/[redacted]':`${parsed.pathname}${parsed.search}`;
   } catch {
-    url = rawUrl.replace(/([?&]token=)[^&#]*/gi, '$1REDACTED');
+    url = /^\/v[12]\/composio(?:\/|$)/i.test(rawUrl)?'/composio/[redacted]':rawUrl.replace(/([?&]token=)[^&#]*/gi, '$1REDACTED');
   }
 
   return {
