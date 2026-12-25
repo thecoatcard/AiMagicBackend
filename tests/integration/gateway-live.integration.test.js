@@ -753,3 +753,12 @@ it('negotiates an authenticated workflow-only Flow session through actual HTTP a
   expect(old.client.frames.find(f=>f.call_id==='legacy-native')).toMatchObject({name:'composio_search'});
   old.client.send({type:'close'});await old.client.closed;
 });
+
+it('binds native live receipt identity only from freshly verified matching owner and discards nominated identity',async()=>{
+ const accountId='111111111111111111111111',other='222222222222222222222222',captured=[];
+ const t=await boot({override:(options)=>{const admit=options.durability.admit;return {validateUsageIdentity:async token=>({valid:true,verifiedAccountId:token==='verified'?accountId:other,accountId:token==='verified'?accountId:other,installationId:userA.installationId,product:userA.product,email:userA.email}),durability:{...options.durability,admit:input=>{captured.push(input.user);return admit(input);}}};}});
+ const user={...userA,accountId,usageAccountId:other};
+ const verified=await createSession(t,{user,headers:{authorization:'Bearer verified'}});expect(verified.status).toBe(201);expect(captured.at(-1).usageAccountId).toBe(accountId);
+ const foreign=await createSession(t,{user,headers:{authorization:'Bearer foreign'}});expect(foreign.status).toBe(201);expect(captured.at(-1)).not.toHaveProperty('usageAccountId');
+ const before=captured.length;const bad=await createSession(t,{user,payload:{...body,usageAccountId:other},headers:{authorization:'Bearer verified'}});expect(bad.status).toBe(400);expect(captured).toHaveLength(before);
+});

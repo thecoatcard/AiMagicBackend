@@ -18,12 +18,12 @@ import { gatewayInferenceRoutes } from '../../src/routes/gatewayInference.js';
 const proposal = { action: { kind: 'click', targetRef: 'e1' }, risk: 'write', reason: 'Open it' };
 const declaration = { name: 'run_app_tool', description: 'd', parameters: { type: 'object' } };
 
-async function app(prepare = vi.fn(async () => ({ credentialId: 'c' }))) {
+async function app(prepare = vi.fn(async () => ({ credentialId: 'c' })),opts={}) {
   const fastify = Fastify();
   fastify.addHook('preHandler', async request => {
-    request.user = { email: 'u@test.com', installationId: 'i-1', product: 'flow', sessionVersion: 'v2' };
+    request.user = opts.user??{ email: 'u@test.com', installationId: 'i-1', product: 'flow', sessionVersion: 'v2' };
   });
-  await fastify.register(gatewayInferenceRoutes, { prepare, prepareStream: prepare });
+  await fastify.register(gatewayInferenceRoutes, { prepare, prepareStream: prepare,validateUsageIdentity:opts.validate });
   return { fastify, prepare };
 }
 
@@ -197,4 +197,15 @@ describe('Flow chat provider interruptions over HTTP', () => {
    else{expect(res.statusCode).toBe(200);expect(res.headers['x-flow-recovery']).toBe('1');expect(mocks.execute.mock.calls.at(-1)[0].request.recoveryAccountId).toBe(ACCOUNT);expect(res.json()).toEqual({request_id:id,state:'SUCCEEDED'});}
   }finally{await fastify.close();}
  }
+});
+
+it('actual native generate route only attributes current immutable receipt identity, never a body or email fallback',async()=>{
+ const accountId='111111111111111111111111',other='222222222222222222222222',user={email:'fixture@example.invalid',installationId:'i-native',product:'flow',sessionVersion:'v2',accountId};
+ const validate=vi.fn(async token=>({valid:true,verifiedAccountId:token==='same'?accountId:other,accountId:token==='same'?accountId:other,installationId:user.installationId,product:user.product,email:user.email}));
+ mocks.execute.mockResolvedValue({status:'succeeded',requestId:'fixture-result',value:'ok'});
+ const {fastify}=await app(undefined,{user,validate});
+ const send=(token,extra={})=>fastify.inject({method:'POST',url:'/v1/ai/generate',headers:{authorization:'Bearer '+token,'idempotency-key':'k-'+token},payload:{operation:'flow_cleanup',model:'text_fast',input:{text:'synthetic'},...extra}});
+ expect((await send('same')).statusCode).toBe(200);expect(mocks.execute.mock.lastCall[0].request.usageAccountId).toBe(accountId);
+ expect((await send('foreign')).statusCode).toBe(200);expect(mocks.execute.mock.lastCall[0].request).not.toHaveProperty('usageAccountId');
+ const calls=mocks.execute.mock.calls.length;expect((await send('same',{usageAccountId:other})).statusCode).toBe(400);expect(mocks.execute.mock.calls.length).toBe(calls);await fastify.close();
 });

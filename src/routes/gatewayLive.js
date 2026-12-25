@@ -1,3 +1,4 @@
+import {verifiedUsagePrincipal} from '../auth/usageIdentity.js';
 import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
 import { getLiveSessionRecord, requestLiveCancellation, findRequestedLiveCancellations } from '../db/gatewayLiveSessions.js';
 import { reportedCoatcardAppVersion } from '../gateway/reportedAppVersion.js';
@@ -71,7 +72,7 @@ function profileIsLive(profile) {
 export async function gatewayLiveRoutes(fastify, {
   profiles = GATEWAY_CAPABILITY_PROFILES, prepareLive, createUpstream,
   ticketStore, durability, getLiveSession = getLiveSessionRecord,
-  checkAuthorization, validateAccessToken, authExpiryMs, now = Date.now, log,
+  checkAuthorization, validateAccessToken, validateUsageIdentity, authExpiryMs, now = Date.now, log,
   drainGraceMs = 0, onRelay, cleanup, generationAdmissionProblem, admissionTimeoutMs = ADMISSION_TIMEOUT_MS,
   upgradeTimeoutMs, cancellationPollMs = CANCELLATION_POLL_MS,
   requestCancellation = requestLiveCancellation, readCancellations = findRequestedLiveCancellations,
@@ -199,8 +200,11 @@ export async function gatewayLiveRoutes(fastify, {
       const limits = normalizeLiveLimits(prepared.limits);
 
       const reportedAppVersion = reportedCoatcardAppVersion(user.product, request.headers['x-coatcard-app-version']);
+      const usagePrincipal=await withinAdmission(signal,()=>verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null));
+      signal.throwIfAborted();
+      const {usageAccountId:_untrustedUsageAccountId,...admissionUser}=user;
       const result = await withinAdmission(signal, () => durability.admit({
-        user, operation: input.operation, model: input.model, tools: input.tools, idempotencyKey,
+        user:{...admissionUser,...(usagePrincipal&&{usageAccountId:usagePrincipal.verifiedAccountId})}, operation: input.operation, model: input.model, tools: input.tools, idempotencyKey,
         prepared: { ...prepared, limits }, signal,
         ...(reportedAppVersion && { reportedAppVersion }),
       }), result => result?.status === 'admitted' && finalizeUnused(result.handle, 'admission_aborted'));

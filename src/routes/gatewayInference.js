@@ -1,4 +1,5 @@
 import {createRunTrace} from '../logging/flowTrace.js';
+import {verifiedUsagePrincipal} from '../auth/usageIdentity.js';
 import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
 import { config } from '../config.js';
 import { executeGatewayRequest } from '../gateway/executeGatewayRequest.js';
@@ -148,12 +149,12 @@ function serializeResult(reply, result, kind, payload, profile) {
  * credential selection, and adapter. Preparation performs no provider I/O.
  */
 export async function gatewayInferenceRoutes(fastify, {
-  profiles = GATEWAY_CAPABILITY_PROFILES, prepare, prepareEmbed, prepareStream, prepareSpeak, generationAdmissionProblem,validateRecoveryIdentity=defaultRecoveryIdentity,
+  profiles = GATEWAY_CAPABILITY_PROFILES, prepare, prepareEmbed, prepareStream, prepareSpeak, generationAdmissionProblem,validateRecoveryIdentity=defaultRecoveryIdentity,validateUsageIdentity,
 } = {}) {
-  registerOperation(fastify, 'generate', profiles, prepare, generationAdmissionProblem,validateRecoveryIdentity);
-  registerOperation(fastify, 'embed', profiles, prepareEmbed, generationAdmissionProblem,validateRecoveryIdentity);
-  registerOperation(fastify, 'stream', profiles, prepareStream, generationAdmissionProblem,validateRecoveryIdentity);
-  registerOperation(fastify, 'speak', profiles, prepareSpeak, generationAdmissionProblem,validateRecoveryIdentity);
+  registerOperation(fastify, 'generate', profiles, prepare, generationAdmissionProblem,validateRecoveryIdentity,validateUsageIdentity);
+  registerOperation(fastify, 'embed', profiles, prepareEmbed, generationAdmissionProblem,validateRecoveryIdentity,validateUsageIdentity);
+  registerOperation(fastify, 'stream', profiles, prepareStream, generationAdmissionProblem,validateRecoveryIdentity,validateUsageIdentity);
+  registerOperation(fastify, 'speak', profiles, prepareSpeak, generationAdmissionProblem,validateRecoveryIdentity,validateUsageIdentity);
 }
 
 // Shared by every operation: session, idempotency key, body and capability policy.
@@ -210,7 +211,7 @@ function streamErrorEvent(result) {
   }
 }
 
-function registerOperation(fastify, kind, profiles, prepare, generationAdmissionProblem,validateRecoveryIdentity) {
+function registerOperation(fastify, kind, profiles, prepare, generationAdmissionProblem,validateRecoveryIdentity,validateUsageIdentity) {
   fastify.post(`/v1/ai/${kind}`, { bodyLimit: kind === 'embed' || kind === 'speak' ? EMBED_BODY_LIMIT : INLINE_BODY_LIMIT }, async (request, reply) => {
     const admitted = admitRequest(request, reply, kind, profiles, prepare);
     if (!admitted) return reply;
@@ -249,6 +250,12 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       // Durable receipt lookup is independent of credential selection and quota
       // configuration. Overlap it, but leave legacy pointer adoption after
       // preparation. The executor still atomically checks the durable admission.
+      // Only a fresh, immutable native installation principal may attribute a
+      // receipt. Old email-only sessions and API keys stay unbound. No body or
+      // client metadata can nominate this optional server-owned field.
+      const usagePrincipal=await abortablePreparation(()=>verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null),controller.signal);
+      if(controller.signal.aborted)return;
+      if(usagePrincipal&&(!admissionRequest.recoveryAccountId||admissionRequest.recoveryAccountId===usagePrincipal.verifiedAccountId))admissionRequest.usageAccountId=usagePrincipal.verifiedAccountId;
       const preparation = await abortablePreparation(() => Promise.all([
         getSharedAccountQuota(),
         Promise.resolve().then(() => prepare({ user, profile, input, signal: controller.signal, fastPathEnabled })).catch(() => null),
