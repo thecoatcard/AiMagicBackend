@@ -8,15 +8,18 @@ const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const TOOLKIT=/^[a-z][a-z0-9_-]{0,79}$/;
 const ID=/^[A-Za-z0-9_-]{1,160}$/;
 const HASH=/^[a-f0-9]{64}$/;
+export const CONNECTION_CALLBACK_PATH='/v2/composio/connection/callback/';
+export const CALLBACK_CORRELATION=/^[A-Za-z0-9_-]{43}$/;
+export function exactCallbackOrigin(value){try{const u=new URL(value);return u.protocol==='https:'&&u.origin===value&&!u.username&&!u.password?u.origin:null;}catch{return null;}}
 const TERMINAL=new Set(['verified_active','closed_verified','not_run']);
 const SAFE_REASON=new Set(['provider_unconfirmed','provider_link_invalid','link_checkpoint_unconfirmed',
-  'attempt_expired_before_dispatch','principal_unverified_before_dispatch','callback_registration_unconfirmed','callback_unconfirmed','callback_account_mismatch','callback_proof_unverified','provider_closed_verified']);
+  'attempt_expired_before_dispatch','principal_unverified_before_dispatch','provider_binding_unverified_before_dispatch','callback_registration_unconfirmed','callback_unconfirmed','callback_account_mismatch','callback_proof_unverified','provider_closed_verified']);
 const hmac=(secret,value)=>createHmac('sha256',secret).update(JSON.stringify(value)).digest('hex');
 
 export function validConnectionPrincipal(p){
   return typeof p?.accountId==='string'&&/^[a-f0-9]{24}$/.test(p.accountId)&&
     p.owner==='aimagic_'+p.accountId&&typeof p.installationId==='string'&&ID.test(p.installationId)&&
-    typeof p.sessionEpoch==='string'&&ID.test(p.sessionEpoch)&&['flow','coatcard','web'].includes(p.product);
+    p.sessionEpoch===p.installationId&&['flow','coatcard','web'].includes(p.product);
 }
 const samePrincipal=(a,b)=>a?.owner===b?.owner&&a?.accountId===b?.accountId&&
   a?.installationId===b?.installationId&&a?.sessionEpoch===b?.sessionEpoch&&a?.product===b?.product;
@@ -29,20 +32,23 @@ const safeLink=receipt=>{
   try{
     const url=new URL(receipt.redirectUrl);
     // Documented hosted Connect Link origin. No custom/user redirect targets.
-    if(url.protocol!=='https:'||url.hostname!=='connect.composio.dev'||url.port||url.username||url.password)return null;
+    if(url.origin!=='https://connect.composio.dev'||url.username||url.password||url.hash||url.search||!/^\/link\/[A-Za-z0-9_-]{1,200}\/?$/.test(url.pathname))return null;
     return {id:receipt.id,url:url.href};
   }catch{return null;}
 };
 
 /**
- * Durable local broker. Its callback function is a server-only contract, NOT
- * an HTTP callback verifier: caller must independently authenticate browser
- * owner and consent, bind the exact attempt/install/session, and redeem the
- * provider secret URI itself. Until that contract is integrated and approved,
- * no production route may instantiate this broker to create real OAuth links.
+ * The callback correlation is an opaque lookup only, never browser authority.
+ * Each durable registration precedes the single external link request.
+ * The callback verifies an already-observed provider connection, never activates
+ * a second provider account or retries an ambiguous link.
  */
-export function createConnectionAttemptBroker({collection,secret,now=Date.now}){
-  if(!collection||!(typeof secret==='string'||Buffer.isBuffer(secret))||secret.length<16)throw Error('Attempt store unavailable');
+export function createConnectionAttemptBroker({collection,secret,callbackOrigin,now=Date.now}){
+  const origin=exactCallbackOrigin(callbackOrigin);
+  if(!collection||!origin||!(typeof secret==='string'||Buffer.isBuffer(secret))||secret.length<16)throw Error('Attempt store unavailable');
+  const correlationDigest=value=>hmac(secret,['connection-callback-correlation:v2',value]);
+  const callbackUrl=value=>origin+CONNECTION_CALLBACK_PATH+value;
+  const urlDigest=(doc,value)=>hmac(secret,['connection-callback-url:v2',doc.attemptId,doc.principal,doc.toolkit,doc.sessionId,doc.sessionPolicyFingerprint,doc.expiresAt.toISOString(),value]);
   const read=key=>collection.findOne({_id:key},READ);
   const ref=doc=>hmac(secret,['connection-attempt-ref:v1',doc.principal.owner,doc.attemptId]).slice(0,16);
   const view=doc=>{
@@ -59,12 +65,16 @@ export function createConnectionAttemptBroker({collection,secret,now=Date.now}){
     try{
       const r=await collection.updateOne({_id:doc._id,attemptId:doc.attemptId,revision:doc.revision,state:doc.state,
         principal:doc.principal,sessionId:doc.sessionId,sessionPolicyFingerprint:doc.sessionPolicyFingerprint,
+        ...(doc.callbackCorrelationHash&&{callbackCorrelationHash:doc.callbackCorrelationHash}),
+        ...(doc.callbackUrlHash&&{callbackUrlHash:doc.callbackUrlHash}),
         ...(requireUnexpired&&{expiresAt:{$gt:new Date(now())}})},{$set:update},WRITE);
       if(r?.acknowledged&&r.matchedCount===1)return {...doc,...update};
     }catch{/* Read back exact transition, never assume an ambiguous acknowledgement. */}
     const actual=await read(doc._id).catch(()=>null);
     return actual?.attemptId===doc.attemptId&&actual.revision===revision&&actual.state===state&&
-      samePrincipal(actual.principal,doc.principal)&&actual.sessionId===doc.sessionId&&actual.sessionPolicyFingerprint===doc.sessionPolicyFingerprint?actual:null;
+      samePrincipal(actual.principal,doc.principal)&&actual.sessionId===doc.sessionId&&actual.sessionPolicyFingerprint===doc.sessionPolicyFingerprint&&
+      actual.callbackCorrelationHash===doc.callbackCorrelationHash&&(!doc.callbackUrlHash||actual.callbackUrlHash===doc.callbackUrlHash)&&
+      (!fields.callbackUrlHash||actual.callbackUrlHash===fields.callbackUrlHash)?actual:null;
   }
   async function claim(principal,toolkit,proof,clientRequestId){
     const key=scopeKey(principal,toolkit);
@@ -72,13 +82,13 @@ export function createConnectionAttemptBroker({collection,secret,now=Date.now}){
     if(observed&&(!TERMINAL.has(observed.state)||observed.clientRequestId===clientRequestId)){
       return {existing:samePrincipal(observed.principal,principal)&&observed.clientRequestId===clientRequestId?view(observed):{state:'busy'}};
     }
-    const attemptId=randomUUID(),nonce=randomBytes(32).toString('base64url'),revision=randomUUID(),time=new Date(now());
+    const attemptId=randomUUID(),correlation=randomBytes(32).toString('base64url'),revision=randomUUID(),time=new Date(now());
     // Copy only canonical authenticated fields, never arbitrary principal data.
     const scoped={owner:principal.owner,accountId:principal.accountId,installationId:principal.installationId,
       sessionEpoch:principal.sessionEpoch,product:principal.product};
     const doc={_id:key,principal:scoped,toolkit,attemptId,clientRequestId,revision,
       sessionId:proof.sessionId,sessionPolicyFingerprint:proof.sessionPolicyFingerprint,
-      state:'claimed',nonceHash:hmac(secret,['connection-attempt-nonce:v1',attemptId,nonce]),
+      state:'claimed',callbackCorrelationHash:correlationDigest(correlation),
       createdAt:time,updatedAt:time,expiresAt:new Date(time.getTime()+TTL)};
     try{
       if(observed){
@@ -86,7 +96,7 @@ export function createConnectionAttemptBroker({collection,secret,now=Date.now}){
       }else await collection.insertOne(doc,WRITE);
     }catch{/* CAS contention/lost acknowledgement: only exact read-back can authorize dispatch. */}
     const actual=await read(key);
-    if(actual?.attemptId===attemptId&&actual.revision===revision&&actual.state==='claimed')return {doc:actual,nonce};
+    if(actual?.attemptId===attemptId&&actual.revision===revision&&actual.state==='claimed'&&actual.callbackCorrelationHash===doc.callbackCorrelationHash&&samePrincipal(actual.principal,scoped))return {doc:actual,correlation};
     return {existing:actual&&samePrincipal(actual.principal,principal)&&actual.clientRequestId===clientRequestId?view(actual):{state:'busy'}};
   }
   // This hook must invoke fresh server-authoritative installation validation,
@@ -96,7 +106,7 @@ export function createConnectionAttemptBroker({collection,secret,now=Date.now}){
     if(typeof reauthorize!=='function')return false;
     try{
       const live=await reauthorize();
-      return samePrincipal(live?.principal??live,principal)&&(!browser||live?.verifiedBrowserAccountId===principal.accountId);
+      return validConnectionPrincipal(live?.principal??live)&&samePrincipal(live?.principal??live,principal)&&(!browser||live?.verifiedBrowserAccountId===principal.accountId);
     }catch{return false;}
   }
   async function beforeDispatch(doc,reauthorize,{browser=false}={}){
@@ -112,23 +122,70 @@ export function createConnectionAttemptBroker({collection,secret,now=Date.now}){
     const row=await transition(doc,linkAlreadyIssued?'callback_not_run':'not_run',{reason});
     return row?view(row):{state:'unknown'};
   }
-  async function start({principal,toolkit,proof,clientRequestId,authorize,reauthorize}){
+  function correlationMatches(doc,correlation){
+    if(!doc||!CALLBACK_CORRELATION.test(correlation??'')||!HASH.test(doc.callbackCorrelationHash??'')||!HASH.test(doc.callbackUrlHash??''))return false;
+    return timingSafeEqual(Buffer.from(correlationDigest(correlation),'hex'),Buffer.from(doc.callbackCorrelationHash,'hex'))&&
+      timingSafeEqual(Buffer.from(urlDigest(doc,callbackUrl(correlation)),'hex'),Buffer.from(doc.callbackUrlHash,'hex'));
+  }
+  /** Server-only private target lookup. Never serialize this object to a browser. */
+  async function callbackTarget(correlation){
+    if(!CALLBACK_CORRELATION.test(correlation??''))return null;
+    const rows=await collection.find({callbackCorrelationHash:correlationDigest(correlation)},READ).limit(2).toArray();
+    const doc=rows.length===1?rows[0]:null;
+    if(!correlationMatches(doc,correlation)||!validConnectionPrincipal(doc.principal)||!TOOLKIT.test(doc.toolkit)||!UUID.test(doc.attemptId)||!['callback_ready','callback_processing','verified_active','unknown','callback_not_run'].includes(doc.state))return null;
+    return Object.freeze({principal:Object.freeze({...doc.principal}),toolkit:doc.toolkit,attemptId:doc.attemptId,state:view(doc).state});
+  }
+  // A provider can report ACTIVE before the independently authenticated
+  // browser callback. That is not enough to authorize a newly linked account.
+  async function allowsConnectedProof(proof){
+    if(proof?.status!=='connected'||!/^aimagic_[a-f0-9]{24}$/.test(proof.owner??'')||!TOOLKIT.test(proof.toolkit??'')||
+      !ID.test(proof.sessionId??'')||!ID.test(proof.accountId??'')||!HASH.test(proof.sessionPolicyFingerprint??''))return false;
+    const doc=await read(proof.owner+':'+proof.toolkit).catch(()=>undefined);
+    if(doc===undefined)return false;
+    if(doc===null)return true; // existing verified connection, no attempt
+    if(doc.state==='not_run'&&!doc.providerAccountId)return true;
+    return doc.state==='verified_active'&&doc.principal?.owner===proof.owner&&doc.toolkit===proof.toolkit&&
+      doc.sessionId===proof.sessionId&&doc.sessionPolicyFingerprint===proof.sessionPolicyFingerprint&&doc.providerAccountId===proof.accountId;
+  }
+  async function start({principal,toolkit,proof,clientRequestId,registerCallback,verifyBeforeAuthorize,authorize,reauthorize}){
     if(!validConnectionPrincipal(principal)||!TOOLKIT.test(toolkit??'')||!UUID.test(clientRequestId??'')||
-        !sameProof(principal,toolkit,proof)||typeof authorize!=='function'||!await currentPrincipal(reauthorize,principal))return {state:'unverified'};
-    if(proof.status==='connected')return {state:'already_connected'};
+        !sameProof(principal,toolkit,proof)||typeof registerCallback!=='function'||typeof verifyBeforeAuthorize!=='function'||typeof authorize!=='function'||!await currentPrincipal(reauthorize,principal))return {state:'unverified'};
+    if(proof.status==='connected')return {state:await allowsConnectedProof(proof)?'already_connected':'busy'};
     if(proof.status==='no-auth')return {state:'no_auth'};
     if(proof.status!=='disconnected')return {state:'unverified'};
     const allocation=await claim(principal,toolkit,proof,clientRequestId);
     if(!allocation.doc)return allocation.existing;
-    // A single winning durable claim can cross this provider boundary. No
-    // retry, including after process restart, from claimed/link_requested.
-    if(allocation.doc.expiresAt.getTime()<=now())return settleNotRun(allocation.doc,'attempt_expired_before_dispatch');
-    const started=await transition(allocation.doc,'link_requested',{},true);
+    const {doc,correlation}=allocation;
+    // Register the immutable correlation and exact callback before issuing a
+    // provider link. Registration cannot authorize any external provider call.
+    let denied=await beforeDispatch(doc,reauthorize);
+    if(denied)return settleNotRun(doc,denied);
+    const expected=callbackUrl(correlation);
+    let registered;
+    try{registered=await registerCallback(Object.freeze({principal:Object.freeze({...doc.principal}),toolkit,
+      attemptId:doc.attemptId,correlation,expiresAt:doc.expiresAt.toISOString(),sessionId:doc.sessionId,sessionPolicyFingerprint:doc.sessionPolicyFingerprint}));}
+    catch{}
+    if(registered!==expected)return settleNotRun(doc,'callback_registration_unconfirmed');
+    denied=await beforeDispatch(doc,reauthorize);
+    if(denied)return settleNotRun(doc,denied);
+    const bound=await transition(doc,'callback_registered',{callbackUrlHash:urlDigest(doc,expected),callbackRegisteredAt:new Date(now())},true);
+    if(!bound)return {state:'unknown'};
+    // One winning durable registered attempt may cross the provider boundary.
+    // A crash/lost acknowledgement never creates a second link.
+    const started=await transition(bound,'link_requested',{},true);
     if(!started)return {state:'unknown'};
-    const denied=await beforeDispatch(started,reauthorize);
-    if(denied||started.expiresAt.getTime()<=now())return settleNotRun(started,denied??'attempt_expired_before_dispatch');
+    denied=await beforeDispatch(started,reauthorize);
+    if(denied)return settleNotRun(started,denied);
+    let liveProof;
+    try{liveProof=await verifyBeforeAuthorize(Object.freeze({principal:Object.freeze({...started.principal}),toolkit,
+      sessionId:started.sessionId,sessionPolicyFingerprint:started.sessionPolicyFingerprint}));}catch{}
+    if(!sameProof(principal,toolkit,liveProof)||liveProof.status!=='disconnected'||
+      liveProof.sessionId!==started.sessionId||liveProof.sessionPolicyFingerprint!==started.sessionPolicyFingerprint)
+      return settleNotRun(started,'provider_binding_unverified_before_dispatch');
+    denied=await beforeDispatch(started,reauthorize);
+    if(denied)return settleNotRun(started,denied);
     let link;
-    try{link=safeLink(await authorize());}
+    try{link=safeLink(await authorize(Object.freeze({callbackUrl:expected})));}
     catch{
       const failed=await transition(started,'unknown',{reason:'provider_unconfirmed'});
       return failed?view(failed):{state:'unknown'};
@@ -139,62 +196,48 @@ export function createConnectionAttemptBroker({collection,secret,now=Date.now}){
     }
     const checkpoint=await transition(started,'link_issued',{providerAccountId:link.id,linkIssuedAt:new Date(now())});
     if(!checkpoint)return {state:'unknown',reason:'link_checkpoint_unconfirmed'};
-    // The caller must not persist/log the URL or nonce; only the winning
-    // request gets them. Lost responses resume status, never create a new link.
-    return {...view(checkpoint),redirectUrl:link.url,callbackNonce:allocation.nonce};
+    denied=await beforeDispatch(checkpoint,reauthorize);
+    if(denied)return settleNotRun(checkpoint,denied,{linkAlreadyIssued:true});
+    const ready=await transition(checkpoint,'callback_ready',{},true);
+    if(!ready)return {state:'unknown'};
+    denied=await beforeDispatch(ready,reauthorize);
+    if(denied)return settleNotRun(ready,denied,{linkAlreadyIssued:true});
+    // No raw callback correlation or callback URL in native response/store.
+    return {...view(ready),redirectUrl:link.url};
   }
   async function status({principal,toolkit,attemptId}){
     if(!validConnectionPrincipal(principal)||!TOOLKIT.test(toolkit??'')||!UUID.test(attemptId??''))return {state:'not_found'};
     const doc=await read(scopeKey(principal,toolkit));
     return matches(doc,principal,attemptId)?view(doc):{state:'not_found'};
   }
-  // Trusted callback host registration is itself acknowledged durably before
-  // exposing the URL to the browser. A failed/uncertain registration fences it.
-  async function confirmHandoff({principal,toolkit,attemptId,nonce,registered,reauthorize}){
+  async function completeCallback({principal,toolkit,attemptId,correlation,verify,reauthorize}){
     if(!validConnectionPrincipal(principal)||!TOOLKIT.test(toolkit??'')||!UUID.test(attemptId??'')||
-       typeof nonce!=='string'||nonce.length>128||typeof registered!=='boolean')return {state:'not_found'};
+      typeof verify!=='function')return {state:'not_found'};
     const doc=await read(scopeKey(principal,toolkit));
-    if(!matches(doc,principal,attemptId)||!HASH.test(doc.nonceHash??''))return {state:'not_found'};
-    const digest=hmac(secret,['connection-attempt-nonce:v1',attemptId,nonce]);
-    if(!timingSafeEqual(Buffer.from(digest,'hex'),Buffer.from(doc.nonceHash,'hex')))return {state:'not_found'};
-    if(doc.state!=='link_issued')return view(doc);
-    if(!registered){const failed=await transition(doc,'unknown',{reason:'callback_registration_unconfirmed'});return failed?view(failed):{state:'unknown'};}
-    const reason=await beforeDispatch(doc,reauthorize);
-    if(reason)return settleNotRun(doc,reason,{linkAlreadyIssued:true});
-    const next=await transition(doc,'callback_ready',{callbackRegisteredAt:new Date(now())},true);
-    if(!next)return {state:'unknown'};
-    const denied=await beforeDispatch(next,reauthorize);
-    return denied?settleNotRun(next,denied,{linkAlreadyIssued:true}):view(next);
-  }
-  async function completeCallback({principal,toolkit,attemptId,nonce,proof,activate,verify,reauthorize}){
-    if(!validConnectionPrincipal(principal)||!TOOLKIT.test(toolkit??'')||!UUID.test(attemptId??'')||
-      !sameProof(principal,toolkit,proof)||typeof nonce!=='string'||nonce.length>128||
-      typeof activate!=='function'||typeof verify!=='function')return {state:'not_found'};
-    const doc=await read(scopeKey(principal,toolkit));
-    if(!matches(doc,principal,attemptId)||doc.sessionId!==proof.sessionId||
-      doc.sessionPolicyFingerprint!==proof.sessionPolicyFingerprint||!HASH.test(doc.nonceHash??''))return {state:'not_found'};
-    const digest=hmac(secret,['connection-attempt-nonce:v1',attemptId,nonce]);
-    if(!timingSafeEqual(Buffer.from(digest,'hex'),Buffer.from(doc.nonceHash,'hex')))return {state:'not_found'};
-    if(doc.state!=='callback_ready'||doc.expiresAt.getTime()<=now())return view(doc);
-    // Consume callback once *before* a potentially mutating provider redemption.
+    if(!matches(doc,principal,attemptId)||!correlationMatches(doc,correlation)||!ID.test(doc.providerAccountId??''))return {state:'not_found'};
     if(!await currentPrincipal(reauthorize,principal,{browser:true}))return {state:'not_found'};
+    if(doc.state!=='callback_ready'||doc.expiresAt.getTime()<=now())return view(doc);
+    // Consume once before the independent, read-only provider observation.
+    // Do not call authorize/activate/redeem again: callback is post-connect.
     const claimed=await transition(doc,'callback_processing',{callbackConsumedAt:new Date(now())},true);
     if(!claimed)return status({principal,toolkit,attemptId});
     const denied=await beforeDispatch(claimed,reauthorize,{browser:true});
-    if(denied||claimed.expiresAt.getTime()<=now())return settleNotRun(claimed,denied??'attempt_expired_before_dispatch',{linkAlreadyIssued:true});
+    if(denied)return settleNotRun(claimed,denied,{linkAlreadyIssued:true});
     const unknown=async reason=>{
       const row=await transition(claimed,'unknown',{reason});return row?view(row):{state:'unknown'};
     };
-    let activated;
-    try{activated=await activate({expectedAccountId:claimed.providerAccountId,toolkit});}
-    catch{return unknown('callback_unconfirmed');}
-    if(activated?.accountId!==claimed.providerAccountId||activated?.toolkit!==toolkit)return unknown('callback_account_mismatch');
+    const observedStart=now();
     let actual;
-    try{actual=await verify(claimed.providerAccountId);}
+    try{actual=await verify(Object.freeze({principal:Object.freeze({...claimed.principal}),toolkit,expectedAccountId:claimed.providerAccountId,
+      sessionId:claimed.sessionId,sessionPolicyFingerprint:claimed.sessionPolicyFingerprint}));}
     catch{return unknown('callback_proof_unverified');}
     if(!sameProof(principal,toolkit,actual)||!hasMutationConnectionProof(actual)||actual.accountId!==claimed.providerAccountId||
-      actual.sessionId!==claimed.sessionId||actual.sessionPolicyFingerprint!==claimed.sessionPolicyFingerprint)return unknown('callback_proof_unverified');
-    const final=await transition(claimed,'verified_active');
+      actual.sessionId!==claimed.sessionId||actual.sessionPolicyFingerprint!==claimed.sessionPolicyFingerprint||
+      actual.providerStatus!=='ACTIVE'||!Number.isSafeInteger(actual.observedAt)||actual.observedAt<observedStart||
+      actual.observedAt>now()||now()-actual.observedAt>10_000)return unknown('callback_proof_unverified');
+    if(await beforeDispatch(claimed,reauthorize,{browser:true})||actual.observedAt>now()||now()-actual.observedAt>10_000)
+      return unknown('callback_unconfirmed');
+    const final=await transition(claimed,'verified_active',{verifiedConnectionRevision:actual.connectionRevision,verifiedAt:new Date(now())},true);
     return final?view(final):{state:'unknown'};
   }
   // A provider-confirmed terminal link can be retired, but an expired local
@@ -203,7 +246,7 @@ export function createConnectionAttemptBroker({collection,secret,now=Date.now}){
     if(!validConnectionPrincipal(principal)||!TOOLKIT.test(toolkit??'')||!UUID.test(attemptId??'')||
       typeof resolveTerminal!=='function'||!await currentPrincipal(reauthorize,principal))return {state:'not_found'};
     const doc=await read(scopeKey(principal,toolkit));
-    if(!matches(doc,principal,attemptId)||!['link_issued','callback_ready','callback_not_run'].includes(doc.state)||
+    if(!matches(doc,principal,attemptId)||!['link_issued','callback_ready','callback_not_run','unknown'].includes(doc.state)||
       !doc.providerAccountId||!(doc.linkIssuedAt instanceof Date))return {state:'not_found'};
     const started=now();
     let proof;
@@ -222,5 +265,5 @@ export function createConnectionAttemptBroker({collection,secret,now=Date.now}){
     const final=await transition(doc,'closed_verified',{reason:'provider_closed_verified'});
     return final?view(final):{state:'unknown'};
   }
-  return Object.freeze({start,status,confirmHandoff,completeCallback,closeVerified});
+  return Object.freeze({start,status,callbackTarget,completeCallback,closeVerified,allowsConnectedProof});
 }

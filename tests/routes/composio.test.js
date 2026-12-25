@@ -400,12 +400,17 @@ describe('Composio routes', () => {
       expect((await unstaged.inject(post)).json().code).toBe('COMPOSIO_CONNECTION_VERIFIER_REQUIRED');
       expect(session.authorize).not.toHaveBeenCalled();
     }finally{await unstaged.close();}
-    const attemptId=randomUUID(),nonce='synthetic-callback-nonce',claimRef='fixture-ref';
-    const broker={start:vi.fn(async({authorize,reauthorize})=>{expect((await reauthorize()).accountId).toBe(id);const link=await authorize();return {state:'link_issued',attemptId,claimRef,
-      redirectUrl:link.redirectUrl,callbackNonce:nonce,expiresAt:'2026-12-24T00:00:00Z'};}),
-      status:vi.fn(async()=>({state:'callback_ready',attemptId,claimRef})),
-      confirmHandoff:vi.fn(async({registered})=>({state:registered?'callback_ready':'unknown'}))};
-    const registerCallback=vi.fn(async()=>true),connectShadow={requested:vi.fn(),status:vi.fn()};
+    const attemptId=randomUUID(),correlation='A'.repeat(43),claimRef='fixture-ref';
+    const callbackUrl='https://stage.fixture.invalid/v2/composio/connection/callback/'+correlation;
+    const registerCallback=vi.fn(async()=>callbackUrl),connectShadow={requested:vi.fn(),status:vi.fn()};
+    const broker={start:vi.fn(async({authorize,reauthorize,registerCallback,verifyBeforeAuthorize,principal,toolkit,proof})=>{
+      expect((await reauthorize()).accountId).toBe(id);
+      const registered=await registerCallback({principal,toolkit,attemptId,correlation,sessionId:proof.sessionId,sessionPolicyFingerprint:proof.sessionPolicyFingerprint,expiresAt:'2026-12-24T00:00:00Z'});
+      if(registered!==callbackUrl)return {state:'not_run',attemptId,claimRef,reason:'callback_registration_unconfirmed'};
+      expect(await verifyBeforeAuthorize({sessionId:proof.sessionId,sessionPolicyFingerprint:proof.sessionPolicyFingerprint})).toMatchObject({status:'disconnected',sessionId:proof.sessionId});
+      const link=await authorize({callbackUrl:registered});return {state:'callback_ready',attemptId,claimRef,
+        redirectUrl:link.redirectUrl,correlation,callbackUrl,expiresAt:'2026-12-24T00:00:00Z'};}),
+      status:vi.fn(async()=>({state:'callback_ready',attemptId,claimRef})),callbackTarget:vi.fn(),completeCallback:vi.fn(),allowsConnectedProof:vi.fn(async()=>true)};
     let live={valid:true,accountId:id,verifiedAccountId:id,email,product:'flow',installationId:install};
     const app=await appFor(sdk,{connectionAttemptCapability:{broker,registerCallback},connectShadow,validateConnectionIdentity:async()=>live});
     try{
@@ -417,14 +422,14 @@ describe('Composio routes', () => {
       const result=await app.inject(post);
       expect(result.statusCode).toBe(200);
       expect(result.json()).toMatchObject({state:'callback_ready',attemptId,redirectUrl:'https://connect.composio.dev/link/fixture'});
-      expect(JSON.stringify(result.json())).not.toContain(nonce);
-      expect(registerCallback).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({attemptId,nonce,toolkit:'notion',principal:expect.objectContaining({accountId:id,installationId:install})}));
-      expect(session.authorize).toHaveBeenCalledExactlyOnceWith('notion',{experimental:{accountType:'PRIVATE'}},expect.objectContaining({maxRetries:0}));
+      expect(JSON.stringify(result.json())).not.toContain(correlation);
+      expect(registerCallback).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({attemptId,correlation,toolkit:'notion',principal:expect.objectContaining({accountId:id,installationId:install})}));
+      expect(session.authorize).toHaveBeenCalledExactlyOnceWith('notion',{callbackUrl,experimental:{accountType:'PRIVATE'}},expect.objectContaining({maxRetries:0}));
       expect(connectShadow.requested).toHaveBeenCalledOnce();
       expect((await app.inject({url:'/v1/composio/connect-attempt?toolkit=notion&attemptId='+attemptId,headers})).json().state).toBe('callback_ready');
-      registerCallback.mockResolvedValueOnce(false);
+      registerCallback.mockResolvedValueOnce(null);
       const failed=await app.inject(post);
-      expect(failed.statusCode).toBe(503);expect(failed.json().redirectUrl).toBeUndefined();expect(JSON.stringify(failed.json())).not.toContain(nonce);
+      expect(failed.statusCode).toBe(200);expect(failed.json().state).toBe('not_run');expect(failed.json().redirectUrl).toBeUndefined();expect(JSON.stringify(failed.json())).not.toContain(correlation);expect(session.authorize).toHaveBeenCalledOnce();
     }finally{await app.close();state.users.delete(email);}
   });
 

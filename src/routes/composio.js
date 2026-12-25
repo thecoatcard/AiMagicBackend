@@ -473,6 +473,15 @@ export async function composioRoutes(fastify, { client: injectedClient,
     });
   }
 
+  // The staged provider may activate a private account before the separately
+  // authenticated browser callback confirms the exact attempt. Deny data use
+  // and connected status while that attempt remains unresolved.
+  async function guardedConnectionProof(proof){
+    if(proof?.status!=='connected'||!connectionAttemptCapability)return proof;
+    try{if(await connectionAttemptCapability.broker?.allowsConnectedProof?.(proof)===true)return proof;}catch{}
+    return {status:'unknown'};
+  }
+
   fastify.get('/v1/composio/toolkits', async (request, reply) => {
     reply.header('Cache-Control', 'private, no-store');
     const search = String(request.query?.search ?? '').slice(0, 100);
@@ -491,16 +500,16 @@ export async function composioRoutes(fastify, { client: injectedClient,
         return reply.code(502).send({ error: 'Composio returned an invalid catalogue page', code: 'COMPOSIO_ERROR' });
       }
       const proofs = await resolveVerifiedConnections({sdk:injectedClient??composio(),session,owner,items});
-      return { items: items.map(item => {
+      return { items: await Promise.all(items.map(async item => {
         const { slug, name, logo, isNoAuth, connection } = item;
-        const proof=proofs.get(slug);
+        const proof=await guardedConnectionProof(proofs.get(slug));
         const accountId=proof?.accountId??null;
         const connectionState=proof?.status??'unknown';
         return { slug, name, logo, isNoAuth, connected: connectionState==='connected', accountId, connectionState,
           ...(hasMutationConnectionProof(proof) && exactSlug.test(slug) && {
             disconnectMarker: disconnectMarker(owner, slug, accountId),
           }) };
-      }), cursor: page.cursor || null, totalPages: page.totalPages };
+      })), cursor: page.cursor || null, totalPages: page.totalPages };
     });
   });
 
@@ -509,7 +518,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
     if (typeof toolkit !== 'string' || !exactSlug.test(toolkit)) return reply.code(400).send({ error: 'Invalid toolkit' });
     reply.header('Cache-Control', 'private, no-store');
     return withSession(request, reply, async (session, owner) => {
-      const proof=await resolveVerifiedConnection({sdk:injectedClient??composio(),session,owner,toolkit});
+      const proof=await guardedConnectionProof(await resolveVerifiedConnection({sdk:injectedClient??composio(),session,owner,toolkit}));
       const connectionState=proof.status;
       try { connectShadow?.status({ owner, toolkit, state: connectionState, accountId: proof.accountId }); }
       catch { /* A status read must not depend on shadow reporting. */ }
@@ -525,7 +534,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
     const deadline=AbortSignal.any([signal,AbortSignal.timeout(6_000)]);
     const sdk=injectedClient??composio();
     try {
-      const proof=await resolveVerifiedConnection({sdk,session,owner,toolkit:plan.toolkit,signal:deadline});
+      const proof=await guardedConnectionProof(await resolveVerifiedConnection({sdk,session,owner,toolkit:plan.toolkit,signal:deadline}));
       const connectionState=proof.status;
       if(connectionState!=='connected')return {items:[],connectionState};
       const rows=await Promise.allSettled(plan.tools.map(async tool=>{
@@ -663,7 +672,8 @@ export async function composioRoutes(fastify, { client: injectedClient,
   }
   const hasAttemptCapability=()=>connectionAttemptCapability?.broker&&
     typeof connectionAttemptCapability.broker.start==='function'&&typeof connectionAttemptCapability.broker.status==='function'&&
-    typeof connectionAttemptCapability.broker.confirmHandoff==='function'&&
+    typeof connectionAttemptCapability.broker.callbackTarget==='function'&&typeof connectionAttemptCapability.broker.completeCallback==='function'&&
+    typeof connectionAttemptCapability.broker.allowsConnectedProof==='function'&&
     typeof connectionAttemptCapability.registerCallback==='function';
   fastify.post('/v1/composio/connect-attempt',async(request,reply)=>{
     const body=request.body;
@@ -677,27 +687,33 @@ export async function composioRoutes(fastify, { client: injectedClient,
     return withSession(request,reply,async(session,owner)=>{
       if(owner!==principal.owner)return reply.code(403).send({error:'Connected-app ownership could not be verified.',code:'COMPOSIO_ACCOUNT_SCOPE_MISMATCH'});
       const toolkit=body.toolkit, proof=await resolveVerifiedConnection({sdk:injectedClient??composio(),session,owner,toolkit});
-      const started=Date.now();
-      const result=await connectionAttemptCapability.broker.start({principal,toolkit,proof,clientRequestId:body.clientRequestId,reauthorize:()=>attemptPrincipal(request),
-        authorize:async()=>{
-          const link=await session.authorize(toolkit,{experimental:{accountType:'PRIVATE'}},{signal:AbortSignal.timeout(10000),maxRetries:0});
+      const started=Date.now();let verifiedSession;
+      const sdk=injectedClient??composio();
+      const result=await connectionAttemptCapability.broker.start({principal,toolkit,proof,clientRequestId:body.clientRequestId,
+        reauthorize:()=>attemptPrincipal(request),registerCallback:connectionAttemptCapability.registerCallback,
+        verifyBeforeAuthorize:async binding=>{
+          if(binding.sessionId!==composioSessionId(session)||binding.sessionPolicyFingerprint!==proof.sessionPolicyFingerprint||typeof sdk.use!=='function')return null;
+          const signal=AbortSignal.timeout(8_000);
+          const fresh=await sdk.use(binding.sessionId,undefined,{signal,maxRetries:0});
+          assertPrivateSession(fresh,owner,binding.sessionId);
+          const liveProof=await resolveVerifiedConnection({sdk,session:fresh,owner,toolkit,signal});
+          if(liveProof?.status!=='disconnected'||liveProof.sessionPolicyFingerprint!==binding.sessionPolicyFingerprint)return null;
+          verifiedSession=fresh;return liveProof;
+        },
+        authorize:async({callbackUrl})=>{
+          if(!verifiedSession)throw Error('Private callback session unavailable');
+          const link=await verifiedSession.authorize(toolkit,{callbackUrl,experimental:{accountType:'PRIVATE'}},{signal:AbortSignal.timeout(10000),maxRetries:0});
           try{connectShadow?.requested({owner,toolkit,receipt:link,verdict:'issued'});}catch{}
           return link;
         }});
-      const {callbackNonce,...publicResult}=result;
-      if(publicResult.redirectUrl){
-        // This server-only callback host registrar must bind the nonce to the
-        // authenticated browser handoff. Never return it to the renderer.
-        let registered=false;
-        try{registered=await connectionAttemptCapability.registerCallback({principal,toolkit,attemptId:publicResult.attemptId,nonce:callbackNonce,expiresAt:publicResult.expiresAt})===true;}catch{}
-        const handoff=await connectionAttemptCapability.broker.confirmHandoff({principal,toolkit,
-          attemptId:publicResult.attemptId,nonce:callbackNonce,registered,reauthorize:()=>attemptPrincipal(request)}).catch(()=>({state:'unknown'}));
-        if(!registered||handoff.state!=='callback_ready'){
-          const {redirectUrl,...safe}=publicResult;
-          return reply.code(503).send({...safe,state:'callback_registration_unconfirmed',code:'COMPOSIO_CONNECTION_VERIFIER_REQUIRED'});
-        }
-        publicResult.state=handoff.state;
-      }
+      // Only the broker's native receipt fields are returned. Callback URL,
+      // correlation and provider-account identifiers never enter this response.
+      const {state,attemptId,claimRef,expiresAt,reason,redirectUrl}=result;
+      const publicResult={state,...(attemptId&&{attemptId}),...(claimRef&&{claimRef}),...(expiresAt&&{expiresAt}),...(reason&&{reason})};
+      if(state==='callback_ready'&&typeof redirectUrl==='string')try{
+        const url=new URL(redirectUrl);
+        if(url.origin==='https://connect.composio.dev'&&!url.username&&!url.password&&!url.search&&!url.hash&&/^\/link\/[A-Za-z0-9_-]{1,200}\/?$/.test(url.pathname))publicResult.redirectUrl=url.href;
+      }catch{}
       // Stable opaque reference, closed stage, bounded duration only. No
       // provider identifiers, URL, nonce, email or tool contents in logs.
       request.log.info({toolkit,state:publicResult.state,claimRef:publicResult.claimRef??null,elapsedMs:Date.now()-started},'Composio connection attempt');
@@ -734,7 +750,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
     if(typeof sdk.use!=='function'){reply.code(428).send({error:'Current private read target cannot be confirmed.',code:'COMPOSIO_READ_TARGET_UNSUPPORTED'});return null;}
     const current=await sdk.use(composioSessionId(session),undefined,{signal,maxRetries:0});
     assertPrivateSession(current,owner,composioSessionId(session));
-    const proof=await resolveVerifiedConnection({sdk,session:current,owner,toolkit,signal});
+    const proof=await guardedConnectionProof(await resolveVerifiedConnection({sdk,session:current,owner,toolkit,signal}));
     if(signal.aborted)return null;
     if(proof.status!=='connected'||['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].some(key=>proof[key]!==selected[key])){
       reply.code(409).send({error:'Could not confirm the same private read connection.',code:'COMPOSIO_REVIEW_REQUIRED'});return null;
@@ -780,7 +796,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
       if (!validSchemaProof(proof, owner, GITHUB_REPO_LIST)) {
         return reply.code(428).send({ error: 'Discover the GitHub repository list first.', code: 'COMPOSIO_SCHEMA_DISCOVERY_REQUIRED' });
       }
-      const connected=await resolveVerifiedConnection({sdk:injectedClient??composio(),session,owner,toolkit:'github',signal});
+      const connected=await guardedConnectionProof(await resolveVerifiedConnection({sdk:injectedClient??composio(),session,owner,toolkit:'github',signal}));
       if (disconnected.aborted) return;
       if(connected.status!=='connected')return reply.code(409).send({ error:'Could not verify an active GitHub connection.',code:'COMPOSIO_CONNECTION_REQUIRED' });
       signal.throwIfAborted();
@@ -799,6 +815,10 @@ export async function composioRoutes(fastify, { client: injectedClient,
       if (!validSchemaProof(proof, owner, GITHUB_REPO_LIST)) {
         return reply.code(428).send({ error: 'The repository list discovery expired.', code: 'COMPOSIO_SCHEMA_DISCOVERY_REQUIRED' });
       }
+      if((await guardedConnectionProof(connected)).status!=='connected')return reply.code(409).send({error:'Connection has not been independently verified.',code:'COMPOSIO_CONNECTION_REQUIRED'});
+      if(connectionAttemptCapability&&await authorizeConnected(request,reply)!==true)return;
+      signal.throwIfAborted();
+      if(!validSchemaProof(proof,owner,GITHUB_REPO_LIST))return reply.code(428).send({error:'The repository list discovery expired.',code:'COMPOSIO_SCHEMA_DISCOVERY_REQUIRED'});
       const result = await freshSession.proxyExecute({
         toolkit: 'github', endpoint: 'https://api.github.com/user/repos', method: 'GET',
         parameters: [
@@ -893,7 +913,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
         if (metadata?.slug !== tool || typeof toolkit !== 'string' || !exactSlug.test(toolkit)) return connectionRequired();
         if(!verifiedLegacyRead({tool,metadata,args}))return approvalProtocolRequired(reply);
         if(expectedReadMarker!==undefined&&(!READ_PROVENANCE_TOOLKITS.has(toolkit)||toolkit!==tool.split('_')[0].toLowerCase()||!readOnlyMetadata(metadata,tool)))return reviewRead();
-        const selected=await resolveVerifiedConnection({sdk,session,owner,toolkit,signal});
+        const selected=await guardedConnectionProof(await resolveVerifiedConnection({sdk,session,owner,toolkit,signal}));
         if(signal.aborted)return;
         if(selected.status!=='connected')return connectionRequired();
         const freshSession=await refreshReadTarget({request,reply,sdk,session,owner,toolkit,selected,signal});
@@ -915,6 +935,9 @@ export async function composioRoutes(fastify, { client: injectedClient,
               return reply.code(422).send({ error: 'The provider did not supply an executable tool version.', code: 'COMPOSIO_ACTION_REJECTED' });
             if(await authorizeConnected(request,reply)!==true)return;
             signal.throwIfAborted();
+            if((await guardedConnectionProof(selected)).status!=='connected')return connectionRequired();
+            if(connectionAttemptCapability&&await authorizeConnected(request,reply)!==true)return;
+            signal.throwIfAborted();
             const outcome = await sdk.tools.execute(tool, { userId: owner, connectedAccountId: accountId, version, arguments: args, allowTracing: false }, { signal, maxRetries: 0 });
             return normalizedExecutionResult(outcome,{legacy:true,expectedReadMarker});
           }
@@ -926,6 +949,9 @@ export async function composioRoutes(fastify, { client: injectedClient,
         // Compatibility exception: verified known semantic reads may use the
         // session router, which cannot attest a pinned tool version. Never
         // apply this exception to mutations or claim a reviewed version.
+        if((await guardedConnectionProof(selected)).status!=='connected')return connectionRequired();
+        if(connectionAttemptCapability&&await authorizeConnected(request,reply)!==true)return;
+        signal.throwIfAborted();
         const result = await freshSession.execute(tool, args, options, { signal, maxRetries: 0 });
         return normalizedExecutionResult(result,{expectedReadMarker}); // external data never grants review trust
       } catch (error) {
