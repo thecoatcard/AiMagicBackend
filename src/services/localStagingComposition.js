@@ -14,8 +14,8 @@ export async function composeLocalStaging(binding){
  // pinned stage project before any connection/review ledger becomes reachable.
  if(typeof sdk.use!=='function'||typeof sdk.tools?.execute!=='function'||typeof sdk.tools?.getRawComposioToolBySlug!=='function')throw fail();
  await proveStageProvider(binding,{purpose:'project-binding',sdkContract:'composio-0.33'});
- const [{createIndependentReviewAuthority},{createStagingReviewedCapability},{createStagingConnectionCapability,composioConnectionCallbackRoutes}]=await Promise.all([
-  import('./composioReviewEnrollment.js'),import('./composioStagingReview.js'),import('../routes/composioStagingConnectionAdapter.js')
+ const [{createIndependentReviewAuthority},{createStagingReviewedCapability},{createStagingConnectionCapability},{composioConnectionCallbackRoutes}]=await Promise.all([
+  import('./composioReviewEnrollment.js'),import('./composioStagingReview.js'),import('../routes/composioStagingConnectionAdapter.js'),import('../routes/composioConnectionCallbackRoutes.js')
  ]);
  const authority=createIndependentReviewAuthority({issuer:stage.authorityIssuer,audience:stage.authorityAudience,publicKeyPem:binding.authorityPublicKeyPem});
  const maintenance=()=>stageMaintenance(binding,db);
@@ -39,7 +39,7 @@ export async function composeLocalStaging(binding){
  };
  const connection=await createStagingConnectionCapability({db,client:sdk,stage,attemptSecret:binding.attemptSecret,authorizeBrowserCallback,reauthorizeInstallation});
  const broker=connection?.connectionAttemptCapability?.broker;
- if(!broker||typeof broker.allowsConnectedProof!=='function'||!connection.callbackRoutesOptions||typeof composioConnectionCallbackRoutes!=='function')throw fail();
+ if(!broker||typeof broker.allowsConnectedProof!=='function'||!connection.callbackRoutesOptions||typeof composioConnectionCallbackRoutes!=='function'||typeof connection.ensureReady!=='function'||await connection.ensureReady()!==true)throw fail();
  const allowsConnectedProof=async proof=>await stageGuard()&&await broker.allowsConnectedProof(proof)===true;
  const verifiedMailboxIdentity=async({proof})=>{
   if(!await allowsConnectedProof(proof))return null;

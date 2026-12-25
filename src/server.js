@@ -60,7 +60,7 @@ import { composioRoutes } from './routes/composio.js';
 import { composioActionRoutes } from './routes/composioActionRoutes.js';
 import { createReviewedComposioAdapter } from './routes/composioReviewedAdapter.js';
 import { safeNotFoundHandler, safeRouterErrors } from './logging/routingErrors.js';
-import { verifyLocalStageBootstrap } from './services/localStagingTrust.js';
+import { verifyLocalStageBootstrap, loopbackAddress } from './services/localStagingTrust.js';
 import { composeLocalStaging, localStageBoundary, stagingCapabilityRoutes } from './services/localStagingComposition.js';
 
 
@@ -100,6 +100,16 @@ export function buildServer({ gateway, developerApi, isReady, staging } = {}) {
   fastify.setNotFoundHandler(safeNotFoundHandler);
 
   if(stageRequested){
+    // Restrict the explicit stage listener itself, and independently enforce
+    // the actual socket remote address at the route boundary.
+    const listen=fastify.listen.bind(fastify);
+    fastify.listen=(options,...args)=>{
+      if(!options||typeof options!=='object'||!loopbackAddress(options.host)||Object.hasOwn(options,'path')||Object.hasOwn(options,'fd')){
+        const error=Error('Local Stage1 must listen on an exact loopback address.');
+        return typeof args[0]==='function'?queueMicrotask(()=>args[0](error)):Promise.reject(error);
+      }
+      return listen(options,...args);
+    };
     // Explicit local Stage1 host surface only. Do not register ordinary auth,
     // generation, scheduled jobs, health dependency probes, or ambient provider
     // fallback. A failed staging proof leaves every stage route blocked.

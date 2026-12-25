@@ -30,9 +30,10 @@ it('only signed exact local stage descriptor, key separation, strong JWT, TLS SA
   config.mongodbName='aimagic_stage_guardtest';config.mongodbUri='mongodb://127.0.0.1:37151/?replicaSet=rs0&directConnection=true';config.jwtSecret=randomBytes(48).toString('hex');
   const fixture=localStageFixture({dbName:config.mongodbName,uri:config.mongodbUri,replicaSet:'rs0',jwtSecret:config.jwtSecret});
   const binding=verifyLocalStageBootstrap(fixture.input);expect(binding?.stage.id).toBe('guardtest');
-  expect(exactStageRequest(binding,{protocol:'https',headers:{host:fixture.descriptor.rpId}})).toBe(true);
-  for(const headers of [{host:'attacker.invalid'},{host:fixture.descriptor.rpId,'x-forwarded-proto':'https'},{host:fixture.descriptor.rpId,forwarded:''}])expect(exactStageRequest(binding,{protocol:'https',headers})).toBe(false);
-  expect(exactStageRequest(binding,{protocol:'http',headers:{host:fixture.descriptor.rpId}})).toBe(false);
+  expect(exactStageRequest(binding,{raw:{socket:{remoteAddress:'127.0.0.1'}},protocol:'https',headers:{host:fixture.descriptor.rpId}})).toBe(true);
+  for(const headers of [{host:'attacker.invalid'},{host:fixture.descriptor.rpId,'x-forwarded-proto':'https'},{host:fixture.descriptor.rpId,forwarded:''}])expect(exactStageRequest(binding,{raw:{socket:{remoteAddress:'127.0.0.1'}},protocol:'https',headers})).toBe(false);
+  expect(exactStageRequest(binding,{raw:{socket:{remoteAddress:'127.0.0.1'}},protocol:'http',headers:{host:fixture.descriptor.rpId}})).toBe(false);
+  expect(exactStageRequest(binding,{raw:{socket:{remoteAddress:'192.168.1.22'}},protocol:'https',headers:{host:fixture.descriptor.rpId}})).toBe(false);
   for(const invalid of [undefined,{enabled:true},{...fixture.input,signature:'invalid'},fixture.resign({rpId:'invalid'}),fixture.resign({reviewOrigin:'https://other.invalid'}),fixture.resign({databaseName:'keymanagement'}),fixture.resign({expiresAt:Date.now()-1}),fixture.resign({providerKeySha256:'e'.repeat(64)}),{...fixture.input,tls:fixtureTls('wrong.invalid')},{...fixture.input,attemptSecret:fixture.input.macKey},{...fixture.input,provider:{...fixture.input.provider,projectId:'wrong'}}])expect(verifyLocalStageBootstrap(invalid)).toBeNull();
   expect((await proveStageProvider(binding,{purpose:'project-binding',sdkContract:'composio-0.33'})).providerProjectId).toBe(fixture.descriptor.providerProjectId);
   const bad=verifyLocalStageBootstrap({...fixture.input,provider:{...fixture.input.provider,proveBinding:async scope=>fixture.proof({...scope,providerProjectId:'attacker'})}});
@@ -43,6 +44,8 @@ it('only signed exact local stage descriptor, key separation, strong JWT, TLS SA
 
 it('explicit invalid staging never falls through to default auth, connected reads or generation',async()=>{
  const server=buildServer({staging:{enabled:true}});try{
+  await expect(server.listen({port:0,host:'0.0.0.0'})).rejects.toThrow('loopback');
+  await expect(server.listen({port:0,host:'192.168.1.22'})).rejects.toThrow('loopback');
   for(const url of ['/v1/composio/staging-capabilities','/v2/composio/actions/prepare','/v1/composio/connect-attempt','/auth/v2/installations/session','/v1/ai/stream']){
    const res=await server.inject({method:url.endsWith('capabilities')?'GET':'POST',url,headers:{authorization:'Bearer fixture-invalid'}});
    expect([404,503]).toContain(res.statusCode);
@@ -69,7 +72,7 @@ describe.skipIf(!uri)('actual local HTTPS buildServer with signed Stage1 proof a
   let db,server,verifyCount=0,calls=0;
   try{
    await closeDb();config.mongodbName=dbName;config.mongodbUri=uri;config.jwtSecret=randomBytes(48).toString('hex');
-   const sdk={use:async()=>{calls++;throw Error('No real provider');},create:async()=>{calls++;throw Error('No real provider');},tools:{execute:async()=>{calls++;throw Error('No real provider');},getRawComposioToolBySlug:async()=>{calls++;throw Error('No real provider');}}};
+   const sdk={use:async()=>{calls++;throw Error('No real provider');},create:async()=>{calls++;throw Error('No real provider');},connectedAccounts:{list:async()=>{calls++;throw Error('No real provider');}},tools:{execute:async()=>{calls++;throw Error('No real provider');},getRawComposioToolBySlug:async()=>{calls++;throw Error('No real provider');}}};
    const fixture=localStageFixture({dbName,uri,replicaSet:parsed.searchParams.get('replicaSet'),jwtSecret:config.jwtSecret,sdk});
    const input={...fixture.input,provider:{...fixture.input.provider,proveBinding:async (scope,actualSdk)=>{expect(actualSdk).toBe(sdk);verifyCount++;return fixture.proof(scope);}}};
    db=await getDb();expect(db.databaseName).toBe(dbName);

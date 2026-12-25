@@ -72,8 +72,9 @@ export function stageCurrent(binding){
  const d=binding.stage;
  return validWindow(d.issuedAt,d.expiresAt)&&config.mongodbName===d.databaseName&&sha(config.mongodbUri)===d.mongoUriSha256&&localMongo(config.mongodbUri,d.replicaSet)&&typeof config.jwtSecret==='string'&&sha(config.jwtSecret)===d.nativeJwtKeySha256;
 }
+export const loopbackAddress=address=>['127.0.0.1','::1','::ffff:127.0.0.1'].includes(address);
 export function exactStageRequest(binding,request){
- return stageCurrent(binding)&&request.protocol==='https'&&request.headers.host===binding.stage.rpId&&
+ return loopbackAddress(request.raw?.socket?.remoteAddress)&&stageCurrent(binding)&&request.protocol==='https'&&request.headers.host===binding.stage.rpId&&
   !['x-forwarded-host','x-forwarded-proto','forwarded'].some(key=>Object.hasOwn(request.headers,key));
 }
 const majority={readPreference:'primary',readConcern:{level:'majority'},timeoutMS:5000};
