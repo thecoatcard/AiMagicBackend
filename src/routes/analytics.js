@@ -1,7 +1,6 @@
 import {verifiedUsagePrincipal} from '../auth/usageIdentity.js';
 import { groupGatewayRequests, gatewayRequestTotals, gatewayTodayTotals, gatewayTokenTotals } from '../db/gatewayUsageAggregation.js';
 import { getDb } from '../db/client.js';
-import { LEGACY_REQUEST_OPERATIONS } from '../db/legacyRequestOperations.js';
 import { MAX_PORTFOLIO_DAYS, PORTFOLIO_READ_OPTIONS, portfolioCoverage, portfolioWindow, readPortfolioGatewayOutcomes, readPortfolioTraffic } from '../db/portfolioAnalytics.js';
 import { recentLegacyUsageCoverage } from '../db/legacyUsageCoverage.js';
 import { getUser } from '../db/users.js';
@@ -10,7 +9,6 @@ import { getDailyUsage } from '../middleware/rateLimiter.js';
 import { PLANS } from '../config/plans.js';
 import { getPlanDailyLimit, getGatewayTokenLimits } from '../redis/systemConfig.js';
 import { GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
-import { getSharedAccountUsage } from '../gateway/sharedAccountQuota.js';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
@@ -45,12 +43,6 @@ const SERVICE_LABELS = {
 const SERVICE_ORDER = ['web', 'flow', 'dictation', 'interview', 'api', 'legacy', 'coatcard'];
 const TODAY_BASE_FIELDS = ['succeeded', 'failed', 'cancelled', 'observed_tokens', 'estimated_tokens'];
 const TODAY_GATEWAY_FIELDS = [...TODAY_BASE_FIELDS, 'attempts', 'unresolved'];
-const KNOWN_LEGACY_OPERATIONS = Object.values(LEGACY_REQUEST_OPERATIONS);
-const LEGACY_TOTAL_FIELDS = [
-  'requests_today', 'requests_last_hour', 'requests_window', 'succeeded', 'failed', 'cancelled', 'observed_tokens',
-  ...TODAY_BASE_FIELDS.map(field => 'today_' + field),
-];
-
 function todaySummary(fields, row) {
   return Object.fromEntries(fields.map(field => [field, row?.['today_' + field] ?? 0]));
 }
@@ -504,82 +496,38 @@ export async function analyticsRoutes(fastify,{validateUsageIdentity}={}) {
       },
     },
   }, async (request, reply) => {
-    let db;
-    try { db = await getDb(); } catch {
-      reply.status(503); return { error: 'Database unavailable', code: 'DB_UNAVAILABLE' };
-    }
-
     const days = request.query?.days ?? 30;
-    const email = request.user.email;
     const gatewayPrincipal=await verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null);
     const gatewayCoverage=gatewayPrincipal?'bound-receipts-only':'unavailable';
-    const isPrivileged = request.user.role === 'admin' || request.user.role === 'owner';
     const now = Date.now();
     const windowSince = new Date(now - days * 24 * 60 * 60 * 1000);
     const windowUntil = new Date(now);
     const todaySince = new Date(now - 24 * 60 * 60 * 1000);
-    const legacyToday = { $gte: ['$created_at', todaySince] };
-    const legacySucceeded = { $eq: ['$status', 'success'] };
-    const legacyCancelled = { $eq: ['$status', 'cancelled'] };
-    const legacyFailed = { $and: [{ $ne: ['$status', 'success'] }, { $ne: ['$status', 'cancelled'] }] };
-    const legacyTokens = { $ifNull: ['$usage_metadata.totalTokenCount', 0] };
-    const legacyTodaySum = (value, extra) => ({ $sum: { $cond: [
-      extra ? { $and: [legacyToday, extra] } : legacyToday, value, 0,
-    ] } });
     const hourSince = new Date(now - 60 * 60 * 1000);
-
-    let usage;
+    let tokenOverrides,gatewayRows=[];
     try {
-      usage = await Promise.all([
-        isPrivileged ? null : request.accountQuota ?? getUser(email).catch(() => null),
-        isPrivileged ? Promise.resolve({ used: 0, reset_in_seconds: null }) : getDailyUsage(email).catch(() => ({ used: 0, reset_in_seconds: null })),
-        gatewayPrincipal?db.collection('gateway_usage_events').aggregate([
+      tokenOverrides=await getGatewayTokenLimits();
+      if(gatewayPrincipal){
+        const db=await getDb();
+        gatewayRows=await db.collection('gateway_usage_events').aggregate([
           { $match: { account_id:gatewayPrincipal.accountId,usage_scope_version:1,occurred_at: { $gte: windowSince, $lt: windowUntil } } },
           ...groupGatewayRequests({ attemptsSince: todaySince }),
-          {
-            $group: {
-              _id: { product: '$product', operation: '$operation' },
-              requests_window: { $sum: 1 },
-              ...gatewayTodayTotals(todaySince),
-              requests_last_hour: { $sum: { $cond: [{ $gte: ['$occurred_at', hourSince] }, 1, 0] } },
-              ...gatewayRequestTotals(),
-              ...gatewayTokenTotals(),
-              last_used: { $max: '$occurred_at' },
-            },
-          },
-        ], { maxTimeMS: 3000,readConcern:{level:'majority'},readPreference:'primary' }).toArray():Promise.resolve([]),
-        db.collection('requests').aggregate([
-          { $match: { user_email: email, created_at: { $gte: windowSince, $lt: windowUntil } } },
-          {
-            $group: {
-              _id: { $cond: [{ $in: ['$operation', KNOWN_LEGACY_OPERATIONS] }, '$operation', 'unknown'] },
-              requests_window: { $sum: 1 },
-              requests_today: legacyTodaySum(1),
-              today_succeeded: legacyTodaySum(1, legacySucceeded),
-              today_failed: legacyTodaySum(1, legacyFailed),
-              today_cancelled: legacyTodaySum(1, legacyCancelled),
-              today_observed_tokens: legacyTodaySum(legacyTokens),
-              requests_last_hour: { $sum: { $cond: [{ $gte: ['$created_at', hourSince] }, 1, 0] } },
-              succeeded: { $sum: { $cond: [legacySucceeded, 1, 0] } },
-              failed: { $sum: { $cond: [legacyFailed, 1, 0] } },
-              cancelled: { $sum: { $cond: [legacyCancelled, 1, 0] } },
-              observed_tokens: { $sum: legacyTokens },
-              last_used: { $max: '$created_at' },
-            },
-          },
-        ], { maxTimeMS: 3000 }).toArray(),
-        getGatewayTokenLimits(),
-        getSharedAccountUsage(email).catch(() => null),
-      ]);
+          { $group: {
+            _id: { product: '$product', operation: '$operation' },
+            requests_window: { $sum: 1 },
+            ...gatewayTodayTotals(todaySince),
+            requests_last_hour: { $sum: { $cond: [{ $gte: ['$occurred_at', hourSince] }, 1, 0] } },
+            ...gatewayRequestTotals(),
+            ...gatewayTokenTotals(),
+            last_used: { $max: '$occurred_at' },
+          } },
+        ], { maxTimeMS:3000,readConcern:{level:'majority'},readPreference:'primary' }).toArray();
+      }
     } catch {
-      return reply.code(503).send({ error: 'Database unavailable', code: 'DB_UNAVAILABLE' });
+      return reply.code(503).send({ error:'Database unavailable',code:'DB_UNAVAILABLE' });
     }
-    const [user, dailyUsage, gatewayRows, legacyRows, tokenOverrides, sharedHourly] = usage;
-    if(gatewayPrincipal){const current=await verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null);if(!current||current.accountId!==gatewayPrincipal.accountId||current.installationId!==gatewayPrincipal.installationId)return reply.code(401).send({code:'IDENTITY_REAUTH_REQUIRED',error:'Usage identity changed'});}
-
-    const plan = isPrivileged ? request.user.role : (user?.plan ?? 'free');
-    const dailyLimit = isPrivileged ? null : (user?.limits?.max_requests_per_day ?? await getPlanDailyLimit(plan).catch(() => null));
-
+    // Legacy request and shared/daily quota counters are keyed by recyclable email.
+    // They are neither read nor attributed here, and existing enforcement/storage is unchanged.
     const byService = new Map();
     for (const service of ['web', 'flow', 'dictation', 'interview', 'coatcard']) {
       byService.set(service, {
@@ -653,33 +601,10 @@ export async function analyticsRoutes(fastify,{validateUsageIdentity}={}) {
       }
     }
 
-    const legacy = { last_used: null, operations: [] };
-    for (const row of legacyRows) {
-      for (const field of LEGACY_TOTAL_FIELDS) legacy[field] = (legacy[field] ?? 0) + (row[field] ?? 0);
-      const lastUsed = row.last_used instanceof Date ? row.last_used.toISOString() : row.last_used;
-      if (lastUsed && (!legacy.last_used || lastUsed > legacy.last_used)) legacy.last_used = lastUsed;
-      if (row.requests_window > 0) legacy.operations.push({
-        operation: KNOWN_LEGACY_OPERATIONS.includes(row._id) ? row._id : 'unknown',
-        requests: row.requests_window,
-        requests_today: row.requests_today ?? 0,
-      });
-    }
     byService.set('legacy', {
-      service: 'legacy',
-      label: SERVICE_LABELS.legacy,
-      quota_scope: 'daily_account',
-      requests_today: legacy?.requests_today ?? 0,
-      requests_last_hour: legacy?.requests_last_hour ?? 0,
-      requests_window: legacy?.requests_window ?? 0,
-      succeeded: legacy?.succeeded ?? 0,
-      failed: legacy?.failed ?? 0,
-      cancelled: legacy?.cancelled ?? 0,
-      observed_tokens: legacy?.observed_tokens ?? 0,
-      estimated_tokens: 0,
-      last_used: legacy.last_used,
-      today: todaySummary(TODAY_BASE_FIELDS, legacy),
-      hourly_limit: null,
-      operations: legacy.operations,
+      service:'legacy',label:SERVICE_LABELS.legacy,quota_scope:'daily_account',
+      requests_today:null,requests_last_hour:null,requests_window:null,succeeded:null,failed:null,cancelled:null,
+      observed_tokens:null,estimated_tokens:null,last_used:null,today:null,hourly_limit:null,operations:[],
     });
 
     const services = [...byService.values()].map(svc => ({
@@ -689,26 +614,28 @@ export async function analyticsRoutes(fastify,{validateUsageIdentity}={}) {
         .slice(0, 6),
       operations: svc.operations.sort((a, b) => b.requests - a.requests).slice(0, 6),
     })).sort((a, b) => {
-      if (b.requests_today !== a.requests_today) return b.requests_today - a.requests_today;
-      if (b.requests_window !== a.requests_window) return b.requests_window - a.requests_window;
+      if ((b.requests_today??0)!==(a.requests_today??0)) return (b.requests_today??0)-(a.requests_today??0);
+      if ((b.requests_window??0)!==(a.requests_window??0)) return (b.requests_window??0)-(a.requests_window??0);
       const ai = SERVICE_ORDER.indexOf(a.service);
       const bi = SERVICE_ORDER.indexOf(b.service);
       return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
     });
 
     if(!gatewayPrincipal)for(const svc of services)if(svc.quota_scope==='gateway_hourly'){for(const key of ['requests_today','requests_last_hour','requests_window','attempts','succeeded','failed','cancelled','unresolved','observed_tokens','estimated_tokens'])svc[key]=null;svc.today=null;}
-    const totalToday = services.reduce((sum, s) => sum + (s.requests_today??0), 0);
-    const totalWindow = services.reduce((sum, s) => sum + (s.requests_window??0), 0);
+    const totalToday = gatewayPrincipal?services.reduce((sum, s) => sum + (s.requests_today??0), 0):null;
+    const totalWindow = gatewayPrincipal?services.reduce((sum, s) => sum + (s.requests_window??0), 0):null;
 
+    if(gatewayPrincipal){const current=await verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null);if(!current||current.accountId!==gatewayPrincipal.accountId||current.installationId!==gatewayPrincipal.installationId||current.product!==gatewayPrincipal.product)return reply.code(401).send({code:'IDENTITY_REAUTH_REQUIRED',error:'Usage identity changed'});}
     return {
       days,
       gateway_coverage:gatewayCoverage,
-      totals_coverage:gatewayPrincipal?'bound-gateway-and-legacy-only':'legacy-only',
-      daily_used: dailyUsage.used ?? 0,
-      daily_limit: dailyLimit,
+      totals_coverage:gatewayPrincipal?'bound-receipts-only':'unavailable',
+      legacy_coverage:'unavailable',
+      daily_used:null,
+      daily_limit:null,
       total_requests_today: totalToday,
       total_requests_window: totalWindow,
-      shared_hourly: sharedHourly,
+      shared_hourly:null,
       services,
     };
   });

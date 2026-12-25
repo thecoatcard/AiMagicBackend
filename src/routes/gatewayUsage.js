@@ -17,7 +17,7 @@ function usageHandler(acceptedQueryFields, read, validateIdentity) {
     try {
       const live=await principal();if(!live)return denied();
       const result=await read({accountId:live.accountId,product:live.product},query);
-      if(!await principal())return denied();
+      const current=await principal();if(!current||current.accountId!==live.accountId||current.installationId!==live.installationId||current.product!==live.product)return denied();
       return result;
     } catch (error) {
       if (error instanceof InvalidGatewayUsageQuery) {

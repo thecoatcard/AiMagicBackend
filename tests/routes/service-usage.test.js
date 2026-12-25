@@ -127,11 +127,11 @@ describe('GET /v1/usage/services', () => {
     expect(response.statusCode).toBe(200);
     const body = response.json();
     expect(body.days).toBe(30);
-    expect(body.daily_used).toBe(7);
-    expect(body.daily_limit).toBe(25);
-    expect(body.total_requests_today).toBe(19);
-    expect(body.total_requests_window).toBe(44);
-    expect(body.services.map(s => s.service)).toEqual(['flow', 'legacy', 'web', 'dictation', 'interview', 'coatcard']);
+    expect(body.daily_used).toBeNull();
+    expect(body.daily_limit).toBeNull();
+    expect(body.total_requests_today).toBe(12);
+    expect(body.total_requests_window).toBe(35);
+    expect(body.services.map(s => s.service)).toEqual(['flow', 'web', 'dictation', 'interview', 'legacy', 'coatcard']);
 
     const flow = body.services[0];
     expect(flow).toMatchObject({
@@ -172,12 +172,12 @@ describe('GET /v1/usage/services', () => {
     expect(response.statusCode).toBe(200);
     const body = response.json();
     expect(body.services.find(row => row.service === 'legacy')).toMatchObject({
-      requests_window: 5, requests_last_hour: 5, succeeded: 1, failed: 3, cancelled: 1, observed_tokens: 7,
+      requests_window:null,requests_last_hour:null,succeeded:null,failed:null,cancelled:null,observed_tokens:null,
     });
     expect(body.services.find(row => row.service === 'flow')).toMatchObject({
       requests_window: 2, attempts: 3, succeeded: 1, failed: 0, cancelled: 1, observed_tokens: 5,
     });
-    expect(body.total_requests_window).toBe(7);
+    expect(body.total_requests_window).toBe(2);
   });
 
 
@@ -218,8 +218,8 @@ describe('GET /v1/usage/services', () => {
     }
     expect(response.statusCode).toBe(200);
     const body = response.json();
-    expect(body.total_requests_today).toBe(7);
-    expect(body.total_requests_window).toBe(9);
+    expect(body.total_requests_today).toBe(4);
+    expect(body.total_requests_window).toBe(5);
     const modern = body.services.find(s => s.service === 'flow');
     expect(modern).toMatchObject({
       requests_today: 4, requests_window: 5, attempts: 6, succeeded: 2, failed: 1,
@@ -230,11 +230,11 @@ describe('GET /v1/usage/services', () => {
     });
     const older = body.services.find(s => s.service === 'legacy');
     expect(older).toMatchObject({
-      requests_today: 3, requests_window: 4, succeeded: 2, failed: 1, cancelled: 1, observed_tokens: 59,
+      requests_today:null,requests_window:null,succeeded:null,failed:null,cancelled:null,observed_tokens:null,
     });
-    expect(older.today).toEqual({ succeeded: 1, failed: 1, cancelled: 1, observed_tokens: 9, estimated_tokens: 0 });
+    expect(older.today).toBeNull();
     expect(gatewayAggregate).toHaveBeenCalledTimes(1);
-    expect(requestsAggregate).toHaveBeenCalledTimes(1);
+    expect(requestsAggregate).not.toHaveBeenCalled();
   });
 
 
@@ -273,7 +273,7 @@ describe('GET /v1/usage/services', () => {
     expect(web.operations_today).toEqual([]);
     expect(services.find(s => s.service === 'legacy').operations_today).toEqual([]);
     expect(gatewayAggregate).toHaveBeenCalledTimes(1);
-    expect(requestsAggregate).toHaveBeenCalledTimes(1);
+    expect(requestsAggregate).not.toHaveBeenCalled();
   });
 
 
@@ -313,26 +313,15 @@ describe('GET /v1/usage/services', () => {
     }
     expect(response.statusCode).toBe(200);
     const body = response.json();
-    expect(body).toMatchObject({ total_requests_today: 4, total_requests_window: 9, daily_used: 7, daily_limit: 25 });
-    const legacy = body.services.find(s => s.service === 'legacy');
-    expect(legacy).toMatchObject({
-      requests_today: 4, requests_last_hour: 3, requests_window: 9,
-      succeeded: 6, failed: 2, cancelled: 1, observed_tokens: 100, estimated_tokens: 0,
-      last_used: new Date(now - 1).toISOString(),
-      today: { succeeded: 2, failed: 1, cancelled: 1, observed_tokens: 17, estimated_tokens: 0 },
-    });
-    expect(legacy.today).not.toHaveProperty('attempts');
-    expect(legacy.today).not.toHaveProperty('unresolved');
-    const embedding = { operation: 'embedding', requests: 3, requests_today: 2 };
-    const generation = { operation: 'generation', requests: 2, requests_today: 1 };
-    const unknown = { operation: 'unknown', requests: 4, requests_today: 1 };
-    expect(legacy.operations).toEqual([unknown, embedding, generation]);
-    expect(legacy.operations_today).toEqual([embedding, generation, unknown]);
-    expect(requestsAggregate).toHaveBeenCalledTimes(1);
+    expect(body).toMatchObject({total_requests_today:0,total_requests_window:0,daily_used:null,daily_limit:null,legacy_coverage:'unavailable'});
+    const legacy=body.services.find(s=>s.service==='legacy');
+    expect(legacy).toMatchObject({requests_window:null,observed_tokens:null,today:null,last_used:null,operations:[]});
+    expect(requestsAggregate).not.toHaveBeenCalled();
+    expect(getDailyUsage).not.toHaveBeenCalled();
     expect(gatewayAggregate).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['gateway', 'legacy'])('returns a sanitized 503 when %s usage aggregation fails', async (source) => {
+  it.each(['gateway'])('returns a sanitized 503 when %s usage aggregation fails', async (source) => {
     const target = source === 'gateway' ? gatewayAggregate : requestsAggregate;
     target.mockReturnValueOnce({ toArray: async () => { throw new Error('internal collection failure'); } });
     const response = await app.inject('/v1/usage/services');
@@ -347,7 +336,7 @@ describe('GET /v1/usage/services', () => {
     expect(response.json()).toMatchObject({ total_requests_today: 0, total_requests_window: 0 });
     const { services } = response.json();
     expect(services.map(service => service.service)).toEqual(['web', 'flow', 'dictation', 'interview', 'legacy', 'coatcard']);
-    expect(services.map(service => service.requests_window)).toEqual([0, 0, 0, 0, 0, 0]);
+    expect(services.map(service => service.requests_window)).toEqual([0, 0, 0, 0, null, 0]);
     expect(services.find(service => service.service === 'coatcard')).toEqual({
       service: 'coatcard', label: 'Coatcard AI', quota_scope: 'gateway_hourly',
       requests_today: 0, requests_last_hour: 0, requests_window: 0, attempts: 0,
@@ -386,7 +375,9 @@ describe('GET /v1/usage/services', () => {
     const response=await app.inject('/v1/usage/services');
     expect(response.statusCode).toBe(200);
     expect(gatewayAggregate).not.toHaveBeenCalled();
-    expect(response.json()).toMatchObject({gateway_coverage:'unavailable',totals_coverage:'legacy-only'});
+    expect(requestsAggregate).not.toHaveBeenCalled();
+    expect(getDailyUsage).not.toHaveBeenCalled();
+    expect(response.json()).toMatchObject({gateway_coverage:'unavailable',totals_coverage:'unavailable',legacy_coverage:'unavailable'});
     expect(response.json().services.find(s=>s.service==='flow')).toMatchObject({requests_window:null,observed_tokens:null,today:null});
   });
   it('suppresses gateway events if immutable identity changes before projection', async () => {
