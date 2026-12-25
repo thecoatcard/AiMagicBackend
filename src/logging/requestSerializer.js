@@ -5,28 +5,31 @@ export function redactDeveloperKey(value) {
   return typeof value === 'string' ? value.replace(DEVELOPER_KEY_IN_LOG, 'REDACTED') : value;
 }
 
+
+// Only fixed route labels, never raw URL path segments, query, host or IP.
+// Dynamic route identifiers intentionally collapse to bounded namespaces.
+const METHODS=new Set(['GET','POST','PUT','PATCH','DELETE','OPTIONS','HEAD']);
+const ROUTES=new Set(['/health','/healthz','/ready','/v1/health','/v1/ready','/v1/health/deep','/internal/metrics','/v1/metrics','/auth/login','/auth/verify','/auth/logout','/auth/me','/auth/capabilities','/auth/v2/identity','/auth/v2/installations/session','/auth/v2/installations/refresh','/auth/v2/installations/logout','/v1/ai/stream','/v1/ai/generate','/v1/ai/models','/v1/ai/embed','/v1/ai/speak','/v2/ai/recovery/status','/v1/generate','/v1/stream','/v1/usage','/v1/logs','/v1/errors','/v1/users/me','/v1/apps']);
+const GROUPS=[
+ [/^\/v[12]\/composio(?:\/|$)/i,'/composio/[redacted]'],
+ [/^\/v[12]\/tickets(?:\/|$)/,'/v1/tickets/[redacted]'],
+ [/^\/v[12]\/ai\/(?:live|recovery)(?:\/|$)/,'/v1/ai/session/[redacted]'],
+ [/^\/v[12]\/(?:flow|tasks)(?:\/|$)/,'/flow/[route]'],
+ [/^\/v1\/admin(?:\/|$)/,'/v1/admin/[route]'],
+ [/^\/api\/v1(?:\/|$)/,'/api/v1/[route]'],
+ [/^\/auth(?:\/|$)/,'/auth/[route]'],
+ [/^\/v1\/(?:analytics|users|keys|developer|announcements)(?:\/|$)/,'/v1/[route]'],
+];
 export function serializeRequestForLog(request) {
-  const rawUrl = typeof request.url === 'string' ? request.url : '';
-  let url = rawUrl;
-
-  try {
-    const parsed = new URL(rawUrl, 'http://localhost');
-    for (const name of new Set(parsed.searchParams.keys())) {
-      if (name.toLowerCase() === 'token') parsed.searchParams.set(name, 'REDACTED');
-    }
-    const normalizedPath=parsed.pathname.replace(/%([0-9a-f]{2})/gi,(_,hex)=>String.fromCharCode(parseInt(hex,16)));
-    // Connected callbacks/review URLs may contain opaque correlation, auth
-    // provider state or credential material. Log only the namespace.
-    url = /^\/v[12]\/composio(?:\/|$)/i.test(normalizedPath)?'/composio/[redacted]':`${parsed.pathname}${parsed.search}`;
-  } catch {
-    url = /^\/v[12]\/composio(?:\/|$)/i.test(rawUrl)?'/composio/[redacted]':rawUrl.replace(/([?&]token=)[^&#]*/gi, '$1REDACTED');
-  }
-
-  return {
-    method: request.method,
-    url: redactDeveloperKey(url),
-    host: redactDeveloperKey(request.headers?.host ?? request.host),
-    remoteAddress: request.socket?.remoteAddress ?? request.remoteAddress,
-    remotePort: request.socket?.remotePort ?? request.remotePort,
-  };
+  let url='[unknown-route]',method='OTHER';
+  try{
+    if(METHODS.has(request?.method))method=request.method;
+    const raw=typeof request?.url==='string'&&request.url.length<=4096?request.url:'';
+    // Inspect only the pathname; emit neither this input nor query/host.
+    const parsed=new URL(raw,'http://localhost'),path=parsed.pathname;
+    if(ROUTES.has(path))url=path;
+    else{const group=GROUPS.find(([pattern])=>pattern.test(path));if(group)url=group[1];}
+  }catch{}
+  return {method,url};
 }
+

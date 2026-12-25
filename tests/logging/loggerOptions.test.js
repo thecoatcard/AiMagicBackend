@@ -25,3 +25,11 @@ describe('buildLoggerOptions', () => {
     }
   });
 });
+it('actual Pino error serialization excludes error message, stack, request payload and response headers',async()=>{
+ const {default:pino}=await import('pino');
+ let line='';
+ const logger=pino(buildLoggerOptions({env:'production',isTTY:false}),{write:s=>{line+=s;}});
+ const error=new Error('PRIVATE-ERROR');error.code='PRIVATE-CODE';error.stack='PRIVATE-STACK';
+ logger.error({err:error,req:{method:'GET',url:'/v1/health?query=PRIVATE-QUERY',headers:{host:'PRIVATE-HOST'}},res:{statusCode:500,headers:{secret:'PRIVATE-HEADER'}}},'Fixed error');
+ expect(line).not.toContain('PRIVATE');expect(JSON.parse(line).err).toEqual({name:'Error',code:'UNCLASSIFIED'});expect(JSON.parse(line).res).toEqual({statusCode:500});
+});

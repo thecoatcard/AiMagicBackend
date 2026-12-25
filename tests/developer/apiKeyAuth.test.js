@@ -174,10 +174,11 @@ describe('apiKeyAuth', () => {
       method: 'GET', url: '/api/v1/' + key, headers: { authorization: 'Bearer ' + key, host },
     }));
     const { req } = log.trim().split('\n').map(JSON.parse).find(record => record.req);
-    expect(req.url).toBe('/api/v1/test?key=REDACTED');
-    expect(req.host).toBe('REDACTED.example.com');
+    expect(req.url).toBe('/api/v1/[route]');
+    expect(req).not.toHaveProperty('host');
     expect(line).not.toContain('aim_live_');
     expect(log).not.toContain('aim_live_');
     expect(response.body).not.toContain(key);
   });
 });
+

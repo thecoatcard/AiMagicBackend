@@ -11,13 +11,7 @@ describe('serializeRequestForLog', () => {
       socket: { remoteAddress: '127.0.0.1', remotePort: 4321 },
     });
 
-    expect(result).toEqual({
-      method: 'GET',
-      url: '/v1/tickets/123/screenshot?token=REDACTED&msg_idx=2',
-      host: 'api.example.test',
-      remoteAddress: '127.0.0.1',
-      remotePort: 4321,
-    });
+    expect(result).toEqual({method:'GET',url:'/v1/tickets/[redacted]'});
     expect(JSON.stringify(result)).not.toContain(secret);
   });
 
@@ -27,7 +21,7 @@ describe('serializeRequestForLog', () => {
       method: 'GET',
       url: '/inspect/' + encodedKey + '%2Fdetails?q=keep',
     });
-    expect(result.url).toBe('/inspect/REDACTED%2Fdetails?q=keep');
+    expect(result.url).toBe('[unknown-route]');
   });
 
   it('redacts token parameter names without regard to case', () => {
@@ -36,6 +30,14 @@ describe('serializeRequestForLog', () => {
       url: '/v1/users/me?TOKEN=upper-secret',
     });
 
-    expect(result.url).toBe('/v1/users/me?TOKEN=REDACTED');
+    expect(result.url).toBe('/v1/users/me');
   });
 });
+it('drops arbitrary query names, URL path identifiers, host, IP, header and private payload canaries',()=>{
+ const row=serializeRequestForLog({method:'GET',url:'/v1/health?email=canary@example.invalid&apikey=PRIVATE-API&code=PRIVATE-CODE&token=PRIVATE-TOKEN',headers:{host:'PRIVATE-HOST',authorization:'PRIVATE-AUTH'},remoteAddress:'PRIVATE-IP',body:'PRIVATE-PROMPT'});
+ expect(JSON.stringify(row)).not.toMatch(/PRIVATE|canary/i);
+ expect(row).toEqual({method:'GET',url:'/v1/health'});
+ const unknown=serializeRequestForLog({method:'PRIVATE-METHOD',url:'/v1/tickets/private-person/screenshot?x=PRIVATE',headers:{host:'PRIVATE'}});
+ expect(unknown).toEqual({method:'OTHER',url:'/v1/tickets/[redacted]'});
+});
+

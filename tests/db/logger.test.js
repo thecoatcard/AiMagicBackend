@@ -44,3 +44,14 @@ describe('logError()', () => {
     })).not.toThrow();
   });
 });
+it('persists only necessary legacy accounting attribution and bounded failure codes, never private debug payloads',async()=>{
+ vi.clearAllMocks();
+ const owner='fixture@example.invalid',canary='PRIVATE-DIAGNOSTIC-CANARY';
+ logRequest({request_id:'fixture-request',model:'gemini-test',status:'success',user_email:owner,operation:'generation',latency_ms:10,prompt:canary,providerResponse:canary,usage_metadata:{totalTokenCount:10,raw:canary},model_routing:{requested_mode:'explicit',requested_model:'gemini-test',dispatches:1,raw:canary}});
+ logError({type:'timeout',model:'gemini-test',request_id:'fixture-request',user_email:owner,message:canary,providerResponse:canary,key_masked:canary,usage_metadata:{totalTokenCount:9,raw:canary}});
+ await vi.waitFor(()=>expect(mockDb.collection('errors').insertOne).toHaveBeenCalled());
+ const request=mockDb.collection('requests').insertOne.mock.calls.at(-1)[0],error=mockDb.collection('errors').insertOne.mock.calls.at(-1)[0];
+ expect(request.user_email).toBe(owner);expect(request.usage_metadata).toEqual({totalTokenCount:10});expect(request.model_routing.dispatches).toBe(1);
+ expect(error.type).toBe('timeout');expect(error).not.toHaveProperty('user_email');
+ expect(JSON.stringify({request,error})).not.toContain(canary);expect(JSON.stringify(error)).not.toContain(owner);
+});
