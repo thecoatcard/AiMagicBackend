@@ -33,7 +33,7 @@ form.addEventListener('submit',async event=>{
 });
 `;
 const contextIdentity=ctx=>canonicalActionJSON([
-  Object.fromEntries(['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint','accountLabel'].map(key=>[key,ctx.provider[key]])),
+  Object.fromEntries(['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint','accountLabel',...(ctx.provider.profileTool!==undefined?['profileTool','profileVersion','profileSchemaDigest']:[])].map(key=>[key,ctx.provider[key]])),
   Object.fromEntries(['tool','toolkit','risk','version','policyRevision','schemaDigest','argsDigest'].map(key=>[key,ctx.policy[key]])),
 ]);
 const samePrincipal=(a,b)=>!!a&&!!b&&a.accountId===b.accountId&&a.installationId===b.installationId&&a.sessionEpoch===b.sessionEpoch&&a.product===b.product;
@@ -131,6 +131,7 @@ export async function composioActionRoutes(fastify,{
       if(samePrincipal(finalPrincipal,principal)&&!request.raw.aborted&&!reply.raw.destroyed){
         postClaimContext=await resolveActionContext({principal,tool:proposal.tool,args:proposal.args});
         if(contextIdentity(postClaimContext)!==contextIdentity(ctx))postClaimContext=null;
+        if(postClaimContext&&typeof ledger.validateDispatchClaim==='function'&&await ledger.validateDispatchClaim({principal,actionId:id,claimNonce:claim.claimNonce})!==true)postClaimContext=null;
         finalPrincipal=await native(request);
       }
     }catch{postClaimContext=null;}

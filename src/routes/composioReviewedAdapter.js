@@ -54,7 +54,7 @@ export function createReviewedComposioAdapter({capability,client,dbLookup=getDb,
     if(!useExplicitLegacyExecution(session))throw fail('ACTION_POLICY_UNSUPPORTED');
     if(tool!=='GMAIL_SEND_EMAIL'&&tool!=='GMAIL_CREATE_EMAIL_DRAFT')throw fail('ACTION_POLICY_UNSUPPORTED');
     const proof=await resolveVerifiedConnection({sdk:service,session,owner,toolkit:'gmail',signal});
-    if(!hasMutationConnectionProof(proof)||proof.owner!==owner||proof.sessionId!==saved.sessionId)throw fail('ACTION_POLICY_UNSUPPORTED');
+    if(!hasMutationConnectionProof(proof)||proof.owner!==owner||proof.sessionId!==saved.sessionId||capability.allowsConnectedProof&&await capability.allowsConnectedProof(proof)!==true)throw fail('ACTION_POLICY_UNSUPPORTED');
     // Must be an independently verified account-bound profile read, supplied by
     // the trusted server deployment. Never infer this from native login email,
     // model text, display name, OAuth redirect, or opaque connection ID.
@@ -67,11 +67,12 @@ export function createReviewedComposioAdapter({capability,client,dbLookup=getDb,
     assertPrivateSession(freshSession,owner,saved.sessionId);
     if(!useExplicitLegacyExecution(freshSession))throw fail('ACTION_POLICY_UNSUPPORTED');
     const fresh=await resolveVerifiedConnection({sdk:service,session:freshSession,owner,toolkit:'gmail',signal});
-    if(!hasMutationConnectionProof(fresh)||['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].some(key=>fresh[key]!==proof[key]))throw fail('ACTION_BINDING_MISMATCH');
+    if(!hasMutationConnectionProof(fresh)||capability.allowsConnectedProof&&await capability.allowsConnectedProof(fresh)!==true||['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].some(key=>fresh[key]!==proof[key]))throw fail('ACTION_BINDING_MISMATCH');
     const metadata=await service.tools.getRawComposioToolBySlug(tool,undefined,{signal,maxRetries:0});
     signal.throwIfAborted();
     const policy=canonicalMutation({tool,metadata,args,pinnedVersion:metadata.version,macKey:capability.macKey});
-    return Object.freeze({provider:Object.freeze({...fresh,accountLabel:label.email}),policy});
+    if(capability.validateStagePolicy&&capability.validateStagePolicy(policy)!==true)throw fail('ACTION_POLICY_UNSUPPORTED');
+    return Object.freeze({provider:Object.freeze({...fresh,accountLabel:label.email,...(capability.validateStagePolicy&&{profileTool:label.profileTool,profileVersion:label.profileVersion,profileSchemaDigest:label.profileSchemaDigest})}),policy});
   }
   async function dispatchOnce({principal,context,claim}) {
     scopedClaim(context,claim,capability.macKey);

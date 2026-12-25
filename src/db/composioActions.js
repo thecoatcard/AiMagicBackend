@@ -23,7 +23,7 @@ const binding=(principal,provider,policy,macKey)=>{
   if(!hasMutationConnectionProof(provider)||provider.owner!=='aimagic_'+p.accountId||!['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].every(k=>str(provider[k],512)) ||
     provider.toolkit!==policy?.toolkit || !str(provider.accountLabel,320) || !/^[A-Za-z0-9.!#$%&'*+/=?^_{}|~-]{1,128}@[A-Za-z0-9.-]{1,190}$/.test(provider.accountLabel) || !str(policy.tool)||!str(policy.version)||policy.policyRevision!==POLICY_REVISION||
     !hex(policy.argsDigest)||!hex(policy.schemaDigest)||!str(policy.risk)) throw fail('ACTION_POLICY_UNSUPPORTED');
-  return {principal:p,provider:{...Object.fromEntries(['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].map(k=>[k,provider[k]])),labelDigest:actionMac(macKey,'provider-display-label-v1',provider.accountLabel)},
+  return {principal:p,provider:{...Object.fromEntries(['owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'].map(k=>[k,provider[k]])),...(provider.profileTool!==undefined&&{profileTool:provider.profileTool,profileVersion:provider.profileVersion,profileSchemaDigest:provider.profileSchemaDigest}),labelDigest:actionMac(macKey,'provider-display-label-v1',provider.accountLabel)},
     policy:Object.fromEntries(['toolkit','tool','risk','version','policyRevision','schemaDigest','argsDigest'].map(k=>[k,policy[k]]))};
 };
 const credentialFingerprint=c=>actionHash([c.id,c.accountId,c.algorithm,c.publicKeyPem,c.userHandle,c.independentEnrollment]);
@@ -62,10 +62,13 @@ function openEnvelope(keyring,row) {
 // API adapters must pass authenticated, non-impersonated header-only V2
 // principals, current verified provider proof and canonical server policy.
 // Neither this ledger nor the SDK accepts a client approval boolean.
-export async function createComposioActionLedger({db,client,macKey,keyring,keyId,origin,rpId,validateReviewSession,now=Date.now}) {
+export async function createComposioActionLedger({db,client,macKey,keyring,keyId,origin,rpId,validateReviewSession,reviewCredentialScope,reviewSessionReference,validateApprovedReviewSession,now=Date.now}) {
   if(!db||!client||!Buffer.isBuffer(macKey)||macKey.length!==32||!Buffer.isBuffer(keyring?.[keyId])||keyring[keyId].length!==32||
       typeof validateReviewSession!=='function'||!str(origin)||!str(rpId)) throw fail('ACTION_SECURITY_UNAVAILABLE');
   const url=new URL(origin); if(url.protocol!=='https:'||url.origin!==origin||!(url.hostname===rpId||url.hostname.endsWith('.'+rpId))) throw fail('ACTION_SECURITY_UNAVAILABLE');
+  const stage=reviewCredentialScope!==undefined||reviewSessionReference!==undefined||validateApprovedReviewSession!==undefined;
+  if(stage&&(!reviewCredentialScope||!str(reviewCredentialScope.reviewStageId,80)||reviewCredentialScope.reviewOrigin!==origin||reviewCredentialScope.reviewRpId!==rpId||Object.keys(reviewCredentialScope).length!==3||typeof reviewSessionReference!=='function'||typeof validateApprovedReviewSession!=='function'))throw fail('ACTION_SECURITY_UNAVAILABLE');
+  const credentialScope=stage?Object.freeze({...reviewCredentialScope}):{};
   await ensureComposioActionIndexes(db);
   const actions=db.collection(COLLECTION), credentials=db.collection(CREDENTIALS);
   const security=db.collection('composio_action_security');
@@ -86,6 +89,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
   const lookup=(principal,actionId)=>({_id:actionId,'binding.principal':scope(principal)});
   const get=(principal,actionId)=>actions.findOne(lookup(principal,actionId),primary);
   function verifiedPolicy(principal,provider,policy) {
+    if(stage&&(!str(provider?.profileTool,128)||!str(provider?.profileVersion,80)||!hex(provider?.profileSchemaDigest)))throw fail('ACTION_POLICY_UNSUPPORTED');
     const b=binding(principal,provider,policy,macKey);
     if (actionMac(macKey,'exact-args-v1',policy.args)!==b.policy.argsDigest) throw fail('ACTION_BINDING_MISMATCH');
     return b;
@@ -103,23 +107,23 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     const user=await db.collection('users').updateOne({_id:new ObjectId(p.accountId),status:'active'},{$set:{composio_action_guard:token}},{session});
     if(install.matchedCount!==1||user.matchedCount!==1) throw fail('ACTION_PRINCIPAL_REVOKED');
     if(credentialId){
-      const filter={id:credentialId,accountId:p.accountId,status:'active',independentEnrollment:true,algorithm:-7};
+      const filter={id:credentialId,accountId:p.accountId,status:'active',independentEnrollment:true,algorithm:-7,...credentialScope};
       const current=await credentials.findOne(filter,{session});
       if(!current||credentialFingerprint(current)!==expectedFingerprint)throw fail('ACTION_REVIEW_PROOF_INVALID');
       const credential=await credentials.updateOne({...filter,publicKeyPem:current.publicKeyPem,userHandle:current.userHandle},{$set:{actionGuard:token}},{session});
       if(credential.matchedCount!==1) throw fail('ACTION_REVIEW_PROOF_INVALID');
     }
   }
-  async function reviewSession(session,accountId,csrf) {
+  async function reviewSession(session,accountId,csrf,dbSession) {
     // Must be the separately authenticated browser review session on the
     // configured official origin. No native bearer/linked email OTP adapter.
-    if(await validateReviewSession({session,accountId,csrf,origin})!==true)throw fail('ACTION_REVIEW_SESSION_REQUIRED');
+    if(await validateReviewSession({session,accountId,csrf,origin,...(dbSession&&{dbSession})})!==true)throw fail('ACTION_REVIEW_SESSION_REQUIRED');
   }
   async function prepare({principal,provider,policy,clientActionId}) {
     await checkNamespace();
     const b=verifiedPolicy(principal,provider,policy);
     if(!str(clientActionId))throw fail('ACTION_INPUT_INVALID');
-    const credential=await credentials.findOne({accountId:b.principal.accountId,status:'active',independentEnrollment:true,algorithm:-7},primary);
+    const credential=await credentials.findOne({accountId:b.principal.accountId,status:'active',independentEnrollment:true,algorithm:-7,...credentialScope},primary);
     if(!credential)throw fail('ACTION_REVIEW_ENROLLMENT_REQUIRED');
     const existingQuery={'binding.principal.accountId':b.principal.accountId,'binding.principal.installationId':b.principal.installationId,'binding.principal.product':b.principal.product,clientActionId};
     const existing=await actions.findOne(existingQuery,primary);
@@ -157,14 +161,16 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     await reviewSession(browserSession,p.accountId,csrf);
     const row=await get(principal,actionId);
     if(!row||row.state!=='PROPOSED'||row.expiresAt.getTime()<=now())throw fail('ACTION_REVIEW_UNAVAILABLE');
-    const credential=await credentials.findOne({id:assertion?.id,accountId:p.accountId,status:'active',independentEnrollment:true},primary);
+    const credential=await credentials.findOne({id:assertion?.id,accountId:p.accountId,status:'active',independentEnrollment:true,...credentialScope},primary);
     const proof=verifyActionAssertion({assertion,credential,challenge:row.challenge,accountId:p.accountId,origin,rpId});
+    const sessionRef=stage?reviewSessionReference(browserSession):null;if(stage&&!hex(sessionRef))throw fail('ACTION_REVIEW_SESSION_REQUIRED');
     await tx(async session=>{
       await guard(session,p,actionId,proof.credentialId,credentialFingerprint(credential));
-      const counter=await credentials.updateOne({id:proof.credentialId,accountId:p.accountId,status:'active',independentEnrollment:true,signCount:proof.previousSignCount},{$set:{signCount:proof.signCount}},{session});
+      if(stage)await reviewSession(browserSession,p.accountId,csrf,session);
+      const counter=await credentials.updateOne({id:proof.credentialId,accountId:p.accountId,status:'active',independentEnrollment:true,...credentialScope,signCount:proof.previousSignCount},{$set:{signCount:proof.signCount}},{session});
       if(counter.matchedCount!==1)throw fail('ACTION_REVIEW_PROOF_INVALID');
       const modified=await actions.updateOne({...lookup(principal,actionId),state:'PROPOSED',challenge:row.challenge,expiresAt:{$gt:new Date(now())}},
-        {$set:{state:'APPROVED',approvedAt:new Date(now()),credentialId:proof.credentialId,credentialFingerprint:credentialFingerprint(credential)},$unset:{challenge:''}},{session});
+        {$set:{state:'APPROVED',approvedAt:new Date(now()),credentialId:proof.credentialId,credentialFingerprint:credentialFingerprint(credential),...(stage&&{reviewSessionRef:sessionRef})},$unset:{challenge:''}},{session});
       if(modified.modifiedCount!==1)throw fail('ACTION_REVIEW_UNAVAILABLE');
     });
     return safeStatus(await get(principal,actionId));
@@ -183,6 +189,7 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     try{
       await tx(async session=>{
         await guard(session,b.principal,claimNonce,row.credentialId,row.credentialFingerprint);
+        if(stage&&(!hex(row.reviewSessionRef)||await validateApprovedReviewSession({sessionRef:row.reviewSessionRef,accountId:b.principal.accountId,origin,dbSession:session})!==true))throw fail('ACTION_REVIEW_SESSION_REQUIRED');
         const changed=await actions.updateOne({...lookup(principal,actionId),state:'APPROVED',expiresAt:{$gt:new Date(now())}},
           {$set:{state:'DISPATCHING',activeFenceKeys:fences,claimedAt:new Date(now()),claimNonce},$unset:{envelope:''}},{session});
         if(changed.modifiedCount!==1)throw fail('ACTION_ALREADY_CLAIMED');
@@ -193,6 +200,14 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     // Only this caller receives exact args after an acknowledged durable claim.
     // Its adapter dispatches once, without SDK retries or auth refresh.
     return Object.freeze({actionId,claimNonce,args,tool:policy.tool,version:policy.version});
+  }
+  async function validateDispatchClaim({principal,actionId,claimNonce}) {
+    if(!stage)return true;const p=scope(principal);
+    const row=await actions.findOne({...lookup(principal,actionId),state:'DISPATCHING',claimNonce},primary);
+    if(!row||!hex(row.reviewSessionRef))return false;
+    const c=await credentials.findOne({id:row.credentialId,accountId:p.accountId,status:'active',independentEnrollment:true,algorithm:-7,...credentialScope},primary);
+    if(!c||credentialFingerprint(c)!==row.credentialFingerprint)return false;
+    return await validateApprovedReviewSession({sessionRef:row.reviewSessionRef,accountId:p.accountId,origin})===true;
   }
   async function settle({principal,actionId,claimNonce,outcome}) {
     // Outcome is broker-generated, never provider status/code or client
@@ -240,5 +255,5 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
     return {tool:row.binding.policy.tool,args};
   }
   async function status({principal,actionId}) { const row=await get(principal,actionId); if(!row)throw fail('ACTION_REVIEW_UNAVAILABLE'); return safeStatus(row); }
-  return Object.freeze({prepare,inspectReview,approve,claim,settle,cancel,status,maintenance,resolveReviewPrincipal,executionProposal});
+  return Object.freeze({prepare,inspectReview,approve,claim,settle,cancel,status,maintenance,resolveReviewPrincipal,executionProposal,validateDispatchClaim});
 }

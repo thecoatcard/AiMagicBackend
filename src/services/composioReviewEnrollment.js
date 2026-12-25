@@ -24,8 +24,8 @@ export function createIndependentReviewAuthority({issuer,audience,publicKeyPem})
   try{
    if(!exactHttpsOrigin(origin)||origin===issuer||!['enroll','recover'].includes(purpose)||!opaque(stageId)||!Number.isSafeInteger(now)||decode(nonce,32).length!==32||typeof proof!=='string'||proof.length>12000)throw reject();
    const parts=proof.split('.');if(parts.length!==3)throw reject();
-   const header=JSON.parse(utf8.decode(decode(parts[0],256)));if(!exact(header,['alg','typ'])||header.alg!=='ES256'||header.typ!=='aimagic-review-bootstrap+jwt')throw reject();
-   const body=JSON.parse(utf8.decode(decode(parts[1],4096)));const signature=decode(parts[2],64);if(signature.length!==64||!verify('sha256',Buffer.from(parts[0]+'.'+parts[1]),{key,dsaEncoding:'ieee-p1363'},signature))throw reject();
+   const headerText=utf8.decode(decode(parts[0],256)),header=JSON.parse(headerText);if(JSON.stringify(header)!==headerText||!exact(header,['alg','typ'])||header.alg!=='ES256'||header.typ!=='aimagic-review-bootstrap+jwt')throw reject();
+   const bodyText=utf8.decode(decode(parts[1],4096)),body=JSON.parse(bodyText);if(JSON.stringify(body)!==bodyText)throw reject();const signature=decode(parts[2],64);if(signature.length!==64||!verify('sha256',Buffer.from(parts[0]+'.'+parts[1]),{key,dsaEncoding:'ieee-p1363'},signature))throw reject();
    if(!exact(body,['iss','aud','sub','accountId','purpose','nonce','origin','stageId','iat','exp','jti','assurance'])||body.iss!==issuer||body.aud!==audience||!opaque(body.sub,200)||!account(body.accountId)||body.purpose!==purpose||body.nonce!==nonce||body.origin!==origin||body.stageId!==stageId||body.assurance!=='independent-human-verified-v1'||!Number.isSafeInteger(body.iat)||!Number.isSafeInteger(body.exp)||body.exp<=body.iat||body.exp-body.iat>300||body.iat*1000>now+5000||body.exp*1000<=now||decode(body.jti,64).length<24)throw reject();
    return Object.freeze({verified:true,issuer,subject:body.sub,accountId:body.accountId,purpose,nonce,expiresAt:body.exp*1000,proofId:body.jti});
   }catch{throw reject();}
