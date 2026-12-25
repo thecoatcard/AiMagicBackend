@@ -235,3 +235,12 @@ describe('worker', () => {
     });
   });
 });
+it('worker diagnostic omits endpoint, job identity, provider model and arbitrary failure text',async()=>{
+ await stopWorker();const info=vi.spyOn(console,'info').mockImplementation(()=>{}),error=vi.spyOn(console,'error').mockImplementation(()=>{});
+ try{getActiveRedisUrl.mockReturnValue('redis://PRIVATE-USER:PRIVATE-PASS@private-redis.invalid:6379');const w=startWorker(2);
+ w.on.mock.calls.find(([name])=>name==='completed')[1]({id:'PRIVATE-JOB',returnvalue:{model:'PRIVATE-MODEL'}});
+ w.on.mock.calls.find(([name])=>name==='error')[1](Error('PRIVATE-REDIS-ERROR'));
+ w.on.mock.calls.find(([name])=>name==='failed')[1](undefined,Error('PRIVATE-FAILURE'));
+ expect(JSON.stringify([...info.mock.calls,...error.mock.calls])).not.toMatch(/private/i);
+ }finally{await stopWorker();getActiveRedisUrl.mockReturnValue('redis://localhost:6379');info.mockRestore();error.mockRestore();}
+});

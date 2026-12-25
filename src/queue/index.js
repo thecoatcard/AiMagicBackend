@@ -10,7 +10,7 @@ export const QUEUE_ATTEMPTS = 2;
 // BullMQ requires an ioredis instance, NOT a plain { url } object
 function makeRedisConnection() {
   const url = getActiveRedisUrl();
-  console.info(`[Queue] Connecting to Redis: ${url.split('@').pop()}`);
+  console.info("[Queue] Connecting to Redis");
   return new IORedis(url, {
     maxRetriesPerRequest: 1,
     enableOfflineQueue: false,
@@ -44,7 +44,7 @@ export function getQueue() {
       },
     });
     _queue.on('error', err => {
-      console.error('[Queue] BullMQ error:', err);
+      console.error('[Queue] BullMQ error');
     });
   }
   return _queue;
@@ -85,6 +85,7 @@ redisEvents.on('failover', async () => {
   // A prior rejected close must not suppress later failover work.
   _queueLifecycle = _queueLifecycle.then(reset, reset);
   await _queueLifecycle.catch(err => {
-    console.error('[Queue] Failover reset failed:', err);
+    console.error('[Queue] Failover reset failed');
   });
 });
+

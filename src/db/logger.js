@@ -38,10 +38,11 @@ function accountingEntry(entry){
  return out;
 }
 const ERROR_TYPES=new Set(['credential','timeout','other','parse_error','empty_response_retry','empty_response','malformed_response','429_EXHAUSTED','rate_limited','overloaded','unauthorized','forbidden','invalid_api_key','permission_denied']);
+const DIAGNOSTIC_MODELS=new Set(['gemini-3.5-flash-lite','gemini-3.1-flash-lite-preview','gemini-3.1-flash-lite','gemini-2.5-flash-lite','gemini-3-flash-preview','gemini-2.5-flash','gemini-3-flash-live','gemini-3-flash-live-preview','gemini-3.5-live-translate-preview','gemini-2.5-flash-preview-native-audio-dialog','gemini-3.1-flash-tts-preview','gemma-4-31b-it','gemma-4-26b-a4b-it','gemini-2.5-flash-image','gemini-embedding-2']);
 function diagnosticEntry(entry){
  const out={},type=held(entry,'type');
  out.type=ERROR_TYPES.has(type)||typeof type==='string'&&/^[45]\d{2}$/.test(type)?type:'other';
- pick(out,'model',safeLabel(held(entry,'model')));
+ const model=held(entry,'model');out.model=DIAGNOSTIC_MODELS.has(model)?model:'other';
  // Numeric usage evidence alone is not private provider response text.
  pick(out,'usage_metadata',usageFields(held(entry,'usage_metadata')));
  return out;
@@ -111,4 +112,5 @@ export function logError(entry) {
     )
   );
 }
+
 

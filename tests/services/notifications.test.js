@@ -96,3 +96,10 @@ describe('notifications', () => {
     expect(sendEmail).not.toHaveBeenCalled();
   });
 });
+it('notification diagnostic never includes raw configuration or provider exception',async()=>{
+ const log=vi.spyOn(console,'warn').mockImplementation(()=>{});
+ try{getSystemConfig.mockRejectedValueOnce(Error('PRIVATE-CONFIG-ERROR'));await notifyNewDeviceLogin('private-recipient@example.invalid');
+ sendEmail.mockRejectedValueOnce(Error('PRIVATE-PROVIDER-ERROR'));await notifyNewDeviceLogin('private-recipient@example.invalid');await new Promise(r=>setTimeout(r,10));
+ expect(log).toHaveBeenCalledTimes(2);expect(JSON.stringify(log.mock.calls)).not.toMatch(/private|email_security_enabled/i);
+ }finally{log.mockRestore();}
+});

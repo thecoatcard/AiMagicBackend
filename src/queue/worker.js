@@ -26,7 +26,7 @@ export const NON_RETRYABLE_CODES = new Set([
 
 function makeRedisConnection() {
   const url = getActiveRedisUrl();
-  console.info(`[Worker] Connecting to Redis: ${url.split('@').pop()}`);
+  console.info("[Worker] Connecting to Redis");
   return new IORedis(url, {
     maxRetriesPerRequest: null, // required by BullMQ
     enableReadyCheck: false,
@@ -116,15 +116,15 @@ export function startWorker(concurrency = 5, { batchShadow = config.gatewayDecis
   );
 
   _worker.on('completed', (job) => {
-    console.info(`[worker] job ${job.id} completed (model: ${job.returnvalue?.model})`);
+    console.info("[worker] Job completed");
   });
 
   _worker.on('error', err => {
-    console.error('[Worker] BullMQ error:', err);
+    console.error('[Worker] BullMQ error');
   });
 
   _worker.on('failed', (job, err) => {
-    console.error(`[worker] job ${job?.id} failed: ${err.message}`);
+    console.error("[worker] Job failed");
     if (!job) return;
 
     const isTerminal = err instanceof UnrecoverableError
@@ -186,6 +186,7 @@ redisEvents.on('failover', async () => {
   // A prior rejected close must not suppress later failover work.
   _workerLifecycle = _workerLifecycle.then(reset, reset);
   await _workerLifecycle.catch(err => {
-    console.error('[Worker] Failover reset failed:', err);
+    console.error('[Worker] Failover reset failed');
   });
 });
+

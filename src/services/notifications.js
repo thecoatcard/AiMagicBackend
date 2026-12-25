@@ -16,7 +16,7 @@ import { deliverScheduledSummary } from './scheduledDailySummary.js';
 
 function fire(promise) {
   Promise.resolve(promise).catch(err => {
-    console.warn('[notifications] Failed to send notification:', err.message);
+    console.warn('[notifications] Notification delivery failed');
   });
 }
 
@@ -46,7 +46,7 @@ async function notificationEnabled(key) {
   try {
     return await getSystemConfig(key) !== '0';
   } catch (err) {
-    console.warn(`[notifications] Failed to read ${key}:`, err.message);
+    console.warn("[notifications] Configuration read failed");
     return false;
   }
 }
@@ -220,3 +220,4 @@ export async function notifyAdminDailySummary(opts) {
   if (!await notificationEnabled('email_admin_alerts_enabled')) return;
   sendAdmin('adminDailySummary', opts);
 }
+

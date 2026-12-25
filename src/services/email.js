@@ -59,7 +59,8 @@ export async function sendEmail(to, template, data = {}) {
 
     return result;
   } catch (err) {
-    console.error(`[email] Failed to send ${template} email to ${to}:`, err.message);
+    console.error("[email] Delivery failed");
     throw err;
   }
 }
+

@@ -78,3 +78,10 @@ describe('sendEmail()', () => {
     await expect(sendEmail('user@test.com', 'otp', {})).rejects.toThrow();
   });
 });
+it('email diagnostic never logs raw recipient, template or provider failure',async()=>{
+ const log=vi.spyOn(console,'error').mockImplementation(()=>{});
+ try{mockFetch.mockRejectedValueOnce(Error('PRIVATE-PROVIDER-RESPONSE'));
+ await expect(sendEmail('private-recipient@example.invalid','PRIVATE-TEMPLATE')).rejects.toThrow('PRIVATE-PROVIDER-RESPONSE');
+ expect(JSON.stringify(log.mock.calls)).not.toMatch(/private/i);
+ }finally{log.mockRestore();}
+});

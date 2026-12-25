@@ -108,3 +108,9 @@ describe('queue/index', () => {
     expect(opts.defaultJobOptions.attempts).toBe(2);
   });
 });
+it('queue diagnostics never expose actual endpoint or arbitrary error',async()=>{
+ await closeQueue();const info=vi.spyOn(console,'info').mockImplementation(()=>{}),error=vi.spyOn(console,'error').mockImplementation(()=>{});
+ try{getActiveRedisUrl.mockReturnValue('redis://PRIVATE-USER:PRIVATE-PASS@private-redis.invalid:6379');const q=getQueue();q.on.mock.calls.find(([name])=>name==='error')[1](Error('PRIVATE-REDIS-ERROR'));
+ expect(JSON.stringify([...info.mock.calls,...error.mock.calls])).not.toMatch(/private/i);
+ }finally{await closeQueue();getActiveRedisUrl.mockReturnValue('redis://localhost:6379');info.mockRestore();error.mockRestore();}
+});
