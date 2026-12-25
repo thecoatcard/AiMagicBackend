@@ -20,6 +20,14 @@ describe.skipIf(!local)('actual local immutable owner quota, Mongo journal and R
    const remoteClient=new MongoClient('mongodb://remote.invalid:27017/?replicaSet=fixture&directConnection=true');
    expect(createLocalAccountAdmission({...options,db:remoteClient.db(name)})).toBeNull();
    expect(remoteClient.topology).toBeUndefined();await remoteClient.close();
+   const unexpected=[];class NeverConnect{connect(){unexpected.push('connect');throw new Error('not permitted');}disconnect(){}}
+   const sentinel=new IORedis({host:'127.0.0.1',port:redis.options.port,sentinels:[{host:'remote-fixture.invalid',port:26379}],name:'fixture',lazyConnect:true});
+   const custom=new IORedis({host:'127.0.0.1',port:redis.options.port,Connector:NeverConnect,lazyConnect:true});
+   try{
+     expect(createLocalAccountAdmission({...options,redis:sentinel})).toBeNull();
+     expect(createLocalAccountAdmission({...options,redis:custom})).toBeNull();
+     expect(sentinel.status).toBe('wait');expect(custom.status).toBe('wait');expect(unexpected).toEqual([]);
+   }finally{sentinel.disconnect();custom.disconnect();}
    const broker=createLocalAccountAdmission(options);expect(broker).not.toBeNull();expect(await broker.initialize()).toBe(true);
    let effects=0;const app=Fastify();
    app.post('/fixture/admit',async(req,reply)=>{const principal=principals[req.headers['x-fixture-principal']];if(!principal)return reply.code(401).send({state:'denied'});return broker.reserve(principal,req.body);});

@@ -1,10 +1,27 @@
 import { randomUUID } from 'node:crypto';
 import {MongoClient} from 'mongodb';
 import IORedis from 'ioredis';
+import StandaloneConnectorExport from 'ioredis/built/connectors/StandaloneConnector.js';
+const StandaloneConnector=StandaloneConnectorExport.default??StandaloneConnectorExport;
 import { ACCOUNT_DOMAINS, admissionBinding, boundRequestKey, bindingDigest, samePrincipal, scopeHash, validLocalAdmissionPolicy } from '../gateway/accountAdmissionContract.js';
 const UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const majority={writeConcern:{w:'majority'},timeoutMS:5000};
 const read={readConcern:{level:'majority'},readPreference:'primary',timeoutMS:5000};
+// A loopback host option alone is not proof: Sentinel/custom connectors can
+// select a completely different network endpoint. Only the SDK's exact direct
+// standalone connector is eligible, with the actual socket checked when open.
+function directRedis(peer,port,{connected=false}={}){
+ const options=peer?.options,connector=peer?.connector,stream=connector?.stream;
+ if(!(peer instanceof IORedis)||typeof peer.eval!=='function'||!connector||Object.getPrototypeOf(connector)!==StandaloneConnector.prototype||connector.options!==options||connector.connect!==StandaloneConnector.prototype.connect||
+    options?.sentinels!=null||options?.Connector!=null||options?.tls!=null||options?.path||options?.host!=='127.0.0.1'||options?.port!==port||
+    !Number.isInteger(port)||port<1||port>65535||options?.password||options?.username||![0,4].includes(options?.family??0))return false;
+ if(stream?.remoteAddress||stream?.remotePort!==undefined)return stream.remoteAddress==='127.0.0.1'&&stream.remotePort===port;
+ // Windows loopback socket virtualization may omit peer metadata; the fixed
+ // built-in net connector still receives only literal loopback/port. Require
+ // an actual open, loopback-local Socket with no contradictory peer metadata.
+ if(peer.status==='ready')return stream?.readyState==='open'&&stream.localAddress==='127.0.0.1'&&Number.isInteger(stream.localPort)&&stream.localPort>0;
+ return !connected;
+}
 const READY_LUA=`if redis.call('EXISTS',KEYS[1])==1 then return redis.call('GET',KEYS[1])==ARGV[1] and 1 or 0 end redis.call('SET',KEYS[1],ARGV[1]);return 1`;
 const RESERVE_LUA=`
 if redis.call('GET',KEYS[1])~=ARGV[1] then return {0,'recovering',0} end
@@ -57,8 +74,9 @@ const publicState=doc=>({state:doc.state,requestId:doc.binding.requestId,reserva
 export function createLocalAccountAdmission({db,redis,namespace,policies,authorizePrincipal,now=Date.now}={}){
  const client=db?.client,options=client?.options,redisOptions=redis?.options;
  if(typeof namespace!=='string'||!UUID.test(namespace)||!(client instanceof MongoClient)||options?.directConnection!==true||typeof options?.replicaSet!=='string'||!options.replicaSet||options.srvHost||options.credentials||options.hosts?.length!==1||options.hosts[0].host!=='127.0.0.1'||options.tls||
-    !(redis instanceof IORedis)||!Number.isInteger(redisOptions?.port)||redisOptions.port<1||redisOptions.port>65535||redisOptions.tls||redisOptions.path||typeof db?.collection!=='function'||db.databaseName!=='flow_wave4_admission_'+namespace.replaceAll('-','')||
-    typeof redis?.eval!=='function'||redis.options?.host!=='127.0.0.1'||redis.options?.password||redis.options?.username||typeof authorizePrincipal!=='function'||!policies||typeof policies!=='object')return null;
+    !directRedis(redis,redisOptions?.port)||typeof db?.collection!=='function'||db.databaseName!=='flow_wave4_admission_'+namespace.replaceAll('-','')||
+    typeof authorizePrincipal!=='function'||!policies||typeof policies!=='object')return null;
+ const redisPort=redisOptions.port;
  const domains=Object.keys(policies);if(!domains.length||domains.some(d=>!ACCOUNT_DOMAINS.includes(d)||!validLocalAdmissionPolicy(policies[d],d)))return null;
  const snapshot=structuredClone(policies),base=snapshot[domains[0]],pin=scopeHash([1,namespace,snapshot]);
  if(domains.some(d=>scopeHash(snapshot[d].account)!==scopeHash(base.account)||snapshot[d].windowSeconds!==base.windowSeconds))return null;
@@ -67,8 +85,9 @@ export function createLocalAccountAdmission({db,redis,namespace,policies,authori
  const keys=b=>{const account=prefix+'account:'+scopeHash(b.accountId),domain=account+':'+b.domain;return [ready,account+':counts',domain+':counts',account+':leases',domain+':leases',prefix+'reservation:'+boundRequestKey(b)];};
  async function initialize(){
   initialized=false;
+  if(!directRedis(redis,redisPort))return false;
   const hello=await db.command({hello:1},{readPreference:'primary',timeoutMS:5000}).catch(()=>null);
-  if(!hello||hello.setName!==options.replicaSet||hello.isWritablePrimary!==true||!Number.isFinite(hello.logicalSessionTimeoutMinutes)||await redis.ping().catch(()=>null)!=='PONG')return false;
+  if(!hello||hello.setName!==options.replicaSet||hello.isWritablePrimary!==true||!Number.isFinite(hello.logicalSessionTimeoutMinutes)||!directRedis(redis,redisPort)||await redis.ping().catch(()=>null)!=='PONG'||!directRedis(redis,redisPort,{connected:true}))return false;
   const prior=await meta.findOne({_id:'namespace'},read);
   if(prior){initialized=prior.pin===pin&&await redis.get(ready)===pin;return initialized;}
   // Never recreate readiness for an existing or ambiguous durable journal.
@@ -83,7 +102,7 @@ export function createLocalAccountAdmission({db,redis,namespace,policies,authori
  }
  async function reserve(principal,input){
   const b=admissionBinding(principal,input),policy=snapshot[b?.domain];
-  if(!initialized||!b||!policy||!await current(principal)||await redis.get(ready)!==pin)return {state:'denied',reason:'unverified_or_unavailable'};
+  if(!initialized||!directRedis(redis,redisPort,{connected:true})||!b||!policy||!await current(principal)||await redis.get(ready)!==pin)return {state:'denied',reason:'unverified_or_unavailable'};
   const id=boundRequestKey(b),digest=bindingDigest(b),doc={_id:id,digest,binding:b,reservationId:randomUUID(),state:'preparing',policyPin:pin,createdAt:new Date(now()),updatedAt:new Date(now())};
   try{await records.insertOne(doc,majority);}catch(error){if(error?.code!==11000)return {state:'unknown'};const prior=await records.findOne({_id:id},read);return prior?.digest===digest?{...publicState(prior),state:'replayed',priorState:prior.state}:{state:'conflict'};}
   if(!await current(principal)){await transition(doc,'preparing',{state:'denied',reason:'principal_changed'});return {state:'denied',reason:'principal_changed'};}
@@ -94,7 +113,7 @@ export function createLocalAccountAdmission({db,redis,namespace,policies,authori
   const leaseUntil=Number(decision[2]);if(!Number.isSafeInteger(leaseUntil)||!await transition(doc,'preparing',{state:'reserved',leaseUntil,bucket:Number(decision[1])}))return {state:'unknown'};
   return {...publicState({...doc,state:'reserved'}),leaseUntil};
  }
- async function lookup(principal,input,reservationId){const b=admissionBinding(principal,input);if(!initialized||!b||typeof reservationId!=='string'||!UUID.test(reservationId)||!await current(principal))return null;return records.findOne({_id:boundRequestKey(b),digest:bindingDigest(b),reservationId,policyPin:pin},read);}
+ async function lookup(principal,input,reservationId){const b=admissionBinding(principal,input);if(!initialized||!directRedis(redis,redisPort,{connected:true})||!b||typeof reservationId!=='string'||!UUID.test(reservationId)||!await current(principal))return null;return records.findOne({_id:boundRequestKey(b),digest:bindingDigest(b),reservationId,policyPin:pin},read);}
  async function beginDispatch(principal,input,reservationId){
   const doc=await lookup(principal,input,reservationId);if(doc?.state!=='reserved'||doc.leaseUntil<=now())return false;
   const k=keys(doc.binding);if(await redis.eval(LIVE_LUA,3,k[0],k[3],k[4],pin,reservationId)!==1)return false;
