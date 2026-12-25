@@ -7,6 +7,7 @@ export async function flowSyncFixtureRoutes(fastify,{store,validateIdentity}={})
  for(const path of SYNC_PATHS)fastify.post(path,{bodyLimit:SYNC_LIMITS.batchBytes+4096},async(request,reply)=>{
   reply.header('Cache-Control','no-store');
   const deny=(code,status)=>reply.code(status).send({code});
+  if(!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(request.raw?.socket?.remoteAddress))return deny('SYNC_UNAVAILABLE',403);
   if(!store||typeof store.execute!=='function'||typeof store.canPublish!=='function')return deny('SYNC_UNAVAILABLE',503);
   const wire=request.body;if(!validateRequest(wire)||wire[0][2]!==path||Object.keys(request.query??{}).length)return deny('SYNC_INVALID',400);
   const principal=await verifiedUsagePrincipal(request,validateIdentity).catch(()=>null);

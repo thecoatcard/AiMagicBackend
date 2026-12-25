@@ -1,10 +1,10 @@
 import {createHash,createPublicKey,verify} from 'node:crypto';
 import {types} from 'node:util';
-export const SYNC_LIMITS=Object.freeze({eventBytes:65536,batchCount:16,batchBytes:524288,pageBytes:262144,maxNotes:5000,maxNoteBytes:33554432,maxMembers:8,maxControls:256,maxTombstones:5000,maxRequests:120,requestTtlMs:60000,pairTtlMs:300000});
+export const SYNC_LIMITS=Object.freeze({eventBytes:65536,batchCount:16,batchBytes:524288,pageBytes:262144,maxNotes:5000,maxNoteBytes:33554432,maxMembers:8,maxControls:256,maxTombstones:5000,maxRequests:120,maxSafetyRequests:32,requestTtlMs:60000,pairTtlMs:300000});
 const DOMAINS=new Set(['note-op','record','head','genesis','membership','request','request-body','device-fingerprint','wrap','pair-proof','pair-approve','pair-secret','pair-secret-wrap','pair-proof-record']);
 function plainArray(v,n){if(types.isProxy(v)||!Array.isArray(v)||Object.getPrototypeOf(v)!==Array.prototype||'toJSON' in Array.prototype||v.length!==n||Reflect.ownKeys(v).length!==n+1)return false;for(let i=0;i<n;i++){const d=Object.getOwnPropertyDescriptor(v,String(i));if(!d||!d.enumerable||!Object.hasOwn(d,'value'))return false;}return true;}
 const array=plainArray;
-export const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(v);
+export const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v);
 export const installId=v=>typeof v==='string'&&/^[A-Za-z0-9._:-]{1,128}$/.test(v);
 export const hex=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 export const uint=v=>Number.isSafeInteger(v)&&v>=0&&!Object.is(v,-0);
@@ -22,7 +22,7 @@ function origin(v){if(typeof v!=='string'||v.length>256)return false;try{const u
 export function validateScope(s){return array(s,5)&&origin(s[0])&&typeof s[1]==='string'&&/^[a-f0-9]{24}$/.test(s[1])&&s[2]==='flow'&&uuid(s[3])&&s[4]==='note';}
 export function validateMember(m){return array(m,4)&&uuid(m[0])&&installId(m[1])&&Boolean(typedKey(m[2],'ed25519'))&&Boolean(typedKey(m[3],'x25519'));}
 export function validateMembers(ms){return !types.isProxy(ms)&&Array.isArray(ms)&&ms.length<=SYNC_LIMITS.maxMembers&&plainArray(ms,ms.length)&&ms.every(validateMember)&&ms.every((m,i)=>i===0||ms[i-1][0]<m[0])&&new Set(ms.map(m=>m[1])).size===ms.length&&new Set(ms.map(m=>m[2])).size===ms.length&&new Set(ms.map(m=>m[3])).size===ms.length;}
-export function deviceFingerprint(m){if(!validateMember(m))throw new TypeError('Invalid sync member');return wireHash('device-fingerprint',m);}
+export function deviceFingerprint(m){if(!validateMember(m))throw new TypeError('Invalid sync member');return wireHash('device-fingerprint',[m[0],m[2],m[3]]);}
 export function validateWrap(w){return array(w,13)&&w[0]===1&&validateScope(w[1])&&w.slice(2,5).every(epoch)&&uuid(w[5])&&hex(w[6])&&uuid(w[7])&&Boolean(typedKey(w[8],'x25519'))&&canonicalB64(w[9],32)&&canonicalB64(w[10],12)&&canonicalB64(w[11],32)&&canonicalB64(w[12],16);}
 const head=(seq,digest)=>uint(seq)&&hex(digest);
 export function validateNote(e){if(!array(e,5))return false;const [h,n,c,t,sig]=e;return array(h,14)&&h[0]===1&&validateScope(h[1])&&installId(h[2])&&uuid(h[3])&&h.slice(4,7).every(epoch)&&uuid(h[7])&&uuid(h[8])&&['put','delete'].includes(h[9])&&uint(h[10])&&(h[10]===0?h[11]===null:hex(h[11]))&&head(h[12],h[13])&&canonicalB64(n,12)&&canonicalB64(c,1,SYNC_LIMITS.eventBytes)&&canonicalB64(t,16)&&canonicalB64(sig,64)&&Buffer.byteLength(JSON.stringify(e),'utf8')<=SYNC_LIMITS.eventBytes;}

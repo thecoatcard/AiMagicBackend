@@ -50,7 +50,25 @@ export function createLocalFlowSyncStore({db,namespace,issuer,now=Date.now}={}){
   else ensure(headerFor(v,r),'SYNC_EPOCH_CHANGED',409);
   return {v,member,challenge};
  }
- async function reserveNonce(p,req){return tx(async session=>{const {v}=await lockRequest(p,req,session);const r=req[0],id=scoped(v._id,`${r[5]}:${r[9]}`);ensure(await nonces.countDocuments({vaultId:v._id,expiresAt:{$gt:new Date(now())}},{session})<SYNC_LIMITS.maxRequests,'SYNC_LIMIT',429);try{await nonces.insertOne({_id:id,vaultId:v._id,requestDigest:r[11],expiresAt:new Date(now()+SYNC_LIMITS.requestTtlMs+1000),state:'reserved'},{session});}catch(e){if(e.code===11000)throw error('SYNC_REPLAY');throw e;}assertExpiry(r);return true;});}
+ // Reserve a separate bounded nonce allowance only for a current member's
+ // signed, exact safety operation or exact already-committed safety receipt.
+ // A malformed body/ordinary status cannot consume this reserve.
+ async function safetyKind(v,m,r,body,session){
+  const path=r[2];const safetyReceipt=async(op,digest)=>{const prior=await receipts.findOne({_id:scoped(v._id,op),bodyDigest:digest,actorDevice:m[0],actorInstall:m[1]},{session,projection:{receipt:1}});return Boolean(prior&&['delete','revoke','withdraw'].includes(prior.receipt[8]));};
+  if(path.endsWith('/receipt')&&Array.isArray(body)&&body.length===2&&uuid(body[0])&&hex(body[1]))return safetyReceipt(body[0],body[1]);
+  if(path.endsWith('/push')&&validateNote(body)&&body[0][9]==='delete'){
+   const h=body[0];if(await safetyReceipt(h[7],wireHash('request-body',body)))return true;if(!eq(h[1],v.scope)||h[2]!==m[1]||h[3]!==m[0]||!eq(h.slice(4,7),epochTuple(v))||!verifyWireSignature('note-op',body.slice(0,4),body[4],m[2]))return false;
+   const old=await records.findOne({_id:scoped(v._id,h[8])},{session});return Boolean(old&&!old.tombstone&&h[10]===old.revision&&h[11]===old.digest&&currentHead(v,h[12],h[13]));
+  }
+  if(path.endsWith('/control')&&validateControl(body)&&['revoke','withdraw'].includes(body[0][8])){
+   const c=body[0];if(await safetyReceipt(c[7],wireHash('request-body',body)))return true;if(!eq(c[1],v.scope)||c[2]!==m[1]||c[3]!==m[0]||!eq(c.slice(4,7),epochTuple(v))||!currentHead(v,c[9],c[10])||!verifyWireSignature('membership',c,body[1],m[2]))return false;
+   const target=c[14],next=c.slice(11,14),members=c[16],wraps=c[17];if(c[15]!==null||c[18]!==null)return false;
+   if(c[8]==='withdraw')return target===m[0]&&eq(members,v.members)&&eq(next,[v.consentEpoch+1,v.membershipEpoch,v.keyEpoch])&&wraps.length===0;
+   const survivors=v.members.filter(x=>x[0]!==target);return target!==m[0]&&survivors.length===v.members.length-1&&survivors.length>0&&eq(members,survivors)&&eq(next,[v.consentEpoch,v.membershipEpoch+1,v.keyEpoch+1])&&wraps.length===survivors.length&&wraps.every((w,i)=>wrapMatches(w,v,next,survivors[i]))&&new Set(wraps.map(w=>w[7])).size===wraps.length;
+  }
+  return false;
+ }
+ async function reserveNonce(p,req){return tx(async session=>{const {v,member}=await lockRequest(p,req,session);const r=req[0],id=scoped(v._id,`${r[5]}:${r[9]}`),safety=await safetyKind(v,member,r,req[2],session),kind=safety?'safety':'ordinary',limit=safety?SYNC_LIMITS.maxSafetyRequests:SYNC_LIMITS.maxRequests;ensure(await nonces.countDocuments({vaultId:v._id,kind:safety?'safety':{$ne:'safety'},expiresAt:{$gt:new Date(now())}},{session})<limit,'SYNC_LIMIT',429);try{await nonces.insertOne({_id:id,vaultId:v._id,kind,requestDigest:r[11],expiresAt:new Date(now()+SYNC_LIMITS.requestTtlMs+1000),state:'reserved'},{session});}catch(e){if(e.code===11000)throw error('SYNC_REPLAY');throw e;}assertExpiry(r);return true;});}
  async function spendNonce(v,r,session){const x=await nonces.updateOne({_id:scoped(v._id,`${r[5]}:${r[9]}`),requestDigest:r[11],state:'reserved',expiresAt:{$gt:new Date(now())}},{$set:{state:'spent'}},{session});ensure(x.modifiedCount===1,'SYNC_REPLAY');}
  async function exactReceipt(v,op,digest,actor,session){const prior=await receipts.findOne({_id:scoped(v._id,op)},{session});if(!prior)return null;ensure(prior.bodyDigest===digest&&prior.actorDevice===actor[0]&&prior.actorInstall===actor[1],'SYNC_CONFLICT');return prior.receipt;}
  async function writeEvent(v,actor,event,op,kind,recordRevision,recordDigest,updates,session){
