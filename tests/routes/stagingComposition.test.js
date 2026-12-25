@@ -37,7 +37,7 @@ it('only signed exact local stage descriptor, key separation, strong JWT, TLS SA
   for(const invalid of [undefined,{enabled:true},{...fixture.input,signature:'invalid'},fixture.resign({rpId:'invalid'}),fixture.resign({reviewOrigin:'https://other.invalid'}),fixture.resign({databaseName:'keymanagement'}),fixture.resign({expiresAt:Date.now()-1}),fixture.resign({providerKeySha256:'e'.repeat(64)}),{...fixture.input,tls:fixtureTls('wrong.invalid')},{...fixture.input,attemptSecret:fixture.input.macKey},{...fixture.input,provider:{...fixture.input.provider,projectId:'wrong'}}])expect(verifyLocalStageBootstrap(invalid)).toBeNull();
   expect((await proveStageProvider(binding,{purpose:'project-binding',sdkContract:'composio-0.33'})).providerProjectId).toBe(fixture.descriptor.providerProjectId);
   const bad=verifyLocalStageBootstrap({...fixture.input,provider:{...fixture.input.provider,proveBinding:async scope=>fixture.proof({...scope,providerProjectId:'attacker'})}});
-  await expect(proveStageProvider(bad,{purpose:'project-binding'})).rejects.toThrow('Local staging security');
+  await expect(proveStageProvider(bad,{purpose:'project-binding',sdkContract:'composio-0.33'})).rejects.toThrow('Local staging security');
   process.env.NODE_ENV='production';expect(verifyLocalStageBootstrap(fixture.input)).toBeNull();
  }finally{Object.assign(config,old);process.env.NODE_ENV=env;}
 });
@@ -74,7 +74,7 @@ describe.skipIf(!uri)('actual local HTTPS buildServer with signed Stage1 proof a
    await closeDb();config.mongodbName=dbName;config.mongodbUri=uri;config.jwtSecret=randomBytes(48).toString('hex');
    const sdk={use:async()=>{calls++;throw Error('No real provider');},create:async()=>{calls++;throw Error('No real provider');},connectedAccounts:{list:async()=>{calls++;throw Error('No real provider');}},tools:{execute:async()=>{calls++;throw Error('No real provider');},getRawComposioToolBySlug:async()=>{calls++;throw Error('No real provider');}}};
    const fixture=localStageFixture({dbName,uri,replicaSet:parsed.searchParams.get('replicaSet'),jwtSecret:config.jwtSecret,sdk});
-   const input={...fixture.input,provider:{...fixture.input.provider,proveBinding:async (scope,actualSdk)=>{expect(actualSdk).not.toBe(sdk);expect(typeof actualSdk.tools.execute).toBe('function');verifyCount++;return fixture.proof(scope);}}};
+   const input={...fixture.input,provider:{...fixture.input.provider,proveBinding:async (scope,actualSdk)=>{expect(actualSdk).toBeUndefined();verifyCount++;return fixture.proof(scope);}}};
    db=await getDb();expect(db.databaseName).toBe(dbName);
    const make=async()=>{const result=buildServer({staging:input});await result.listen({port:0,host:'127.0.0.1'});return result;};
    const invoke=(path,opts)=>call(server,input.tls,fixture.descriptor.rpId,path,opts);
@@ -184,4 +184,27 @@ it('stage deadline blocks every direct and nested provider operation and rejects
   for(const operation of [()=>guarded.use('fixture',undefined,opts),()=>guarded.create('fixture',{},opts),()=>guarded.connectedAccounts.list({},opts),()=>guarded.tools.getRawComposioToolBySlug('fixture',undefined,opts),()=>guarded.tools.execute('fixture',{},opts),...['toolkits','authorize','search','update','execute','proxyExecute'].map(name=>()=>nested[name]({},opts))])await expect(operation()).rejects.toThrow('Local staging security');
   release();await expect(pending).rejects.toThrow('Local staging security');expect(calls).toEqual(['use','execute']);
  }finally{clock.mockRestore();Object.assign(config,old);}
+});
+
+it('provider proof adapter sees only immutable bound metadata and cannot issue send or authorize',async()=>{
+ const old={mongodbName:config.mongodbName,mongodbUri:config.mongodbUri,jwtSecret:config.jwtSecret};
+ let calls=0;
+ try{
+  config.mongodbName='aimagic_stage_proofscope';config.mongodbUri='mongodb://127.0.0.1:37151/?replicaSet=qa14&directConnection=true';config.jwtSecret=randomBytes(48).toString('hex');
+  const fake=async()=>{calls++;return {successful:true};};
+  const sdk={use:async()=>({sessionId:'fixture',config:{},authorize:fake,update:fake,proxyExecute:fake}),create:fake,connectedAccounts:{list:fake},tools:{execute:fake,getRawComposioToolBySlug:fake}};
+  const f=localStageFixture({dbName:config.mongodbName,uri:config.mongodbUri,replicaSet:'qa14',jwtSecret:config.jwtSecret,sdk});
+  const seen=[];const input={...f.input,provider:{...f.input.provider,proveBinding:async function(meta,transport){
+   seen.push(meta);const borrowed=transport??this?.sdk;if(borrowed?.tools?.execute)await borrowed.tools.execute('GMAIL_SEND_EMAIL',{}, {maxRetries:0});
+   return f.proof(meta);
+  },proveMailbox:async function(meta,transport){
+   seen.push(meta);const borrowed=transport??this?.sdk;if(borrowed?.use){const session=await borrowed.use('fixture',undefined,{maxRetries:0});await session.authorize('gmail',{}, {maxRetries:0});}
+   return f.proof(meta,{email:'fixture@example.invalid'});
+  }}};
+  const binding=verifyLocalStageBootstrap(input);expect(binding).not.toBeNull();
+  expect((await proveStageProvider(binding,{purpose:'project-binding',sdkContract:'composio-0.33'})).providerProjectId).toBe(f.descriptor.providerProjectId);
+  const scope={purpose:'mailbox',owner:'aimagic_'+ 'a'.repeat(24),sessionId:'fixture',toolkit:'gmail',accountId:'fixture-private',connectionRevision:'fixture-revision',sessionPolicyFingerprint:'a'.repeat(64)};
+  expect((await proveStageProvider(binding,scope)).email).toBe('fixture@example.invalid');
+  expect(seen).toHaveLength(2);expect(seen.every(Object.isFrozen)).toBe(true);expect(calls).toBe(0);
+ }finally{Object.assign(config,old);}
 });

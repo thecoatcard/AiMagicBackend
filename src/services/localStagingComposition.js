@@ -13,7 +13,7 @@ export async function composeLocalStaging(binding){
  // The explicit process-provided provider adapter must prove its independently
  // pinned stage project before any connection/review ledger becomes reachable.
  if(typeof sdk.use!=='function'||typeof sdk.tools?.execute!=='function'||typeof sdk.tools?.getRawComposioToolBySlug!=='function')throw fail();
- await proveStageProvider(binding,{purpose:'project-binding',sdkContract:'composio-0.33'},sdk);
+ await proveStageProvider(binding,{purpose:'project-binding',sdkContract:'composio-0.33'});
  const [{createIndependentReviewAuthority},{createStagingReviewedCapability},{createStagingConnectionCapability},{composioConnectionCallbackRoutes}]=await Promise.all([
   import('./composioReviewEnrollment.js'),import('./composioStagingReview.js'),import('../routes/composioStagingConnectionAdapter.js'),import('../routes/composioConnectionCallbackRoutes.js')
  ]);
@@ -45,7 +45,7 @@ export async function composeLocalStaging(binding){
   if(!await allowsConnectedProof(proof))return null;
   const scope={purpose:'mailbox',owner:proof.owner,sessionId:proof.sessionId,toolkit:proof.toolkit,accountId:proof.accountId,connectionRevision:proof.connectionRevision,sessionPolicyFingerprint:proof.sessionPolicyFingerprint};
   if(scope.toolkit!=='gmail'||Object.values(scope).some(value=>typeof value!=='string'||!value))return null;
-  const claim=await proveStageProvider(binding,scope,sdk);
+  const claim=await proveStageProvider(binding,scope);
   if(!await allowsConnectedProof(proof))return null;
   return {verified:true,owner:scope.owner,sessionId:scope.sessionId,toolkit:scope.toolkit,accountId:scope.accountId,connectionRevision:scope.connectionRevision,sessionPolicyFingerprint:scope.sessionPolicyFingerprint,email:claim.email,profileTool:claim.profileTool,profileVersion:claim.profileVersion,profileSchemaDigest:claim.profileSchemaDigest};
  };

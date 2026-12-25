@@ -62,7 +62,7 @@ export function verifyLocalStageBootstrap(input){
   if(secretKeys.some(v=>!Buffer.isBuffer(v)||v.length!==32)||new Set(secretKeys.map(sha)).size!==secretKeys.length||!boundedId.test(input.keyId))return null;
   if(!input.keyring||Object.keys(input.keyring).length>5||Object.values(input.keyring).some(v=>!Buffer.isBuffer(v)||v.length!==32||secretKeys.some((key,i)=>i!==1&&key.equals(v))))return null;
   return Object.freeze({stage:Object.freeze({...d}),tls:tlsFor(input.tls,origin.hostname),authorityPublicKeyPem:input.authorityPublicKeyPem,providerKey,
-    provider:Object.freeze({sdk:provider.sdk,proveBinding:provider.proveBinding.bind(provider),proveMailbox:provider.proveMailbox.bind(provider)}),
+    provider:Object.freeze({sdk:provider.sdk,proveBinding:provider.proveBinding,proveMailbox:provider.proveMailbox}),
     macKey:Buffer.from(input.macKey),keyring:Object.fromEntries(Object.entries(input.keyring).map(([id,key])=>[id,Buffer.from(key)])),keyId:input.keyId,
     reviewSessionKey:Buffer.from(input.reviewSessionKey),attemptSecret:Buffer.from(input.attemptSecret)});
  }catch{return null;}
@@ -124,14 +124,21 @@ export function guardStageSdk(binding){
  if(typeof facade.use!=='function'||typeof facade.create!=='function'||typeof facade.connectedAccounts.list!=='function'||typeof facade.tools.getRawComposioToolBySlug!=='function'||typeof facade.tools.execute!=='function')throw fail();
  return facade;
 }
-export async function proveStageProvider(binding,scope={},sdk=guardStageSdk(binding)){
+export async function proveStageProvider(binding,scope={}){
  if(!stageCurrent(binding))throw fail();const d=binding.stage,nonce=randomBytes(32).toString('base64url');
- const expected=Object.freeze({...scope,stageId:d.id,providerProjectId:d.providerProjectId,issuer:d.issuer,nonce,profileTool:d.mailboxProfileTool,profileVersion:d.mailboxProfileVersion,profileSchemaDigest:d.mailboxProfileSchemaDigest});
  const mailbox=scope.purpose==='mailbox';
- if(!mailbox&&scope.purpose!=='project-binding')throw fail();
- // The pinned provider-verification host receives the exact bound SDK
- // reference and per-call challenge; no actual provider credential is echoed.
- const response=await (mailbox?binding.provider.proveMailbox(expected,sdk):binding.provider.proveBinding(expected,sdk));
+ if(mailbox){
+  if(!exact(scope,['purpose','owner','sessionId','toolkit','accountId','connectionRevision','sessionPolicyFingerprint'])||
+    !/^aimagic_[a-f0-9]{24}$/.test(scope.owner)||scope.toolkit!=='gmail'||! /^[A-Za-z0-9_-]{1,160}$/.test(scope.sessionId)||
+    !/^[A-Za-z0-9_-]{1,160}$/.test(scope.accountId)||typeof scope.connectionRevision!=='string'||!scope.connectionRevision||scope.connectionRevision.length>160||/[\x00-\x1f]/.test(scope.connectionRevision)||!hex64.test(scope.sessionPolicyFingerprint))throw fail();
+ }else if(!exact(scope,['purpose','sdkContract'])||scope.purpose!=='project-binding'||scope.sdkContract!=='composio-0.33')throw fail();
+ // The independent proof signer receives only a frozen challenge containing
+ // bounded primitive verification metadata. Neither the raw SDK nor the
+ // guarded transport is passed as an argument or method receiver. The signer
+ // cannot borrow this server's mutation, connection or generic read authority.
+ const expected=Object.freeze({...scope,stageId:d.id,providerProjectId:d.providerProjectId,issuer:d.issuer,nonce,profileTool:d.mailboxProfileTool,profileVersion:d.mailboxProfileVersion,profileSchemaDigest:d.mailboxProfileSchemaDigest});
+ const signer=mailbox?binding.provider.proveMailbox:binding.provider.proveBinding;
+ const response=await Reflect.apply(signer,undefined,[expected]);
  const claim=response?.claim,keys=[...Object.keys(expected),'issuedAt','expiresAt',...(mailbox?['email']:[])];
  if(!stageCurrent(binding)||!exact(claim,keys)||!Object.entries(expected).every(([k,v])=>claim[k]===v)||!validWindow(claim.issuedAt,claim.expiresAt)||claim.expiresAt-claim.issuedAt>60_000||!verifySigned(binding.providerKey,claim,response.signature))throw fail();
  if(mailbox&&(!/^[A-Za-z0-9.!#$%&'*+/=?^_{}|~-]{1,128}@[A-Za-z0-9.-]{1,190}$/.test(claim.email)||!claim.email.toLowerCase().endsWith('.invalid')))throw fail();
