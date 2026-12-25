@@ -20,8 +20,8 @@ describe('Stage1 actual server composition default controls',()=>{
 });
 import {config} from '../../src/config.js';
 import {verifyLocalStageBootstrap,exactStageRequest,proveStageProvider} from '../../src/services/localStagingTrust.js';
-import {localStageFixture,fixtureTls} from '../helpers/localStageFixture.js';
-import {randomBytes} from 'node:crypto';
+import {localStageFixture,fixtureTls,fakePasskey,fixtureBootstrap,fixtureRegistration,fixtureAssertion} from '../helpers/localStageFixture.js';
+import {randomBytes,randomUUID} from 'node:crypto';
 
 it('only signed exact local stage descriptor, key separation, strong JWT, TLS SAN and project proof enable the boundary',async()=>{
  const old={mongodbName:config.mongodbName,mongodbUri:config.mongodbUri,jwtSecret:config.jwtSecret};
@@ -59,7 +59,7 @@ import {closeDb,getDb} from '../../src/db/client.js';
 
 const uri=process.env.STAGE1_MONGO_TEST_URL;
 const call=(server,tls,host,path,{method='GET',token,headers={},body}={})=>new Promise((resolve,reject)=>{
- const data=body===undefined?undefined:JSON.stringify(body);
+ const data=body===undefined?undefined:typeof body==='string'?body:JSON.stringify(body);
  const req=httpsRequest({hostname:'127.0.0.1',port:server.server.address().port,servername:host,ca:tls.cert,method,path,headers:{host,...(token&&{authorization:'Bearer '+token}),...(data&&{'content-type':'application/json','content-length':Buffer.byteLength(data)}),...headers}},res=>{
   let raw='';res.setEncoding('utf8');res.on('data',chunk=>raw+=chunk);res.on('end',()=>resolve({status:res.statusCode,raw,headers:res.headers,json:()=>JSON.parse(raw)}));
  });req.setTimeout(7000,()=>req.destroy(Error('Local fixture HTTPS timeout')));req.on('error',reject);req.end(data);
@@ -116,4 +116,52 @@ describe.skipIf(!uri)('actual local HTTPS buildServer with signed Stage1 proof a
    await closeDb();Object.assign(config,old);
   }
  },30000);
+});
+
+describe.skipIf(!uri)('actual combined Stage1 browser and native protocol over direct local TLS',()=>{
+ it('OAuth verification gates reviewed actions, independent A/B enrollment, exact provider proof, one synthetic dispatch',async()=>{
+  const old={mongodbName:config.mongodbName,mongodbUri:config.mongodbUri,jwtSecret:config.jwtSecret};
+  const parsed=new URL(uri);if(parsed.hostname!=='127.0.0.1'||parsed.searchParams.get('directConnection')!=='true'||!parsed.searchParams.get('replicaSet'))throw Error('Dedicated loopback fixture only');
+  const name='aimagic_stage_'+randomBytes(12).toString('hex');let server,db;
+  const nativeBase='/v1/composio',browserBase='/v2/composio/review-auth',actionBase='/v2/composio/actions';
+  const active=new Set(),sessions=new Map(),links=new Map(),dispatches=[];
+  const ca=owner=>'ca_'+owner.slice(-24),sessionId=owner=>'trs_'+owner.slice(-24),revision='2026-12-24T01:00:00.123456Z';
+  const metadata={slug:'GMAIL_SEND_EMAIL',toolkit:{slug:'gmail'},version:'fixture-v1',tags:['writeHint'],inputParameters:{type:'object',properties:{recipient_email:{type:'string'},subject:{type:'string'},body:{type:'string'},is_html:{type:'boolean'}},required:['recipient_email','subject','body'],additionalProperties:false}};
+  try{
+   await closeDb();config.mongodbName=name;config.mongodbUri=uri;config.jwtSecret=randomBytes(48).toString('hex');db=await getDb();
+   const sdk={create:async(owner,policy)=>{expect(policy.instant).toBe(false);const id=sessionId(owner);const session={sessionId:id,config:{user_id:owner,instant:false,multi_account:{enable:false}},toolkits:async()=>({items:[{slug:'gmail',isNoAuth:false,connection:active.has(owner)?{isActive:true,connectedAccount:{id:ca(owner),status:'ACTIVE'}}:{isActive:false}}],cursor:null,totalPages:1}),authorize:async(toolkit,options,req)=>{
+     expect(toolkit).toBe('gmail');expect(req.maxRetries).toBe(0);const url=new URL(options.callbackUrl);expect(url.origin).toBe(stage.issuer);expect((await db.collection('composio_connection_attempts').findOne({_id:owner+':gmail'})).state).toBe('link_requested');links.set(owner,url.pathname);return {id:ca(owner),status:'INITIATED',redirectUrl:'https://connect.composio.dev/link/'+ca(owner)};
+    }};sessions.set(id,session);return session;},use:async id=>sessions.get(id),connectedAccounts:{list:async({userIds,accountType})=>{const owner=userIds[0];expect(accountType).toBe('PRIVATE');return {items:active.has(owner)?[{id:ca(owner),toolkit:{slug:'gmail'},userId:owner,status:'ACTIVE',isDisabled:false,experimental:{accountType:'PRIVATE'},updatedAt:revision}]:[],nextCursor:null};}},tools:{getRawComposioToolBySlug:async()=>metadata,execute:async(tool,opts,req)=>{expect(tool).toBe('GMAIL_SEND_EMAIL');expect(opts.version).toBe('fixture-v1');expect(req.maxRetries).toBe(0);expect(opts.allowTracing).toBe(false);dispatches.push({owner:opts.userId,account:opts.connectedAccountId,subject:opts.arguments.subject});return {successful:true,data:{id:'synthetic-message'}};}}};
+   const fixture=localStageFixture({dbName:name,uri,replicaSet:parsed.searchParams.get('replicaSet'),jwtSecret:config.jwtSecret,sdk}),stage=fixture.descriptor;
+   await db.collection('aimagic_staging_identity').insertOne(fixture.marker,{writeConcern:{w:'majority'}});
+   async function user(role){const id=new ObjectId(),account=fakePasskey(String(id)),email=role+'@fixture.invalid',installationId=randomUUID();await db.collection('users').insertOne({_id:id,email,status:'active',role,plan:'free'},{writeConcern:{w:'majority'}});await db.collection('installations').insertOne({installation_id:installationId,account_id:String(id),account_email:email,product:'flow',state:'active',revoked_at:null},{writeConcern:{w:'majority'}});return {...account,owner:'aimagic_'+id,token:jwt.sign({typ:'gateway_access_v2',email,account_id:String(id),installation_id:installationId,product:'flow'},config.jwtSecret,{audience:'gateway',expiresIn:'5m'})};}
+   const A=await user('owner'),B=await user('user');
+   server=buildServer({staging:fixture.input});await server.listen({host:'127.0.0.1',port:0});
+   const invoke=(path,opts)=>call(server,fixture.input.tls,stage.rpId,path,opts),native=(account,path,method='GET',body)=>invoke(path,{method,body,token:account.token});
+   expect((await native(A,nativeBase+'/staging-capabilities')).status).toBe(200);
+   const browser=(path,{method='GET',body,session,csrf=session?.csrf,...more}={})=>invoke(path,{method,body,headers:{origin:stage.issuer,'sec-fetch-site':'same-origin',...(session&&{cookie:session.cookie}),...(csrf&&{'x-review-csrf':csrf}),...more}});
+   const cookie=(r,name)=>{const entry=[r.headers['set-cookie']].flat().find(value=>value?.startsWith(name+'='));expect(entry).toContain('Secure; HttpOnly; SameSite=Strict');return entry.split(';')[0];};
+   async function enroll(account){const begin=await browser(browserBase+'/begin',{method:'POST',body:{purpose:'enroll'}});expect(begin.status,begin.raw).toBe(200);const flow={cookie:cookie(begin,'__Host-aimagic-review-flow'),csrf:begin.json().csrf};const bootstrap=await browser(browserBase+'/bootstrap',{method:'POST',session:flow,body:{proof:fixtureBootstrap(stage,fixture.authorityKeys,account,begin.json().challenge,'enroll')}});expect(bootstrap.status,bootstrap.raw).toBe(200);account.userHandle=bootstrap.json().user.id;const register=await browser(browserBase+'/register',{method:'POST',session:flow,body:{credential:fixtureRegistration(stage,account,bootstrap.json().challenge)}});expect(register.status,register.raw).toBe(200);const confirm=await browser(browserBase+'/confirm-enrollment',{method:'POST',session:flow,body:{assertion:fixtureAssertion(stage,account,register.json().challenge)}});expect(confirm.status,confirm.raw).toBe(200);return {cookie:cookie(confirm,'__Host-aimagic-review'),csrf:confirm.json().csrf};}
+   const aSession=await enroll(A),bSession=await enroll(B);
+   const link=account=>native(account,nativeBase+'/connect-attempt','POST',{toolkit:'gmail',clientRequestId:randomUUID()});
+   const aLink=await link(A),bLink=await link(B);expect(aLink.status,aLink.raw).toBe(200);expect(bLink.status,bLink.raw).toBe(200);expect(aLink.json().state).toBe('callback_ready');expect(bLink.json().state).toBe('callback_ready');expect(links.size).toBe(2);
+   active.add(A.owner);active.add(B.owner);
+   const status=account=>native(account,nativeBase+'/toolkit-status?toolkit=gmail&readProof=1');
+   const propose=(account,subject)=>native(account,actionBase+'/prepare','POST',{clientActionId:randomUUID(),tool:'GMAIL_SEND_EMAIL',arguments:{recipient_email:'recipient@fixture.invalid',subject,body:'Synthetic fixture only'}});
+   expect((await status(A)).json().connectionState).toBe('unknown');expect((await propose(A,'Before callback')).status).not.toBe(200);expect(dispatches).toHaveLength(0);
+   const callback=links.get(A.owner);expect(callback).toBeTruthy();
+   const landing=await invoke(callback+'?code=fixture-provider-code&state=fixture-provider-state',{headers:{'sec-fetch-site':'cross-site'}});expect(landing.status).toBe(200);expect(landing.raw).not.toContain('fixture-provider-code');
+   expect((await browser(callback+'/confirm',{session:bSession})).status).toBe(403);
+   const form=(session,path)=>browser(path+'/confirm',{method:'POST',session,body:'csrf='+encodeURIComponent(session.csrf),'content-type':'application/x-www-form-urlencoded'});
+   expect((await form(aSession,callback)).status).toBe(200);
+   expect((await status(A)).json().connectionState).toBe('connected');expect((await status(B)).json().connectionState).toBe('unknown');
+   const proposed=await propose(A,'One synthetic reviewed action');expect(proposed.status,proposed.raw).toBe(200);const id=proposed.json().actionId;
+   expect((await browser(actionBase+'/review/'+id,{session:bSession})).status).not.toBe(200);
+   const exactReview=await browser(actionBase+'/review/'+id,{session:aSession});expect(exactReview.status,exactReview.raw).toBe(200);expect(exactReview.raw).toContain('recipient@fixture.invalid');const challenge=exactReview.raw.match(/data-challenge="([A-Za-z0-9_-]+)"/)[1];
+   const approve=assertion=>browser(actionBase+'/review/'+id+'/approve',{method:'POST',session:aSession,body:{assertion}});expect((await approve(fixtureAssertion(stage,A,challenge,1))).status).not.toBe(200);expect((await approve(fixtureAssertion(stage,A,challenge))).json().state).toBe('APPROVED');
+   const execution=await Promise.all([native(A,actionBase+'/'+id+'/execute','POST'),native(A,actionBase+'/'+id+'/execute','POST')]);expect(execution.filter(r=>r.status===200)).toHaveLength(1);expect(dispatches).toEqual([{owner:A.owner,account:ca(A.owner),subject:'One synthetic reviewed action'}]);
+   expect((await native(B,actionBase+'/'+id+'/execute','POST')).status).not.toBe(200);
+   expect((await form(bSession,links.get(B.owner))).status).toBe(200);expect((await status(B)).json().connectionState).toBe('connected');expect(dispatches).toHaveLength(1);
+  }finally{await server?.close();if(db?.databaseName===name&&/^aimagic_stage_[a-f0-9]{24}$/.test(name))await db.dropDatabase();await closeDb();Object.assign(config,old);}
+ },45000);
 });
