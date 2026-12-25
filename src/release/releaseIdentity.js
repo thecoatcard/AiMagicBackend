@@ -11,13 +11,13 @@ function clone(v,depth=0){if(depth>12)throw Error('Invalid release tuple');if(v=
 const same=(a,b)=>{try{return JSON.stringify(clone(a))===JSON.stringify(clone(b));}catch{return false;}};
 const exactObject=(v,keys)=>{if(!v||types.isProxy(v)||Object.getPrototypeOf(v)!==Object.prototype||Reflect.ownKeys(v).length!==keys.length)return false;return keys.every(k=>{const d=Object.getOwnPropertyDescriptor(v,k);return d?.enumerable&&Object.hasOwn(d,'value');});};
 const validVersion=v=>typeof v==='string'&&v.length<=32&&/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(v)&&v.split('.').every(x=>uint(Number(x)));
-const fileName=v=>typeof v==='string'&&v.length<=180&&/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v)&&!v.includes('..')&&!v.endsWith('.');
-function validEndpoint(v,local){if(typeof v!=='string'||v.length>200)return false;try{const u=new URL(v);if(u.origin!==v||u.username||u.password)return false;if(local)return ['http:','https:'].includes(u.protocol)&&['127.0.0.1','[::1]'].includes(u.hostname)&&Boolean(u.port);return u.protocol==='https:'&&!['127.0.0.1','[::1]','localhost'].includes(u.hostname);}catch{return false;}}
+const fileName=v=>typeof v==='string'&&v.length<=128&&/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v)&&!v.includes('..')&&!v.endsWith('.')&&!/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(v);
+function validEndpoint(v,local){if(typeof v!=='string'||v.length>200)return false;if(local)return /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(v)&&Number(v.split(':').at(-1))<=65535;try{const u=new URL(v);return u.origin===v&&!u.username&&!u.password&&u.protocol==='https:'&&!['127.0.0.1','[::1]','localhost'].includes(u.hostname);}catch{return false;}}
 function validSigning(v,local){if(!arr(v,4))return false;if(local)return v[0]==='unsigned-test-only'&&v.slice(1).every(x=>x===null);return v[0]==='verified'&&typeof v[1]==='string'&&v[1].length>0&&v[1].length<=160&&hex(v[2],64)&&typeof v[3]==='string'&&Number.isFinite(Date.parse(v[3]))&&new Date(v[3]).toISOString()===v[3];}
 function validManifestCopy(m){if(!arr(m,30))return false;const local=m[4]==='qa-local'&&m[5]==='fixture-local',prod=m[4]==='production'&&m[5]==='production';if(!local&&!prod)return false;
  if(m[0]!==1||!pos(m[1])||!uint(m[2])||m[1]<=m[2]||!validVersion(m[3])||!token(m[6])||m[7]!=='flow'||!token(m[8])||!token(m[9])||!validEndpoint(m[10],local)||!hex(m[11],40)||!hex(m[12],40)||!m.slice(13,21).every(x=>hex(x,64))||typeof m[21]!=='string'||!m[21].startsWith('sha256:')||!hex(m[21].slice(7),64)||!hex(m[22],64)||!hex(m[23],64))return false;
  const files=m[24];if(!arr(files,3)||!files.every((f,i)=>arr(f,5)&&f[0]===['installer','blockmap','feed'][i]&&fileName(f[1])&&pos(f[2])&&hex(f[3],64)&&hex(f[4],128))||!files[0][1].endsWith('.exe')||files[1][1]!==`${files[0][1]}.blockmap`||files[2][1]!=='latest.yml'||new Set(files.map(f=>f[1].toLowerCase())).size!==3)return false;
- return validSigning(m[25],local)&&pos(m[26])&&m[26]<=1000&&(m[27]===null||pos(m[27])&&m[27]<m[1])&&uint(m[28])&&pos(m[29])&&m[28]<m[29]&&m[29]-m[28]<=86400000&&Buffer.byteLength(JSON.stringify(m))<=MAX;
+ return validSigning(m[25],local)&&pos(m[26])&&m[26]<=1000&&(local?m[27]===null:m[27]===null||pos(m[27])&&m[27]<m[1])&&uint(m[28])&&pos(m[29])&&m[28]<m[29]&&m[29]-m[28]<=86400000&&Buffer.byteLength(JSON.stringify(m))<=MAX;
 }
 export function validateReleaseManifest(value){try{return validManifestCopy(clone(value));}catch{return false;}}
 export function releaseBytes(value){const m=clone(value);if(!validManifestCopy(m))throw Error('Invalid release manifest');return Buffer.from(DOMAIN+JSON.stringify(m),'utf8');}
@@ -30,7 +30,7 @@ const localRuntime=()=>['test','development'].includes(process.env.NODE_ENV);
 const policyKeys=['kind','publicKey','floor','expectedManifest','rollbackTarget'];
 const producerKeys=['kind','backendCommit','backendLockSha256','toolchainSha256','backendImageDigest','backendProtocolSha256','backendPolicySha256','sourceClean'];
 function validProducer(p,m){return exactObject(p,producerKeys)&&p.kind==='local-fixture'&&p.sourceClean===true&&p.backendCommit===m[12]&&p.backendLockSha256===m[14]&&p.toolchainSha256===m[20]&&p.backendImageDigest===m[21]&&p.backendProtocolSha256===m[22]&&p.backendPolicySha256===m[23];}
-function validRollback(m,target){if(m[27]===null)return target===null;return arr(target,7)&&target[0]===m[27]&&target[1]===m[12]&&target[2]===m[14]&&target[3]===m[20]&&target[4]===m[21]&&target[5]===m[22]&&target[6]===m[23];}
+function validRollback(m,target){return m[27]===null&&target===null;}
 // Deliberately local-fixture-only. No server environment/config/body can inject
 // a trust pin, producer attestation, floor or clock. No release activation.
 export function createLocalReleaseIdentity({envelope,trustedPolicy,producerEvidence,now}={}){
