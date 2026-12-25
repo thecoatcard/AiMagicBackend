@@ -1,0 +1,7 @@
+import {describe,it,expect} from 'vitest';
+import {admissionBinding,boundRequestKey,bindingDigest,validLocalAdmissionPolicy} from '../../src/gateway/accountAdmissionContract.js';
+const principal={accountId:'a'.repeat(24),installationId:'install-a',product:'flow'},input={domain:'connected_read',requestId:'12345678-1234-1234-1234-123456789abc',payloadDigest:'b'.repeat(64),policyVersion:1};
+describe('immutable account admission envelope',()=>{
+ it('binds logical request across installations but exact principal digest changes',()=>{const a=admissionBinding(principal,input),b=admissionBinding({...principal,installationId:'install-b'},input);expect(boundRequestKey(a)).toBe(boundRequestKey(b));expect(bindingDigest(a)).not.toBe(bindingDigest(b));expect(admissionBinding(principal,{...input,accountId:'x'})).toBeNull();expect(admissionBinding({...principal,accountId:'fixture@example.invalid'},input)).toBeNull();});
+ it('rejects token units for connected operations and unsafe arbitrary policy fields',()=>{const p={account:{requests:2,tokens:0,concurrency:1},domain:{requests:2,tokens:0,concurrency:1},units:{requests:1,tokens:0,concurrency:1},windowSeconds:60,leaseSeconds:30,refundKnownNoDispatch:true};expect(validLocalAdmissionPolicy(p,'connected_read')).toBe(true);expect(validLocalAdmissionPolicy({...p,units:{...p.units,tokens:1}},'connected_read')).toBe(false);expect(validLocalAdmissionPolicy({...p,override:true},'connected_read')).toBe(false);});
+});
