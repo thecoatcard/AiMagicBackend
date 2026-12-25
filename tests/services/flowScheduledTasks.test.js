@@ -32,7 +32,7 @@ function memory(){
       find(q){let rows=[...docs.values()].filter(r=>matches(r,q));const c={
         sort(s){const [k,d]=Object.entries(s)[0];rows.sort((a,b)=>d*(+at(a,k)-+at(b,k)));return c;},
         limit(n){rows=rows.slice(0,n);return c;},toArray:async()=>clone(rows)};return c;},
-      async insertOne(r){if(docs.has(r._id)||[...docs.values()].some(x=>x.accountId===r.accountId&&x.clientRequestId===r.clientRequestId))throw Object.assign(Error(),{code:11000});docs.set(r._id,clone(r));return{};},
+      async insertOne(r){if(docs.has(r._id)||name==='flow_scheduled_tasks'&&[...docs.values()].some(x=>x.accountId===r.accountId&&x.clientRequestId===r.clientRequestId))throw Object.assign(Error(),{code:11000});docs.set(r._id,clone(r));return{};},
       async replaceOne(q,r){const old=[...docs.values()].find(x=>matches(x,q));if(!old)return {modifiedCount:0};docs.set(old._id,clone(r));return {modifiedCount:1};},
       async updateOne(q,update,{upsert}={}){
         const old=[...docs.values()].find(x=>matches(x,q));
@@ -43,15 +43,16 @@ function memory(){
     };collections.set(name,api);return api;
   }};
 }
-const owner={accountId:'account-a',accountEmail:'a@example.invalid'},other={accountId:'account-b',accountEmail:'b@example.invalid'};
+const owner={accountId:'a'.repeat(24),accountEmail:'a@example.invalid',installationId:'device-a',product:'flow'},other={accountId:'b'.repeat(24),accountEmail:'b@example.invalid',installationId:'device-b',product:'flow'};
 const instruction='Check my job application emails every evening at 8 PM';
 function fixture(){
   const db=memory();let time=Date.parse('2026-12-22T13:00:00Z');
   const clock={get:()=>new Date(time),advance:ms=>time+=ms};
-  const verify=vi.fn(async()=>({connectionId:'owned-private'}));
-  const options={getDb:async()=>db,now:clock.get,verifyConnection:verify};
+  const verify=vi.fn(async()=>({connectionId:'owned-private',sessionId:'synthetic-session',connectionRevision:'2026-12-22T00:00:00Z',sessionPolicyFingerprint:'a'.repeat(64),toolVersion:'v1',schemaDigest:'b'.repeat(64)}));
+  const options={getDb:async()=>db,now:clock.get,verifyConnection:verify,verifyGrant:async()=>true};
   const store=createFlowScheduledStore(options);
-  const create=(o=owner,i=instruction,clientRequestId='test-1',installation='device-a')=>store.create(o,{instruction:i,timezone:'Asia/Kolkata',confirmed:true,clientRequestId},{resolveDevice:async()=>installation});
+  const issued=new Map();
+  const create=async(o=owner,i=instruction,clientRequestId='test-1',installation=o.installationId)=>{const principal={...o,installationId:installation},key=JSON.stringify([principal,i,clientRequestId]);let p=issued.get(key);if(!p){p=await store.preview(principal,{instruction:i,timezone:'Asia/Kolkata'});issued.set(key,p);}return store.confirmPreview(principal,{previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId},{resolveDevice:async()=>installation,reauthorize:async()=>principal});};
   return {store,second:createFlowScheduledStore(options),db,clock,verify,create};
 }
 describe('schedule parser',()=>{
@@ -131,8 +132,8 @@ describe('schedule parser',()=>{
 describe('durable scheduler',()=>{
   it('pins own connection on create, repeat idempotency, strict account ownership',async()=>{
     const h=fixture(),t=await h.create();
-    expect(t.connectionId).toBeUndefined();expect(h.verify).toHaveBeenCalledTimes(1);
-    expect(await h.create()).toEqual(t);expect(h.verify).toHaveBeenCalledTimes(1);
+    expect(t.connectionId).toBeUndefined();expect(h.verify).toHaveBeenCalledTimes(2);
+    expect(await h.create()).toEqual(t);expect(h.verify).toHaveBeenCalledTimes(2);
     await expect(h.create(owner,'Remind me to read every day at 20:00')).rejects.toMatchObject({statusCode:409});
     expect(await h.store.list(other.accountId)).toEqual([]);
     await expect(h.store.history(other.accountId,t.id)).rejects.toMatchObject({statusCode:404});
@@ -141,22 +142,23 @@ describe('durable scheduler',()=>{
   });
   it('rejects a stale displayed occurrence, while exact idempotent replay works after it passes',async()=>{
     const h=fixture(),instruction='Check my job application emails every evening at 8 PM';
-    const expectedNextRunAt=previewSchedule(instruction,'Asia/Kolkata',h.clock.get()).nextRunAt;
-    const input={instruction,timezone:'Asia/Kolkata',confirmed:true,clientRequestId:'preview-confirm',expectedNextRunAt};
-    const t=await h.store.create(owner,input);
+    const p=await h.store.preview(owner,{instruction,timezone:'Asia/Kolkata'}),expectedNextRunAt=p.nextRunAt;
+    const input={previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId:'preview-confirm'};
+    const confirm=arg=>h.store.confirmPreview(owner,arg,{reauthorize:async()=>owner});
+    const t=await confirm(input);
     expect(t.nextRunAt).toBe(expectedNextRunAt);
     h.clock.advance(24*60*60_000);
-    expect((await h.store.create(owner,input)).id).toBe(t.id);
-    await expect(h.store.create(owner,{...input,clientRequestId:'new-stale'})).rejects.toMatchObject({code:'TASK_PREVIEW_CHANGED'});
+    expect((await confirm(input)).id).toBe(t.id);
+    await expect(confirm({...input,clientRequestId:'new-stale'})).rejects.toMatchObject({code:'TASK_PREVIEW_CHANGED'});
     expect((await h.store.list(owner.accountId))).toHaveLength(1);
-    await expect(h.store.create(owner,{...input,clientRequestId:'wrong-date',expectedNextRunAt:'2026-12-31T14:30:00.000Z'})).rejects.toMatchObject({code:'TASK_PREVIEW_CHANGED'});
-    expect(h.verify).toHaveBeenCalledTimes(1);
+    await expect(confirm({...input,clientRequestId:'wrong-date',previewDigest:'a'.repeat(64)})).rejects.toMatchObject({code:'TASK_PREVIEW_CHANGED'});
+    expect(h.verify).toHaveBeenCalledTimes(2);
   });
   it('rejects tomorrow preview that crosses local midnight before confirmation',async()=>{
     const h=fixture(),instruction='Remind me to review notes tomorrow at 9 AM';
-    const expectedNextRunAt=previewSchedule(instruction,'Asia/Kolkata',h.clock.get()).nextRunAt;
+    const p=await h.store.preview(owner,{instruction,timezone:'Asia/Kolkata'});
     h.clock.advance(6*3600_000);
-    await expect(h.store.create(owner,{instruction,timezone:'Asia/Kolkata',confirmed:true,clientRequestId:'relative',expectedNextRunAt},{resolveDevice:async()=> 'device-a'})).rejects.toMatchObject({code:'TASK_PREVIEW_CHANGED'});
+    await expect(h.store.confirmPreview(owner,{previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId:'relative'},{resolveDevice:async()=> 'device-a',reauthorize:async()=>owner})).rejects.toMatchObject({code:'TASK_PREVIEW_CHANGED'});
     expect(await h.store.list(owner.accountId)).toEqual([]);
   });
   it('pauses a corrupted saved recurrence without starving other due work',async()=>{
@@ -260,7 +262,7 @@ describe('durable scheduler',()=>{
     const h=fixture(),t=await h.create(owner,'Remind me to review notes every evening at 8 PM');
     expect(t.deviceBound).toBe(true);expect(t.deviceAssignment).toBe('creator');expect(t.deviceInstallationId).toBeUndefined();
     expect(h.db.collection('flow_scheduled_tasks').docs.get(t.id).deviceInstallationId).toBe('device-a');
-    await expect(h.create(owner,'Remind me to review notes every evening at 8 PM','test-1','device-b')).rejects.toMatchObject({code:'DEVICE_BINDING_MISMATCH'});
+    await expect(h.create(owner,'Remind me to review notes every evening at 8 PM','test-1','device-b')).rejects.toMatchObject({code:'IDEMPOTENCY_CONFLICT'});
     const r=await h.store.runNow(owner.accountId,t.id,'reminder');
     await expect(h.store.claimDevice(owner,'device-a',t.id,r.id)).rejects.toMatchObject({code:'DEVICE_OFFLINE'});
     const hb=await h.store.heartbeat(owner,'device-a');expect(hb.pending).toEqual([{taskId:t.id,runId:r.id}]);
@@ -280,18 +282,13 @@ describe('durable scheduler',()=>{
 });
 describe('route entry point',()=>{
   it('support/impersonation and revoked or stale installation bindings are refused before device access',async()=>{
-    const user={email:'a@example.invalid',product:'flow',sessionVersion:'v2',installationId:'device-a'};
+    const user={email:owner.accountEmail,accountId:owner.accountId,product:'flow',sessionVersion:'v2',installationId:'device-a'};
     const request={user,headers:{authorization:'Bearer synthetic'},query:{}};
-    const db={collection:()=>({findOne:async()=>({_id:'account-a',email:user.email,status:'active'})})};
-    const getDatabase=vi.fn(async()=>db);
-    const getInstallation=vi.fn(async id=>id==='device-a'?{installation_id:id,account_id:'account-a',account_email:user.email,product:'flow'}:null);
-    const deps={getDatabase,getInstallation};
-    for(const changes of [{supportSession:true},{impersonated:true},{installationId:undefined},{installationId:'revoked'}]){
-      await expect(currentScheduledOwner({...request,user:{...user,...changes}},deps)).rejects.toMatchObject({statusCode:401});
-    }
+    const live={valid:true,email:user.email,accountId:owner.accountId,verifiedAccountId:owner.accountId,product:'flow',installationId:'device-a'};
+    const deps={validateIdentity:vi.fn(async()=>live)};
+    for(const changes of [{supportSession:true},{impersonated:true},{installationId:undefined},{installationId:'revoked'}])await expect(currentScheduledOwner({...request,user:{...user,...changes}},deps)).rejects.toMatchObject({statusCode:401});
     expect(await currentScheduledOwner(request,deps)).toEqual(owner);
-    await expect(currentScheduledOwner(request,{...deps,getInstallation:async()=>({installation_id:'device-a',account_id:'retired-account',account_email:user.email,product:'flow'})})).rejects.toMatchObject({statusCode:401});
-    await expect(currentScheduledOwner(request,{...deps,getInstallation:async()=>({installation_id:'device-b',account_id:'account-a',account_email:user.email,product:'flow'})})).rejects.toMatchObject({statusCode:401});
+    for(const change of [{accountId:other.accountId},{installationId:'device-b'},{verifiedAccountId:undefined}])await expect(currentScheduledOwner(request,{validateIdentity:async()=>({...live,...change})})).rejects.toMatchObject({statusCode:401});
     expect(await currentScheduledDevice(request,owner,deps)).toBe('device-a');
     await expect(currentScheduledDevice({...request,user:{email:user.email}},owner,deps)).rejects.toMatchObject({statusCode:401});
     await expect(currentScheduledDevice({...request,user:{...user,supportSession:true}},owner,deps)).rejects.toMatchObject({statusCode:401});
@@ -300,7 +297,7 @@ describe('route entry point',()=>{
     const h=fixture(),app=Fastify();
     const deviceFor=vi.fn(async req=>{if(req.headers['x-test-device']!=='active')throw Object.assign(Error('Verified Flow installation required'),{statusCode:401});return 'device-a';});
     await app.register(flowScheduledTaskRoutes,{enabled:()=>true,store:h.store,ownerFor:async()=>owner,deviceFor});
-    const url='/v1/flow/tasks',payload={instruction:'Remind me to review notes every evening at 8 PM',timezone:'UTC',confirmed:true,clientRequestId:'device-r1'};
+    const url='/v1/flow/tasks',p=await h.store.preview(owner,{instruction:'Remind me to review notes every evening at 8 PM',timezone:'UTC'}),payload={previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId:'device-r1'};
     expect((await app.inject({method:'POST',url,payload})).statusCode).toBe(401);
     expect((await app.inject({method:'POST',url,payload:{...payload,deviceInstallationId:'device-b'},headers:{'x-test-device':'active'}})).statusCode).toBe(400);
     const response=await app.inject({method:'POST',url,payload,headers:{'x-test-device':'active'}});
@@ -322,14 +319,14 @@ describe('route entry point',()=>{
       expect(p.statusCode).toBe(200);
       const {preview}=p.json();
       expect(preview).toMatchObject({instruction,schedule:{kind:'daily',time:'20:00'},timezone:'Asia/Kolkata',scope:{kind:'cloud_read',app:'gmail',operation:'check_job_application_emails'},nextRunAt:'2026-12-22T14:30:00.000Z'});
-      expect(await h.store.list(owner.accountId)).toEqual([]);expect(h.verify).not.toHaveBeenCalled();
+      expect(await h.store.list(owner.accountId)).toEqual([]);expect(h.verify).toHaveBeenCalledTimes(1);
       const invalidPreview=await app.inject({method:'POST',url:base+'/preview',payload:{...payload,instruction:'Every day at 8 PM, check Gmail for QA-subject'}});
       expect(invalidPreview.statusCode).toBe(400);expect(invalidPreview.json().error).toMatch(/Supported tasks/);
-      const unconfirmed=await app.inject({method:'POST',url:base,payload:{...payload,confirmed:false,clientRequestId:'prefix-preview',expectedNextRunAt:preview.nextRunAt}});
-      expect(unconfirmed.statusCode).toBe(400);expect(h.verify).not.toHaveBeenCalled();
-      const created=await app.inject({method:'POST',url:base,payload:{...payload,confirmed:true,clientRequestId:'prefix-preview',expectedNextRunAt:preview.nextRunAt}});
+      const unconfirmed=await app.inject({method:'POST',url:base,payload:{previewId:preview.id,previewDigest:preview.digest,confirmed:false,clientRequestId:'prefix-preview'}});
+      expect(unconfirmed.statusCode).toBe(400);expect(h.verify).toHaveBeenCalledTimes(1);
+      const created=await app.inject({method:'POST',url:base,payload:{previewId:preview.id,previewDigest:preview.digest,confirmed:true,clientRequestId:'prefix-preview'}});
       expect(created.statusCode).toBe(200);expect(created.json().item).toMatchObject({instruction,schedule:preview.schedule,nextRunAt:preview.nextRunAt,scope:preview.scope});
-      expect(h.verify).toHaveBeenCalledTimes(1);
+      expect(h.verify).toHaveBeenCalledTimes(2);
     }finally{await app.close();vi.useRealTimers();}
   });
   it('disabled returns 404, body identity injection rejected, create and account boundary via actual Fastify',async()=>{
@@ -341,7 +338,7 @@ describe('route entry point',()=>{
     expect(p.json().preview.scope.operation).toBe('check_job_application_emails');
     const bad=await app.inject({method:'POST',url:base,payload:{instruction,timezone:'Asia/Kolkata',confirmed:true,clientRequestId:'r1',accountId:'account-b'}});
     expect(bad.statusCode).toBe(400);
-    const created=await app.inject({method:'POST',url:base,payload:{instruction,timezone:'Asia/Kolkata',confirmed:true,clientRequestId:'r1'}});
+    const created=await app.inject({method:'POST',url:base,payload:{previewId:p.json().preview.id,previewDigest:p.json().preview.digest,confirmed:true,clientRequestId:'r1'}});
     expect(created.statusCode).toBe(200);const id=created.json().item.id;
     expect((await app.inject({method:'GET',url:base+'/'+id+'/runs',headers:{'x-user':'other'}})).statusCode).toBe(404);
     expect((await app.inject({method:'POST',url:base+'/device/heartbeat',payload:{installationId:'foreign'}})).statusCode).toBe(400);
@@ -349,49 +346,13 @@ describe('route entry point',()=>{
   });
 });
 
-it('overlaps fresh scheduler owner and installation reads without admitting invalid actors', async()=>{
-  const user={email:'a@example.invalid',product:'flow',sessionVersion:'v2',installationId:'device-a'};
-  const request={user,headers:{authorization:'Bearer synthetic'},query:{}};
-  let finishUser;
-  const row=new Promise(resolve=>{finishUser=resolve;});
-  const getDatabase=vi.fn(async()=>({collection:()=>({findOne:()=>row})}));
-  const getInstallation=vi.fn(async id=>({installation_id:id,account_id:'account-a',account_email:user.email,product:'flow'}));
-  const deps={getDatabase,getInstallation};
-  await expect(currentScheduledOwner({...request,user:{...user,supportSession:true}},deps)).rejects.toMatchObject({statusCode:401});
-  expect(getDatabase).not.toHaveBeenCalled();expect(getInstallation).not.toHaveBeenCalled();
-  const result=currentScheduledOwner(request,deps);
-  try {
-    await new Promise(resolve=>setImmediate(resolve));
-    expect(getInstallation).toHaveBeenCalledExactlyOnceWith('device-a');
-  } finally { finishUser({_id:'account-a',email:user.email,status:'active'}); await result; }
-  await expect(result).resolves.toEqual({accountId:'account-a',accountEmail:user.email});
-});
-
-it('preserves inactive account denial precedence when installation read fails',async()=>{
-  const request={user:{email:'a@example.invalid',product:'flow',sessionVersion:'v2',installationId:'device-a'},headers:{authorization:'Bearer synthetic'},query:{}};
-  const getDatabase=vi.fn(async()=>({collection:()=>({findOne:async()=>null})}));
-  const getInstallation=vi.fn(async()=>{throw Error('installation store unavailable');});
-  await expect(currentScheduledOwner(request,{getDatabase,getInstallation})).rejects.toMatchObject({statusCode:401});
-  await expect(currentScheduledOwner({...request,user:{email:'a@example.invalid'}},{getDatabase:async()=>({collection:()=>({findOne:async()=>({_id:'account-a',email:'a@example.invalid',status:'active'})})}),getInstallation})).resolves.toEqual({accountId:'account-a',accountEmail:'a@example.invalid'});
-});
-
-it('actual task list route waits for both fresh records and refuses mismatched installation before store access',async()=>{
-  const user={email:'a@example.invalid',product:'flow',sessionVersion:'v2',installationId:'device-a'};
-  const app=Fastify();
-  app.addHook('onRequest',async request=>{request.user=user;});
-  const store={list:vi.fn(async()=>[])};
-  let install;
-  const getInstallation=vi.fn(()=>new Promise(resolve=>{install=resolve;}));
-  const getDatabase=vi.fn(async()=>({collection:()=>({findOne:async()=>({_id:'account-a',email:user.email,status:'active'})})}));
-  await app.register(flowScheduledTaskRoutes,{enabled:()=>true,store,ownerFor:req=>currentScheduledOwner(req,{getDatabase,getInstallation})});
-  try {
-    const req=Promise.resolve(app.inject({url:'/v1/flow/tasks',headers:{authorization:'Bearer synthetic'}}));
-    await vi.waitFor(()=>expect(getInstallation).toHaveBeenCalledOnce(),{timeout:1000});
-    expect(store.list).not.toHaveBeenCalled();
-    install({installation_id:'device-a',account_id:'different-account',account_email:user.email,product:'flow'});
-    expect((await req).statusCode).toBe(401);
-    expect(store.list).not.toHaveBeenCalled();
-  } finally {await app.close();}
+it('fresh strict verifier is awaited before list and mismatched identity never reaches store',async()=>{
+  const user={email:owner.accountEmail,accountId:owner.accountId,product:'flow',sessionVersion:'v2',installationId:owner.installationId};
+  const app=Fastify();app.addHook('onRequest',async req=>{req.user=user;});
+  const store={list:vi.fn(async()=>[])};let settle;
+  const validateIdentity=vi.fn(()=>new Promise(resolve=>{settle=resolve;}));
+  await app.register(flowScheduledTaskRoutes,{enabled:()=>true,store,ownerFor:req=>currentScheduledOwner(req,{validateIdentity})});
+  try{const pending=Promise.resolve(app.inject({url:'/v1/flow/tasks',headers:{authorization:'Bearer synthetic'}}));await vi.waitFor(()=>expect(validateIdentity).toHaveBeenCalledOnce());expect(store.list).not.toHaveBeenCalled();settle({valid:true,accountId:other.accountId,verifiedAccountId:other.accountId,installationId:owner.installationId,product:'flow',email:owner.accountEmail});expect((await pending).statusCode).toBe(401);expect(store.list).not.toHaveBeenCalled();}finally{await app.close();}
 });
 
 it('deleting queued task fences stale Redis jobs and preserves its cancelled history',async()=>{
@@ -404,11 +365,11 @@ it('deleting queued task fences stale Redis jobs and preserves its cancelled his
  await expect(h.store.resume(owner.accountId,t.id)).rejects.toMatchObject({code:'TASK_DELETED'});await expect(h.store.runNow(owner.accountId,t.id,'new')).rejects.toMatchObject({code:'TASK_DELETED'});
  h.clock.advance(7*24*3600_000);expect(await h.store.reconcile()).toEqual([]);expect(await h.store.history(owner.accountId,t.id)).toHaveLength(1);
 });
-it('deletion retains exact already-claimed running lease, records real outcome and never retries',async()=>{
+it('deletion before dispatch cancels the exact claim and never executes or retries',async()=>{
  const h=fixture(),t=await h.create();await h.store.runNow(owner.accountId,t.id,'running');const [candidate]=await h.store.reconcile(),claim=await h.store.lock(candidate);
- await h.second.deleteTask(owner.accountId,t.id);expect(await h.store.assertLease(claim.task,claim.run)).toBe(true);
- expect(await h.store.lock(candidate)).toBeNull();expect(await h.store.complete(claim.task,claim.run,{status:'failed',retryable:true,summary:'Read failed'})).toBe(true);expect(await h.store.reconcile()).toEqual([]);
- expect(await h.store.history(owner.accountId,t.id)).toMatchObject([{status:'failed',summary:'Read failed'}]);expect((await h.store.listDeleted(owner.accountId))[0].status).toBe('deleted');
+ await h.second.deleteTask(owner.accountId,t.id);expect(await h.store.assertLease(claim.task,claim.run)).toBe(false);expect(await h.store.beginDispatch(claim.task,claim.run)).toBe(false);
+ expect(await h.store.lock(candidate)).toBeNull();expect(await h.store.complete(claim.task,claim.run,{status:'failed',retryable:true,summary:'Read failed'})).toBe(false);expect(await h.store.reconcile()).toEqual([]);
+ expect(await h.store.history(owner.accountId,t.id)).toMatchObject([{status:'cancelled',summary:'Schedule deleted before execution.'}]);expect((await h.store.listDeleted(owner.accountId))[0].status).toBe('deleted');
 });
 it('deleting a waiting device reminder prevents claim and keeps the cancellation receipt',async()=>{
  const h=fixture(),t=await h.create(owner,'Remind me to review notes on 2026-12-25 at 09:30','device-delete');const r=await h.store.runNow(owner.accountId,t.id,'device-run');
@@ -426,12 +387,12 @@ it('delete endpoint requires exact confirmation, authenticated owner, and archiv
  }finally{await app.close();}
 });
 
-it('deleting an already claimed device review preserves its valid lease and prior runs; cannot claim again',async()=>{
+it('deleting an already claimed device review invalidates lease and retains prior runs',async()=>{
  const h=fixture(),t=await h.create(owner,'Remind me to review notes on 2026-12-25 at 09:30','device-running-delete');const first=await h.store.runNow(owner.accountId,t.id,'first');await h.store.heartbeat(owner,'device-a');const claim=await h.store.claimDevice(owner,'device-a',t.id,first.id);
  await h.store.finishDevice(owner,'device-a',{taskId:t.id,runId:first.id,leaseToken:claim.leaseToken,status:'succeeded',summary:'First review'});await h.store.reconcile();
  const second=await h.store.runNow(owner.accountId,t.id,'second');const active=await h.store.claimDevice(owner,'device-a',t.id,second.id);await h.store.deleteTask(owner.accountId,t.id);
- expect(await h.store.claimDevice(owner,'device-a',t.id,second.id)).toBeNull();await h.store.finishDevice(owner,'device-a',{taskId:t.id,runId:second.id,leaseToken:active.leaseToken,status:'succeeded',summary:'Second review finished'});await h.store.reconcile();
- expect((await h.store.history(owner.accountId,t.id)).map(r=>r.summary).sort()).toEqual(['First review','Second review finished']);expect((await h.store.listDeleted(owner.accountId))[0].status).toBe('deleted');
+ expect(await h.store.claimDevice(owner,'device-a',t.id,second.id)).toBeNull();await expect(h.store.finishDevice(owner,'device-a',{taskId:t.id,runId:second.id,leaseToken:active.leaseToken,status:'succeeded',summary:'Second review finished'})).rejects.toMatchObject({code:'STALE_DEVICE_LEASE'});await h.store.reconcile();
+ expect((await h.store.history(owner.accountId,t.id)).map(r=>r.summary).sort()).toEqual(['First review','Schedule deleted before execution.']);expect((await h.store.listDeleted(owner.accountId))[0].status).toBe('deleted');
 });
 
 describe('read-only summary grammar',()=>{

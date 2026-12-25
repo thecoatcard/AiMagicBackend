@@ -1,8 +1,9 @@
 import { getDb } from '../db/client.js';
 import { createFlowScheduledStore } from '../db/flowScheduledTasks.js';
-import { previewSchedule } from '../services/flowSchedule.js';
 import { config } from '../config.js';
 import { validateInstallationAccessToken } from '../auth/v2Session.js';
+import { getActiveInstallation } from '../db/installations.js';
+import { ObjectId } from 'mongodb';
 const unauthorized=()=>Object.assign(new Error('An active account session is required.'),{statusCode:401,code:'UNAUTHORIZED'});
 const invalid=()=>Object.assign(new Error('Invalid request.'),{statusCode:400,code:'INVALID_REQUEST'});
 function validId(id){return typeof id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(id);}
@@ -25,7 +26,13 @@ export async function currentScheduledDevice(request,owner,deps){
   if(live.accountId!==owner.accountId||live.accountEmail!==owner.accountEmail||live.installationId!==owner.installationId||live.product!==owner.product)throw unauthorized();
   return live.installationId;
 }
-export const flowScheduledStore=createFlowScheduledStore({getDb,verifyConnection:async args=>(await import('../services/flowScheduledExecution.js')).resolveFlowScheduledGmailConnection(args)});
+async function verifyScheduledGrant(task){
+  const install=await getActiveInstallation(task.grant.installationId,{authoritative:true});
+  if(!install||String(install.account_id)!==task.accountId||install.account_email!==task.accountEmail||install.product!=='flow')return false;
+  const db=await getDb(),owner=await db.collection('users').findOne({_id:new ObjectId(task.accountId),status:'active',email:task.accountEmail},{readPreference:'primary',readConcern:{level:'majority'},timeoutMS:5000});
+  return !!owner&&!owner.deleted_at;
+}
+export const flowScheduledStore=createFlowScheduledStore({getDb,verifyGrant:verifyScheduledGrant,verifyConnection:async args=>(await import('../services/flowScheduledExecution.js')).resolveFlowScheduledGmailConnection(args)});
 export async function flowScheduledTaskRoutes(fastify,{enabled=()=>config.flowScheduledTasksEnabled,store=flowScheduledStore,ownerFor=currentScheduledOwner,deviceFor=currentScheduledDevice}={}){
   fastify.addHook('onRequest',async(_request,reply)=>{if(!enabled())return reply.code(404).send({ok:false,code:'TASKS_DISABLED',error:'Scheduled tasks are disabled.'});});
   const route=(method,url,handler)=>fastify.route({method,url,bodyLimit:8192,handler:async(request,reply)=>{
@@ -39,8 +46,8 @@ export async function flowScheduledTaskRoutes(fastify,{enabled=()=>config.flowSc
     }
   }});
   const base='/v1/flow/tasks';
-  route('POST',base+'/preview',async(req)=>{const b=bodyKeys(req.body,['instruction','timezone']);return {preview:previewSchedule(b.instruction,b.timezone)};});
-  route('POST',base,async(req,owner)=>({item:await store.create(owner,bodyKeys(req.body,['instruction','timezone','confirmed','clientRequestId','expectedNextRunAt']),{resolveDevice:()=>deviceFor(req,owner)})}));
+  route('POST',base+'/preview',async(req,owner)=>{const b=bodyKeys(req.body,['instruction','timezone']);return {preview:await store.preview(owner,b)};});
+  route('POST',base,async(req,owner)=>({item:await store.confirmPreview(owner,bodyKeys(req.body,['previewId','previewDigest','confirmed','clientRequestId']),{resolveDevice:()=>deviceFor(req,owner),reauthorize:()=>ownerFor(req)})}));
   route('GET',base,async(req,owner)=>({items:await store.list(owner.accountId),...(req.query?.includeDeleted==='1'&&{deletedItems:await store.listDeleted(owner.accountId)})}));
   route('GET',base+'/:id/runs',async(req,owner)=>({items:await store.history(owner.accountId,req.params.id)}));
   for(const action of ['pause','resume'])route('POST',base+'/:id/'+action,async(req,owner)=>{bodyKeys(req.body??{},[]);return {item:await store[action](owner.accountId,req.params.id)};});

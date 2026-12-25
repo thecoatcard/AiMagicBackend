@@ -1,3 +1,4 @@
+import { publicTopicAllowed } from './publicResearchEvidence.js';
 // Shared, closed registry: preview and worker derive identical scopes; no model
 // output, arbitrary tools, URLs, externally supplied queries or writes execute.
 export const SCHEDULED_JOB_EMAIL_SCOPE=Object.freeze({
@@ -23,7 +24,7 @@ export function gmailMetadataScope(filter,value){
     query:'newer_than:1d '+(filter==='subject'?'subject':'from')+':"'+value+'"',limit:25};
 }
 export function publicTopicScope(topic){
-  if(typeof topic!=='string'||topic.trim()!==topic||!literalTopic.test(topic)||unsafeTopic.test(topic)
+  if(typeof topic!=='string'||topic.trim()!==topic||!literalTopic.test(topic)||unsafeTopic.test(topic)||!publicTopicAllowed(topic)
       ||!/[A-Za-z]{2}/.test(topic))return null;
   return {kind:'cloud_read',app:'web',operation:'public_topic_news',topic,period:'today_utc',limit:6};
 }
@@ -45,7 +46,7 @@ export function matchAdditionalRead(action){
     const scope=gmailMetadataScope(subject.test(action)?'subject':'sender',supplied);
     if(scope)return {scope,title:scope.filter==='subject'?'Check Gmail by subject':'Check Gmail by sender'};
   }
-  const news=/^(?:check|find|summari[sz]e|review|show me) (?:today['’]s )?(?:public )?news (?:about|on) (.+)$/i.exec(action);
+  const news=/^(?:check|find|summari[sz]e|review|show me) (?:today['â€™]s )?(?:public )?news (?:about|on) (.+)$/i.exec(action);
   const scope=news&&publicTopicScope(news[1]);
   if(scope)return {scope,title:'Public news: '+scope.topic};
   return null;

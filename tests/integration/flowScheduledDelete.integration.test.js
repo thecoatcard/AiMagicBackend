@@ -11,8 +11,8 @@ import { flowScheduledTaskRoutes } from '../../src/routes/flowScheduledTasks.js'
 const mongoUrl=process.env.FLOW_TASK_DELETE_TEST_MONGO;
 const redisUrl=process.env.FLOW_TASK_DELETE_TEST_REDIS;
 const loopback=(url,protocol)=>new RegExp('^'+protocol+':[/][/](127[.]0[.]0[.]1|localhost):[0-9]+/?$').test(url??'');
-const owner={accountId:'delete-test-owner',accountEmail:'owner@example.invalid'};
-const other={accountId:'delete-test-other',accountEmail:'other@example.invalid'};
+const owner={accountId:'a'.repeat(24),accountEmail:'owner@example.invalid',installationId:'test-device',product:'flow'};
+const other={accountId:'b'.repeat(24),accountEmail:'other@example.invalid',installationId:'other-device',product:'flow'};
 const instruction="Summarize today's India news every day at 08:00";
 describe.skipIf(!mongoUrl||!redisUrl)('real MongoDB and Redis task deletion',()=>{
   it('fences stale BullMQ dispatch and concurrent CAS, preserves running result, cancels pending/device, isolates archive',async()=>{
@@ -26,10 +26,10 @@ describe.skipIf(!mongoUrl||!redisUrl)('real MongoDB and Redis task deletion',()=
     let worker,app;
     try {
       const time={ms:Date.parse('2099-12-22T07:00:00Z')};
-      const options={getDb:async()=>db,now:()=>new Date(time.ms)};
+      const options={getDb:async()=>db,now:()=>new Date(time.ms),verifyGrant:async()=>true};
       const a=createFlowScheduledStore(options),b=createFlowScheduledStore(options);
       await a.ensureIndexes();
-      const create=(key,query=instruction)=>a.create(owner,{instruction:query,timezone:'UTC',confirmed:true,clientRequestId:key},{resolveDevice:async()=> 'test-device'});
+      const create=async(key,query=instruction)=>{const p=await a.preview(owner,{instruction:query,timezone:'UTC'});return a.confirmPreview(owner,{previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId:key},{resolveDevice:async()=> 'test-device',reauthorize:async()=>owner});};
       const pending=await create('pending'),queued=await create('queued'),running=await create('running'),device=await create('device','Remind me to review notes on 2099-12-25 at 09:30');
       for(const [task,key] of [[pending,'pending-run'],[queued,'queue-run'],[running,'running-run']])await a.runNow(owner.accountId,task.id,key);
       const deviceRun=await a.runNow(owner.accountId,device.id,'device-run');
@@ -43,11 +43,11 @@ describe.skipIf(!mongoUrl||!redisUrl)('real MongoDB and Redis task deletion',()=
       const deletes=await Promise.all([a.deleteTask(owner.accountId,queued.id),b.deleteTask(owner.accountId,queued.id)]);
       expect(deletes[0]).toEqual(deletes[1]);
       for(const task of [pending,running,device])await b.deleteTask(owner.accountId,task.id);
-      expect(await a.assertLease(live.task,live.run)).toBe(true);
+      expect(await a.assertLease(live.task,live.run)).toBe(false);expect(await a.beginDispatch(live.task,live.run)).toBe(false);
       expect(await a.lock(byId.get(pending.id))).toBeNull();
       await a.heartbeat(owner,'test-device');
       expect(await a.claimDevice(owner,'test-device',device.id,deviceRun.id)).toBeNull();
-      expect(await a.complete(live.task,live.run,{status:'failed',retryable:true,summary:'Verified result, no retry'})).toBe(true);
+      expect(await a.complete(live.task,live.run,{status:'failed',retryable:true,summary:'Verified result, no retry'})).toBe(false);
       let executed=0;
       const finished=new Promise((resolve,reject)=>{
         worker=new Worker(queue.name,job=>processFlowTask(job.data,{store:b,execute:async()=>{executed++;return {status:'succeeded',summary:'Must not execute'};}}),{connection:wConn,autorun:false});
@@ -68,7 +68,7 @@ describe.skipIf(!mongoUrl||!redisUrl)('real MongoDB and Redis task deletion',()=
         await expect(a.runNow(owner.accountId,task.id,'new-run')).rejects.toMatchObject({code:'TASK_DELETED'});
         await expect(a.resume(owner.accountId,task.id)).rejects.toMatchObject({code:'TASK_DELETED'});
       }
-      expect(await a.history(owner.accountId,running.id)).toMatchObject([{status:'failed',summary:'Verified result, no retry'}]);
+      expect(await a.history(owner.accountId,running.id)).toMatchObject([{status:'cancelled',summary:'Schedule deleted before execution.'}]);
       app=Fastify();
       await app.register(flowScheduledTaskRoutes,{enabled:()=>true,store:b,ownerFor:async req=>req.headers['x-user']==='other'?other:owner});
       const base='/v1/flow/tasks';
@@ -97,7 +97,7 @@ describe.skipIf(!mongoUrl||!redisUrl)('real queued configurable read-only schedu
     const queue=new Queue('flow-scoped-test-'+id,{connection:qConn});
     let worker;
     try {
-      const member={accountId:String(new ObjectId()),accountEmail:'fixture-member@example.invalid'}, scopedOwner='aimagic_'+member.accountId, connection='ca_scoped_test';
+      const member={accountId:String(new ObjectId()),accountEmail:'fixture-member@example.invalid',installationId:'fixture-member-install',product:'flow'}, scopedOwner='aimagic_'+member.accountId, connection='ca_scoped_test';
       const now=Date.parse('2099-12-22T07:00:00Z');
       await db.collection('composio_sessions').insertOne({_id:scopedOwner,sessionId:'scope-session'});
       const metadata={slug:'GMAIL_FETCH_EMAILS',toolkit:{slug:'gmail'},version:'20991222_01',tags:['readOnlyHint'],inputParameters:{type:'object',properties:{
@@ -105,7 +105,7 @@ describe.skipIf(!mongoUrl||!redisUrl)('real queued configurable read-only schedu
       },required:['query','max_results'],additionalProperties:false}};
       const session={sessionId:'scope-session',config:{user_id:scopedOwner,instant:false,multi_account:{enable:false}},toolkits:async()=>({items:[{slug:'gmail',isNoAuth:false,connection:{isActive:true,connectedAccount:{id:connection,status:'ACTIVE'}}}],cursor:null})};
       let reads=0,news=0;
-      const sdk={use:async()=>session,connectedAccounts:{list:async()=>({items:[{id:connection,toolkit:{slug:'gmail'},status:'ACTIVE',isDisabled:false,userId:scopedOwner,experimental:{accountType:'PRIVATE'}}],nextCursor:null})},tools:{
+      const sdk={use:async()=>session,connectedAccounts:{list:async()=>({items:[{id:connection,toolkit:{slug:'gmail'},status:'ACTIVE',isDisabled:false,userId:scopedOwner,experimental:{accountType:'PRIVATE'},updatedAt:'2099-12-22T06:00:00Z'}],nextCursor:null})},tools:{
         getRawComposioToolBySlug:async()=>metadata,
         execute:async(tool,input)=>{
           reads++;expect(tool).toBe('GMAIL_FETCH_EMAILS');
@@ -115,10 +115,10 @@ describe.skipIf(!mongoUrl||!redisUrl)('real queued configurable read-only schedu
       }};
       const feed='<rss><channel><item><title>Java release delivers language changes - Example Press</title><source>Example Press</source><link>https://news.google.com/rss/articles/'+'x'.repeat(30)+'</link><pubDate>Tue, 22 Dec 2099 06:00:00 GMT</pubDate></item></channel></rss>';
       const executor=createFlowScheduledExecutor({enabled:()=>true,getAccount:async()=>({_id:member.accountId,email:member.accountEmail,status:'active'}),getDatabase:async()=>db,getSdk:()=>sdk,now:()=>now,fetchImpl:async raw=>{news++;expect(new URL(raw).origin).toBe('https://news.google.com');return new Response(feed);}});
-      const options={getDb:async()=>db,now:()=>new Date(now),verifyConnection:executor.resolveFlowScheduledGmailConnection};
+      const options={getDb:async()=>db,now:()=>new Date(now),verifyConnection:executor.resolveFlowScheduledGmailConnection,verifyGrant:async()=>true};
       const createStore=createFlowScheduledStore(options),workerStore=createFlowScheduledStore(options);
       await createStore.ensureIndexes();
-      const create=(key,instruction)=>createStore.create(member,{instruction,timezone:'UTC',confirmed:true,clientRequestId:key});
+      const create=async(key,instruction)=>{const p=await createStore.preview(member,{instruction,timezone:'UTC'});return createStore.confirmPreview(member,{previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId:key},{reauthorize:async()=>member});};
       const gmail=await create('custom-gmail','Every day at 10 PM, check my Gmail for subject "QA Report"');
       const topical=await create('custom-news','Find public news about Java release every day at 8 PM');
       expect(reads).toBe(0);expect(news).toBe(0);

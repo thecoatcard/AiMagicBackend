@@ -16,8 +16,8 @@ const client = new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS
 const dbName='flow_task_smoke_'+randomUUID().replaceAll('-','');
 let stop;
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-const owner={accountId:'synthetic-owner',accountEmail:'fixture@example.invalid'};
-const other={accountId:'other-synthetic-owner',accountEmail:'other@example.invalid'};
+const owner={accountId:'a'.repeat(24),accountEmail:'fixture@example.invalid',installationId:'device-a',product:'flow'};
+const other={accountId:'b'.repeat(24),accountEmail:'other@example.invalid',installationId:'device-b',product:'flow'};
 let clock=new Date('2026-12-22T10:00:00Z'),executions=0;
 async function waitFor(fn,label) {
   const until=Date.now()+20000;
@@ -27,14 +27,16 @@ async function waitFor(fn,label) {
 try {
   await client.connect();
   const db=client.db(dbName);
-  const makeStore=()=>createFlowScheduledStore({getDb:async()=>db,now:()=>new Date(clock),verifyConnection:async()=>({connectionId:'synthetic-private-connection'})});
+  const makeStore=()=>createFlowScheduledStore({getDb:async()=>db,now:()=>new Date(clock),verifyGrant:async()=>true,verifyConnection:async()=>({connectionId:'synthetic-private-connection',sessionId:'synthetic-session',connectionRevision:'2026-12-22T00:00:00Z',sessionPolicyFingerprint:'a'.repeat(64),toolVersion:'v1',schemaDigest:'b'.repeat(64)})});
   let store=makeStore(); await store.ensureIndexes();
-  const task=await store.create(owner,{instruction:'Check my job application emails every evening at 8 PM',timezone:'Asia/Kolkata',confirmed:true,clientRequestId:'synthetic-create'});
-  const repeated=await store.create(owner,{instruction:'Check my job application emails every evening at 8 PM',timezone:'Asia/Kolkata',confirmed:true,clientRequestId:'synthetic-create'});
+  const p=await store.preview(owner,{instruction:'Check my job application emails every evening at 8 PM',timezone:'Asia/Kolkata'});
+  const confirm={previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId:'synthetic-create'};
+  const task=await store.confirmPreview(owner,confirm,{reauthorize:async()=>owner});
+  const repeated=await store.confirmPreview(owner,confirm,{reauthorize:async()=>owner});
   assert.equal(repeated.id,task.id);
-  const executor=async ({task:t,run,assertLease})=>{
+  const executor=async ({task:t,run,assertLease,beginDispatch})=>{
     assert.equal(t.accountId,owner.accountId);assert.equal(t.connectionId,'synthetic-private-connection');
-    assert.ok(await assertLease());executions++;
+    assert.ok(await assertLease());assert.ok(await beginDispatch());executions++;
     return {status:'succeeded',summary:'Synthetic read only; no external provider called.'};
   };
   stop=startFlowScheduledWorker({store,execute:executor,intervalMs:150,log:console});
@@ -53,7 +55,8 @@ try {
   stop=startFlowScheduledWorker({store,execute:executor,intervalMs:150,log:console});
   await waitFor(async()=> (await store.history(owner.accountId,task.id)).filter(x=>x.status==='succeeded').length===2,'recovered occurrence');
   await sleep(500);assert.equal(executions,2);
-  const device=await store.create(owner,{instruction:'On my PC, open my project every evening at 8 PM',timezone:'Asia/Kolkata',confirmed:true,clientRequestId:'synthetic-device'},{resolveDevice:async()=> 'device-a'});
+  const dp=await store.preview(owner,{instruction:'On my PC, open my project every evening at 8 PM',timezone:'Asia/Kolkata'});
+  const device=await store.confirmPreview(owner,{previewId:dp.id,previewDigest:dp.digest,confirmed:true,clientRequestId:'synthetic-device'},{resolveDevice:async()=> 'device-a',reauthorize:async()=>owner});
   const pending=await store.runNow(owner.accountId,device.id,'synthetic-device-run');
   assert.equal(pending.status,'waiting_device');
   const wrong=await store.heartbeat(owner,'device-b');assert.equal(wrong.pending.some(x=>x.taskId===device.id),false);

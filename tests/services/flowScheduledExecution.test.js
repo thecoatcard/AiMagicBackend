@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto';
+import {exactComposioSchema} from '../../src/routes/composioDiscovery.js';
 import { describe, expect, it, vi } from 'vitest';
 import { createFlowScheduledExecutor, FLOW_SCHEDULED_GMAIL_SCOPE } from '../../src/services/flowScheduledExecution.js';
 
@@ -9,13 +11,15 @@ const metadata=()=>({
     query:{type:'string'},max_results:{type:'integer',minimum:1,maximum:50},include_payload:{type:'boolean'},verbose:{type:'boolean'}
   },required:['query','max_results'],additionalProperties:false},
 });
-const activeConnection=(id=connection)=>({id,toolkit:{slug:'gmail'},status:'ACTIVE',isDisabled:false,experimental:{accountType:'PRIVATE'},userId:owner});
+const activeConnection=(id=connection)=>({id,toolkit:{slug:'gmail'},status:'ACTIVE',isDisabled:false,experimental:{accountType:'PRIVATE'},userId:owner,updatedAt:'2026-12-22T00:00:00Z'});
 const selected=(id=connection)=>({slug:'gmail',isNoAuth:false,connection:{isActive:true,connectedAccount:{id,status:'ACTIVE'}}});
 const msg=(id,subject,sender='Hiring Team <recruiter@company.example>',date='2026-12-22T08:00:00Z')=>({messageId:id,threadId:'thread-secret-'+id,subject,sender,messageTimestamp:date,payload:{body:{data:'PRIVATE_BODY_NOT_FOR_SUMMARY'}},snippet:'PRIVATE_SNIPPET_NOT_FOR_SUMMARY'});
 
 function setup(over={}) {
   const task={accountId,accountEmail:email,scope:{...FLOW_SCHEDULED_GMAIL_SCOPE},connectionId:connection};
   const providerConfig={user_id:owner,instant:false,multi_account:{enable:false},connected_accounts:{}};
+  const hash=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
+  task.connectionBinding={connectionId:connection,sessionId,connectionRevision:'2026-12-22T00:00:00Z',sessionPolicyFingerprint:hash([null,{connected_accounts:{},instant:false,multi_account:{enable:false},user_id:owner}]),toolVersion:metadata().version,schemaDigest:hash(exactComposioSchema('GMAIL_FETCH_EMAILS',metadata()).inputSchema)};
   const toolkit=vi.fn(async()=>({items:[selected()],cursor:null,totalPages:1}));
   const session={sessionId,config:providerConfig,toolkits:toolkit,execute:vi.fn()};
   const list=vi.fn(async()=>({items:[activeConnection()],nextCursor:null}));
@@ -27,13 +31,13 @@ function setup(over={}) {
   const getDatabase=vi.fn(async()=>({collection:vi.fn(()=>({findOne,updateOne:vi.fn()}))}));
   const executor=createFlowScheduledExecutor({enabled:()=>true,getAccount,getDatabase,getSdk:()=>sdk,now:()=>now,...over});
   const assertLease=vi.fn(async()=>true);
-  const run=changes=>executor.executeFlowScheduledRun({task,run:{id:'run-fixture'},assertLease,...changes});
+  const run=changes=>executor.executeFlowScheduledRun({task,run:{id:'run-fixture'},assertLease,beginDispatch:async()=>true,...changes});
   return {executor,task,run,assertLease,getAccount,getDatabase,findOne,sdk,session,toolkit,list,getRaw,execute};
 }
 
 describe('scheduled cloud metadata-only Gmail reader',()=>{
   it('authorizes and pins only a fresh active private connection without reading mail',async()=>{
-    const h=setup();expect(await h.executor.resolveFlowScheduledGmailConnection({accountId,accountEmail:email})).toEqual({connectionId:connection});
+    const h=setup();expect(await h.executor.resolveFlowScheduledGmailConnection({accountId,accountEmail:email})).toEqual(h.task.connectionBinding);
     expect(h.findOne).toHaveBeenCalledWith({_id:owner},expect.objectContaining({readPreference:'primary'}));
     expect(h.list).toHaveBeenCalledWith({userIds:[owner],accountType:'PRIVATE',toolkitSlugs:['gmail'],statuses:['ACTIVE'],limit:100},expect.objectContaining({signal:expect.any(AbortSignal),maxRetries:0}));
     expect(h.getRaw).toHaveBeenCalledTimes(1);
@@ -80,6 +84,10 @@ describe('scheduled cloud metadata-only Gmail reader',()=>{
     const h=setup();h.toolkit.mockResolvedValue({items:[selected('ca_replacement')],cursor:null,totalPages:1});
     h.list.mockResolvedValue({items:[activeConnection('ca_replacement')],nextCursor:null});
     expect((await h.run()).status).toBe('failed');expect(h.execute).not.toHaveBeenCalled();
+  });
+  it('rejects changed or absent revision and schema drift for the same mailbox, with no provider effect',async()=>{
+    for(const revision of [undefined,'2026-12-22T00:00:00.123Z']){const h=setup();h.list.mockResolvedValue({items:[{...activeConnection(),updatedAt:revision}],nextCursor:null});expect((await h.run()).status).toBe('failed');expect(h.execute).not.toHaveBeenCalled();}
+    const h=setup();h.getRaw.mockResolvedValue({...metadata(),version:'20261101_02'});expect((await h.run()).status).toBe('failed');expect(h.execute).not.toHaveBeenCalled();
   });
   it('checks pages to reject later duplicate/multiple connections',async()=>{
     const h=setup();h.list.mockResolvedValueOnce({items:[activeConnection()],nextCursor:'p2'}).mockResolvedValueOnce({items:[activeConnection('ca_other')],nextCursor:null});

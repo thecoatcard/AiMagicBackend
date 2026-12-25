@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto';
+import {resolveVerifiedConnection,hasMutationConnectionProof} from '../routes/composioConnectionProof.js';
 import Ajv from 'ajv';
 import { researchScheduledIndiaNews, researchScheduledTopicNews } from './flowScheduledNews.js';
 import { SCHEDULED_JOB_EMAIL_SCOPE, validatedCloudScope } from './flowScheduledCapabilities.js';
@@ -165,6 +167,7 @@ function summarizeMessages(data,now,scope) {
     const id=typeof item.messageId==='string'&&/^[a-zA-Z0-9_-]{1,160}$/.test(item.messageId)?item.messageId:null;
     if(!id||seen.has(id))continue;
     seen.add(id);
+    if(jobCheck&&!/\b(?:application|interview|assessment|recruiter)\b/i.test(item.subject??''))continue;
     if(!jobCheck){
       const subjectRaw=typeof item.subject==='string'?item.subject.toLowerCase():'';
       const senderRaw=typeof item.sender==='string'?item.sender.toLowerCase():'';
@@ -174,20 +177,20 @@ function summarizeMessages(data,now,scope) {
       // outside the exact scope, even if the provider returns extras.
       if(!matches)continue;
     }
-    const subject=textField(item.subject,110),date=jobCheck?safeDate(item.messageTimestamp,now):safeDate(item.messageTimestamp,now,24*60*60_000,0),domain=senderDomain(item.sender);
+    const subject=textField(item.subject,110),date=safeDate(item.messageTimestamp,now,24*60*60_000,0),domain=senderDomain(item.sender);
     if(!subject||!date)continue;
     const kind=jobCheck?classifySubject(subject):'Matched email';
     rows.push({subject,date,domain,kind});
   }
   rows.sort((a,b)=>(a.kind==='Possible interview or assessment'?0:1)-(b.kind==='Possible interview or assessment'?0:1)||b.date.localeCompare(a.date));
-  const summary=[jobCheck?'Gmail matched '+count+' potentially relevant email'+(count===1?'':'s')+' in the authorized last-day subject filter. This is a subject-level check, not confirmation of an interview, company match, or deadline.':'Gmail returned '+count+' email metadata row'+(count===1?'':'s')+'; '+rows.length+' verified within the authorized last-day filter. Metadata only.'];
+  const summary=[jobCheck?'Gmail matched '+rows.length+' potentially relevant email'+(rows.length===1?'':'s')+' in the authorized last-day subject filter. This is a subject-level check, not confirmation of an interview, company match, or deadline.':'Gmail returned '+count+' email metadata row'+(count===1?'':'s')+'; '+rows.length+' verified within the authorized last-day filter. Metadata only.'];
   let shown=0;
   for(const row of rows.slice(0,MAX_DISPLAY_ROWS)) {
-    const line='- '+row.kind+': '+row.subject+' — '+(row.domain?row.domain+', ':'')+row.date;
+    const line='- '+row.kind+': '+row.subject+' â€” '+(row.domain?row.domain+', ':'')+row.date;
     if(Buffer.byteLength(summary.join('\n')+'\n'+line)>MAX_SUMMARY_BYTES-260)break;
     summary.push(line);shown++;
   }
-  if(rows.length<count)summary.push(jobCheck?'Some provider metadata was incomplete; inspect Gmail for details.':'Some provider metadata was incomplete or outside the requested filter and was omitted.');
+  if(rows.length<count)summary.push(jobCheck?'Some provider metadata was incomplete or outside the authorized subject/date filter and was omitted.':'Some provider metadata was incomplete or outside the requested filter and was omitted.');
   if(rows.length>shown || data.nextPageToken || count===scope.limit)summary.push('Only a bounded first page and summary are shown; more matches may exist.');
   summary.push('No email bodies were requested and no messages were sent, changed, or marked read.');
   return summary.join('\n');
@@ -231,21 +234,23 @@ export function createFlowScheduledExecutor({
     if(session.config?.instant!==false||!useExplicitLegacyExecution(session))throw reviewRequired();
     const selected=await exactToolkit(session,'gmail',{signal});
     const connectionId=await solePrivateGmail(sdk,owner,selected,signal);
+    const proof=await resolveVerifiedConnection({sdk,session,owner,toolkit:'gmail',expectedAccountId:connectionId,signal});
+    if(!hasMutationConnectionProof(proof)||proof.accountId!==connectionId)throw connectionRequired();
     checkAbort(signal);
-    return {owner,sdk,session,sessionId:saved.sessionId,db,connectionId};
+    return {owner,sdk,session,sessionId:saved.sessionId,db,connectionId,connectionRevision:proof.connectionRevision,sessionPolicyFingerprint:proof.sessionPolicyFingerprint};
   }
   async function resolveFlowScheduledGmailConnection({accountId,accountEmail,scope=FLOW_SCHEDULED_GMAIL_SCOPE,signal}={}) {
     if(!validGmailScope(scope))throw reviewRequired();
     const timeout=AbortSignal.timeout(TIMEOUT_MS);
     const combined=signal?AbortSignal.any([signal,timeout]):timeout;
-    const {connectionId,sdk}=await resolveConnection({accountId,accountEmail,signal:combined});
+    const {connectionId,sdk,sessionId,connectionRevision,sessionPolicyFingerprint}=await resolveConnection({accountId,accountEmail,signal:combined});
     if(typeof sdk.tools?.getRawComposioToolBySlug!=='function'||typeof sdk.tools?.execute!=='function')throw unavailable();
     // Creation verifies tool capability and schema only; it never reads mail.
     const metadata=await sdk.tools.getRawComposioToolBySlug(FETCH_TOOL,undefined,{signal:combined,maxRetries:0});
     checkAbort(combined);metadataOnlyArgs(metadata,scope);
-    return {connectionId};
+    return {connectionId,sessionId,connectionRevision,sessionPolicyFingerprint,toolVersion:metadata.version,schemaDigest:createHash('sha256').update(JSON.stringify(exactComposioSchema(FETCH_TOOL,metadata).inputSchema)).digest('hex')};
   }
-  async function executeFlowScheduledRun({task,run,signal,assertLease}={}) {
+  async function executeFlowScheduledRun({task,run,signal,assertLease,beginDispatch}={}) {
     let dispatched=false,stage='verification';
     const timeout=AbortSignal.timeout(TIMEOUT_MS);
     const combined=signal?AbortSignal.any([signal,timeout]):timeout;
@@ -258,28 +263,32 @@ export function createFlowScheduledExecutor({
         const account=await getAccount(task.accountEmail);
         if(!account||account.status!=='active'||String(account._id)!==task.accountId||String(account.email).toLowerCase()!==task.accountEmail)throw reviewRequired();
         await checkLease(assertLease,combined);
+        if(typeof beginDispatch!=='function'||await beginDispatch()!==true)throw cancelled();
+        dispatched=true;checkAbort(combined);
         let result;
         try{result=scope.operation==='india_daily_news'?await researchScheduledIndiaNews({signal:combined,now:now(),fetchImpl}):await researchScheduledTopicNews({scope,signal:combined,now:now(),fetchImpl});}
-        catch{checkAbort(combined);result={status:'failed',summary:'The public news feeds could not be verified.',error:'FLOW_SCHEDULED_NEWS_UNAVAILABLE',retryable:true};}
+        catch{checkAbort(combined);result={status:'failed',summary:'The public news feeds could not be verified.',error:'FLOW_SCHEDULED_NEWS_UNAVAILABLE',retryable:false};}
         await checkLease(assertLease,combined);
         return result;
       }
       validateScopedTask(task);
       await checkLease(assertLease,combined);
       const context=await resolveConnection({accountId:task.accountId,accountEmail:task.accountEmail,signal:combined});
-      if(context.connectionId!==task.connectionId)throw connectionRequired();
+      if(context.connectionId!==task.connectionId||context.sessionId!==task.connectionBinding?.sessionId||context.connectionRevision!==task.connectionBinding?.connectionRevision||context.sessionPolicyFingerprint!==task.connectionBinding?.sessionPolicyFingerprint)throw connectionRequired();
       const {sdk,owner,sessionId}=context;
       if(typeof sdk.tools?.getRawComposioToolBySlug!=='function'||typeof sdk.tools?.execute!=='function')throw unavailable();
       await checkLease(assertLease,combined);
       const metadata=await sdk.tools.getRawComposioToolBySlug(FETCH_TOOL,undefined,{signal:combined,maxRetries:0});
       const args=metadataOnlyArgs(metadata,scope);
+      if(metadata.version!==task.connectionBinding?.toolVersion||createHash('sha256').update(JSON.stringify(exactComposioSchema(FETCH_TOOL,metadata).inputSchema)).digest('hex')!==task.connectionBinding?.schemaDigest)throw connectionRequired();
       // Recheck the saved binding, active account and a fresh provider session
       // after metadata retrieval. A disconnect, replacement or policy change
       // during verification must not reach the mailbox.
       const current=await resolveConnection({accountId:task.accountId,accountEmail:task.accountEmail,signal:combined});
-      if(current.owner!==owner||current.sessionId!==sessionId||current.connectionId!==task.connectionId)throw connectionRequired();
+      if(current.owner!==owner||current.sessionId!==sessionId||current.connectionId!==task.connectionId||current.connectionRevision!==context.connectionRevision||current.sessionPolicyFingerprint!==context.sessionPolicyFingerprint)throw connectionRequired();
       await checkLease(assertLease,combined);
-      stage='read';
+      if(typeof beginDispatch!=='function'||await beginDispatch()!==true)throw cancelled();
+      checkAbort(combined);stage='read';
       dispatched=true;
       const outcome=await current.sdk.tools.execute(FETCH_TOOL,{userId:owner,connectedAccountId:task.connectionId,version:metadata.version,arguments:args,allowTracing:false},{signal:combined,maxRetries:0});
       await checkLease(assertLease,combined);

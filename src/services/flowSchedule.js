@@ -90,7 +90,7 @@ function splitSchedule(clean){
 export function previewSchedule(instruction, timezone, now=new Date()){
   if(typeof instruction!=='string'||instruction.trim().length<5||instruction.length>500||/[\r\n\x00-\x1f]/.test(instruction))throw invalid('Enter one clear task and schedule.');
   const clean=instruction.trim().replace(/\s+/g,' ');
-  let text=clean.replace(/^(?:please |(?:could|would|can) you )/i,'');
+  let text=clean.replace(/^(?:could|would|can) you (.+)\?$/i,'$1').replace(/^(?:please |(?:could|would|can) you )/i,'');
   const zoneMatches=[...text.matchAll(/(\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{2}:\d{2}))\s+(UTC|[A-Za-z_]+(?:\/[A-Za-z0-9_+\-]+)+)\b/gi)];
   if(zoneMatches.length>1)throw invalid('Specify one clear timezone.');
   const explicitZone=zoneMatches[0]?.[2];

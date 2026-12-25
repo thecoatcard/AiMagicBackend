@@ -17,7 +17,7 @@ export async function processFlowTask(candidate,{store,execute,signal}){
   const limited=AbortSignal.timeout(60_000), active=signal?AbortSignal.any([signal,limited]):limited;
   let outcome;
   try{
-    outcome=await execute({task,run,signal:active,assertLease:()=>store.assertLease(task,run)});
+    outcome=await execute({task,run,signal:active,assertLease:()=>store.assertLease(task,run),beginDispatch:()=>store.beginDispatch(task,run)});
   }catch{outcome={status:'unknown',summary:'The scheduled read result could not be confirmed; it was not automatically retried.'};}
   return store.complete(task,run,outcome);
 }
