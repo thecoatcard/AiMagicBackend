@@ -4,7 +4,8 @@ import {randomUUID} from 'node:crypto';
 import {createFlowScheduledStore} from '../../src/db/flowScheduledTasks.js';
 import {createScheduledGrantTransition} from '../../src/db/flowScheduledGrantTransition.js';
 const uri=process.env.GATEWAY_TEST_ACTION_MONGO_URL??process.env.GATEWAY_TEST_MONGO_URL;
-const local=/^mongodb:\/\/127\.0\.0\.1:\d+\/?$/.test(uri??'');
+// Only the two documented local disposable replica URI forms are accepted.
+const local=/^mongodb:\/\/127\.0\.0\.1:\d{1,5}(?:\/?|\/\?replicaSet=qa14&directConnection=true)$/.test(uri??'');
 describe.skipIf(!local)('actual majority scheduler grant transaction on disposable replica',()=>{
  let mongo,db;const name='flow_wave3_grant_'+randomUUID().replaceAll('-','');
  beforeAll(async()=>{mongo=await MongoClient.connect(uri);db=mongo.db(name);const hello=await db.admin().command({hello:1});expect(typeof hello.setName).toBe('string');});
