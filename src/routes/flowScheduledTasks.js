@@ -14,6 +14,15 @@ function bodyKeys(body,keys){
   if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!keys.includes(key)))throw invalid();
   return body;
 }
+// Test16 sent instruction/time/confirmation directly. Recognize only the
+// exact old wire for an upgrade diagnostic, never convert it into a grant.
+function isLegacyConfirmedSchedule(body){
+  return body&&typeof body==='object'&&!Array.isArray(body)&&Object.keys(body).every(k=>['instruction','timezone','confirmed','clientRequestId','expectedNextRunAt'].includes(k))&&
+    typeof body.instruction==='string'&&body.instruction.length>0&&body.instruction.length<=500&&typeof body.timezone==='string'&&body.timezone.length>0&&body.timezone.length<=100&&
+    body.confirmed===true&&typeof body.clientRequestId==='string'&&/^[A-Za-z0-9._:-]{1,100}$/.test(body.clientRequestId)&&
+    (body.expectedNextRunAt===undefined||typeof body.expectedNextRunAt==='string'&&Number.isFinite(Date.parse(body.expectedNextRunAt))&&new Date(body.expectedNextRunAt).toISOString()===body.expectedNextRunAt);
+}
+const legacyScheduleUpgrade=()=>Object.assign(Error('Update the app and review the exact schedule preview before confirming.'),{statusCode:409,code:'TASK_PREVIEW_UPGRADE_REQUIRED'});
 export async function currentScheduledOwner(request,{validateIdentity=token=>validateInstallationAccessToken(token,{requireVerifiedIdentity:true})}={}){
   const user=request.user,auth=request.headers?.authorization;
   if(user?.sessionVersion!=='v2'||user.product!=='flow'||user.impersonated||user.supportSession||user.sessionClient==='admin-mobile'||
@@ -54,7 +63,7 @@ export async function flowScheduledTaskRoutes(fastify,{enabled=()=>config.flowSc
   const base='/v1/flow/tasks';
   route('GET',base+'/capabilities',async()=>({catalog:scheduledCapabilityCatalog()}));
   route('POST',base+'/preview',async(req,owner)=>{const b=bodyKeys(req.body,['instruction','timezone']);return {preview:await store.preview(owner,b,{reauthorize:()=>ownerFor(req)})};});
-  route('POST',base,async(req,owner)=>({item:await store.confirmPreview(owner,bodyKeys(req.body,['previewId','previewDigest','confirmed','clientRequestId']),{resolveDevice:()=>deviceFor(req,owner),reauthorize:()=>ownerFor(req)})}));
+  route('POST',base,async(req,owner)=>{if(isLegacyConfirmedSchedule(req.body))throw legacyScheduleUpgrade();return {item:await store.confirmPreview(owner,bodyKeys(req.body,['previewId','previewDigest','confirmed','clientRequestId']),{resolveDevice:()=>deviceFor(req,owner),reauthorize:()=>ownerFor(req)})};});
   route('GET',base,async(req,owner)=>({items:await store.list(owner.accountId),...(req.query?.includeDeleted==='1'&&{deletedItems:await store.listDeleted(owner.accountId)})}));
   route('GET',base+'/:id/runs',async(req,owner)=>({items:await store.history(owner.accountId,req.params.id)}));
   for(const action of ['pause','resume'])route('POST',base+'/:id/'+action,async(req,owner)=>{bodyKeys(req.body??{},[]);return {item:await store[action](owner.accountId,req.params.id)};});
