@@ -2,7 +2,7 @@ import { getDb } from '../db/client.js';
 import { createFlowScheduledStore } from '../db/flowScheduledTasks.js';
 import { previewSchedule } from '../services/flowSchedule.js';
 import { config } from '../config.js';
-import { getActiveInstallation } from '../db/installations.js';
+import { validateInstallationAccessToken } from '../auth/v2Session.js';
 const unauthorized=()=>Object.assign(new Error('An active account session is required.'),{statusCode:401,code:'UNAUTHORIZED'});
 const invalid=()=>Object.assign(new Error('Invalid request.'),{statusCode:400,code:'INVALID_REQUEST'});
 function validId(id){return typeof id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(id);}
@@ -10,36 +10,20 @@ function bodyKeys(body,keys){
   if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!keys.includes(key)))throw invalid();
   return body;
 }
-export async function currentScheduledOwner(request,{getDatabase=getDb,getInstallation=getActiveInstallation}={}){
-  const user=request.user;
-  // Reject URL tokens, support impersonations and staff mobile sessions.
-  if(!user?.email||!request.headers.authorization?.startsWith('Bearer ')||user.impersonated||user.supportSession||user.sessionClient==='admin-mobile'||Object.hasOwn(request.query??{},'token'))throw unauthorized();
-  if(user.sessionVersion==='v2'&&!user.installationId)throw unauthorized();
-  // Both keys come from the authenticated session. Start the independent
-  // fresh installation lookup while the owner row is being fetched, but
-  // settle its error so an inactive/missing owner still takes precedence.
-  const installationRead=user.sessionVersion==='v2'&&user.installationId
-    ? Promise.resolve().then(()=>getInstallation(user.installationId)).then(value=>({value}),error=>({error}))
-    : null;
-  const db=await getDatabase(),row=await db.collection('users').findOne({email:user.email},{projection:{_id:1,email:1,status:1,deleted_at:1}});
-  if(!row||row.status!=='active'||row.deleted_at)throw unauthorized();
-  const accountId=row._id.toString();
-  // A freshly read installation must still bind the stable account ID.
-  if(installationRead){
-    const result=await installationRead;
-    if(Object.hasOwn(result,'error'))throw result.error;
-    const installation=result.value;
-    if(!installation||installation.installation_id!==user.installationId||installation.account_email!==row.email.toLowerCase()||String(installation.account_id??'')!==accountId||installation.product!==user.product)throw unauthorized();
-  }
-  return {accountId,accountEmail:row.email};
+export async function currentScheduledOwner(request,{validateIdentity=token=>validateInstallationAccessToken(token,{requireVerifiedIdentity:true})}={}){
+  const user=request.user,auth=request.headers?.authorization;
+  if(user?.sessionVersion!=='v2'||user.product!=='flow'||user.impersonated||user.supportSession||user.sessionClient==='admin-mobile'||
+    typeof auth!=='string'||!/^Bearer [^\s]+$/.test(auth)||Object.hasOwn(request.query??{},'token'))throw unauthorized();
+  const live=await validateIdentity(auth.slice(7));
+  if(live?.valid!==true||! /^[a-f0-9]{24}$/.test(live.verifiedAccountId??'')||live.accountId!==live.verifiedAccountId||
+    live.accountId!==user.accountId||live.installationId!==user.installationId||!validId(live.installationId)||live.product!==user.product||
+    typeof live.email!=='string'||live.email.toLowerCase()!==user.email?.toLowerCase())throw unauthorized();
+  return Object.freeze({accountId:live.accountId,accountEmail:live.email.toLowerCase(),installationId:live.installationId,product:live.product});
 }
-export async function currentScheduledDevice(request,owner,{getInstallation=getActiveInstallation}={}){
-  const u=request.user;
-  if(u?.impersonated||u?.supportSession||u?.product!=='flow'||u.sessionVersion!=='v2'||!u.installationId)throw unauthorized();
-  const installation=await getInstallation(u.installationId);
-  if(!installation||installation.installation_id!==u.installationId||installation.product!=='flow'||installation.account_email!==owner.accountEmail.toLowerCase()||
-      String(installation.account_id??'')!==owner.accountId)throw unauthorized();
-  return installation.installation_id;
+export async function currentScheduledDevice(request,owner,deps){
+  const live=await currentScheduledOwner(request,deps);
+  if(live.accountId!==owner.accountId||live.accountEmail!==owner.accountEmail||live.installationId!==owner.installationId||live.product!==owner.product)throw unauthorized();
+  return live.installationId;
 }
 export const flowScheduledStore=createFlowScheduledStore({getDb,verifyConnection:async args=>(await import('../services/flowScheduledExecution.js')).resolveFlowScheduledGmailConnection(args)});
 export async function flowScheduledTaskRoutes(fastify,{enabled=()=>config.flowScheduledTasksEnabled,store=flowScheduledStore,ownerFor=currentScheduledOwner,deviceFor=currentScheduledDevice}={}){

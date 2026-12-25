@@ -38,7 +38,7 @@ export function nextOccurrence(schedule,timezone,after=new Date()){
   const day=new Date(Date.UTC(+p.year,+p.month-1,+p.day));
   for(let i=0;i<8;i++){
     const text=dateString(day);
-    if(schedule.kind==='daily'||(schedule.kind==='weekly'&&day.getUTCDay()===schedule.dayOfWeek)){
+    if(schedule.kind==='daily'||(schedule.kind==='weekdays'&&day.getUTCDay()>=1&&day.getUTCDay()<=5)||(schedule.kind==='weekly'&&day.getUTCDay()===schedule.dayOfWeek)){
       const at=utcForLocal(text,schedule.time,timezone);
       if(at>after)return at;
     }
@@ -55,7 +55,7 @@ const SENSITIVE=/\b(?:delete|erase|wipe|destroy|send|forward|reply|purchase|pay|
 // recurrence/date and explicit clock must appear exactly once, at the edges
 // of the action or together before/after it. Accept the same intent in any
 // of the six orderings, never infer omitted clock or recurrence values.
-const SCHEDULE_WHEN = `(?<when>(?:every|each) (?:day|morning|evening|night|${WEEKDAYS.join('|')})|daily|weekly on (?:${WEEKDAYS.join('|')})|on (?:\\d{4}-\\d{2}-\\d{2}|${WEEKDAYS.join('|')})|tomorrow|today)`;
+const SCHEDULE_WHEN = `(?<when>(?:every|each) (?:day|weekday|morning|evening|night|${WEEKDAYS.join('|')})|daily|weekdays|weekly on (?:${WEEKDAYS.join('|')})|on (?:\\d{4}-\\d{2}-\\d{2}|${WEEKDAYS.join('|')})|tomorrow|today)`;
 const SCHEDULE_CLOCK = '(?:at\\s+)?(?<h>\\d{1,2})(?::(?<m>\\d{2}))?\\s*(?<ap>am|pm)?';
 const SCHEDULE_ACTION = '(?<action>.+?)';
 const SCHEDULE_SEPARATOR = '(?:\\s*,\\s*|\\s+)';
@@ -79,7 +79,7 @@ function splitSchedule(clean){
   if(candidates.size>1)throw invalid('Specify one clear task, recurrence and time.');
   if(!candidates.size){
     if(!/\b(?:at\s+\d{1,2}|\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|\d{2}:\d{2}\b)/i.test(text))throw invalid('Specify a time, for example every evening at 8 PM.');
-    throw invalid('Use a daily, weekly weekday, or explicit one-time date with one unambiguous time.');
+    throw invalid('Use a daily, weekdays, weekly weekday, or explicit one-time date with one unambiguous time.');
   }
   const picked=[...candidates.values()][0];
   // A second clock attached to the action is ambiguous: do not treat an
@@ -89,13 +89,21 @@ function splitSchedule(clean){
 }
 export function previewSchedule(instruction, timezone, now=new Date()){
   if(typeof instruction!=='string'||instruction.trim().length<5||instruction.length>500||/[\r\n\x00-\x1f]/.test(instruction))throw invalid('Enter one clear task and schedule.');
-  const clean=instruction.trim().replace(/\s+/g,' '),zone=zoneName(timezone);
-  const {action,when,h,m,ap}=splitSchedule(clean);let hour=Number(h),minute=Number(m??'00');
+  const clean=instruction.trim().replace(/\s+/g,' ');
+  let text=clean.replace(/^(?:please |(?:could|would|can) you )/i,'');
+  const zoneMatches=[...text.matchAll(/(\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{2}:\d{2}))\s+(UTC|[A-Za-z_]+(?:\/[A-Za-z0-9_+\-]+)+)\b/gi)];
+  if(zoneMatches.length>1)throw invalid('Specify one clear timezone.');
+  const explicitZone=zoneMatches[0]?.[2];
+  if(explicitZone){const match=zoneMatches[0];text=text.slice(0,match.index)+match[1]+text.slice(match.index+match[0].length);}
+  const zone=zoneName(explicitZone?.toUpperCase()==='UTC'?'UTC':explicitZone??timezone);
+  const {action:rawAction,when,h,m,ap}=splitSchedule(text),action=rawAction.replace(/^(?:please |(?:could|would|can) you )/i,'').replace(/^schedule (?:a )?reminder to /i,'remind me to ');let hour=Number(h),minute=Number(m??'00');
   if(minute>59||(ap&&(hour<1||hour>12))||(!ap&&(hour>23||h.length!==2||!m)))throw invalid('Use an unambiguous time such as 8 PM or 20:00.');
   if(ap)hour=hour%12+(ap==='pm'?12:0);
   const time=PAD(hour)+':'+PAD(minute);
   let schedule;
-  if(/^(daily|every (?:day|morning|evening|night))$/.test(when)){
+  if(/^(weekdays|every weekday)$/.test(when)){
+    schedule={kind:'weekdays',time};
+  }else if(/^(daily|every (?:day|morning|evening|night))$/.test(when)){
     if((when.endsWith('morning')&&hour>=12)||(when.endsWith('evening')&&(hour<17||hour>23))||(when.endsWith('night')&&hour>=6&&hour<20))throw invalid('The time conflicts with the requested part of day.');
     schedule={kind:'daily',time};
   }else if(when.startsWith('on ')&&WEEKDAYS.includes(when.slice(3))){
@@ -121,7 +129,7 @@ export function previewSchedule(instruction, timezone, now=new Date()){
   const additional=matchAdditionalRead(readAction);
   if(/^(?:check|review|look for|find|summari[sz]e|check and summari[sz]e) (?:my )?(?:job application emails?|job application (?:email )?(?:updates|replies)|(?:gmail|emails?) (?:for|about) job applications?(?: emails?)?)$/i.test(readAction)){
     scope={...EMAIL_SCOPE};title='Check job application emails';
-  }else if(/^(?:check|find|summari[sz]e|review|show me) (?:today['’]s )?(?:(?:india|indian) news|news (?:from|in|about) india)$/i.test(readAction)){
+  }else if(/^(?:check|find|summari[sz]e|review|show me) (?:today['â€™]s )?(?:(?:india|indian) news|news (?:from|in|about) india)$/i.test(readAction)){
     scope={...NEWS_SCOPE};title='India daily news';
   }else if(additional){
     ({scope,title}=additional);
