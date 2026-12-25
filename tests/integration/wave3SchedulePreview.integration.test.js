@@ -18,7 +18,8 @@ describe.skipIf(!local)('Wave3 durable exact schedule preview and dispatch with 
   try{
    const p=(await call('a','/preview',payload)).json().preview;expect(p.id).toBeTruthy();expect(p.digest).toMatch(/^[a-f0-9]{64}$/);
    const confirm={previewId:p.id,previewDigest:p.digest,confirmed:true,clientRequestId:'req-1'};
-   expect((await call('a','',{...payload,confirmed:true,clientRequestId:'legacy'})).statusCode).toBe(400);
+   const legacy=await call('a','',{...payload,confirmed:true,clientRequestId:'legacy'});expect(legacy.statusCode).toBe(409);expect(legacy.json().code).toBe('TASK_PREVIEW_UPGRADE_REQUIRED');
+   expect(await db.collection('flow_scheduled_tasks').countDocuments({})).toBe(0);expect((await db.collection('flow_scheduled_previews').findOne({_id:p.id})).clientRequestId).toBeNull();
    for(const o of ['b','c'])expect((await call(o,'',confirm)).statusCode).toBe(409);
    expect((await call('a','',{...confirm,previewDigest:'a'.repeat(64)})).statusCode).toBe(409);
    const responses=await Promise.all([call('a','',confirm),call('a','',confirm)]);expect(responses.some(r=>r.statusCode===200)).toBe(true);
