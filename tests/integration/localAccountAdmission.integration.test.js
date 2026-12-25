@@ -5,8 +5,8 @@ import Fastify from 'fastify';
 import {randomUUID} from 'node:crypto';
 import {createLocalAccountAdmission} from '../../src/db/localAccountAdmission.js';
 import {keysFor} from '../../src/redis/gatewayReservation.js';
-const mongoUri=process.env.FLOW_TASK_DELETE_TEST_MONGO,redisUri=process.env.FLOW_TASK_DELETE_TEST_REDIS;
-const local=/^mongodb:\/\/127\.0\.0\.1:\d+\/?$/.test(mongoUri??'')&&/^redis:\/\/127\.0\.0\.1:\d+\/?$/.test(redisUri??'');
+const mongoUri=process.env.GATEWAY_TEST_ACTION_MONGO_URL,redisUri=process.env.FLOW_TASK_DELETE_TEST_REDIS;
+const local=/^mongodb:\/\/127\.0\.0\.1:\d+\/\?replicaSet=qa14&directConnection=true$/.test(mongoUri??'')&&/^redis:\/\/127\.0\.0\.1:\d+\/?$/.test(redisUri??'');
 const a={accountId:'a'.repeat(24),installationId:'fixture-a',product:'flow'},b={...a,installationId:'fixture-b'},c={...a,accountId:'c'.repeat(24),installationId:'fixture-c'};
 const policy={account:{requests:10,tokens:20,concurrency:1},domain:{requests:3,tokens:10,concurrency:1},units:{requests:1,tokens:0,concurrency:1},windowSeconds:60,leaseSeconds:20,refundKnownNoDispatch:true};
 const input=(domain='connected_read')=>({domain,requestId:randomUUID(),payloadDigest:'b'.repeat(64),policyVersion:1});
@@ -17,6 +17,9 @@ describe.skipIf(!local)('actual local immutable owner quota, Mongo journal and R
  it('same-account different legacy concurrency keys are isolated; new authority shares cap across installs/domains',async()=>{
    const old=x=>keysFor({accountEmail:'fixture@example.invalid',installationId:x.installationId,product:x.product,reservationId:randomUUID()});expect(old(a).concurrent).not.toBe(old(b).concurrent);
    const revoked=new Set(),principals={a,b,c},options={db,redis,namespace,policies:{connected_read:policy,connected_reviewed_write:policy,scheduled_read:policy},authorizePrincipal:async p=>revoked.has(p.installationId)?null:p};
+   const remoteClient=new MongoClient('mongodb://remote.invalid:27017/?replicaSet=fixture&directConnection=true');
+   expect(createLocalAccountAdmission({...options,db:remoteClient.db(name)})).toBeNull();
+   expect(remoteClient.topology).toBeUndefined();await remoteClient.close();
    const broker=createLocalAccountAdmission(options);expect(broker).not.toBeNull();expect(await broker.initialize()).toBe(true);
    let effects=0;const app=Fastify();
    app.post('/fixture/admit',async(req,reply)=>{const principal=principals[req.headers['x-fixture-principal']];if(!principal)return reply.code(401).send({state:'denied'});return broker.reserve(principal,req.body);});

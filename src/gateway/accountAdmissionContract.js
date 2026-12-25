@@ -9,9 +9,9 @@ export const ACCOUNT_DOMAINS=Object.freeze(['inference','connected_read','connec
 const exact=(o,keys)=>o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).length===keys.length&&keys.every(k=>Object.hasOwn(o,k));
 export const scopeHash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const samePrincipal=(a,b)=>validPrincipal(a)&&validPrincipal(b)&&['accountId','installationId','product'].every(k=>a[k]===b[k]);
-export function validPrincipal(p){return !!p&&ID.test(p.accountId??'')&&INSTALL.test(p.installationId??'')&&LABEL.test(p.product??'');}
+export function validPrincipal(p){return !!p&&typeof p==='object'&&!Array.isArray(p)&&typeof p.accountId==='string'&&typeof p.installationId==='string'&&typeof p.product==='string'&&ID.test(p.accountId)&&INSTALL.test(p.installationId)&&LABEL.test(p.product);}
 export function admissionBinding(principal,input){
- if(!validPrincipal(principal)||!exact(input,['domain','requestId','payloadDigest','policyVersion'])||!ACCOUNT_DOMAINS.includes(input.domain)||!UUID.test(input.requestId??'')||!HASH.test(input.payloadDigest??'')||input.policyVersion!==ACCOUNT_ADMISSION_VERSION)return null;
+ if(!validPrincipal(principal)||!exact(input,['domain','requestId','payloadDigest','policyVersion'])||!ACCOUNT_DOMAINS.includes(input.domain)||!validReceiptId(input.requestId)||typeof input.payloadDigest!=='string'||!HASH.test(input.payloadDigest)||input.policyVersion!==ACCOUNT_ADMISSION_VERSION)return null;
  return Object.freeze({accountId:principal.accountId,installationId:principal.installationId,product:principal.product,domain:input.domain,requestId:input.requestId.toLowerCase(),payloadDigest:input.payloadDigest,policyVersion:input.policyVersion});
 }
 export function boundRequestKey(binding){return scopeHash([binding.accountId,binding.domain,binding.requestId]);}
