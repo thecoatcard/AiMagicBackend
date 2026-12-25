@@ -39,13 +39,13 @@ describe('startup readiness gate', () => {
     const guarded = () => app.inject({ method: 'GET', url: '/v1/readiness-test' });
     const unready = await probe();
     expect(unready.statusCode).toBe(503);
-    expect(unready.json()).toEqual({ status: 'unavailable' });
+    expect(unready.json()).toEqual({ status: 'unavailable',release_identity:{status:'unverified'} });
     expect(unready.headers['cache-control']).toBe('no-store');
     expect((await liveness()).statusCode).toBe(200);
     expect((await guarded()).statusCode).toBe(503);
 
     ready = true;
-    expect((await probe()).json()).toEqual({ status: 'ready' });
+    expect((await probe()).json()).toEqual({ status: 'ready',release_identity:{status:'unverified'} });
     expect((await probe()).statusCode).toBe(200);
     expect((await guarded()).statusCode).toBe(200);
 

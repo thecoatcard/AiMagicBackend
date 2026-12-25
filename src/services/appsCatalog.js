@@ -211,7 +211,7 @@ export function createAppsCatalogReader({sharedCache=defaultShared,now=()=>Date.
       catch(error){failures.set(repo,error?.message??String(error));return [repo,null];}
     })));
     return APPS.map(({asset,repo,...app})=>{
-      const snapshot=loaded.get(repo),versions=(snapshot?.data.items.find(x=>x.id===app.id)?.versions??[]).map(v=>({...v})).sort((a,b)=>cmp(a.version,b.version));
+      const snapshot=loaded.get(repo),versions=(snapshot?.data.items.find(x=>x.id===app.id)?.versions??[]).map(v=>({...v,signature:'unverified'})).sort((a,b)=>cmp(a.version,b.version));
       return {...app,repo,latest:versions[0]?.version??null,versions,
         available:snapshot!==null,history_complete:snapshot?.data.historyComplete===true,
         stale:snapshot?.stale===true,observed_at:snapshot?new Date(snapshot.observedAt).toISOString():null,

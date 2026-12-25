@@ -60,7 +60,7 @@ describe('listApps', () => {
     }) });
     const byId = Object.fromEntries(items.map((a) => [a.id, a]));
     expect(byId['flow-dictation-desktop'].versions.map((v) => v.version)).toEqual(['0.0.27', '0.0.26', '0.0.10']);
-    expect(byId['flow-dictation-android'].versions).toHaveLength(1); // same APK on two releases appears once
+    expect(byId['flow-dictation-android'].versions).toHaveLength(1);expect(byId['flow-dictation-android'].versions[0].signature).toBe('unverified'); // same APK on two releases appears once
     expect(byId['flow-dictation-android'].versions[0].sha256_url).toBe('https://github.com/thecoatcard/flow-dictation/releases/download/v0.1.31/Flow-Android-0.1.24.apk.sha256');
     expect(byId['aimagic-flow'].latest).toBe('1.0.1');
     expect(byId['interview-copilot']).toMatchObject({ versions: [], latest: null, available: true });

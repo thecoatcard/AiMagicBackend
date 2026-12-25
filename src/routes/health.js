@@ -1,3 +1,4 @@
+import {projectReleaseIdentity} from '../release/releaseIdentity.js';
 import { getRedis } from '../redis/client.js';
 import { getDb } from '../db/client.js';
 import { config } from '../config.js';
@@ -43,7 +44,7 @@ function sharedHealthProbe(probe, timeoutMs) {
 }
 
 export async function healthRoutes(fastify, { isReady = () => true, probeTimeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
-  dependencyShadow = config.gatewayDecisionShadowEnabled ? dependencyIsolationShadow : null } = {}) {
+  dependencyShadow = config.gatewayDecisionShadowEnabled ? dependencyIsolationShadow : null, releaseIdentity } = {}) {
   fastify.get('/health', async () => {
     return { status: 'ok' };
   });
@@ -62,9 +63,9 @@ export async function healthRoutes(fastify, { isReady = () => true, probeTimeout
     return { status: healthy ? 'ok' : 'degraded', redis: redisStatus, mongo: mongoStatus };
   });
 
-  fastify.get('/health/ready', async (_request, reply) => {
+  fastify.get('/health/ready', async (request, reply) => {
     const ready = isReady();
     reply.header('Cache-Control', 'no-store').code(ready ? 200 : 503);
-    return { status: ready ? 'ready' : 'unavailable' };
+    return { status: ready ? 'ready' : 'unavailable', release_identity:projectReleaseIdentity(releaseIdentity,request) };
   });
 }
