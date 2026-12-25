@@ -91,6 +91,12 @@ export async function createProjectVerifierConnectionCapability({db,client,trust
  const dbClient=db.client,dbOptions=dbClient?.options;
  if(dbOptions?.directConnection!==true||dbOptions.srvHost||!Array.isArray(dbOptions.hosts)||dbOptions.hosts.length!==1||dbOptions.hosts[0].host!=='127.0.0.1')return null;
  try{const hello=await dbClient.db('admin').command({hello:1});if(hello.isWritablePrimary!==true||typeof hello.setName!=='string'||!Array.isArray(hello.hosts)||hello.hosts.length!==1||hello.hosts[0]!=='127.0.0.1:'+dbOptions.hosts[0].port)return null;}catch{return null;}
+ // Namespace naming alone does not establish fixture ownership. Require the
+ // exact independently provisioned majority marker before indexes or SDK.
+ try{const marker=await db.collection('fixture_marker').findOne({_id:db.databaseName,purpose:'synthetic-project-verifier'},READ);
+  if(!exact(marker,['_id','purpose'])||marker._id!==db.databaseName||marker.purpose!=='synthetic-project-verifier')return null;
+ }catch{return null;}
+ if(!trust.isCurrent())return null;
  const d=trust.descriptor,attempts=db.collection('project_verifier_attempts'),callbacks=db.collection('project_verifier_callbacks');
  if(![attempts,callbacks].every(c=>typeof c.createIndex==='function'&&typeof c.findOne==='function'&&typeof c.updateOne==='function'&&typeof c.insertOne==='function'))return null;
  try{
@@ -181,7 +187,9 @@ export async function createProjectVerifierConnectionCapability({db,client,trust
   const doc=await findSetup(handle);if(!active(doc)||doc.state!=='prepared')return deny();
   const b=await browserFor(request,'setup-get',doc,undefined,handle);if(!b)return deny();
   const nonce=token(),next=await transition(doc,'setup_bound',{browserSessionRef:hmac('browser',b.browserSessionRef),setupNonceHash:hmac('setup-nonce',nonce)});
-  return next?{state:'setup_bound',toolkit:doc.toolkit,nonce,csrf:b.csrfToken}:deny();
+  if(!next)return deny();
+  const latest=await browserFor(request,'setup-get',next,undefined,handle);
+  return active(next)&&sameBrowser(next,latest)&&latest.csrfToken===b.csrfToken?{state:'setup_bound',toolkit:doc.toolkit,nonce,csrf:b.csrfToken}:deny();
  }
  async function setupPost(request,handle,{nonce,csrf}={}){
   const doc=await findSetup(handle);if(!active(doc)||doc.state!=='setup_bound'||!tokenValid(nonce)||!tokenValid(csrf)||doc.setupNonceHash!==hmac('setup-nonce',nonce))return deny();
@@ -241,7 +249,9 @@ export async function createProjectVerifierConnectionCapability({db,client,trust
   const doc=await callbackTarget(request);if(!active(doc)||doc.state!=='link_issued'||!safeId(doc.expectedAccountId))return deny();
   const b=await browserFor(request,'callback-get',doc);if(!sameBrowser(doc,b))return deny();
   const nonce=token(),next=await transition(doc,'callback_bound',{callbackHandleHash:row.handleHash,callbackNonceHash:hmac('callback-nonce',nonce)});
-  return next?{state:'callback_bound',toolkit:doc.toolkit,nonce,csrf:b.csrfToken}:deny();
+  if(!next)return deny();
+  const latest=await browserFor(request,'callback-get',next);
+  return active(next)&&row.expiresAtMs>now()&&sameBrowser(next,latest)&&latest.csrfToken===b.csrfToken?{state:'callback_bound',toolkit:doc.toolkit,nonce,csrf:b.csrfToken}:deny();
  }
  async function confirm(request,handle,{nonce,csrf}={}){
   if(!tokenValid(nonce)||!tokenValid(csrf))return deny();
@@ -275,7 +285,10 @@ export async function createProjectVerifierConnectionCapability({db,client,trust
    const proofDeadline=await attest(intent,'after-redeem',proofAgain.proof.connectionRevision,profile);
    if(!proofDeadline||!sameBrowser(intent,await browserFor(request,'callback-post',intent,csrf))||!active(intent)||now()>=proofDeadline)return unknown();
    const verified=await transition(intent,'verified_active',{verifiedConnectionRevision:final.proof.connectionRevision,verifiedProfile:profile,unresolved:false});
-   return verified?visible(verified):unknown();
+   // Acknowledged durable verification is not permission to disclose to a
+   // stale browser. Recheck exact native/browser authority after the awaited
+   // commit, and the original signed deadline immediately before response.
+   return verified&&sameBrowser(verified,await browserFor(request,'callback-post',verified,csrf))&&active(verified)&&now()<proofDeadline?visible(verified):unknown();
   }catch{return unknown();}
  }
  async function status({principal,attemptId}={}){

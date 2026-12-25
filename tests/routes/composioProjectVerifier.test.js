@@ -46,7 +46,7 @@ describe.skipIf(!uri)('actual local HTTPS Fastify and majority Mongo verifier',(
   await mongo?.close();
   if(tmp&&tmp.startsWith(join(tmpdir(),'flow-project-verifier-')))rmSync(tmp,{recursive:true,force:true});
  });
- async function fixture({wrongReceipt=false,failComplete=false,wrongAuthConfig=false,denyPolicy=false,denyBeforeLink=false,expireAtRedeem=false,wrongProfileSchema=false,wrongProfileOutput=false,late=false}={}){
+ async function fixture({wrongReceipt=false,failComplete=false,wrongAuthConfig=false,denyPolicy=false,denyBeforeLink=false,expireAtRedeem=false,wrongProfileSchema=false,wrongProfileOutput=false,late=false,dbOverride,expectCapabilityDenied=false,revokeAfterState}={}){
   const signer=keys(),providerSigner=keys(),authority=keys(),projectId='project_'+randomBytes(6).toString('hex');
   const inputSchema={type:'object',properties:{},required:[],additionalProperties:false},outputSchema={type:'object',properties:{accountLabel:{type:'string'}},required:['accountLabel'],additionalProperties:false};
   const canonical=x=>Array.isArray(x)?x.map(canonical):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonical(x[k])])):x;
@@ -83,10 +83,15 @@ describe.skipIf(!uri)('actual local HTTPS Fastify and majority Mongo verifier',(
     return {connectedAccountId:wrongReceipt?'wrong_account':s.id,toolkitSlug:s.toolkit};
    }}};
   let redeemProofs=0;const authBrowser=async(req,{principal,csrf,phase,setupHandle,attemptId})=>{expect(principal).toBeTruthy();expect(attemptId).toBeTruthy();if(phase.startsWith('setup'))expect(setupHandle).toMatch(/^[A-Za-z0-9_-]{43}$/);if(expireAtRedeem&&phase==='callback-post'&&redeemProofs===2){clock+=10001;redeemProofs++;}const found=browser.get(req.headers.cookie?.split(';').map(x=>x.trim()).find(x=>x.startsWith('fixture='))?.slice(8));return found&&(!principal||principal.owner===found.principal.owner)&&(!csrf||csrf===found.csrfToken)&&active.get(found.principal.owner)?structuredClone(found):null;};
-  const capability=await createProjectVerifierConnectionCapability({db,client:sdk,trust,now:()=>clock,reauthorizeInstallation:async p=>active.get(p.owner)?structuredClone(p):null,authorizeBrowser:authBrowser,verifyProjectPolicy:async scope=>{
+  const storage=dbOverride??(revokeAfterState?{client:db.client,databaseName:db.databaseName,collection(name){
+   const actual=db.collection(name);if(name!=='project_verifier_attempts')return actual;
+   return new Proxy(actual,{get(target,key){if(key==='updateOne')return async(...args)=>{const receipt=await target.updateOne(...args);if(receipt.matchedCount===1&&args[1]?.$set?.state===revokeAfterState)active.set(a.owner,false);return receipt;};const value=target[key];return typeof value==='function'?value.bind(target):value;}});
+  }}:db);
+  const capability=await createProjectVerifierConnectionCapability({db:storage,client:sdk,trust,now:()=>clock,reauthorizeInstallation:async p=>active.get(p.owner)?structuredClone(p):null,authorizeBrowser:authBrowser,verifyProjectPolicy:async scope=>{
    counts.attest++;const claim={...scope,issuedAtMs:clock-1,expiresAtMs:clock+10000};if(denyPolicy&&scope.purpose==='after-redeem'||denyBeforeLink&&scope.purpose==='before-link')claim.policyDigest=sha('bad');if(scope.purpose==='before-redeem')redeemProofs++;
    return {claim,signature:signed(providerSigner,'aimagic-project-verifier/local-v1/provider',[...Object.values(claim)],)};
   }});
+  if(expectCapabilityDenied)return {capability,counts};
   expect(capability).toBeTruthy();
   let logs='';const sink=new Writable({write(chunk,_enc,done){logs+=chunk.toString();done();}});
   const cookies=new Map();const app=Fastify({https:cert,disableRequestLogging:true,logger:{level:'info',stream:sink}});
@@ -140,6 +145,37 @@ describe.skipIf(!uri)('actual local HTTPS Fastify and majority Mongo verifier',(
     const again=await f.cbPost(st,form);expect(again.status).not.toBe(200);expect(f.counts.redeem).toBe(1);
     const doc=await db.collection('project_verifier_attempts').findOne({projectId:f.projectId});expect(doc.unresolved).toBe(true);expect(doc.state).not.toBe('verified_active');
     expect((await f.start(f.a,'github')).json().state).toBe('busy');
+   }finally{await f.app.close();}
+  },20000);
+ }
+ it('requires exact majority synthetic namespace marker before indexes or SDK',async()=>{
+  const name='aimagic_verifier_fixture_'+randomBytes(14).toString('hex'),missing=mongo.db(name);
+  try{
+   const absent=await fixture({dbOverride:missing,expectCapabilityDenied:true});expect(absent.capability).toBeNull();expect(absent.counts.link+absent.counts.redeem+absent.counts.profile).toBe(0);
+   expect(await missing.listCollections().toArray()).toEqual([]);
+   await missing.collection('fixture_marker').insertOne({_id:name,purpose:'synthetic-project-verifier-negative'});
+   const wrong=await fixture({dbOverride:missing,expectCapabilityDenied:true});expect(wrong.capability).toBeNull();expect(wrong.counts.link+wrong.counts.redeem+wrong.counts.profile).toBe(0);
+   expect((await missing.listCollections().toArray()).map(row=>row.name)).toEqual(['fixture_marker']);
+  }finally{
+   // This name was allocated randomly by this exact test. If a red witness
+   // created indexes before marker check, mark only our own known namespace.
+   const collections=(await missing.listCollections().toArray()).map(x=>x.name);
+   if(collections.length&&collections.every(x=>['fixture_marker','project_verifier_attempts','project_verifier_callbacks'].includes(x))&&!await missing.collection('fixture_marker').findOne({_id:name}))await missing.collection('fixture_marker').insertOne({_id:name,purpose:'synthetic-project-verifier-negative'});
+   if(await missing.collection('fixture_marker').findOne({_id:name,purpose:'synthetic-project-verifier-negative'}))await missing.dropDatabase();
+  }
+ });
+ for(const state of ['setup_bound','callback_bound','verified_active']){
+  it('suppresses stale '+state+' response after actual majority CAS commit',async()=>{
+   const f=await fixture({revokeAfterState:state});try{
+    const start=await f.start(),setup=await f.getSetup(start);
+    if(state==='setup_bound'){expect(setup.status).toBe(403);expect(setup.body).not.toContain('name="nonce"');expect(f.counts.link).toBe(0);}
+    else{
+     expect(setup.status).toBe(200);expect((await f.postSetup(start,setup)).status).toBe(303);
+     const staged=await f.stage(),form=await f.cbGet(staged);
+     if(state==='callback_bound'){expect(form.status).toBe(403);expect(form.body).not.toContain('name="csrf"');expect(f.counts.redeem).toBe(0);}
+     else{expect(form.status).toBe(200);const result=await f.cbPost(staged,form);expect(result.status).toBe(409);expect(result.body).not.toContain('Connection verified');expect(f.counts.redeem).toBe(1);expect((await f.request('GET',BASE+'/status/'+start.json().attemptId,{principal:f.a})).json().state).toBe('unavailable');}
+    }
+    expect((await db.collection('project_verifier_attempts').findOne({projectId:f.projectId})).state).toBe(state);
    }finally{await f.app.close();}
   },20000);
  }
