@@ -16,6 +16,8 @@ import { analyticsRoutes } from '../../src/routes/analytics.js';
 let app;
 let gatewayAggregate;
 let requestsAggregate;
+let activeUser;
+let validateUsageIdentity;
 
 beforeEach(async () => {
   vi.clearAllMocks();
@@ -34,11 +36,14 @@ beforeEach(async () => {
   vi.mocked(getDailyUsage).mockResolvedValue({ used: 7, reset_in_seconds: 3600 });
   vi.mocked(getPlanDailyLimit).mockResolvedValue(25);
 
+  activeUser = { email: 'user@example.com', role: 'user', accountId: 'a'.repeat(24), installationId: 'fixture-install', product: 'web', sessionVersion: 'v2' };
+  validateUsageIdentity = vi.fn(async () => ({ valid: true, ...activeUser, verifiedAccountId: activeUser.accountId }));
   app = Fastify();
   app.addHook('onRequest', async request => {
-    request.user = { email: 'user@example.com', role: 'user' };
+    request.user = activeUser;
+    request.headers.authorization = 'Bearer fixture-token';
   });
-  await app.register(analyticsRoutes);
+  await app.register(analyticsRoutes,{validateUsageIdentity});
 });
 
 afterEach(async () => { await app?.close(); });
@@ -155,7 +160,7 @@ describe('GET /v1/usage/services', () => {
     }));
     legacy.push({ ...legacy[1], user_email: 'other@example.com' },
       { ...legacy[1], created_at: new Date(Date.now() - 40 * 86_400_000) });
-    const base = { account_email: 'user@example.com', product: 'flow', operation: 'flow_live', occurred_at: at };
+    const base = { account_email: 'user@example.com', account_id:'a'.repeat(24), usage_scope_version:1, product: 'flow', operation: 'flow_live', occurred_at: at };
     const gateway = [
       { ...base, request_id: 'retried', status: 'FAILED', retry_planned: true, usage: { source: 'observed', total_tokens: 2 } },
       { ...base, request_id: 'retried', status: 'SUCCEEDED', usage: { source: 'observed', total_tokens: 3 } },
@@ -179,7 +184,7 @@ describe('GET /v1/usage/services', () => {
   it('separates last-24h logical outcomes from their attempts and tokens across the cutoff', async () => {
     const now = Date.parse('2026-11-30T15:10:00.000Z');
     const cutoff = now - 24 * 60 * 60 * 1000;
-    const base = { account_email: 'user@example.com', product: 'flow', operation: 'flow_live' };
+    const base = { account_email: 'user@example.com', account_id:'a'.repeat(24), usage_scope_version:1, product: 'flow', operation: 'flow_live' };
     const attempt = (request_id, at, status, source, total_tokens, other = {}) => ({
       ...base, request_id, occurred_at: new Date(at), status, usage: { source, total_tokens }, ...other,
     });
@@ -192,7 +197,7 @@ describe('GET /v1/usage/services', () => {
       attempt('pending', now - 1, 'FAILED', 'estimated', 3, { retry_planned: true }),
       attempt('exact-upper-bound', now, 'SUCCEEDED', 'observed', 500),
       attempt('later-than-upper-bound', now + 1, 'SUCCEEDED', 'observed', 600),
-      attempt('foreign', now - 1, 'SUCCEEDED', 'observed', 900, { account_email: 'other@example.com' }),
+      attempt('foreign', now - 1, 'SUCCEEDED', 'observed', 900, { account_email: 'user@example.com', account_id:'b'.repeat(24) }),
     ];
     const log = (at, status, totalTokenCount, user_email = 'user@example.com') => ({
       created_at: new Date(at), user_email, status, usage_metadata: { totalTokenCount },
@@ -243,7 +248,7 @@ describe('GET /v1/usage/services', () => {
     const now = Date.now();
     const events = counts.flatMap(([operation, windowCount, todayCount]) =>
       Array.from({ length: windowCount }, (_, i) => ({
-        request_id: operation + '-' + i, operation, product: 'flow', account_email: 'user@example.com',
+        request_id: operation + '-' + i, operation, product: 'flow', account_email: 'user@example.com', account_id:'a'.repeat(24), usage_scope_version:1,
         occurred_at: new Date(now - (i < todayCount ? 3_600_000 : 172_800_000)),
         status: 'SUCCEEDED',
       })));
@@ -354,11 +359,11 @@ describe('GET /v1/usage/services', () => {
 
   it('merges real Coatcard-code usage into one friendly row without overriding its caps or other services', async () => {
     const at = new Date(Date.now() - 1_000);
-    const base = { account_email: 'user@example.com', product: 'coatcard', operation: 'coatcard_ask', occurred_at: at };
+    const base = { account_email: 'user@example.com', account_id:'a'.repeat(24), usage_scope_version:1, product: 'coatcard', operation: 'coatcard_ask', occurred_at: at };
     const events = [
       { ...base, request_id: 'retry', status: 'FAILED', retry_planned: true, usage: { source: 'observed', total_tokens: 2 } },
       { ...base, request_id: 'retry', status: 'SUCCEEDED', usage: { source: 'observed', total_tokens: 5 } },
-      { ...base, request_id: 'another-account', account_email: 'other@example.com', status: 'SUCCEEDED' },
+      { ...base, request_id: 'another-account', account_email: 'user@example.com', account_id:'b'.repeat(24), status: 'SUCCEEDED' },
     ];
     gatewayAggregate.mockImplementationOnce(pipeline => ({ toArray: async () => aggregate(events, pipeline) }));
     const response = await app.inject('/v1/usage/services');
@@ -376,6 +381,20 @@ describe('GET /v1/usage/services', () => {
       .toEqual({ min_requests: 120, max_requests: 600, tokens: 400000 });
   });
 
+  it('does not read modern gateway events for an unbound legacy session', async () => {
+    activeUser = {email:'user@example.com',role:'user',sessionVersion:'v1'};
+    const response=await app.inject('/v1/usage/services');
+    expect(response.statusCode).toBe(200);
+    expect(gatewayAggregate).not.toHaveBeenCalled();
+    expect(response.json()).toMatchObject({gateway_coverage:'unavailable',totals_coverage:'legacy-only'});
+    expect(response.json().services.find(s=>s.service==='flow')).toMatchObject({requests_window:null,observed_tokens:null,today:null});
+  });
+  it('suppresses gateway events if immutable identity changes before projection', async () => {
+    validateUsageIdentity.mockResolvedValueOnce({valid:true,...activeUser,verifiedAccountId:activeUser.accountId}).mockResolvedValueOnce({valid:false});
+    const response=await app.inject('/v1/usage/services');
+    expect(response.statusCode).toBe(401);
+    expect(response.json().code).toBe('IDENTITY_REAUTH_REQUIRED');
+  });
   it('returns 503 when database is unavailable', async () => {
     vi.mocked(getDb).mockRejectedValueOnce(new Error('mongo down'));
     const response = await app.inject({ method: 'GET', url: '/v1/usage/services' });

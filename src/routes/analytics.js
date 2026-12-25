@@ -1,3 +1,4 @@
+import {verifiedUsagePrincipal} from '../auth/usageIdentity.js';
 import { groupGatewayRequests, gatewayRequestTotals, gatewayTodayTotals, gatewayTokenTotals } from '../db/gatewayUsageAggregation.js';
 import { getDb } from '../db/client.js';
 import { LEGACY_REQUEST_OPERATIONS } from '../db/legacyRequestOperations.js';
@@ -81,7 +82,7 @@ function policyCeilingForProduct(product, overrides) {
   };
 }
 
-export async function analyticsRoutes(fastify) {
+export async function analyticsRoutes(fastify,{validateUsageIdentity}={}) {
   // GET /v1/logs — paginated request log
   // Users see only their own requests; admins see all.
   fastify.get('/v1/logs', {
@@ -510,7 +511,8 @@ export async function analyticsRoutes(fastify) {
 
     const days = request.query?.days ?? 30;
     const email = request.user.email;
-    const normalizedEmail = email.toLowerCase();
+    const gatewayPrincipal=await verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null);
+    const gatewayCoverage=gatewayPrincipal?'bound-receipts-only':'unavailable';
     const isPrivileged = request.user.role === 'admin' || request.user.role === 'owner';
     const now = Date.now();
     const windowSince = new Date(now - days * 24 * 60 * 60 * 1000);
@@ -531,8 +533,8 @@ export async function analyticsRoutes(fastify) {
       usage = await Promise.all([
         isPrivileged ? null : request.accountQuota ?? getUser(email).catch(() => null),
         isPrivileged ? Promise.resolve({ used: 0, reset_in_seconds: null }) : getDailyUsage(email).catch(() => ({ used: 0, reset_in_seconds: null })),
-        db.collection('gateway_usage_events').aggregate([
-          { $match: { account_email: normalizedEmail, occurred_at: { $gte: windowSince, $lt: windowUntil } } },
+        gatewayPrincipal?db.collection('gateway_usage_events').aggregate([
+          { $match: { account_id:gatewayPrincipal.accountId,usage_scope_version:1,occurred_at: { $gte: windowSince, $lt: windowUntil } } },
           ...groupGatewayRequests({ attemptsSince: todaySince }),
           {
             $group: {
@@ -545,7 +547,7 @@ export async function analyticsRoutes(fastify) {
               last_used: { $max: '$occurred_at' },
             },
           },
-        ], { maxTimeMS: 3000 }).toArray(),
+        ], { maxTimeMS: 3000,readConcern:{level:'majority'},readPreference:'primary' }).toArray():Promise.resolve([]),
         db.collection('requests').aggregate([
           { $match: { user_email: email, created_at: { $gte: windowSince, $lt: windowUntil } } },
           {
@@ -573,6 +575,7 @@ export async function analyticsRoutes(fastify) {
       return reply.code(503).send({ error: 'Database unavailable', code: 'DB_UNAVAILABLE' });
     }
     const [user, dailyUsage, gatewayRows, legacyRows, tokenOverrides, sharedHourly] = usage;
+    if(gatewayPrincipal){const current=await verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null);if(!current||current.accountId!==gatewayPrincipal.accountId||current.installationId!==gatewayPrincipal.installationId)return reply.code(401).send({code:'IDENTITY_REAUTH_REQUIRED',error:'Usage identity changed'});}
 
     const plan = isPrivileged ? request.user.role : (user?.plan ?? 'free');
     const dailyLimit = isPrivileged ? null : (user?.limits?.max_requests_per_day ?? await getPlanDailyLimit(plan).catch(() => null));
@@ -693,11 +696,14 @@ export async function analyticsRoutes(fastify) {
       return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
     });
 
-    const totalToday = services.reduce((sum, s) => sum + s.requests_today, 0);
-    const totalWindow = services.reduce((sum, s) => sum + s.requests_window, 0);
+    if(!gatewayPrincipal)for(const svc of services)if(svc.quota_scope==='gateway_hourly'){for(const key of ['requests_today','requests_last_hour','requests_window','attempts','succeeded','failed','cancelled','unresolved','observed_tokens','estimated_tokens'])svc[key]=null;svc.today=null;}
+    const totalToday = services.reduce((sum, s) => sum + (s.requests_today??0), 0);
+    const totalWindow = services.reduce((sum, s) => sum + (s.requests_window??0), 0);
 
     return {
       days,
+      gateway_coverage:gatewayCoverage,
+      totals_coverage:gatewayPrincipal?'bound-gateway-and-legacy-only':'legacy-only',
       daily_used: dailyUsage.used ?? 0,
       daily_limit: dailyLimit,
       total_requests_today: totalToday,

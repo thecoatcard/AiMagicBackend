@@ -90,6 +90,7 @@ export function createLiveDurability(overrides = {}) {
     const { status, admission } = await deps.createOrGetAdmission({
       accountEmail: user.email, installationId: user.installationId, product: user.product,
       operation, idempotencyKey, payload: { live: true, model, tools },
+      ...(user.usageAccountId&&{usageAccountId:user.usageAccountId}),
     });
     const requestId = admission.request_id;
     if (status === 'replayed') return { status, requestId, state: admission.state };
@@ -174,6 +175,7 @@ export function createLiveDurability(overrides = {}) {
         handle = {
           sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: credentialLease.credentialId,
           accountEmail: admission.account_email, installationId: admission.installation_id,
+          ...(admission.usage_scope_version===1&&{usageAccountId:admission.usage_account_id}),
           product: admission.product, operation, model, tools, limits, ...report,
           ...(prepared.providerModel && { providerModel: prepared.providerModel }),
           reservationLease, credentialLease,
@@ -187,6 +189,7 @@ export function createLiveDurability(overrides = {}) {
         handle = {
           sessionId: requestId, requestId, attemptId: attempt.attempt_id, credentialId: credentialLease.credentialId,
           accountEmail: admission.account_email, installationId: admission.installation_id,
+          ...(admission.usage_scope_version===1&&{usageAccountId:admission.usage_account_id}),
           product: admission.product, operation, model, tools, limits, ...report,
           ...(prepared.providerModel && { providerModel: prepared.providerModel }),
           reservationLease, credentialLease,
@@ -229,6 +232,7 @@ export function createLiveDurability(overrides = {}) {
       const event = Object.freeze({
         attemptId: handle.attemptId, requestId: handle.requestId, credentialId: handle.credentialId,
         accountEmail: handle.accountEmail, product: handle.product, operation: handle.operation,
+        ...(handle.usageAccountId&&{accountId:handle.usageAccountId,installationId:handle.installationId,domain:'inference'}),
         status, latencyMs, retries: 0, usage: usage == null ? null : Object.freeze({ ...usage }),
         ...(handle.reportedAppVersion && { reportedAppVersion: handle.reportedAppVersion }),
       });
@@ -237,7 +241,7 @@ export function createLiveDurability(overrides = {}) {
     }
     if (entry.event.attemptId !== handle.attemptId || entry.event.requestId !== handle.requestId ||
         entry.event.credentialId !== handle.credentialId || entry.event.accountEmail !== handle.accountEmail ||
-        entry.event.product !== handle.product || entry.event.operation !== handle.operation) {
+        entry.event.product !== handle.product || entry.event.operation !== handle.operation||entry.event.accountId!==handle.usageAccountId||(handle.usageAccountId&&entry.event.installationId!==handle.installationId)) {
       return Promise.reject(new Error('Gateway live handle identity changed'));
     }
     byHandle.set(handle, entry);
@@ -293,6 +297,7 @@ export function createLiveDurability(overrides = {}) {
       const transitioned = await deps.transitionAdmission({ requestId: handle.requestId, from: STATE.DISPATCHING, to: status });
       if (transitioned.status !== 'transitioned' && !await deps.readTerminalMatch('gateway_requests', {
         request_id: handle.requestId, account_email: handle.accountEmail, installation_id: handle.installationId,
+        ...(handle.usageAccountId&&{usage_account_id:handle.usageAccountId,usage_scope_version:1}),
         product: handle.product, operation: handle.operation,
         reservation_lease_token: handle.reservationLease.leaseToken, state: status,
       })) throw new LiveFinalizationConflict('Gateway request state changed');

@@ -493,10 +493,11 @@ describe.skipIf(!mongoUrl || !redisUrl)('gateway execution with disposable Mongo
 
   it('paginates actual usage rows and summarizes only the authenticated account and product', async () => {
     const accountEmail = `usage-${randomUUID()}@example.test`;
+    const accountId=randomUUID().replaceAll('-','').slice(0,24),installationId=randomUUID();
     const credentialId = randomUUID();
     const occurredAt = new Date('2026-01-15T16:00:00Z');
     const add = (usage, scope = {}) => appendGatewayUsageEvent({
-      attemptId: randomUUID(), requestId: randomUUID(), accountEmail, product: 'web',
+      attemptId: randomUUID(), requestId: randomUUID(), accountEmail,accountId,installationId,domain:'inference',product: 'web',
       operation: 'chat_text', credentialId, retries: 0, status: 'SUCCEEDED', occurredAt, usage, ...scope,
     });
     await Promise.all([
@@ -504,13 +505,13 @@ describe.skipIf(!mongoUrl || !redisUrl)('gateway execution with disposable Mongo
       add({ source: 'estimated', inputTokens: 4 }),
       add(null),
       add({ source: 'observed', inputTokens: 999 }, { product: 'flow' }),
-      add({ source: 'observed', inputTokens: 999 }, { accountEmail: 'someone-else@example.test' }),
+      add({ source: 'observed', inputTokens: 999 }, { accountEmail: 'someone-else@example.test',accountId:'b'.repeat(24) }),
     ]);
     const app = Fastify();
     app.addHook('preHandler', async request => {
-      request.user = { email: accountEmail, installationId: randomUUID(), product: 'web', sessionVersion: 'v2' };
+      request.user = {accountId,email: accountEmail, installationId, product: 'web', sessionVersion: 'v2' };request.headers.authorization='Bearer fixture';
     });
-    app.register(gatewayUsageRoutes);
+    app.register(gatewayUsageRoutes,{validateIdentity:async()=>({valid:true,accountId,verifiedAccountId:accountId,email:accountEmail,installationId,product:'web'})});
     try {
       const ids = [];
       let cursor;

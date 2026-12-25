@@ -17,7 +17,7 @@ afterEach(() => app?.close());
 
 it('deduplicates retry attempts in the installed, service and admin usage endpoints', async () => {
   const when = new Date(Date.now() - 60_000);
-  const base = { account_email: 'owner@example.test', product: 'flow', operation: 'flow_live', occurred_at: when };
+  const base = { account_email: 'owner@example.test',account_id:'a'.repeat(24),usage_scope_version:1,product: 'flow', operation: 'flow_live', occurred_at: when };
   const event = (id, status, retry_planned, tokens) => ({
     ...base, request_id: id, status, retry_planned, usage: { source: 'observed', total_tokens: tokens },
   });
@@ -26,7 +26,7 @@ it('deduplicates retry attempts in the installed, service and admin usage endpoi
     event('retried', 'FAILED', true, 3),
     event('failed', 'FAILED', undefined, 2),
     event('pending', 'FAILED', true, 5),
-    { ...event('different-account', 'SUCCEEDED', undefined, 1), account_email: 'someone@example.test' },
+    { ...event('different-account', 'SUCCEEDED', undefined, 1), account_email: 'someone@example.test',account_id:'b'.repeat(24) },
   ];
   getDb.mockResolvedValue({ collection: name => ({
     aggregate: pipe => ({ toArray: async () => aggregate(name === 'gateway_usage_events' ? events : [], pipe) }),
@@ -34,11 +34,11 @@ it('deduplicates retry attempts in the installed, service and admin usage endpoi
   }) });
   app = Fastify();
   app.addHook('onRequest', async request => {
-    request.user = { email: base.account_email, product: 'flow', sessionVersion: 'v2', installationId: 'synthetic', role: 'owner' };
+    request.user = { accountId:base.account_id,email: base.account_email, product: 'flow', sessionVersion: 'v2', installationId: 'synthetic', role: 'owner' };request.headers.authorization='Bearer fixture';
   });
-  app.register(analyticsRoutes);
+  app.register(analyticsRoutes,{validateUsageIdentity:async()=>({valid:true,accountId:base.account_id,verifiedAccountId:base.account_id,email:base.account_email,product:'flow',installationId:'synthetic'})});
   app.register(adminGatewayUsageRoutes);
-  app.register(gatewayUsageRoutes);
+  app.register(gatewayUsageRoutes,{validateIdentity:async()=>({valid:true,accountId:base.account_id,verifiedAccountId:base.account_id,email:base.account_email,product:'flow',installationId:'synthetic'})});
   await app.ready();
 
   const query = new URLSearchParams({ from: new Date(when.getTime() - 1000).toISOString(), to: new Date().toISOString() });

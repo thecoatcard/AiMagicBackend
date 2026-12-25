@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { getDb } from './client.js';
 import { reportedCoatcardAppVersion } from '../gateway/reportedAppVersion.js';
 import { PROVIDER_ATTEMPT_STATES } from './providerAttempts.js';
+import { validAccountId, ACCOUNT_DOMAINS } from '../gateway/accountAdmissionContract.js';
 
 const COLLECTION = 'gateway_usage_events';
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -76,8 +77,11 @@ export function normalizeGatewayUsage(usage) {
 }
 
 // Validate the accounting scope before provider I/O and again when appending.
-export function gatewayUsageScope({ accountEmail, product, operation, credentialId }) {
+export function gatewayUsageScope({ accountEmail, product, operation, credentialId, accountId, installationId, domain }) {
+  const bound=accountId!==undefined||domain!==undefined;
+  if(bound&&(!validAccountId(accountId)||typeof installationId!=='string'||! /^[A-Za-z0-9_-]{1,128}$/.test(installationId)||!ACCOUNT_DOMAINS.includes(domain)))throw new TypeError('Invalid immutable usage receipt scope');
   return {
+    ...(bound&&{account_id:accountId,installation_id:installationId,usage_scope_version:1,domain}),
     account_email: normalizeAccount(accountEmail),
     product: requireLabel(product, 'product'),
     operation: requireLabel(operation, 'operation'),
@@ -188,6 +192,7 @@ export async function ensureGatewayUsageEventIndexes() {
   const collection = (await getDb()).collection(COLLECTION);
   // MongoDB's built-in unique _id index enforces one final event per attempt.
   await collection.createIndex({ account_email: 1, product: 1, occurred_at: -1, _id: -1 });
+  await collection.createIndex({account_id:1,product:1,usage_scope_version:1,occurred_at:-1,_id:-1},{partialFilterExpression:{usage_scope_version:1}});
   // /v1/usage/services matches the date range across all of this account's products.
   await collection.createIndex({ account_email: 1, occurred_at: -1 });
   // The retention index covers all-product date reads; this covers one product.

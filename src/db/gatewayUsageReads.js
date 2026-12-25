@@ -21,12 +21,17 @@ const EVENT_PROJECTION = Object.fromEntries([
 
 export class InvalidGatewayUsageQuery extends Error {}
 
-function scopedFilter({ accountEmail, product }) {
+function legacyDeveloperFilter({ accountEmail, product }) {
   if (typeof accountEmail !== 'string' || accountEmail.length > 320 || !/^[^\s@]+@[^\s@]+$/.test(accountEmail) ||
       typeof product !== 'string' || !LABEL.test(product)) {
     throw new TypeError('Invalid authenticated gateway usage scope');
   }
   return { account_email: accountEmail.toLowerCase(), product };
+}
+
+function scopedFilter({accountId,product}) {
+  if(typeof accountId!=='string'||! /^[a-f0-9]{24}$/.test(accountId)||typeof product!=='string'||!LABEL.test(product))throw new TypeError('Immutable authenticated usage scope required');
+  return {account_id:accountId,product,usage_scope_version:1};
 }
 
 function readDate(value) {
@@ -106,6 +111,7 @@ export async function listGatewayUsageEvents(scope, { limit = '25', cursor } = {
   const page = records.slice(0, size);
   return {
     events: page.map(publicEvent),
+    coverage: 'bound-receipts-only',
     next_cursor: records.length > size ? encodeCursor(page.at(-1)) : null,
   };
 }
@@ -154,6 +160,7 @@ export async function summarizeGatewayUsage(scope, { from, to } = {}) {
   ], READ_OPTIONS).toArray();
   const summary = {
     from: start.toISOString(), to: end.toISOString(),
+    coverage:'bound-receipts-only',
     observed: { event_count: 0, counters: {} },
     estimated: { event_count: 0, counters: {} },
     missing: { event_count: 0 },
@@ -193,7 +200,7 @@ function sumObserved(counter) {
 
 /** Aggregates attributed API requests within a half-open UTC window. */
 export async function summarizeDeveloperUsage(accountEmail, { start, end, keyId }) {
-  const scope = scopedFilter({ accountEmail, product: 'api' });
+  const scope = legacyDeveloperFilter({ accountEmail, product: 'api' });
   const collection = (await getDb()).collection('gateway_usage_events');
   const utcDay = date => ({ $dateToString: { date, format: '%Y-%m-%d', timezone: 'UTC' } });
   const [result] = await collection.aggregate([

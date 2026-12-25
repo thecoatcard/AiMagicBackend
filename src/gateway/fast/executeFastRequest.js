@@ -277,6 +277,7 @@ export async function executeFastRequest({
           job: {
             request_id: admitted.requestId,
             account_email: request.accountEmail.toLowerCase(),
+            ...(request.usageAccountId&&{usage_account_id:request.usageAccountId,usage_scope_version:1}),
             ...(request.apiKeyId && { api_key_id: request.apiKeyId }),
             installation_id: request.installationId,
             product: request.product,

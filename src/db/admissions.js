@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'crypto';
 import { getDb } from './client.js';
 import {RECOVERY_ACCOUNT,validRecoveryProof} from '../gateway/recoveryContract.js';
+import {validAccountId} from '../gateway/accountAdmissionContract.js';
 
 const COLLECTION = 'gateway_requests';
 
@@ -91,8 +92,13 @@ function recoveryBinding(input){
   if(!RECOVERY_ACCOUNT.test(input.recoveryAccountId)||input.product!=='flow'||input.operation!=='flow_chat')throw new TypeError('Invalid recovery binding');
   return {recovery_account_id:input.recoveryAccountId,recovery_version:1};
 }
+function boundUsage(input){
+  if(input.usageAccountId===undefined)return {};
+  if(!validAccountId(input.usageAccountId)||input.recoveryAccountId!==undefined&&input.recoveryAccountId!==input.usageAccountId)throw new TypeError('Invalid verified usage identity');
+  return {usage_account_id:input.usageAccountId,usage_scope_version:1};
+}
 function recoveryMatches(input,record){
-  const b=recoveryBinding(input);return record.recovery_account_id===b.recovery_account_id&&record.recovery_version===b.recovery_version;
+  const b=recoveryBinding(input),u=boundUsage(input);return record.recovery_account_id===b.recovery_account_id&&record.recovery_version===b.recovery_version&&record.usage_account_id===u.usage_account_id&&record.usage_scope_version===u.usage_scope_version;
 }
 function isDuplicateKeyError(error) {
   return error?.code === 11000 || error?.codeName === 'DuplicateKey';
@@ -110,6 +116,7 @@ export async function createOrGetAdmission(input) {
     request_id: randomUUID(),
     ...scope,
     ...recoveryBinding(input),
+    ...boundUsage(input),
     ...(input.apiKeyId && { api_key_id: requireString(input.apiKeyId, 'apiKeyId', 100) }),
     payload_hash: payloadHash,
     state: ADMISSION_STATES.ADMITTED,
@@ -143,7 +150,7 @@ export async function findGatewayAdmissionReplay(input) {
   const scope = identity(input);
   const collection = (await getDb()).collection(COLLECTION);
   const existing = await collection.findOne(scope, {
-    projection: { _id: 0, request_id: 1, payload_hash: 1, state: 1, created_at: 1, recovery_account_id:1,recovery_version:1 },
+    projection: { _id: 0, request_id: 1, payload_hash: 1, state: 1, created_at: 1, recovery_account_id:1,recovery_version:1,usage_account_id:1,usage_scope_version:1 },
     readConcern: { level: 'majority' }, readPreference: 'primary', timeoutMS: 2000,
   });
   if (!existing) return null;
@@ -156,7 +163,7 @@ export async function findGatewayAdmissionReplay(input) {
 
 /** Import a verified, already accepted old fast-path receipt without authorizing dispatch. */
 export async function adoptGatewayFastReceipt(input, receipt) {
-  if(input.recoveryAccountId!==undefined)throw new Error("An unbound legacy receipt cannot be upgraded.");
+  if(input.recoveryAccountId!==undefined||input.usageAccountId!==undefined)throw new Error("An unbound legacy receipt cannot be upgraded.");
   const scope = identity(input);
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(receipt?.requestId ?? '') ||
       !/^[a-f0-9]{64}$/.test(receipt?.payloadHash ?? '') ||

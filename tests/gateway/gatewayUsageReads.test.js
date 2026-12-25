@@ -10,17 +10,17 @@ vi.mock('../../src/db/client.js', () => ({ getDb }));
 import { listGatewayUsageEvents, summarizeGatewayUsage } from '../../src/db/gatewayUsageReads.js';
 import { gatewayUsageRoutes } from '../../src/routes/gatewayUsage.js';
 
-const scope = { accountEmail: 'Owner@example.test', product: 'web' };
-const user = { email: scope.accountEmail, product: scope.product, installationId: randomUUID(), sessionVersion: 'v2' };
+const scope = { accountId:'a'.repeat(24),accountEmail: 'Owner@example.test', product: 'web' };
+const user = { accountId:scope.accountId,email: scope.accountEmail, product: scope.product, installationId: randomUUID(), sessionVersion: 'v2' };
 const timestamp = new Date('2026-11-01T12:00:00.000Z');
 const window = { from: '2026-11-01T00:00:00Z', to: '2026-11-02T00:00:00Z' };
-const lookupScope = { account_email: 'owner@example.test', product: 'web' };
+const lookupScope = { account_id:scope.accountId,usage_scope_version:1,product: 'web' };
 
 function event(id, usage) {
   return {
     _id: `attempt-final:00000000-0000-4000-8000-${String(id).padStart(12, '0')}`,
     request_id: randomUUID(),
-    ...lookupScope,
+    ...lookupScope,account_email:'owner@example.test',installation_id:user.installationId,
     credential_id: 'fixture-private-credential',
     operation: 'chat_text',
     status: 'SUCCEEDED',
@@ -52,8 +52,8 @@ describe('gateway usage HTTP reads', () => {
     aggregate = vi.fn(() => ({ toArray: async () => groups }));
     getDb.mockResolvedValue({ collection: () => ({ find, aggregate }) });
     app = Fastify();
-    app.addHook('preHandler', async request => { request.user = activeUser; });
-    app.register(gatewayUsageRoutes);
+    app.addHook('preHandler', async request => { request.user = activeUser; request.headers.authorization='Bearer synthetic-fixture'; });
+    app.register(gatewayUsageRoutes,{validateIdentity:async()=>({valid:true,...activeUser,verifiedAccountId:activeUser.accountId})});
     await app.ready();
   });
 
@@ -108,7 +108,7 @@ describe('gateway usage HTTP reads', () => {
     const response = await app.inject(`/v1/ai/usage?${new URLSearchParams(window)}`);
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({
-      from: '2026-11-01T00:00:00.000Z', to: '2026-11-02T00:00:00.000Z',
+      from: '2026-11-01T00:00:00.000Z', to: '2026-11-02T00:00:00.000Z',coverage:'bound-receipts-only',
       observed: { event_count: 2, counters: { input_tokens: 0 } },
       estimated: { event_count: 1, counters: { output_tokens: 4 } },
       missing: { event_count: 1 },
@@ -126,7 +126,7 @@ describe('gateway usage HTTP reads', () => {
       event(2, { source: 'estimated', audio_input_bytes: 320, audio_input_duration_ms: 10 }),
       event(3, { source: 'observed', input_tokens: 4 }),
       event(4, null),
-      { ...event(5, { source: 'observed', input_tokens: 3 }), account_email: 'other@example.test' },
+      { ...event(5, { source: 'observed', input_tokens: 3 }), account_email: 'other@example.test',account_id:'b'.repeat(24) },
     ];
     aggregate.mockImplementationOnce(pipeline => ({ toArray: async () => aggregateRows(records, pipeline) }));
     const response = await app.inject('/v1/ai/usage?' + new URLSearchParams(window));
@@ -182,7 +182,7 @@ describe('gateway usage HTTP reads', () => {
       { ...event(1, null), ...dictation, occurred_at: new Date(start) },
       { ...event(2, null), ...dictation, occurred_at: new Date(new Date(end).getTime() - 1) },
       { ...event(3, null), ...dictation, occurred_at: new Date(end) },
-      { ...event(4, null), ...dictation, account_email: 'other@example.test', occurred_at: new Date(start) },
+      { ...event(4, null), ...dictation, account_email: 'other@example.test',account_id:'b'.repeat(24), occurred_at: new Date(start) },
       { ...event(5, null), occurred_at: new Date(start) },
     ];
     aggregate.mockImplementationOnce(pipeline => ({ toArray: async () => aggregateRows(records, pipeline) }));
@@ -192,7 +192,7 @@ describe('gateway usage HTTP reads', () => {
     expect(response.json()).toMatchObject({ from: start, to: end, request_count: 2, attempt_count: 2 });
     expect(aggregate).toHaveBeenCalledTimes(1);
     expect(aggregate.mock.calls[0][0][0]).toEqual({
-      $match: { account_email: 'owner@example.test', product: 'dictation', occurred_at: { $gte: new Date(start), $lt: new Date(end) } },
+      $match: { account_id:scope.accountId,usage_scope_version:1, product: 'dictation', occurred_at: { $gte: new Date(start), $lt: new Date(end) } },
     });
 
     getDb.mockClear();
@@ -253,10 +253,20 @@ describe.skipIf(!mongoUrl)('gateway usage with disposable MongoDB', () => {
       event(1, undefined),
       event(2, { source: 'estimated', input_tokens: 5 }),
       event(3, { source: 'observed', input_tokens: 2 }),
-      { ...event(4, { source: 'observed', input_tokens: 10 }), account_email: 'different@example.test' },
+      { ...event(4, { source: 'observed', input_tokens: 10 }), account_email: 'owner@example.test',account_id:'b'.repeat(24) },
       { ...event(5, { source: 'observed', input_tokens: 10 }), product: 'flow' },
       { ...event(6, { source: 'observed', input_tokens: 10 }), occurred_at: new Date(window.to) },
+      { ...event(7,{source:'observed',input_tokens:999}),account_id:undefined,usage_scope_version:undefined },
     ], { writeConcern: { w: 'majority' }, ignoreUndefined: true });
+    const actual=Fastify();let live={valid:true,...user,verifiedAccountId:user.accountId};
+    actual.addHook('preHandler',async req=>{req.user=user;req.headers.authorization='Bearer fixture';});
+    await actual.register(gatewayUsageRoutes,{validateIdentity:async()=>live});
+    try {
+      const scoped=await actual.inject('/v1/ai/usage?'+new URLSearchParams(window));
+      expect(scoped.statusCode).toBe(200);expect(scoped.json().observed.counters.input_tokens).toBe(2);
+      live={...live,verifiedAccountId:'b'.repeat(24),accountId:'b'.repeat(24)};
+      expect((await actual.inject('/v1/ai/usage/events')).statusCode).toBe(401);
+    }finally{await actual.close();}
     const first = await listGatewayUsageEvents(scope, { limit: '2' });
     const second = await listGatewayUsageEvents(scope, { limit: '2', cursor: first.next_cursor });
     expect([...first.events, ...second.events].map(entry => entry.event_id)).toEqual([6, 3, 2, 1].map(id => event(id)._id));

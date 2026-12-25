@@ -128,6 +128,7 @@ function usageEvent(job, attempt) {
     requestId: job.request_id,
     credentialId: attempt.credential_id,
     accountEmail: job.account_email,
+    ...(job.usage_scope_version===1&&{accountId:job.usage_account_id,installationId:job.installation_id,domain:'inference'}),
     apiKeyId: job.api_key_id,
     product: job.product,
     operation: job.operation,
@@ -176,6 +177,12 @@ export async function persistJobs(jobs, { db, log = console,
   const attemptOps = [];
   const events = new Map();
   for (const job of jobs) {
+    // A queue job cannot invent or upgrade accounting ownership. Bound claims
+    // must already exist with exactly matching immutable durable admission.
+    if(job.usage_account_id!==undefined||job.usage_scope_version!==undefined){
+      const admission=await database.collection('gateway_requests').findOne({request_id:job.request_id,usage_account_id:job.usage_account_id,usage_scope_version:1,account_email:job.account_email,installation_id:job.installation_id,product:job.product,operation:job.operation,idempotency_key:job.idempotency_key,payload_hash:job.payload_hash},{readConcern:{level:'majority'},readPreference:'primary',timeoutMS:3000});
+      if(!admission||job.usage_scope_version!==1)throw new UsageEventConflict();
+    }
     for (const attempt of job.attempts) {
       attemptOps.push(attemptOperation(job, attempt));
       const event = usageEvent(job, attempt);
