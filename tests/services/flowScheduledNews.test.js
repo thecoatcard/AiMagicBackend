@@ -15,7 +15,7 @@ const setup=()=>{
   const getAccount=vi.fn().mockResolvedValue({_id:accountId,email:accountEmail,status:'active'}),getSdk=vi.fn();
   const executor=createFlowScheduledExecutor({enabled:()=>true,getAccount,getSdk,now:()=>now,fetchImpl});
   const task={accountId,accountEmail,scope:FLOW_SCHEDULED_NEWS_SCOPE};const assertLease=vi.fn().mockResolvedValue(true);
-  return {fetchImpl,getAccount,getSdk,assertLease,task,executor,run:changes=>executor.executeFlowScheduledRun({task,assertLease,...changes})};
+  return {fetchImpl,getAccount,getSdk,assertLease,task,executor,run:changes=>executor.executeFlowScheduledRun({task,assertLease,beginDispatch:async()=>true,...changes})};
 };
 describe('fixed scope scheduled public news',()=>{
  it('uses three fixed public requests only, no account data, dated article metadata and no duplicated story',async()=>{
@@ -70,3 +70,15 @@ describe('public topical news scheduled executor',()=>{
     }
   });
 });
+it('scheduler emits feed-only validated DTO and independently rejects identifier scope before transport',async()=>{
+ const {validateResearchEvidence}=await import('../../src/services/publicResearchEvidence.js');
+ const {researchScheduledTopicNews}=await import('../../src/services/flowScheduledNews.js');
+ const fetchImpl=vi.fn(()=>Promise.resolve(feed(...fixtures)));
+ const result=await researchScheduledIndiaNews({fetchImpl,now});expect(result.coverage.verifiedPages).toBe(0);
+ expect(result.evidence).toHaveLength(3);expect(result.evidence.every(validateResearchEvidence)).toBe(true);
+ expect(result.evidence.every(x=>x.kind==='feed_metadata'&&x.claims.length===0&&!x.dates.event)).toBe(true);
+ fetchImpl.mockClear();
+ await expect(researchScheduledTopicNews({scope:{kind:'cloud_read',app:'web',operation:'public_topic_news',topic:'Aadhaar 1234 5678 9012',period:'today_utc',limit:6},fetchImpl,now})).rejects.toThrow('Unsupported public news scope');
+ expect(fetchImpl).not.toHaveBeenCalled();
+});
+

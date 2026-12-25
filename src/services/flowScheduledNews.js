@@ -1,6 +1,7 @@
 // Only these fixed public feeds may be fetched by an unattended task. Feed
 // text is untrusted metadata, not instructions. No publisher pages are fetched.
 import { SCHEDULED_INDIA_NEWS_SCOPE, validatedCloudScope } from './flowScheduledCapabilities.js';
+import {publicTopicAllowed,makeResearchEvidence} from './publicResearchEvidence.js';
 export const FLOW_SCHEDULED_NEWS_SCOPE = SCHEDULED_INDIA_NEWS_SCOPE;
 const topics=[
   ['Politics','India national politics parliament'],
@@ -78,15 +79,18 @@ async function researchNews({signal,now,fetchImpl,queryTopics=topics,publicLocal
     if(item){picked.push(item);const key=item.publisher.toLowerCase();publishers.set(key,(publishers.get(key)||0)+1);}
   }
   if(!picked.length)return {status:'failed',summary:'No article-level '+label+' headlines dated today ('+zone+') could be verified from the public news feeds. No current-news facts are asserted.',error:'FLOW_SCHEDULED_NEWS_UNAVAILABLE',retryable:true};
+  const evidence=[];
   const lines=[label+' headlines for '+publicationDay(now)+' ('+zone+'), from dated publisher entries in Google News. Headlines only; article bodies were not fetched.'];let shown=0;
   for(const item of picked){
-    const line='- '+item.topic+': '+item.title+' - '+item.publisher+' [Open article]('+item.url+')';
+    const record=makeResearchEvidence({kind:'feed_metadata',url:item.url,title:item.title,publisher:item.publisher,provider:'Google News RSS',subject:label==='India'?'India news':label,retrievedAt:now,dates:{publication:{day:publicationDay(item.published),span:'Feed pubDate '+new Date(item.published).toISOString()}}});
+    if(!record)continue;
+    const line='- '+item.topic+': '+record.title+' - '+record.publisher+' [Open article via Google News]('+record.url+')';
     if(Buffer.byteLength([...lines,line].join('\n'))>maxSummary-100)continue;
-    lines.push(line);shown++;
+    lines.push(line);evidence.push(record);shown++;
   }
   if(!shown)return {status:"failed",summary:"Today's "+label+" news entries could not be displayed within the result limit.",error:"FLOW_SCHEDULED_NEWS_UNAVAILABLE",retryable:true};
   if(shown<picked.length||result.some(r=>r.status!=='fulfilled'||!r.value.length)||shown<3)lines.push('Coverage is limited; this is not a comprehensive news briefing.');
-  return {status:'succeeded',summary:lines.join('\n'),retryable:false};
+  return {status:'succeeded',summary:lines.join('\n'),retryable:false,evidence,coverage:{kind:'feed_metadata',verifiedPages:0,shown,available:picked.length}};
 }
 
 
@@ -97,7 +101,7 @@ const ignored=new Set(['the','of','and','in','for','about','industry','news','la
 const utcDay=ms=>new Date(ms).toISOString().slice(0,10);
 export async function researchScheduledTopicNews({scope,signal,now=Date.now(),fetchImpl=globalThis.fetch}={}){
   const verified=validatedCloudScope(scope);
-  if(verified?.operation!=='public_topic_news')throw Error('Unsupported public news scope');
+  if(verified?.operation!=='public_topic_news'||!publicTopicAllowed(verified.topic))throw Error('Unsupported public news scope');
   const topic=verified.topic;
   const words=[...new Set((topic.toLowerCase().match(/[a-z0-9]{2,}/g)||[]).filter(word=>!ignored.has(word)))];
   // Topic terms must all occur in publisher headline metadata. No account
@@ -111,3 +115,4 @@ export async function researchScheduledTopicNews({scope,signal,now=Date.now(),fe
   return researchNews({signal,now,fetchImpl,queryTopics,
     publicLocale:{hl:'en-US',gl:'US',ceid:'US:en'},publicationDay:utcDay,relevant,label:topic,zone:'UTC'});
 }
+
