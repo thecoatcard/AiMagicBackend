@@ -321,7 +321,7 @@ describe('route entry point',()=>{
       expect(preview).toMatchObject({instruction,schedule:{kind:'daily',time:'20:00'},timezone:'Asia/Kolkata',scope:{kind:'cloud_read',app:'gmail',operation:'check_job_application_emails'},nextRunAt:'2026-12-22T14:30:00.000Z'});
       expect(await h.store.list(owner.accountId)).toEqual([]);expect(h.verify).toHaveBeenCalledTimes(1);
       const invalidPreview=await app.inject({method:'POST',url:base+'/preview',payload:{...payload,instruction:'Every day at 8 PM, check Gmail for QA-subject'}});
-      expect(invalidPreview.statusCode).toBe(400);expect(invalidPreview.json().error).toMatch(/Supported tasks/);
+      expect(invalidPreview.statusCode).toBe(400);expect(invalidPreview.json()).toMatchObject({ok:false,code:'INVALID_SCHEDULE',clarification:{version:1,reason:'missing_filter',requiredFields:['filter']}});
       const unconfirmed=await app.inject({method:'POST',url:base,payload:{previewId:preview.id,previewDigest:preview.digest,confirmed:false,clientRequestId:'prefix-preview'}});
       expect(unconfirmed.statusCode).toBe(400);expect(h.verify).toHaveBeenCalledTimes(1);
       const created=await app.inject({method:'POST',url:base,payload:{previewId:preview.id,previewDigest:preview.digest,confirmed:true,clientRequestId:'prefix-preview'}});

@@ -51,3 +51,17 @@ export function matchAdditionalRead(action){
   if(scope)return {scope,title:'Public news: '+scope.topic};
   return null;
 }
+
+// Public capability descriptors describe the fixed grammar, not provider
+// connection state, grants, device availability or authorization.
+const commonFields=['time','recurrence','timezone'];
+export function scheduledCapabilityCatalog(){
+  return {version:1,capabilities:[
+    ['check_job_application_emails','cloud_read','read_only',25,'last_day'],
+    ['check_gmail_metadata','cloud_read','read_only',25,'last_day','filter'],
+    ['india_daily_news','cloud_read','read_only',6,'today_in'],
+    ['public_topic_news','cloud_read','read_only',6,'today_utc','topic'],
+    ['review_reminder','device','manual_review',null,null,'reminder_text'],
+    ['review_handoff','device','manual_review',null,null,'device_draft'],
+  ].map(([id,scopeKind,permission,maxRecords,period,extra])=>({id,scopeKind,requiredFields:[...commonFields,...(extra?[extra]:[])],permission,limits:{maxRecords,period},availability:'advisory'})),recurrence:['daily','weekdays','weekly','once'],clock:'12_or_24h',timezone:'iana',dst:{fold:'earlier',gap:'forward'}};
+}

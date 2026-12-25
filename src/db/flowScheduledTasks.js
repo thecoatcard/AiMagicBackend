@@ -72,10 +72,12 @@ export function createFlowScheduledStore({getDb,now=()=>new Date(),verifyConnect
     if(!p||!['connectionId','sessionId','connectionRevision','sessionPolicyFingerprint','toolVersion','schemaDigest'].every(k=>typeof p[k]==='string'&&p[k].length>0&&p[k].length<=250)||! /^[a-f0-9]{64}$/.test(p.sessionPolicyFingerprint)||! /^[a-f0-9]{64}$/.test(p.schemaDigest))throw err(409,'PRIVATE_CONNECTION_REQUIRED','Connect one verified personal Gmail account before scheduling this check.');
     return Object.fromEntries(['connectionId','sessionId','connectionRevision','sessionPolicyFingerprint','toolVersion','schemaDigest'].map(k=>[k,p[k]]));
   };
-  async function preview(owner,{instruction,timezone}={}){
+  async function preview(owner,{instruction,timezone}={},{reauthorize}={}){
     if(!principal(owner))throw err(401,'VERIFIED_DEVICE_REQUIRED','Sign in with a verified installation.');
     const {previews}=await coll(),descriptor=previewSchedule(instruction,timezone,now());
-    const binding=await connectionProof(owner,descriptor.scope),id=randomUUID(),expiresAt=new Date(+now()+PREVIEW_TTL_MS),digest=previewHash(owner,descriptor,binding);
+    const binding=await connectionProof(owner,descriptor.scope);
+    if(reauthorize&&!sameOwner(await reauthorize(),owner))throw err(401,'UNAUTHORIZED','An active account session is required.');
+    const id=randomUUID(),expiresAt=new Date(+now()+PREVIEW_TTL_MS),digest=previewHash(owner,descriptor,binding);
     await previews.insertOne({_id:id,owner:{...owner},descriptor,binding,digest,policyVersion:PREVIEW_POLICY_VERSION,expiresAt,clientRequestId:null},opts);
     return {...descriptor,id,digest,policyVersion:PREVIEW_POLICY_VERSION,expiresAt:expiresAt.toISOString(),
       warnings:[...descriptor.warnings,'Recurring authorization expires after 90 days. A missed recurring schedule runs at most one catch-up check using the current bounded read window; older slots are skipped. One-time occurrences more than 24 hours late expire. DST gaps move to the first valid minute and repeated minutes run once at the earliest instant.']};

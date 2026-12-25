@@ -5,6 +5,8 @@ import { validateInstallationAccessToken } from '../auth/v2Session.js';
 import { getActiveInstallation } from '../db/installations.js';
 import { ObjectId } from 'mongodb';
 import { createScheduledGrantTransition } from '../db/flowScheduledGrantTransition.js';
+import { scheduledCapabilityCatalog } from '../services/flowScheduledCapabilities.js';
+import { SCHEDULE_CLARIFICATION_MESSAGE } from '../services/flowSchedule.js';
 const unauthorized=()=>Object.assign(new Error('An active account session is required.'),{statusCode:401,code:'UNAUTHORIZED'});
 const invalid=()=>Object.assign(new Error('Invalid request.'),{statusCode:400,code:'INVALID_REQUEST'});
 function validId(id){return typeof id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(id);}
@@ -17,9 +19,9 @@ export async function currentScheduledOwner(request,{validateIdentity=token=>val
   if(user?.sessionVersion!=='v2'||user.product!=='flow'||user.impersonated||user.supportSession||user.sessionClient==='admin-mobile'||
     typeof auth!=='string'||!/^Bearer [^\s]+$/.test(auth)||Object.hasOwn(request.query??{},'token'))throw unauthorized();
   const live=await validateIdentity(auth.slice(7));
-  if(live?.valid!==true||! /^[a-f0-9]{24}$/.test(live.verifiedAccountId??'')||live.accountId!==live.verifiedAccountId||
+  if(live?.valid!==true||typeof live.verifiedAccountId!=='string'||! /^[a-f0-9]{24}$/.test(live.verifiedAccountId)||live.accountId!==live.verifiedAccountId||
     live.accountId!==user.accountId||live.installationId!==user.installationId||!validId(live.installationId)||live.product!==user.product||
-    typeof live.email!=='string'||live.email.toLowerCase()!==user.email?.toLowerCase())throw unauthorized();
+    typeof live.email!=='string'||typeof user.email!=='string'||live.email.toLowerCase()!==user.email.toLowerCase())throw unauthorized();
   return Object.freeze({accountId:live.accountId,accountEmail:live.email.toLowerCase(),installationId:live.installationId,product:live.product});
 }
 export async function currentScheduledDevice(request,owner,deps){
@@ -36,18 +38,22 @@ async function verifyScheduledGrant(task){
 export const flowScheduledStore=createFlowScheduledStore({getDb,guardTransition:createScheduledGrantTransition({getDb}),verifyGrant:verifyScheduledGrant,verifyConnection:async args=>(await import('../services/flowScheduledExecution.js')).resolveFlowScheduledGmailConnection(args)});
 export async function flowScheduledTaskRoutes(fastify,{enabled=()=>config.flowScheduledTasksEnabled,store=flowScheduledStore,ownerFor=currentScheduledOwner,deviceFor=currentScheduledDevice}={}){
   fastify.addHook('onRequest',async(_request,reply)=>{if(!enabled())return reply.code(404).send({ok:false,code:'TASKS_DISABLED',error:'Scheduled tasks are disabled.'});});
+  const sameOwner=(a,b)=>a&&b&&['accountId','accountEmail','installationId','product'].every(k=>a[k]===b[k]);
   const route=(method,url,handler)=>fastify.route({method,url,bodyLimit:8192,handler:async(request,reply)=>{
     try{
       const owner=await ownerFor(request);
       for(const id of Object.values(request.params??{}))if(!validId(id))throw invalid();
-      return {ok:true,...await handler(request,owner)};
+      const result=await handler(request,owner);
+      if(method==='GET'||url.endsWith('/preview'))if(!sameOwner(owner,await ownerFor(request)))throw unauthorized();
+      return {ok:true,...result};
     }catch(e){
       const status=[400,401,403,404,409].includes(e?.statusCode)?e.statusCode:503;
-      return reply.code(status).send({ok:false,code:status===503?'TASK_SERVICE_UNAVAILABLE':e.code??'INVALID_REQUEST',error:status===503?'Scheduled task service is temporarily unavailable.':e.message});
+      return reply.code(status).send({ok:false,code:status===503?'TASK_SERVICE_UNAVAILABLE':e.code??'INVALID_REQUEST',error:status===503?'Scheduled task service is temporarily unavailable.':e.clarification?SCHEDULE_CLARIFICATION_MESSAGE:e.message,...(e.clarification&&{clarification:e.clarification})});
     }
   }});
   const base='/v1/flow/tasks';
-  route('POST',base+'/preview',async(req,owner)=>{const b=bodyKeys(req.body,['instruction','timezone']);return {preview:await store.preview(owner,b)};});
+  route('GET',base+'/capabilities',async()=>({catalog:scheduledCapabilityCatalog()}));
+  route('POST',base+'/preview',async(req,owner)=>{const b=bodyKeys(req.body,['instruction','timezone']);return {preview:await store.preview(owner,b,{reauthorize:()=>ownerFor(req)})};});
   route('POST',base,async(req,owner)=>({item:await store.confirmPreview(owner,bodyKeys(req.body,['previewId','previewDigest','confirmed','clientRequestId']),{resolveDevice:()=>deviceFor(req,owner),reauthorize:()=>ownerFor(req)})}));
   route('GET',base,async(req,owner)=>({items:await store.list(owner.accountId),...(req.query?.includeDeleted==='1'&&{deletedItems:await store.listDeleted(owner.accountId)})}));
   route('GET',base+'/:id/runs',async(req,owner)=>({items:await store.history(owner.accountId,req.params.id)}));
