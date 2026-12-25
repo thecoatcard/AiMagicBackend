@@ -58,6 +58,7 @@ import { buildLoggerOptions } from './logging/loggerOptions.js';
 import { flowScheduledTaskRoutes } from './routes/flowScheduledTasks.js';
 import { composioRoutes } from './routes/composio.js';
 import { composioActionRoutes } from './routes/composioActionRoutes.js';
+import { projectVerifierCapabilityRoutes } from './routes/composioProjectVerifierRoutes.js';
 import { createReviewedComposioAdapter } from './routes/composioReviewedAdapter.js';
 import { safeNotFoundHandler, safeRouterErrors } from './logging/routingErrors.js';
 import { verifyLocalStageBootstrap, loopbackAddress } from './services/localStagingTrust.js';
@@ -178,6 +179,7 @@ export function buildServer({ gateway, developerApi, isReady, staging } = {}) {
   // an independently audited server capability is explicitly configured.
   fastify.register(composioActionRoutes,createReviewedComposioAdapter());
   fastify.register(stagingCapabilityRoutes);
+  fastify.register(projectVerifierCapabilityRoutes);
   const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring({ getAssignedModel }) : {});
   let liveRelay;
   const acceptsLiveTraffic = () => (!isReady || isReady()) && liveRelay && !liveRelay.isDraining();

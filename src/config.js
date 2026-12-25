@@ -115,6 +115,14 @@ export const config = {
   // Turns on the new /v1/ai/live/sessions and /v1/ai/live/connect WSS relay. Off by default.
   gatewayLiveEnabled: gatewayLiveEnabled(),
   flowScheduledTasksEnabled: process.env.FLOW_SCHEDULED_TASKS_ENABLED === 'true',
+  // Default-disabled production gates for Test17 project-wide OAuth verifier
+  // and independent external review setup. Enabling requires genuine audited
+  // production trust, never fixture keys or legacy email-OTP fallback.
+  composioProjectVerifierEnabled: process.env.COMPOSIO_PROJECT_VERIFIER_ENABLED === 'true',
+  composioProjectVerifierOrigin: process.env.COMPOSIO_PROJECT_VERIFIER_ORIGIN || '',
+  composioProjectVerifierTrustProxyTls: process.env.COMPOSIO_PROJECT_VERIFIER_TRUST_PROXY_TLS === 'true',
+  composioProjectVerifierProjectId: process.env.COMPOSIO_PROJECT_VERIFIER_PROJECT_ID || '',
+  externalReviewSetupEnabled: process.env.EXTERNAL_REVIEW_SETUP_ENABLED === 'true',
   // null follows the environment default. true or false is the owner's choice from the admin system page.
   fastPathOverride: null,
   // True when the queue based fast path serves this account. See docs/LATENCY_AND_KEY_SWITCHING_PLAN.md.
