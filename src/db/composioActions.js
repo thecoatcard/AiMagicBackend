@@ -203,11 +203,17 @@ export async function createComposioActionLedger({db,client,macKey,keyring,keyId
   }
   async function validateDispatchClaim({principal,actionId,claimNonce}) {
     if(!stage)return true;const p=scope(principal);
-    const row=await actions.findOne({...lookup(principal,actionId),state:'DISPATCHING',claimNonce},primary);
-    if(!row||!hex(row.reviewSessionRef))return false;
-    const c=await credentials.findOne({id:row.credentialId,accountId:p.accountId,status:'active',independentEnrollment:true,algorithm:-7,...credentialScope},primary);
-    if(!c||credentialFingerprint(c)!==row.credentialFingerprint)return false;
-    return await validateApprovedReviewSession({sessionRef:row.reviewSessionRef,accountId:p.accountId,origin})===true;
+    try{return await tx(async session=>{
+      const filter={...lookup(principal,actionId),state:'DISPATCHING',claimNonce};
+      const row=await actions.findOne(filter,{session});
+      if(!row||!hex(row.reviewSessionRef)||!row.credentialId)throw fail('ACTION_REVIEW_SESSION_REQUIRED');
+      // Last authority boundary: fresh writes serialize all exact revocation
+      // rows and the claimed action before the synchronous SDK invocation.
+      const guardNonce=randomUUID();await guard(session,p,guardNonce,row.credentialId,row.credentialFingerprint);
+      if(await validateApprovedReviewSession({sessionRef:row.reviewSessionRef,accountId:p.accountId,origin,dbSession:session})!==true)throw fail('ACTION_REVIEW_SESSION_REQUIRED');
+      const result=await actions.updateOne(filter,{$set:{dispatchGuard:guardNonce}},{session});if(result.matchedCount!==1)throw fail('ACTION_ALREADY_CLAIMED');
+      return true;
+    });}catch{return false;}
   }
   async function settle({principal,actionId,claimNonce,outcome}) {
     // Outcome is broker-generated, never provider status/code or client
