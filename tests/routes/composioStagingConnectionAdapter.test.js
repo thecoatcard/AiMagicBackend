@@ -111,6 +111,23 @@ describe.skipIf(!local)('actual staging OAuth routes with disposable Mongo and s
       expect((await status(B)).json().connectionState).toBe('connected');expect((await read(B)).statusCode).toBe(200);
       expect(readCalls[1].owner).toBe(principal(B).owner);expect(readCalls[1].account).not.toBe(readCalls[0].account);
       expect(linkCalls).toHaveLength(2);
+      // The same provider account ID with a changed or missing connection
+      // revision cannot inherit the previously callback-confirmed authority.
+      const ownerA=principal(A).owner, revisionA=revisions.get(ownerA);
+      const rowA=await db.collection('composio_connection_attempts').findOne({_id:ownerA+':gmail'});
+      expect(rowA.verifiedConnectionRevision).toBe(revisionA);
+      const exactProof={status:'connected',owner:ownerA,sessionId:rowA.sessionId,toolkit:'gmail',accountId:rowA.providerAccountId,sessionPolicyFingerprint:rowA.sessionPolicyFingerprint,connectionRevision:revisionA};
+      expect(await capability.connectionAttemptCapability.broker.allowsConnectedProof(exactProof)).toBe(true);
+      for(const revision of ['2026-12-31T00:00:00.123Z',undefined]){
+        revisions.set(ownerA,revision);
+        expect((await status(A)).json().connectionState).toBe('unknown');
+        expect((await read(A)).statusCode).toBe(409);
+        expect(await capability.connectionAttemptCapability.broker.allowsConnectedProof({...exactProof,connectionRevision:revision})).toBe(false);
+      }
+      expect(readCalls).toHaveLength(2);expect(linkCalls).toHaveLength(2);
+      revisions.set(ownerA,revisionA);
+      expect((await status(A)).json().connectionState).toBe('connected');
+      expect((await read(A)).statusCode).toBe(200);expect(readCalls).toHaveLength(3);
       revoked.add(B.accountId);expect((await form(B,pathB)).statusCode).toBe(403);expect((await status(B)).statusCode).toBe(403);
       const rows=await db.collection('composio_connection_attempts').find({}).toArray();
       expect(rows).toHaveLength(2);expect(rows.every(r=>r.state==='verified_active')).toBe(true);

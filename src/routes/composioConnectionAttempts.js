@@ -145,7 +145,8 @@ export function createConnectionAttemptBroker({collection,secret,callbackOrigin,
     if(doc===null)return true; // existing verified connection, no attempt
     if(doc.state==='not_run'&&!doc.providerAccountId)return true;
     return doc.state==='verified_active'&&doc.principal?.owner===proof.owner&&doc.toolkit===proof.toolkit&&
-      doc.sessionId===proof.sessionId&&doc.sessionPolicyFingerprint===proof.sessionPolicyFingerprint&&doc.providerAccountId===proof.accountId;
+      doc.sessionId===proof.sessionId&&doc.sessionPolicyFingerprint===proof.sessionPolicyFingerprint&&doc.providerAccountId===proof.accountId&&
+      hasMutationConnectionProof(proof)&&doc.verifiedConnectionRevision===proof.connectionRevision;
   }
   async function start({principal,toolkit,proof,clientRequestId,registerCallback,verifyBeforeAuthorize,authorize,reauthorize}){
     if(!validConnectionPrincipal(principal)||!TOOLKIT.test(toolkit??'')||!UUID.test(clientRequestId??'')||
