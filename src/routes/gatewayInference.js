@@ -1,3 +1,4 @@
+import {createRunTrace} from '../logging/flowTrace.js';
 import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
 import { config } from '../config.js';
 import { executeGatewayRequest } from '../gateway/executeGatewayRequest.js';
@@ -231,7 +232,10 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
     if (generationProblem) return sendProblem(reply, 503, generationProblem.code, generationProblem.error);
     const { user, input, profile, admissionRequest, fastPathEnabled } = admitted;
 
+    const trace=createRunTrace({emit:event=>{request.log?.info({flowTrace:event},'gateway trace');return true;}});
+    const admittedSpan=trace.begin({component:'gateway',stage:'prepare'});
     const began = performance.now();
+    let executionSpan;
     let prepareMs = null, executeMs = null, firstOutputMs = null, outcome = 'not_dispatched', quotaReason = null;
     const controller = new AbortController();
     let clientDisconnected = false, sse;
@@ -256,6 +260,7 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       const normalReplay = fastPathEnabled ? null : (durableReplay ??
         await findLegacyFastAdmissionReplay(admissionRequest, { maxProviderMs: profile.maxProviderMs }));
       prepareMs = Math.round(performance.now() - began);
+      admittedSpan.finish(prepared?'succeeded':'unavailable',prepared?undefined:'capacity');
       if (controller.signal.aborted) return;
       if (!prepared) {
         // Preparation selects a candidate but claims no capacity. The normal
@@ -305,6 +310,7 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       // The fast path queues result persistence and uses the same provider pool when enforced.
       const execute = fastPathEnabled ? executeFastRequest : executeGatewayRequest;
       const executionBegan = performance.now();
+      executionSpan=trace.begin({component:'gateway',stage:'model',parentSpanId:admittedSpan.spanId});
       const result = await execute({
         ...execution,
         ...(sharedAccountQuota && { reservation: { ...execution.reservation, sharedAccountQuota } }),
@@ -317,6 +323,8 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       });
       executeMs = Math.round(performance.now() - executionBegan);
       outcome = result.status;
+      const traceOutcome=({succeeded:'succeeded',failed:'failed',cancelled:'cancelled',denied:'blocked',unresolved:'unknown'})[result.status]||'unknown';
+      executionSpan.finish(traceOutcome,traceOutcome==='unknown'?'outcome_unknown':undefined);
       quotaReason = QUOTA_REASONS.has(result.reason) ? result.reason : null;
       if (sse?.started) {
         if (result.status === 'succeeded') {
@@ -338,6 +346,8 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
         return sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
       }
     } finally {
+      admittedSpan.finish('unknown','outcome_unknown');
+      executionSpan?.finish('unknown','outcome_unknown');
       reply.raw.removeListener('close', onClose);
       // Stage and outcome only: never log prompt, account, credential, tool data.
       if (kind === 'stream' || (kind === 'generate' && user.product === 'flow')) request.log?.info({
