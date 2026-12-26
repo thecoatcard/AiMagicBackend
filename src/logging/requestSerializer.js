@@ -11,7 +11,7 @@ export function redactDeveloperKey(value) {
 const METHODS=new Set(['GET','POST','PUT','PATCH','DELETE','OPTIONS','HEAD']);
 const ROUTES=new Set(['/health','/healthz','/ready','/v1/health','/v1/ready','/v1/health/deep','/internal/metrics','/v1/metrics','/auth/login','/auth/verify','/auth/logout','/auth/me','/auth/capabilities','/auth/v2/identity','/auth/v2/installations/session','/auth/v2/installations/refresh','/auth/v2/installations/logout','/v1/ai/stream','/v1/ai/generate','/v1/ai/models','/v1/ai/embed','/v1/ai/speak','/v2/ai/recovery/status','/v1/generate','/v1/stream','/v1/usage','/v1/logs','/v1/errors','/v1/users/me','/v1/apps']);
 const GROUPS=[
- [/^\/v[12]\/composio(?:\/|$)/i,'/composio/[redacted]'],
+ [/^\/v[123]\/composio(?:\/|$)/i,'/composio/[redacted]'],
  [/^\/v[12]\/tickets(?:\/|$)/,'/v1/tickets/[redacted]'],
  [/^\/v[12]\/ai\/(?:live|recovery)(?:\/|$)/,'/v1/ai/session/[redacted]'],
  [/^\/v[12]\/(?:flow|tasks)(?:\/|$)/,'/flow/[route]'],

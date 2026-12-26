@@ -1,6 +1,6 @@
 # Project verifier OAuth setup, local proof only
 
-The standalone `composioProjectVerifier.js` capability and `composioProjectVerifierRoutes.js` routes are not mounted by the server. Existing Stage1 and production routes remain unchanged.
+The standalone local fixture capability is not mounted by the ordinary server. Production reserves its namespace with a fail-closed route; a separate signed production bootstrap and native readback do not provide a real production capability. Stage 1 remains isolated.
 
 ## Local contract
 

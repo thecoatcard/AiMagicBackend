@@ -9,7 +9,7 @@ import {execFileSync} from 'node:child_process';
 import https from 'node:https';
 import {Writable} from 'node:stream';
 import {createProjectVerifierTrust,createProjectVerifierConnectionCapability} from '../../src/routes/composioProjectVerifier.js';
-import {composioProjectVerifierRoutes} from '../../src/routes/composioProjectVerifierRoutes.js';
+import {composioProjectVerifierRoutes,projectVerifierCapabilityRoutes} from '../../src/routes/composioProjectVerifierRoutes.js';
 
 const BASE='/v3/composio/project-verifier',origin='https://review.fixture.invalid',host=new URL(origin).host,uri=process.env.GATEWAY_TEST_ACTION_MONGO_URL;
 const sha=v=>createHash('sha256').update(v).digest('hex'),random=()=>randomBytes(32).toString('base64url');
@@ -116,6 +116,19 @@ describe.skipIf(!uri)('actual local HTTPS Fastify and majority Mongo verifier',(
   const cbPost=(st,f,cookie=browserA[0][0])=>request('POST',continuation(st),{cookie,data:form(f)});
   return {app,capability,a,b,browserA,browserB,active,counts,start,link,getSetup,postSetup,stage,cbGet,cbPost,request,states,projectId,logs:()=>logs,state};
  }
+ it('never mounts an actually branded signed local fixture capability on the production route, even with explicit flags and callbacks',async()=>{
+  const f=await fixture();const app=Fastify({disableRequestLogging:true});
+  let calls=0;
+  await app.register(projectVerifierCapabilityRoutes,{enabled:true,expectedOrigin:f.capability.trust.descriptor.reviewOrigin,
+   expectedProjectId:f.projectId,trustProxyTls:true,capability:f.capability,bootstrap:f.capability.trust,
+   authorizeNative:async()=>{calls++;return f.a;},resolveNativeSession:async()=>{calls++;return {};},
+   verifyExternalReviewAuthority:async()=>{calls++;return true;}});
+  try{
+   const response=await app.inject({url:BASE+'/callback?session_uri='+random(),headers:{host,'x-forwarded-proto':'https'}});
+   expect(response.statusCode).toBe(503);expect(response.json()).toEqual({state:'unavailable'});
+   expect(calls).toBe(0);expect(f.counts.link+f.counts.redeem+f.counts.profile).toBe(0);
+  }finally{await app.close();await f.app.close();}
+ });
  it('pre-link independent browser, cross-toolkit owner lock, same browser callback, concurrent one redemption and no sensitive URI logs',async()=>{
   const f=await fixture();try{
    const starts=await Promise.all([f.start(f.a,'gmail'),f.start(f.a,'github')]);

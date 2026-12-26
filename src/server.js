@@ -59,6 +59,8 @@ import { flowScheduledTaskRoutes } from './routes/flowScheduledTasks.js';
 import { composioRoutes } from './routes/composio.js';
 import { composioActionRoutes } from './routes/composioActionRoutes.js';
 import { projectVerifierCapabilityRoutes } from './routes/composioProjectVerifierRoutes.js';
+import { readProductionProjectBootstrap } from './services/productionProjectBootstrap.js';
+import { createProductionNativeVerifierBindings } from './services/productionNativeVerifierBindings.js';
 import { createReviewedComposioAdapter } from './routes/composioReviewedAdapter.js';
 import { safeNotFoundHandler, safeRouterErrors } from './logging/routingErrors.js';
 import { verifyLocalStageBootstrap, loopbackAddress } from './services/localStagingTrust.js';
@@ -163,7 +165,7 @@ export function buildServer({ gateway, developerApi, isReady, staging } = {}) {
   fastify.register(cors, {
     delegator(request, done) {
       const path = corsPath(request);
-      if (path.startsWith('/v2/composio/') || path === '/v1/composio/staging-capabilities') return done(null, { origin: false });
+      if (path.startsWith('/v2/composio/') || path === '/v1/composio/staging-capabilities' || path === '/v3/composio/project-verifier' || path.startsWith('/v3/composio/project-verifier/')) return done(null, { origin: false });
       if (path === '/api/v1/openapi.json' || path === '/api/v1/openapi.yaml') return done(null, { origin: '*', methods: ['GET', 'HEAD'] });
       if (path === '/api/v1' || path.startsWith('/api/v1/')) return done(null, { origin: false });
       return done(null, appCors);
@@ -179,7 +181,13 @@ export function buildServer({ gateway, developerApi, isReady, staging } = {}) {
   // an independently audited server capability is explicitly configured.
   fastify.register(composioActionRoutes,createReviewedComposioAdapter());
   fastify.register(stagingCapabilityRoutes);
-  fastify.register(projectVerifierCapabilityRoutes);
+  // Authenticate the independently provisioned production bootstrap and wire
+  // actual native read-only identity/session bindings. No synthetic capability
+  // is mounted. The route stays unavailable until a real external authority
+  // and production connection capability are implemented and supplied.
+  const productionBootstrap=readProductionProjectBootstrap();
+  const nativeBindings=createProductionNativeVerifierBindings({bootstrap:productionBootstrap});
+  fastify.register(projectVerifierCapabilityRoutes,{bootstrap:productionBootstrap,...nativeBindings});
   const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring({ getAssignedModel }) : {});
   let liveRelay;
   const acceptsLiveTraffic = () => (!isReady || isReady()) && liveRelay && !liveRelay.isDraining();

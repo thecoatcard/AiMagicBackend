@@ -2,6 +2,7 @@ import {types} from 'node:util';
 import {config} from '../config.js';
 import {isProjectVerifierConnectionCapability,PROJECT_LINK_COOKIE} from './composioProjectVerifier.js';
 import {COMPOSIO_PROJECT_METADATA} from './composioProviderRegistry.js';
+import {isProductionProjectBootstrap} from '../services/productionProjectBootstrap.js';
 
 const BASE='/v3/composio/project-verifier';
 const token=v=>typeof v==='string'&&/^[A-Za-z0-9_-]{43}$/.test(v)&&Buffer.from(v,'base64url').toString('base64url')===v;
@@ -93,12 +94,10 @@ function exactHttpsOrigin(value){
 function verifyProductionTls(req,expectedOrigin,trustProxyTls){
  const expectedHost=new URL(expectedOrigin).host;
  if(req.headers.host!==expectedHost)return false;
- if(trustProxyTls===true){
-  const forwardedProto=req.headers['x-forwarded-proto'];
-  if(typeof forwardedProto!=='string'||forwardedProto.includes(','))return false;
-  if(Object.hasOwn(req.headers,'x-forwarded-host')||Object.hasOwn(req.headers,'forwarded'))return false;
-  return forwardedProto==='https';
- }
+ // A client-supplied forwarding header is not TLS provenance. The Render
+ // adapter requires an independently verified trusted ingress implementation;
+ // an environment flag alone cannot turn it on.
+ if(trustProxyTls===true)return false;
  if(['forwarded','x-forwarded-host','x-forwarded-proto'].some(k=>Object.hasOwn(req.headers,k)))return false;
  return req.raw.socket?.encrypted===true&&req.protocol==='https';
 }
@@ -124,6 +123,7 @@ export async function projectVerifierCapabilityRoutes(fastify,options={}){
   expectedOrigin=config.composioProjectVerifierOrigin,
   expectedProjectId=config.composioProjectVerifierProjectId||COMPOSIO_PROJECT_METADATA.projectId,
   trustProxyTls=config.composioProjectVerifierTrustProxyTls,
+  bootstrap,
   capability,
   authorizeNative,
   resolveNativeSession,
@@ -135,6 +135,10 @@ export async function projectVerifierCapabilityRoutes(fastify,options={}){
  const issuer=exactHttpsOrigin(desc?.authorityIssuer);
  const ready=
   enabled===true&&
+  isProductionProjectBootstrap(bootstrap)&&
+  desc?.realm==='production'&&
+  desc===bootstrap.descriptor&&
+  trustProxyTls===false&&
   isProjectVerifierConnectionCapability(capability)&&
   capability.trust.isCurrent()&&
   !!origin&&!!configuredOrigin&&origin===configuredOrigin&&

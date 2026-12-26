@@ -74,19 +74,19 @@
 
 Before enabling `https://aimagicbackend.onrender.com/v3/composio/project-verifier/callback`, **all** of the following external inputs must be genuinely provisioned:
 
-1. **Composio project-wide OAuth user verification** enabled and configured on `pr_4l40cjUfzENv` (`anuj876updon_workspace_first_project`), currently `not_configured`.
+1. **Composio project-wide OAuth user verification remains unset** on `pr_4l40cjUfzENv`. Do not activate it as a prerequisite; activate it only after verified positive production composition, separate-project real acceptance, release approval and rollback validation. It applies to all project OAuth connections, including dashboard-initiated connections.
 2. **Real production Project Verifier capability & signed trust descriptor** (distinct Ed25519 production keys, not local-fixture keys):
    - `reviewOrigin`: `https://aimagicbackend.onrender.com`
    - `authorityIssuer`: distinct exact HTTPS origin
    - `projectId`: `pr_4l40cjUfzENv`
-3. **External review authority integration** wired to `verifyExternalReviewAuthority` (independent server-side approval check for `setup-post` and `callback-post`).
-4. **Native auth & session resolver wiring** (`authorizeNative`, `resolveNativeSession`) explicitly injected into `projectVerifierCapabilityRoutes` in `src/server.js`.
+3. **External review authority integration** with a genuinely independently operated issuer, immutable holder directory, revocation and replay-safe production enrollment, browser review, and provider-policy proof. Existing fixture implementations are not production factories. A signed production bootstrap alone is not the capability.
+4. **Native auth and session resolver** are now wired to the production bootstrap, but a real production connection capability and independently verified browser review authorizer must still be supplied. Native readback cannot create a provider session or approve an action.
 5. **Ingress log-redaction confirmation** proving Render / reverse-proxy access logs do not record raw query strings (`session_uri`) on `/v3/composio/project-verifier/callback`, plus `disableRequestLogging: true` on the Fastify instance.
-6. **Explicit Render environment configuration:**
+6. **Explicit Render environment configuration only after the actual capability and proofs are ready:** see [the owner checklist](test17-owner-checklist.md) for exact signed bootstrap fields. Until then leave both feature flags false.
    - `COMPOSIO_PROJECT_VERIFIER_ENABLED=true`
    - `COMPOSIO_PROJECT_VERIFIER_ORIGIN=https://aimagicbackend.onrender.com`
    - `COMPOSIO_PROJECT_VERIFIER_PROJECT_ID=pr_4l40cjUfzENv`
-   - `COMPOSIO_PROJECT_VERIFIER_TRUST_PROXY_TLS=true` (only after verifying Render sends a single canonical `x-forwarded-proto: https` header and no untrusted `x-forwarded-host`/`forwarded`)
+   - `COMPOSIO_PROJECT_VERIFIER_TRUST_PROXY_TLS=false` (proxy mode is currently denied; implement a genuine trusted-ingress composition, not a client-header check, before changing this flag)
    - `EXTERNAL_REVIEW_SETUP_ENABLED=true` (only once external review authority is live)
 7. **Policy review decision** for custom auth configs (`atlassian_mcp` / `ac_mSL4i8FSCFyr`, `docnify` / `ac_oc_o3mkx17Rx`) — keep disabled until individually reviewed and approved.
 8. **Zero Data Retention (ZDR) / log retention sign-off** acknowledging that ZDR is currently `false` on `pr_4l40cjUfzENv` (request/response payloads stored in Composio logs).

@@ -41,3 +41,10 @@ it('drops arbitrary query names, URL path identifiers, host, IP, header and priv
  expect(unknown).toEqual({method:'OTHER',url:'/v1/tickets/[redacted]'});
 });
 
+
+it('collapses v3 Composio callback URL and continuation path to a fixed redacted route',()=>{
+ const callback=serializeRequestForLog({method:'GET',url:'/v3/composio/project-verifier/callback?session_uri=PRIVATE_CANARY'});
+ const continuation=serializeRequestForLog({method:'GET',url:'/v3/composio/project-verifier/callback/continue/private-handle'});
+ expect(callback).toEqual({method:'GET',url:'/composio/[redacted]'});
+ expect(continuation).toEqual(callback);
+});
