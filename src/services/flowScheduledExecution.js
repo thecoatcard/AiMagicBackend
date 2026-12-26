@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {resolveVerifiedConnection,hasMutationConnectionProof} from '../routes/composioConnectionProof.js';
+import {resolveVerifiedConnection,hasMutationConnectionProof,isPrivateProviderAccount} from '../routes/composioConnectionProof.js';
 import {readOnlyConnectionProofAllowed} from './readOnlyProjectConnection.js';
 import Ajv from 'ajv';
 import { researchScheduledIndiaNews, researchScheduledTopicNews } from './flowScheduledNews.js';
@@ -75,12 +75,11 @@ async function solePrivateGmail(sdk, owner, selected, signal) {
     checkAbort(signal);
     if (!Array.isArray(page?.items) || page.items.length>100) throw connectionRequired();
     for (const account of page.items) {
-      const accountType=account?.experimental?.accountType;
       // The provider filters are independent of the session selection. If the
       // provider returns conflicting owner metadata, or an unverified row,
       // it is ambiguous and we do not try to choose another account.
       if (account?.toolkit?.slug!=='gmail' || typeof account.id!=='string' || !CONNECTION_ID.test(account.id)
-          || (accountType!==undefined && accountType!=='PRIVATE')
+          || !isPrivateProviderAccount(account)
           || (account.userId!==undefined && account.userId!==owner)
           || (account.user_id!==undefined && account.user_id!==owner)
           || account.status!=='ACTIVE' || account.isDisabled!==false) throw connectionRequired();

@@ -3,7 +3,7 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID }
 import { types } from 'node:util';
 import { COMPOSIO_PROJECT_METADATA, lookupComposioProviderBinding } from '../routes/composioProviderRegistry.js';
 import { validConnectionPrincipal } from '../routes/composioConnectionAttempts.js';
-import { assertPrivateSession, resolveVerifiedConnection } from '../routes/composioConnectionProof.js';
+import { assertPrivateSession, resolveVerifiedConnection,isPrivateProviderAccount } from '../routes/composioConnectionProof.js';
 
 export const READONLY_CONNECT_BASE='/v3/composio/project-verifier';
 export const CONNECT_CALLBACK_COOKIE='__Host-aimagic-readonly-link';
@@ -92,8 +92,7 @@ function privateAccountRow(row,doc,statuses){
  return row?.id===doc.expectedAccountId&&row.toolkit?.slug===doc.toolkit&&row.authConfig?.id===doc.authConfigId&&
   row.isDisabled===false&&row.authConfig.isDisabled===false&&statuses.includes(row.status)&&
   [row.userId,row.user_id].every(v=>v===undefined||v===doc.owner)&&
-  [row.experimental?.accountType,row.experimental?.account_type].every(v=>v===undefined||v==='PRIVATE')&&
-  row.experimental?.aclConfigForShared==null&&row.experimental?.acl_config_for_shared==null;
+  isPrivateProviderAccount(row);
 }
 
 /** Persistent read fence is intentionally independent of the enablement flag.
@@ -179,6 +178,12 @@ export async function createReadOnlyProjectConnection({config,db,sdk,currentPrin
   return !options.signal.aborted&&Array.isArray(p?.items)&&(p.nextCursor==null||p.nextCursor==='')&&
     !(Number.isInteger(p.totalPages)&&p.totalPages>1)&&p.items.length===1&&privateAccountRow(p.items[0],d,statuses);
  }
+ async function noOpenAccount(d){
+  const options=opts(),p=await sdk.connectedAccounts.list({userIds:[d.owner],accountType:'PRIVATE',toolkitSlugs:[d.toolkit],
+    statuses:['ACTIVE','INITIATED','INITIALIZING'],limit:100},options);
+  return !options.signal.aborted&&Array.isArray(p?.items)&&p.items.length===0&&
+    (p.nextCursor==null||p.nextCursor==='')&&!(Number.isInteger(p.totalPages)&&p.totalPages>1);
+ }
  async function fresh(d,status,{checkConfig=true}={}){
   if(!active(d)||!await current(d.principal))return null;
   const saved=await sessions.findOne({_id:d.owner},READ);
@@ -193,7 +198,8 @@ export async function createReadOnlyProjectConnection({config,db,sdk,currentPrin
       proof.status==='disconnected'&&proof.accountId===d.previousAccountId):proof.status==='connected'&&proof.accountId===d.expectedAccountId;
   if(options.signal.aborted||!expectedState||proof.owner!==d.owner||proof.sessionId!==d.sessionId||
      proof.toolkit!==d.toolkit||proof.sessionPolicyFingerprint!==d.sessionPolicyFingerprint)return null;
-  if(status!=='disconnected'&&!await scopedAccount(d,status==='pending'?['INITIATED','INITIALIZING']:['ACTIVE']))return null;
+  if(status==='disconnected'){if(!await noOpenAccount(d))return null;}
+  else if(!await scopedAccount(d,status==='pending'?['INITIATED','INITIALIZING']:['ACTIVE']))return null;
   const finalSaved=await sessions.findOne({_id:d.owner},READ);
   return finalSaved?.sessionId===d.sessionId&&!finalSaved.setupClaim&&await current(d.principal)&&active(d)?{session,proof}:null;
  }

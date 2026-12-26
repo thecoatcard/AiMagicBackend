@@ -20,6 +20,33 @@ describe('canonical private connection evidence',()=>{
     expect(JSON.stringify(result)).not.toContain('synthetic-secret');
     expect(f.sdk.connectedAccounts.list).toHaveBeenCalledWith(expect.objectContaining({userIds:[owner],accountType:'PRIVATE',toolkitSlugs:[toolkit],statuses:['ACTIVE']}),expect.anything());
   });
+  it('accepts the pinned SDK resolved default ACL only on an explicitly PRIVATE owner-scoped account',async()=>{
+    const emptyAcl={allowAllUsers:false,allowedUserIds:[],notAllowedUserIds:[]};
+    const rawEmptyAcl={allow_all_users:false,allowed_user_ids:[],not_allowed_user_ids:[]};
+    for(const experimental of [
+      {accountType:'PRIVATE',aclConfigForShared:emptyAcl},
+      {account_type:'PRIVATE',acl_config_for_shared:rawEmptyAcl},
+      {accountType:'PRIVATE',account_type:'PRIVATE',aclConfigForShared:emptyAcl,acl_config_for_shared:rawEmptyAcl},
+    ]){
+      const f=fixture({account:{...row,experimental}}),codes=[];
+      expect((await resolveVerifiedConnection({...f,onDiagnostic:(code,n)=>codes.push([code,n])})).status).toBe('connected');
+      expect(codes).toContainEqual(['provider_private_default_acl_normalized',1]);
+      expect(f.sdk.connectedAccounts.list).toHaveBeenCalledWith(expect.objectContaining({userIds:[owner],accountType:'PRIVATE'}),expect.anything());
+    }
+    const prior={...item,connection:{isActive:false,connectedAccount:{id:accountId,status:'EXPIRED'}}};
+    expect((await resolveVerifiedConnection(fixture({items:[prior],account:{...row,status:'EXPIRED',experimental:{accountType:'PRIVATE',aclConfigForShared:emptyAcl}}}))).status).toBe('disconnected');
+    const invalid=[
+      {accountType:'SHARED',aclConfigForShared:emptyAcl},
+      {accountType:'PRIVATE',account_type:'SHARED',aclConfigForShared:emptyAcl},
+      {aclConfigForShared:emptyAcl},
+      {accountType:'PRIVATE',aclConfigForShared:{...emptyAcl,allowedUserIds:['foreign']}},
+      {accountType:'PRIVATE',aclConfigForShared:{...emptyAcl,notAllowedUserIds:['foreign']}},
+      {accountType:'PRIVATE',aclConfigForShared:{...emptyAcl,unexpected:true}},
+      {accountType:'PRIVATE',aclConfigForShared:{}},
+    ];
+    for(const experimental of invalid)expect((await resolveVerifiedConnection(fixture({account:{...row,experimental}}))).status).toBe('unknown');
+    expect((await resolveVerifiedConnection(fixture({account:{...row,user_id:'foreign',experimental:{accountType:'PRIVATE',aclConfigForShared:emptyAcl}}}))).status).toBe('unknown');
+  });
   it.each([
     {...row,isDisabled:undefined},{...row,isDisabled:true},{...row,is_disabled:true},
     {...row,authConfig:{isDisabled:true}},{...row,auth_config:{is_disabled:true}},

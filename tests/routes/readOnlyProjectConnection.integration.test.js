@@ -133,10 +133,10 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
    const p=u.principal;await db.collection('users').insertOne({_id:new ObjectId(p.accountId),email:u.email,status:'active'});
    await db.collection('composio_sessions').insertOne({_id:p.owner,sessionId:'sess_'+p.accountId});
   }
-  let timeOffset=0;const count={links:0,redeems:0,email:0},recent='2026-12-26T07:00:00.123456Z';
+  let timeOffset=0;const hideRouter=new Set();const count={links:0,redeems:0,email:0,emptyChecks:0},recent='2026-12-26T07:00:00.123456Z';
   const currentPrincipal=async p=>active.get(p.accountId)??null;
   const row=(owner,toolkit,s)=>({id:s.id,toolkit:{slug:toolkit},authConfig:{id:config.pins[toolkit],isDisabled:false},
-    userId:owner,status:s.status,isDisabled:false,experimental:{accountType:'PRIVATE'},updatedAt:recent});
+    userId:owner,status:s.status,isDisabled:false,experimental:{accountType:'PRIVATE',aclConfigForShared:{allowAllUsers:false,allowedUserIds:[],notAllowedUserIds:[]}},updatedAt:recent});
   const getState=(owner,toolkit)=>states.get(owner+':'+toolkit);
   const externalPending=(u,toolkit)=>{
    const owner=u.principal.owner,s={id:'ca_'+randomBytes(8).toString('hex'),toolkit,owner,status:'INITIATED',uri:'opaque-'+random()};
@@ -147,7 +147,7 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
     const u=users.find(u=>'sess_'+u.principal.accountId===id);expect(u).toBeTruthy();const owner=u.principal.owner;
     return {sessionId:id,configVersion:1,config:{user_id:owner,instant:false,auth_configs:{}},
       toolkits:async query=>({items:(query.toolkits??['gmail','github']).map(slug=>{
-       const s=getState(owner,slug);return {slug,name:slug,isNoAuth:false,connection:{isActive:s?.status==='ACTIVE',
+       const s=hideRouter.has(owner+':'+slug)?undefined:getState(owner,slug);return {slug,name:slug,isNoAuth:false,connection:{isActive:s?.status==='ACTIVE',
         ...(s&&{connectedAccount:{id:s.id,status:s.status}})}};
       }),totalPages:1}),
       authorize:async(toolkit,options,opts)=>{expect(options).toEqual({experimental:{accountType:'PRIVATE'}});expect(opts.maxRetries).toBe(0);
@@ -163,6 +163,7 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
      const items=[...states.values()].filter(s=>query.userIds.includes(s.owner)&&query.toolkitSlugs.includes(s.toolkit)&&
        (!query.authConfigIds||query.authConfigIds.includes(config.pins[s.toolkit]))&&(!query.statuses||query.statuses.includes(s.status)))
        .map(s=>row(s.owner,s.toolkit,s));
+     if(query.statuses?.includes('ACTIVE')&&query.statuses?.includes('INITIATED')&&query.statuses?.includes('INITIALIZING')&&!items.length)count.emptyChecks++;
      return {items,nextCursor:null,totalPages:1};
     },
     completeAuth:async({userId,sessionUri},opts)=>{
@@ -230,7 +231,7 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
    const r=await request('GET',continuation,{cookies:[link.lax,link.authCookie]});expect(r.status).toBe(200);
    return {continuation,form:form(r),cookies:[link.lax,link.authCookie]};
   };
-  return {app,sdk,a,b,count,connection,request,start,callback,logs:()=>logs,active,externalPending,expire:()=>{timeOffset+=600001;}};
+  return {app,sdk,a,b,count,connection,request,start,callback,logs:()=>logs,active,externalPending,hideRouter,expire:()=>{timeOffset+=600001;}};
  }
  it('probe-only mode refuses native start and does not advertise or issue any OAuth link',async()=>{
   const f=await fixture({linksEnabled:false});
@@ -241,11 +242,21 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
    expect(await db.collection('composio_readonly_connection_attempts').countDocuments({owner:f.a.principal.owner})).toBe(0);
   }finally{await f.app.close();}
  },15000);
+ it('refuses a fresh link when the router says disconnected but exact owner private list has an open account',async()=>{
+  const f=await fixture();
+  try{
+   const existing=f.externalPending(f.a,'gmail');existing.status='ACTIVE';f.hideRouter.add(f.a.principal.owner+':gmail');
+   const r=await f.request('POST',BASE+'/start',{user:f.a,data:{toolkit:'gmail',clientRequestId:randomUUID()}});
+   expect(r.json()).toEqual({state:'unavailable'});
+   expect(f.count.links).toBe(0);
+   expect(await db.collection('composio_readonly_connection_attempts').countDocuments({owner:f.a.principal.owner})).toBe(0);
+  }finally{await f.app.close();}
+ },15000);
  it('two actual TLS browser/native flows with purpose-bound OTP, forwarded-link denial and one-use redemption',async()=>{
   const f=await fixture();
   try{
    const caps=await f.request('GET',BASE+'/capabilities',{user:f.a});expect(caps.json()).toMatchObject({version:1,readOnlyConnect:true,toolkits:['gmail','github'],capabilities:{readOnlyConnect:true,reconnect:false,disconnect:false,cloudWrites:false,gmailDraft:false,gmailSend:false}});
-   const a=await f.start(f.a,'gmail',f.b);expect(f.count.email).toBe(1);expect(f.count.links).toBe(1);
+   const a=await f.start(f.a,'gmail',f.b);expect(f.count.email).toBe(1);expect(f.count.links).toBe(1);expect(f.count.emptyChecks).toBeGreaterThan(0);
    const wrongStatus=await f.request('GET',BASE+'/status/'+a.receipt.attemptId,{user:f.b});expect(wrongStatus.json()).toEqual({state:'unavailable'});
    expect(await readOnlyConnectionProofAllowed(db,{status:'connected',owner:f.a.principal.owner,toolkit:'gmail',accountId:a.state.id,sessionId:'sess_'+f.a.principal.accountId})).toBe(false);
    const cb=await f.callback(a),r=await Promise.all([1,2].map(()=>f.request('POST',cb.continuation,{cookies:cb.cookies,data:cb.form})));

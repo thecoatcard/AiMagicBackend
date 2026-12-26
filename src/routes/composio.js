@@ -14,7 +14,7 @@ import { classifyComposioSchemaSignal, composioReliabilityShadow, recognizedComp
 import { composioConnectShadow } from '../gateway/composioConnectShadow.js';
 import { createCatalogueCache } from './composioCatalogueCache.js';
 import { resolveVerifiedConnection, resolveVerifiedConnections, hasMutationConnectionProof, composioSessionId, scopeMismatch, assertPrivateSessionIdentity,
-  assertPrivateSession, toolkitConnectionState, exactToolkit, exactSlug, validToolkitCursor } from './composioConnectionProof.js';
+  assertPrivateSession, toolkitConnectionState, exactToolkit, exactSlug, validToolkitCursor, isPrivateProviderAccount } from './composioConnectionProof.js';
 
 let client;
 function composio() {
@@ -496,7 +496,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
           counts[code]=Math.min(200,(counts[code]??0)+count);
       },
       finish(connected,unknown,total){
-        if(!unknown&&!counts.provider_exact_scope_recovered)return;
+        if(!unknown&&!counts.provider_exact_scope_recovered&&!counts.provider_private_default_acl_normalized)return;
         try{request.log.info({lane,connected,unknown,total,reasonCounts:counts},'Composio connection proof diagnostic');}catch{}
       }
     };
@@ -862,8 +862,8 @@ export async function composioRoutes(fastify, { client: injectedClient,
       for(const row of page.items){
         if(found||row?.id!==selected.accountId||row?.toolkit?.slug!=='github'||row.status!=='ACTIVE'||row.isDisabled!==false||
           [row.userId,row.user_id].some(v=>v!==undefined&&v!==owner)||
-          [row.experimental?.accountType,row.experimental?.account_type,row.accountType,row.account_type].some(v=>v!==undefined&&v!=='PRIVATE')||
-          [row.is_disabled,row.authConfig?.isDisabled,row.auth_config?.is_disabled].some(v=>v!==undefined&&v!==false)||row.experimental?.aclConfigForShared!=null||row.experimental?.acl_config_for_shared!=null)return false;
+          !isPrivateProviderAccount(row)||
+          [row.is_disabled,row.authConfig?.isDisabled,row.auth_config?.is_disabled].some(v=>v!==undefined&&v!==false))return false;
         found=true;
       }
       cursor=page.nextCursor;

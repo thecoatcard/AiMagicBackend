@@ -1,7 +1,7 @@
 import {createHash,createHmac,randomBytes,randomUUID,createCipheriv,createDecipheriv,createPublicKey,verify} from 'node:crypto';
 import {types} from 'node:util';
 import {validConnectionPrincipal,exactCallbackOrigin} from './composioConnectionAttempts.js';
-import {assertPrivateSession,resolveVerifiedConnection,hasMutationConnectionProof} from './composioConnectionProof.js';
+import {assertPrivateSession,resolveVerifiedConnection,hasMutationConnectionProof,isPrivateProviderAccount} from './composioConnectionProof.js';
 
 const TTL=600_000, CALLBACK_TTL=120_000, SLOTS=64;
 const ID=/^[A-Za-z0-9_-]{1,160}$/, TOOLKIT=/^[a-z][a-z0-9_-]{0,79}$/, HASH=/^[0-9a-f]{64}$/, UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -145,7 +145,7 @@ export async function createProjectVerifierConnectionCapability({db,client,trust
   const result=await client.connectedAccounts.list({userIds:[doc.owner],accountType:'PRIVATE',toolkitSlugs:[doc.toolkit],authConfigIds:[doc.authConfigId],...(connected&&{statuses:['ACTIVE']}),limit:100},options);
   if(options.signal.aborted||!Array.isArray(result?.items)||result.cursor!=null||result.nextCursor!=null&&result.nextCursor!==''||result.totalPages!==undefined&&result.totalPages!==1||result.items.length!==1)return null;
   const row=result.items[0];if(row.id!==doc.expectedAccountId||row.toolkit?.slug!==doc.toolkit||row.authConfig?.id!==doc.authConfigId||row.isDisabled!==false||(connected?row.status!=='ACTIVE':!['INITIATED','INITIALIZING'].includes(row.status))||row.updatedAt!==proof.connectionRevision||
-   [row.userId,row.user_id].some(v=>v!==undefined&&v!==doc.owner)||[row.experimental?.accountType,row.experimental?.account_type].some(v=>v!==undefined&&v!=='PRIVATE')||row.experimental?.aclConfigForShared!=null||row.experimental?.acl_config_for_shared!=null)return null;
+   [row.userId,row.user_id].some(v=>v!==undefined&&v!==doc.owner)||!isPrivateProviderAccount(row))return null;
   return {session,proof};
  }
  async function observeProfile(doc,proof){

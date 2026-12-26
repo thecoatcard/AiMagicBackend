@@ -117,14 +117,37 @@ function hasMutationConnectionProof(proof){
     revision(proof.connectionRevision)!==null&&/^[a-f0-9]{64}$/.test(proof.sessionPolicyFingerprint??'');
 }
 
+// Composio's authenticated PRIVATE list is the ownership boundary. SDK
+// 0.33 can include the resolved deny-by-default shared ACL even on an
+// explicitly PRIVATE account (ACLs are ignored for PRIVATE by the provider).
+// Normalize only that exact default; never accept a SHARED marker,
+// contradictory aliases, nonempty ACL, missing marker with ACL, or unknown shape.
+function defaultEmptyAcl(acl,keys) {
+  if(!acl||typeof acl!=='object'||Array.isArray(acl)||
+    ![Object.prototype,null].includes(Object.getPrototypeOf(acl))||
+    Object.keys(acl).length!==3||keys.some(k=>!Object.hasOwn(acl,k)))return false;
+  const [all,allowed,denied]=keys.map(k=>acl[k]);
+  return all===false&&Array.isArray(allowed)&&allowed.length===0&&Array.isArray(denied)&&denied.length===0;
+}
+function privateProviderScope(row) {
+  const types=[row?.experimental?.accountType,row?.experimental?.account_type,row?.accountType,row?.account_type];
+  if(types.some(v=>v!==undefined&&v!=='PRIVATE'))return 'type_mismatch';
+  const acls=[row?.experimental?.aclConfigForShared,row?.experimental?.acl_config_for_shared];
+  if(acls.every(v=>v==null))return 'private';
+  if(!types.includes('PRIVATE'))return 'acl_mismatch';
+  if(acls[0]!=null&&!defaultEmptyAcl(acls[0],['allowAllUsers','allowedUserIds','notAllowedUserIds']))return 'acl_mismatch';
+  if(acls[1]!=null&&!defaultEmptyAcl(acls[1],['allow_all_users','allowed_user_ids','not_allowed_user_ids']))return 'acl_mismatch';
+  return 'default_acl';
+}
+const isPrivateProviderAccount=row=>['private','default_acl'].includes(privateProviderScope(row));
+
 function rowReason(owner,item,row) {
   const account=item.connection?.connectedAccount;
   if(row?.id!==account?.id||row?.toolkit?.slug!==item.slug)return 'provider_target_mismatch';
   if(row.status!==account.status)return 'provider_status_mismatch';
   if(row.isDisabled!==false||[row.is_disabled].some(v=>v!==undefined&&v!==false))return 'provider_account_disabled_unconfirmed';
   if([row.authConfig?.isDisabled,row.auth_config?.is_disabled].some(v=>v!==undefined&&v!==false))return 'provider_auth_config_disabled_unconfirmed';
-  if([row.experimental?.accountType,row.experimental?.account_type].some(v=>v!==undefined&&v!=='PRIVATE')||
-      row.experimental?.aclConfigForShared!=null||row.experimental?.acl_config_for_shared!=null)return 'provider_private_scope_mismatch';
+  if(!isPrivateProviderAccount(row))return 'provider_private_scope_mismatch';
   // The SDK deprecates returned user_id. The server-owned PRIVATE and
   // userIds query is authoritative if omitted. Any contradiction denies.
   if([row.user_id,row.userId].some(v=>v!==undefined&&v!==owner))return 'provider_owner_mismatch';
@@ -152,8 +175,13 @@ async function listProofs(sdk,owner,items,signal,activeOnly,onDiagnostic){
       const item=wanted.get(row?.id);
       if(!item)continue;
       const reason=seenIds.has(row.id)?'provider_duplicate_row':rowReason(owner,item,row);
-      if(reason){bad.add(row.id);diagnostic(onDiagnostic,reason);}
+      if(reason){
+        bad.add(row.id);diagnostic(onDiagnostic,reason);
+        if(reason==='provider_private_scope_mismatch')
+          diagnostic(onDiagnostic,privateProviderScope(row)==='type_mismatch'?'provider_account_type_mismatch':'provider_acl_scope_mismatch');
+      }
       else {
+        if(privateProviderScope(row)==='default_acl')diagnostic(onDiagnostic,'provider_private_default_acl_normalized');
         const updated=revision(row.updatedAt);
         // Contradictory raw/camel revision cannot authorize a mutation.
         const exactRevision=row.updated_at===undefined||revision(row.updated_at)===updated?updated:null;
@@ -248,4 +276,4 @@ async function resolveVerifiedConnection({sdk,session,owner,toolkit,expectedAcco
 }
 
 export {resolveVerifiedConnection,resolveVerifiedConnections,hasMutationConnectionProof,composioSessionId,scopeMismatch,assertPrivateSessionIdentity,
-  assertPrivateSession,toolkitConnectionState,exactToolkit,exactSlug,validToolkitCursor};
+  assertPrivateSession,toolkitConnectionState,exactToolkit,exactSlug,validToolkitCursor,isPrivateProviderAccount};
