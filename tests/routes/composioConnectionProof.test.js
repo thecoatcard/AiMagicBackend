@@ -67,3 +67,50 @@ describe('canonical private connection evidence',()=>{
     expect((await resolveVerifiedConnection(fixture({items:[pending],account:{...row,status:'INITIATED'}}))).status).toBe('pending');
   });
 });
+
+describe('bounded exact-scope fallback and redacted evidence diagnostics',()=>{
+  const github={slug:'github',isNoAuth:false,connection:{isActive:true,connectedAccount:{id:'ca_github_fixture',status:'ACTIVE'}}};
+  const githubRow={...row,id:'ca_github_fixture',toolkit:{slug:'github'}};
+  it('recovers missing multi-toolkit rows using separate complete scoped private lists',async()=>{
+    const f=fixture({items:[item,github]});
+    const codes=[];
+    f.sdk.connectedAccounts.list.mockImplementation(async query=>{
+      expect(query.userIds).toEqual([owner]);
+      expect(query.accountType).toBe('PRIVATE');
+      expect(query.statuses).toEqual(['ACTIVE']);
+      if(query.toolkitSlugs.length>1)return {items:[],totalPages:0,nextCursor:null};
+      return {items:[query.toolkitSlugs[0]==='gmail'?row:githubRow],totalPages:1,nextCursor:null};
+    });
+    const results=await resolveVerifiedConnections({...f,items:[item,github],onDiagnostic:(code,count)=>codes.push([code,count])});
+    expect(results.get('gmail').status).toBe('connected');
+    expect(results.get('github').status).toBe('connected');
+    expect(f.sdk.connectedAccounts.list).toHaveBeenCalledTimes(3);
+    expect(codes).toContainEqual(['provider_target_missing',1]);
+    expect(codes.filter(([code])=>code==='provider_exact_scope_recovered')).toHaveLength(2);
+    expect(JSON.stringify(codes)).not.toContain(accountId);
+    expect(JSON.stringify(codes)).not.toContain(owner);
+  });
+  it('retries incomplete batch pagination but never an explicitly conflicting provider owner',async()=>{
+    const f=fixture();
+    f.sdk.connectedAccounts.list.mockImplementation(async query=>{
+      if(query.toolkitSlugs.length>1)return {items:[{...row,user_id:'other'},githubRow],totalPages:3,nextCursor:null};
+      if(query.toolkitSlugs[0]!=='github')throw Error('Known contradictory Gmail was retried');
+      return {items:[githubRow],totalPages:1,nextCursor:null};
+    });
+    const codes=[];
+    const results=await resolveVerifiedConnections({...f,items:[item,github],onDiagnostic:(code,count)=>codes.push([code,count])});
+    expect(results.get('gmail').status).toBe('unknown');
+    expect(results.get('github').status).toBe('connected');
+    expect(f.sdk.connectedAccounts.list).toHaveBeenCalledTimes(2);
+    expect(codes).toContainEqual(['provider_owner_mismatch',1]);
+    expect(codes).toContainEqual(['provider_list_incomplete',2]);
+  });
+  it('does not recover a shared or duplicate row; exact single status remains unchanged',async()=>{
+    const f=fixture({page:{items:[{...row,experimental:{accountType:'SHARED'}},row],nextCursor:null,totalPages:1}});
+    const codes=[];
+    expect((await resolveVerifiedConnection({...f,onDiagnostic:(code,count)=>codes.push([code,count])})).status).toBe('unknown');
+    expect(f.sdk.connectedAccounts.list).toHaveBeenCalledTimes(1);
+    expect(codes).toContainEqual(['provider_private_scope_mismatch',1]);
+    expect(codes).toContainEqual(['provider_duplicate_row',1]);
+  });
+});

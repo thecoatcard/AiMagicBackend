@@ -482,6 +482,21 @@ export async function composioRoutes(fastify, { client: injectedClient,
     return {status:'unknown'};
   }
 
+  // Bounded aggregate proof diagnostics only; never provider IDs, raw rows,
+  // account emails, request targets, tokens or external exception details.
+  function connectionDiagnostics(request,lane){
+    const counts=Object.create(null);
+    return {
+      observe(code,count){
+        if(typeof code==='string'&&/^(provider|session)_[a-z_]{1,60}$/.test(code)&&Number.isSafeInteger(count)&&count>0&&Object.keys(counts).length<32)
+          counts[code]=Math.min(200,(counts[code]??0)+count);
+      },
+      finish(connected,unknown,total){
+        if(!unknown&&!counts.provider_exact_scope_recovered)return;
+        try{request.log.info({lane,connected,unknown,total,reasonCounts:counts},'Composio connection proof diagnostic');}catch{}
+      }
+    };
+  }
   fastify.get('/v1/composio/toolkits', async (request, reply) => {
     reply.header('Cache-Control', 'private, no-store');
     const search = String(request.query?.search ?? '').slice(0, 100);
@@ -499,8 +514,9 @@ export async function composioRoutes(fastify, { client: injectedClient,
       if (page.cursor != null && page.cursor !== '' && !validToolkitCursor(page.cursor)) {
         return reply.code(502).send({ error: 'Composio returned an invalid catalogue page', code: 'COMPOSIO_ERROR' });
       }
-      const proofs = await resolveVerifiedConnections({sdk:injectedClient??composio(),session,owner,items});
-      return { items: await Promise.all(items.map(async item => {
+      const diagnostics=connectionDiagnostics(request,'catalogue');
+      const proofs = await resolveVerifiedConnections({sdk:injectedClient??composio(),session,owner,items,onDiagnostic:diagnostics.observe});
+      const visibleItems=await Promise.all(items.map(async item => {
         const { slug, name, logo, isNoAuth, connection } = item;
         const proof=await guardedConnectionProof(proofs.get(slug));
         const accountId=proof?.accountId??null;
@@ -509,7 +525,9 @@ export async function composioRoutes(fastify, { client: injectedClient,
           ...(hasMutationConnectionProof(proof) && exactSlug.test(slug) && {
             disconnectMarker: disconnectMarker(owner, slug, accountId),
           }) };
-      })), cursor: page.cursor || null, totalPages: page.totalPages };
+      }));
+      diagnostics.finish(visibleItems.filter(i=>i.connected).length,visibleItems.filter(i=>i.connectionState==='unknown').length,visibleItems.length);
+      return {items:visibleItems,cursor: page.cursor || null,totalPages:page.totalPages};
     });
   });
 
@@ -518,8 +536,10 @@ export async function composioRoutes(fastify, { client: injectedClient,
     if (typeof toolkit !== 'string' || !exactSlug.test(toolkit)) return reply.code(400).send({ error: 'Invalid toolkit' });
     reply.header('Cache-Control', 'private, no-store');
     return withSession(request, reply, async (session, owner) => {
-      const proof=await guardedConnectionProof(await resolveVerifiedConnection({sdk:injectedClient??composio(),session,owner,toolkit}));
+      const diagnostics=connectionDiagnostics(request,'status');
+      const proof=await guardedConnectionProof(await resolveVerifiedConnection({sdk:injectedClient??composio(),session,owner,toolkit,onDiagnostic:diagnostics.observe}));
       const connectionState=proof.status;
+      diagnostics.finish(connectionState==='connected'?1:0,connectionState==='unknown'?1:0,1);
       try { connectShadow?.status({ owner, toolkit, state: connectionState, accountId: proof.accountId }); }
       catch { /* A status read must not depend on shadow reporting. */ }
       return { toolkit, connectionState, ...(request.query?.readProof==='1'&&connectionState==='connected'&&READ_PROVENANCE_TOOLKITS.has(toolkit)&&{

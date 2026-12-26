@@ -116,59 +116,95 @@ function hasMutationConnectionProof(proof){
   return proof?.status==='connected'&&typeof proof.accountId==='string'&&
     revision(proof.connectionRevision)!==null&&/^[a-f0-9]{64}$/.test(proof.sessionPolicyFingerprint??'');
 }
-function rowMatches(owner,item,row) {
+
+function rowReason(owner,item,row) {
   const account=item.connection?.connectedAccount;
-  if(row?.id!==account?.id||row?.toolkit?.slug!==item.slug||row.status!==account.status||
-      row.isDisabled!==false||
-      [row.is_disabled,row.authConfig?.isDisabled,row.auth_config?.is_disabled].some(v=>v!==undefined&&v!==false)||
-      [row.experimental?.accountType,row.experimental?.account_type].some(v=>v!==undefined&&v!=='PRIVATE')||
-      row.experimental?.aclConfigForShared!=null||row.experimental?.acl_config_for_shared!=null)return false;
-  // The SDK currently deprecates returned user_id. The server-owned PRIVATE
-  // and userIds query is the authoritative scope when omitted; contradictions
-  // in either wire or transformed shape must never be ignored.
-  if([row.user_id,row.userId].some(v=>v!==undefined&&v!==owner))return false;
-  return true;
+  if(row?.id!==account?.id||row?.toolkit?.slug!==item.slug)return 'provider_target_mismatch';
+  if(row.status!==account.status)return 'provider_status_mismatch';
+  if(row.isDisabled!==false||[row.is_disabled].some(v=>v!==undefined&&v!==false))return 'provider_account_disabled_unconfirmed';
+  if([row.authConfig?.isDisabled,row.auth_config?.is_disabled].some(v=>v!==undefined&&v!==false))return 'provider_auth_config_disabled_unconfirmed';
+  if([row.experimental?.accountType,row.experimental?.account_type].some(v=>v!==undefined&&v!=='PRIVATE')||
+      row.experimental?.aclConfigForShared!=null||row.experimental?.acl_config_for_shared!=null)return 'provider_private_scope_mismatch';
+  // The SDK deprecates returned user_id. The server-owned PRIVATE and
+  // userIds query is authoritative if omitted. Any contradiction denies.
+  if([row.user_id,row.userId].some(v=>v!==undefined&&v!==owner))return 'provider_owner_mismatch';
+  return null;
 }
-async function listProofs(sdk,owner,items,signal,activeOnly){
+
+// Only closed categorical codes leave this helper. No raw provider fields,
+// row/account/owner identifiers, exception messages or URL data.
+function diagnostic(observer,code,count=1){
+  try{if(Number.isSafeInteger(count)&&count>0)observer?.(code,count);}catch{}
+}
+async function listProofs(sdk,owner,items,signal,activeOnly,onDiagnostic){
   const wanted=new Map(items.map(item=>[item.connection.connectedAccount.id,item]));
   const seenIds=new Set(), proofs=new Map(), bad=new Set(), cursors=new Set();
+  const incomplete=(code)=>{diagnostic(onDiagnostic,code,wanted.size);return {proofs:new Map(),bad,allowFallback:true};};
   let cursor;
   for(let n=0;n<10;n++){
-    if(signal.aborted)return new Map();
+    if(signal.aborted)return incomplete('provider_list_deadline');
     const page=await sdk.connectedAccounts.list({userIds:[owner],accountType:'PRIVATE',
       toolkitSlugs:[...new Set(items.map(i=>i.slug))],...(activeOnly?{statuses:['ACTIVE']}:{}) ,
       limit:100,...(cursor?{cursor}:{})},{signal,maxRetries:0});
-    if(signal.aborted||!Array.isArray(page?.items))return new Map();
+    if(signal.aborted)return incomplete('provider_list_deadline');
+    if(!Array.isArray(page?.items))return incomplete('provider_list_shape');
     for(const row of page.items){
       const item=wanted.get(row?.id);
       if(!item)continue;
-      if(seenIds.has(row.id)||!rowMatches(owner,item,row))bad.add(row.id);
+      const reason=seenIds.has(row.id)?'provider_duplicate_row':rowReason(owner,item,row);
+      if(reason){bad.add(row.id);diagnostic(onDiagnostic,reason);}
       else {
         const updated=revision(row.updatedAt);
         // Contradictory raw/camel revision cannot authorize a mutation.
         const exactRevision=row.updated_at===undefined||revision(row.updated_at)===updated?updated:null;
+        if(!exactRevision)diagnostic(onDiagnostic,'provider_revision_missing');
         proofs.set(row.id,{revision:exactRevision,providerStatus:row.status,observedAt:Date.now()});
       }
       seenIds.add(row.id);
     }
     if(page.nextCursor==null||page.nextCursor===''){
-      if(Number.isInteger(page.totalPages)&&page.totalPages>n+1)return new Map();
+      if(Number.isInteger(page.totalPages)&&page.totalPages>n+1)return incomplete('provider_list_incomplete');
       for(const id of bad)proofs.delete(id);
-      return proofs;
+      for(const id of wanted.keys())if(!seenIds.has(id))diagnostic(onDiagnostic,'provider_target_missing');
+      return {proofs,bad,allowFallback:true};
     }
-    if(!validToolkitCursor(page.nextCursor)||cursors.has(page.nextCursor))return new Map();
+    if(!validToolkitCursor(page.nextCursor)||cursors.has(page.nextCursor))return incomplete('provider_list_incomplete');
     cursor=page.nextCursor;cursors.add(cursor);
   }
-  return new Map();
+  return incomplete('provider_list_incomplete');
+}
+
+// If a provider's multi-toolkit filtering or pagination omits a row, a
+// fresh exact single-toolkit request can establish independent proof. Keep
+// the same private owner filters and complete-page/duplicate checks. Do NOT
+// retry a known contradiction, and bound extra calls by six and the original
+// shared deadline. No extra call for a single-toolkit status/execute check.
+async function resolveGroupProofs(sdk,owner,group,signal,activeOnly,onDiagnostic){
+  const found=await listProofs(sdk,owner,group.map(c=>c.item),signal,activeOnly,onDiagnostic);
+  if(group.length<2||!found.allowFallback||signal.aborted)return found.proofs;
+  const missing=group.filter(c=>!found.proofs.has(c.accountId)&&!found.bad.has(c.accountId)).slice(0,6);
+  for(let i=0;i<missing.length&&!signal.aborted;i+=2){
+    await Promise.all(missing.slice(i,i+2).map(async candidate=>{
+      diagnostic(onDiagnostic,'provider_exact_scope_retry');
+      try{
+        const exact=await listProofs(sdk,owner,[candidate.item],signal,activeOnly,onDiagnostic);
+        if(!signal.aborted&&!exact.bad.has(candidate.accountId)&&exact.proofs.has(candidate.accountId)){
+          found.proofs.set(candidate.accountId,exact.proofs.get(candidate.accountId));
+          diagnostic(onDiagnostic,'provider_exact_scope_recovered');
+        }
+      }catch{diagnostic(onDiagnostic,'provider_exact_scope_failed');}
+    }));
+  }
+  return found.proofs;
 }
 
 // Batch and exact lookups share these same rules; caller-supplied catalogue
 // rows are private server provider results, never renderer/model input.
-async function resolveVerifiedConnections({sdk,session,owner,items,signal:outerSignal}){
+async function resolveVerifiedConnections({sdk,session,owner,items,signal:outerSignal,onDiagnostic}){
   const result=new Map(), duplicates=new Set(), candidates=[], idCounts=new Map();
-  try{assertPrivateSession(session,owner);}catch{return result;}
+  try{assertPrivateSession(session,owner);}catch{diagnostic(onDiagnostic,'session_private_scope_unconfirmed');return result;}
   let sessionPolicyFingerprint;
-  try{sessionPolicyFingerprint=fingerprint(session);}catch{return result;}
+  try{sessionPolicyFingerprint=fingerprint(session);}catch{diagnostic(onDiagnostic,'session_policy_unconfirmed');return result;}
   const sessionId=composioSessionId(session);
   const signal=outerSignal?AbortSignal.any([outerSignal,AbortSignal.timeout(5000)]):AbortSignal.timeout(5000);
   for(const item of items??[]){
@@ -177,13 +213,13 @@ async function resolveVerifiedConnections({sdk,session,owner,items,signal:outerS
     result.set(item.slug,unknown());
     const state=toolkitConnectionState(item.isNoAuth,item.connection);
     const accountId=item.connection?.connectedAccount?.id;
-    if(state==='unknown')continue;
-    if(state==='no-auth'&&item.connection?.connectedAccount!=null)continue;
+    if(state==='unknown'){diagnostic(onDiagnostic,'provider_toolkit_state_unknown');continue;}
+    if(state==='no-auth'&&item.connection?.connectedAccount!=null){diagnostic(onDiagnostic,'provider_toolkit_state_conflict');continue;}
     if(item.connection?.connectedAccount==null){
       if(state==='no-auth'||state==='disconnected')result.set(item.slug,immutable({status:state,owner,sessionId,toolkit:item.slug,sessionPolicyFingerprint}));
       continue;
     }
-    if(typeof accountId!=='string'||!/^[A-Za-z0-9_-]{1,160}$/.test(accountId))continue;
+    if(typeof accountId!=='string'||!/^[A-Za-z0-9_-]{1,160}$/.test(accountId)){diagnostic(onDiagnostic,'provider_toolkit_account_invalid');continue;}
     candidates.push({item,state,accountId});
     idCounts.set(accountId,(idCounts.get(accountId)??0)+1);
   }
@@ -191,7 +227,7 @@ async function resolveVerifiedConnections({sdk,session,owner,items,signal:outerS
   for(const activeOnly of [true,false]){
     const group=eligible.filter(c=>(c.state==='connected')===activeOnly);
     if(!group.length)continue;
-    const proof=await listProofs(sdk,owner,group.map(c=>c.item),signal,activeOnly);
+    const proof=await resolveGroupProofs(sdk,owner,group,signal,activeOnly,onDiagnostic);
     for(const {item,state,accountId} of group){
       if(!proof.has(accountId))continue;
       result.set(item.slug,immutable({status:state,owner,sessionId,toolkit:item.slug,accountId,
@@ -199,16 +235,16 @@ async function resolveVerifiedConnections({sdk,session,owner,items,signal:outerS
         observedAt:proof.get(accountId).observedAt,sessionPolicyFingerprint}));
     }
   }
-  for(const slug of duplicates)result.set(slug,unknown());
+  for(const slug of duplicates){diagnostic(onDiagnostic,'provider_duplicate_toolkit');result.set(slug,unknown());}
   return result;
 }
-async function resolveVerifiedConnection({sdk,session,owner,toolkit,expectedAccountId,signal}){
-  try{assertPrivateSession(session,owner);}catch{return unknown();}
+async function resolveVerifiedConnection({sdk,session,owner,toolkit,expectedAccountId,signal,onDiagnostic}){
+  try{assertPrivateSession(session,owner);}catch{diagnostic(onDiagnostic,'session_private_scope_unconfirmed');return unknown();}
   if(typeof toolkit!=='string'||!exactSlug.test(toolkit))return unknown();
   const item=await exactToolkit(session,toolkit,{signal});
-  if(!item||signal?.aborted)return unknown();
-  const proof=(await resolveVerifiedConnections({sdk,session,owner,items:[item],signal})).get(toolkit)??unknown();
-  return expectedAccountId!==undefined&&proof.accountId!==expectedAccountId?unknown():proof;
+  if(!item||signal?.aborted){diagnostic(onDiagnostic,'provider_exact_toolkit_unconfirmed');return unknown();}
+  const proof=(await resolveVerifiedConnections({sdk,session,owner,items:[item],signal,onDiagnostic})).get(toolkit)??unknown();
+  if(expectedAccountId!==undefined&&proof.accountId!==expectedAccountId){diagnostic(onDiagnostic,'provider_expected_account_mismatch');return unknown();}return proof;
 }
 
 export {resolveVerifiedConnection,resolveVerifiedConnections,hasMutationConnectionProof,composioSessionId,scopeMismatch,assertPrivateSessionIdentity,
