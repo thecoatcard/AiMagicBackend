@@ -19,6 +19,7 @@ export function explicitReadDiscovery(query) {
     [/\b(?:google\s*sheets?|google\s+spreadsheets?)\b/i, 'googlesheets'],
     [/\bgoogle\s*drive\b/i, 'googledrive'],
     [/\bgmail\b/i, 'gmail'],
+    [/\bgoogle\s*calendar\b/i, 'googlecalendar'],
   ].filter(([pattern]) => pattern.test(query));
   if (matches.length !== 1) return null; // do not guess or cross app boundaries
   const toolkit = matches[0][1];
@@ -37,6 +38,12 @@ export function explicitReadDiscovery(query) {
   } else if (toolkit === 'googledrive') {
     if (!/\b(?:find|search|list|lookup|look\s+up)\b/i.test(query) || !/\b(?:files?|spreadsheets?|sheets?)\b/i.test(query)) return null;
     tools = ['GOOGLEDRIVE_FIND_FILE','GOOGLEDRIVE_LIST_FILES'];
+  }
+  else if(toolkit==='googlecalendar'){
+    if(/\b(?:schedule|reschedule|invite|cancel|book|move|watch)\b/i.test(query))return null;
+    tools=/\b(?:calendars?|calendar\s+list)\b/i.test(query)&&!/\b(?:events?|meetings?|appointments?|today|tomorrow|agenda)\b/i.test(query)
+      ? ['GOOGLECALENDAR_LIST_CALENDARS','GOOGLECALENDAR_EVENTS_LIST']
+      : ['GOOGLECALENDAR_EVENTS_LIST','GOOGLECALENDAR_LIST_CALENDARS','GOOGLECALENDAR_EVENTS_GET'];
   }
   else {
     if (!/\b(?:emails?|mail|inbox|threads?|messages?)\b/i.test(query) && !/^(?:check|read|search|fetch)\s+(?:my\s+)?gmail$/i.test(query.trim())) return null;

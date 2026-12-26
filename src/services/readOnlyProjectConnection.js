@@ -4,6 +4,7 @@ import { types } from 'node:util';
 import { COMPOSIO_PROJECT_METADATA, lookupComposioProviderBinding } from '../routes/composioProviderRegistry.js';
 import { validConnectionPrincipal } from '../routes/composioConnectionAttempts.js';
 import { assertPrivateSession, resolveVerifiedConnection,isPrivateProviderAccount } from '../routes/composioConnectionProof.js';
+import { GOOGLE_CALENDAR_READ_TOOLS, verifiedReadContract } from './composioActionPolicy.js';
 
 export const READONLY_CONNECT_BASE='/v3/composio/project-verifier';
 export const CONNECT_CALLBACK_COOKIE='__Host-aimagic-readonly-link';
@@ -16,7 +17,7 @@ const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HASH=/^[a-f0-9]{64}$/;
 const TOKEN=/^[A-Za-z0-9_-]{43}$/;
 // Only toolkits with existing reviewed read execution contracts are eligible.
-const SUPPORTED=new Set(['gmail','notion','github','googlesheets','googledrive']);
+const SUPPORTED=new Set(['gmail','notion','github','googlesheets','googledrive','googlecalendar']);
 const principalKeys=['owner','accountId','installationId','sessionEpoch','product'];
 const token=()=>randomBytes(32).toString('base64url');
 const tokenValid=v=>typeof v==='string'&&TOKEN.test(v)&&Buffer.from(v,'base64url').toString('base64url')===v;
@@ -203,9 +204,39 @@ export async function createReadOnlyProjectConnection({config,db,sdk,currentPrin
   const finalSaved=await sessions.findOne({_id:d.owner},READ);
   return finalSaved?.sessionId===d.sessionId&&!finalSaved.setupClaim&&await current(d.principal)&&active(d)?{session,proof}:null;
  }
+ // Calendar may be configured but must not be advertised or linked until
+ // actual provider metadata proves these exact known reads and version.
+ // Coalesce concurrent catalogue refreshes; dispatch checks are fresh.
+ let calendarReceipt=null,calendarInFlight=null,calendarGeneration=0;
+ async function calendarReady({fresh=false}={}){
+  if(typeof sdk.tools?.getRawComposioToolBySlug!=='function'||typeof sdk.tools?.execute!=='function')return false;
+  if(!fresh&&calendarReceipt&&calendarReceipt.expiresAt>now())return calendarReceipt.ok;
+  if(calendarInFlight&&!fresh)return calendarInFlight;
+  const check=async()=>{
+   const options=opts();
+   try{
+    const [auth,...metadata]=await Promise.all([authConfigCurrent({toolkit:'googlecalendar',authConfigId:config.pins.googlecalendar}),
+      ...GOOGLE_CALENDAR_READ_TOOLS.map(tool=>sdk.tools.getRawComposioToolBySlug(tool,undefined,options))]);
+    return auth===true&&!options.signal.aborted&&metadata.every((row,i)=>!!verifiedReadContract({tool:GOOGLE_CALENDAR_READ_TOOLS[i],metadata:row}));
+   }catch{return false;}
+  };
+  const generation=++calendarGeneration,activeCheck=check();
+  if(!fresh)calendarInFlight=activeCheck;
+  try{
+   const ok=await activeCheck;
+   if(generation===calendarGeneration)calendarReceipt={ok,expiresAt:now()+(ok?30000:10000)};
+   return ok;
+  }finally{if(calendarInFlight===activeCheck)calendarInFlight=null;}
+ }
+ async function availableToolkits(){
+  const configured=Object.keys(config.pins);
+  if(!configured.includes('googlecalendar')||await calendarReady())return configured;
+  return configured.filter(toolkit=>toolkit!=='googlecalendar');
+ }
  async function start({principal,toolkit,clientRequestId,sessionId,sessionPolicyFingerprint,previousAccountId}={}){
   if(!config.linksEnabled||!validPrincipal(principal)||!Object.hasOwn(config.pins,toolkit)||!validUuid(clientRequestId)||!validId(sessionId)||
      typeof sessionPolicyFingerprint!=='string'||!HASH.test(sessionPolicyFingerprint)||previousAccountId!==undefined&&!validId(previousAccountId)||!await current(principal))return denied();
+  if(toolkit==='googlecalendar'&&!await calendarReady({fresh:true}))return denied();
   const handle=token(),attemptId=randomUUID(),at=now();
   const d={_id:attemptId,attemptId,projectId,owner:principal.owner,principal:{...principal},toolkit,clientRequestId,
     authConfigId:config.pins[toolkit],sessionId,sessionPolicyFingerprint,...(previousAccountId&&{previousAccountId}),setupHash:mac('setup',handle),
@@ -258,7 +289,7 @@ export async function createReadOnlyProjectConnection({config,db,sdk,currentPrin
   const intent=await change(d,'link_intent',{}, {setupNonceHash:''});
   if(!intent)return unknown();
   try{verified=await fresh(intent,'disconnected');}catch{verified=null;}
-  if(!verified||!await sameBrowser(intent,request,'setup-post',{setupHandle:handle,csrf})){
+  if(!verified||intent.toolkit==='googlecalendar'&&!await calendarReady({fresh:true})||!await sameBrowser(intent,request,'setup-post',{setupHandle:handle,csrf})){
    await change(intent,'not_run',{unresolved:false},{},false);return denied();
   }
   let link;try{link=safeLink(await verified.session.authorize(intent.toolkit,{experimental:{accountType:'PRIVATE'}},opts()));}catch{return unknown();}
@@ -341,6 +372,6 @@ export async function createReadOnlyProjectConnection({config,db,sdk,currentPrin
   if(d.unresolved===true&&d.expiresAtMs<=now()&&['prepared','setup_bound'].includes(d.state))d=await change(d,'not_run',{unresolved:false},{},false)??d;
   return publicAttempt(d);
  }
- const value=Object.freeze({config,start,lookupSetup,setupGet,setupPost,stageCallback,callbackGet,confirm,status});
+ const value=Object.freeze({config,availableToolkits,start,lookupSetup,setupGet,setupPost,stageCallback,callbackGet,confirm,status});
  brands.add(value);return value;
 }

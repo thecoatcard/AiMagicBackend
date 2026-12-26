@@ -324,7 +324,7 @@ function disconnectMarker(owner, toolkit, accountId) {
 }
 // Separate domain from disconnect authorization. The marker proves only
 // this account's selected personal read connection, not general permission.
-const READ_PROVENANCE_TOOLKITS = new Set(['gmail','notion','googlesheets','googledrive','github']);
+const READ_PROVENANCE_TOOLKITS = new Set(['gmail','notion','googlesheets','googledrive','github','googlecalendar']);
 // The marker is connection proof, never authority to expand an automatic
 // GitHub file read into directories, credential files or arbitrary routing.
 function safeGitHubReadMarkerArgs(args){
@@ -706,10 +706,12 @@ export async function composioRoutes(fastify, { client: injectedClient,
       const p=await verifyFlowPrincipal(request);
       if(!p)return reply.code(403).send({state:'unavailable'});
       if(!resolvedReadOnlyCapability.config.linksEnabled||!verifyReadOnlyConnectIngress(request,resolvedReadOnlyCapability.config))return reply.code(503).send({state:'unavailable'});
+      const toolkits=await resolvedReadOnlyCapability.availableToolkits();
+      if(!toolkits.length)return reply.code(503).send({state:'unavailable'});
       return {
         version:1,
         readOnlyConnect:true,
-        toolkits:Object.keys(resolvedReadOnlyCapability.config.pins),
+        toolkits,
         capabilities:{
           readOnlyConnect:true,
           reconnect:false,
@@ -1021,7 +1023,7 @@ export async function composioRoutes(fastify, { client: injectedClient,
           // single-account sessions. The direct API accepts both the stable owner
           // and the exact independently verified private connected account, plus a
           // concrete toolkit version. It never guesses a default account.
-          if (useExplicitLegacyExecution(freshSession)) {
+          if (toolkit==='googlecalendar'||useExplicitLegacyExecution(freshSession)) {
             const version = metadata.version;
             if (typeof version !== 'string' || !/^[A-Za-z0-9._:-]{1,80}$/.test(version) || version.toLowerCase() === 'latest' || typeof sdk.tools.execute !== 'function')
               return reply.code(422).send({ error: 'The provider did not supply an executable tool version.', code: 'COMPOSIO_ACTION_REJECTED' });

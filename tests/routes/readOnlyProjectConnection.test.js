@@ -47,7 +47,8 @@ describe('read-only connection config & ingress (B01/B08)', () => {
     expect(readReadOnlyConnectionConfig(validEnv({ COMPOSIO_READONLY_CONNECT_INGRESS: 'render-local-proxy', RENDER: 'false' }))).toBeNull();
     expect(readReadOnlyConnectionConfig(validEnv({ COMPOSIO_READONLY_CONNECT_SECRET: 'too-short' }))).toBeNull();
     expect(readReadOnlyConnectionConfig(validEnv({ COMPOSIO_READONLY_CONNECT_TOOLKITS: 'gmail,unsupported_app' }))).toBeNull();
-    for(const toolkit of ['googlecalendar','outlook'])expect(readReadOnlyConnectionConfig(validEnv({COMPOSIO_READONLY_CONNECT_TOOLKITS:toolkit}))).toBeNull();
+    for(const toolkit of ['googledocs','outlook'])expect(readReadOnlyConnectionConfig(validEnv({COMPOSIO_READONLY_CONNECT_TOOLKITS:toolkit}))).toBeNull();
+    expect(readReadOnlyConnectionConfig(validEnv({COMPOSIO_READONLY_CONNECT_TOOLKITS:'googlecalendar'})).pins.googlecalendar).toBe(COMPOSIO_VERIFIED_MANAGED_OAUTH2_CONFIGS.googlecalendar);
     expect(readReadOnlyConnectionConfig(validEnv({ COMPOSIO_READONLY_CONNECT_TOOLKITS: 'gmail,gmail' }))).toBeNull();
     expect(readReadOnlyConnectionConfig(validEnv({ COMPOSIO_READONLY_CONNECT_TOOLKITS: '' }))).toBeNull();
   });

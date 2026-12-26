@@ -42,7 +42,7 @@ describe('read-only connection bootstrap and ingress denial',()=>{
   expect(readReadOnlyConnectionConfig({...configEnv(),COMPOSIO_READONLY_CONNECT_SECRET:'unsafe'})).toBeNull();
   expect(readReadOnlyConnectionConfig(configEnv()).linksEnabled).toBe(true);
   expect(readReadOnlyConnectionConfig({...configEnv(),COMPOSIO_READONLY_CONNECT_LINKS_ENABLED:'false'}).linksEnabled).toBe(false);
-  for(const toolkit of ['googlecalendar','outlook'])expect(readReadOnlyConnectionConfig({...configEnv(),COMPOSIO_READONLY_CONNECT_TOOLKITS:toolkit})).toBeNull();
+  for(const toolkit of ['googledocs','outlook'])expect(readReadOnlyConnectionConfig({...configEnv(),COMPOSIO_READONLY_CONNECT_TOOLKITS:toolkit})).toBeNull();
  });
  it('rejects client header-only HTTPS claims and non-loopback proxy sockets',()=>{
   const direct=readReadOnlyConnectionConfig(configEnv());
@@ -126,8 +126,9 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
     expect(app.hasRoute({method:'POST',url:BASE+'/start'})).toBe(true);
    }finally{await app.close();vi.unstubAllEnvs();shared.sdk=null;}
  },15000);
- async function fixture({badReceipt=false,linksEnabled=true}={}){
-  const config=readReadOnlyConnectionConfig({...configEnv(),COMPOSIO_READONLY_CONNECT_LINKS_ENABLED:String(linksEnabled)}),a=account(),b=account(),users=[a,b];
+ async function fixture({badReceipt=false,linksEnabled=true,calendarMode='off'}={}){
+  const config=readReadOnlyConnectionConfig({...configEnv(),COMPOSIO_READONLY_CONNECT_LINKS_ENABLED:String(linksEnabled),
+   ...(calendarMode!=='off'&&{COMPOSIO_READONLY_CONNECT_TOOLKITS:'gmail,github,googlecalendar'})}),a=account(),b=account(),users=[a,b];
   const active=new Map(users.map(u=>[u.principal.accountId,u.principal])),states=new Map();
   for(const u of users){
    const p=u.principal;await db.collection('users').insertOne({_id:new ObjectId(p.accountId),email:u.email,status:'active'});
@@ -142,7 +143,19 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
    const owner=u.principal.owner,s={id:'ca_'+randomBytes(8).toString('hex'),toolkit,owner,status:'INITIATED',uri:'opaque-'+random()};
    states.set(owner+':'+toolkit,s);return s;
   };
+  let calendarEvidence=calendarMode;
+  const calendarSchema={type:'object',properties:{calendar_id:{type:'string'},max_results:{type:'integer'}},additionalProperties:false};
   const sdk={
+   tools:{
+    getRawComposioToolBySlug:async(slug,_,opts)=>{
+     expect(opts.maxRetries).toBe(0);
+     const invalid=slug==='GOOGLECALENDAR_EVENTS_LIST';
+     return {slug,toolkit:{slug:'googlecalendar'},version:invalid&&calendarEvidence==='latest'?'latest':'20261221_00',
+      tags:invalid&&calendarEvidence==='mutation'?['readOnlyHint','updateHint']:['readOnlyHint'],
+      inputParameters:invalid&&calendarEvidence==='schema'?{type:'object',unsupported:true}:calendarSchema};
+    },
+    execute:vi.fn(async()=>({successful:true,data:{items:[]}})),
+   },
    use:async id=>{
     const u=users.find(u=>'sess_'+u.principal.accountId===id);expect(u).toBeTruthy();const owner=u.principal.owner;
     return {sessionId:id,configVersion:1,config:{user_id:owner,instant:false,auth_configs:{}},
@@ -156,7 +169,7 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
        return {id:s.id,status:'INITIATED',redirectUrl:'https://connect.composio.dev/link/'+random()};
       }};
    },
-   authConfigs:{list:async(query,opts)=>{expect(opts.maxRetries).toBe(0);return {items:[{id:config.pins[query.toolkit],
+   authConfigs:{list:async(query,opts)=>{expect(opts.maxRetries).toBe(0);return {items:[{id:query.toolkit==='googlecalendar'&&calendarEvidence==='auth'?'wrong-config':config.pins[query.toolkit],
       toolkit:{slug:query.toolkit},status:'ENABLED',isComposioManaged:true,authScheme:'OAUTH2'}],nextCursor:null,totalPages:1};}},
    connectedAccounts:{
     list:async(query,opts)=>{expect(query.accountType).toBe('PRIVATE');expect(opts.maxRetries).toBe(0);
@@ -204,7 +217,7 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
   const csrf=r=>r.body.match(/name="csrf" value="([A-Za-z0-9_-]{43})"/)?.[1];
   const form=r=>({csrf:csrf(r),nonce:r.body.match(/name="nonce" value="([A-Za-z0-9_-]{43})"/)?.[1]});
   const nativeStart=(u,toolkit='gmail')=>request('POST',BASE+'/start',{user:u,data:{toolkit,clientRequestId:randomUUID()}});
-  const start=async(u,toolkit='gmail',other)=>{
+  const start=async(u,toolkit='gmail',other,beforeLink)=>{
    const r=await nativeStart(u,toolkit);expect(r.status).toBe(200);const receipt=r.json();expect(receipt.state).toBe('prepared');
    const setup=new URL(receipt.setupUrl).pathname;
    const redirect=await request('GET',setup);expect(redirect.status).toBe(303);
@@ -215,7 +228,10 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
    const approved=await request('POST',auth,{cookies:[initCookie],data:{action:'verify',email:u.email,otp:'123456',csrf:csrf(issued)}});
    expect(approved.status).toBe(303);const authCookie=cookie(approved,'__Host-aimagic-readonly-connection');expect(authCookie).toBeTruthy();
    const setupForm=await request('GET',setup,{cookies:[authCookie]});expect(setupForm.status).toBe(200);
-   const linked=await request('POST',setup,{cookies:[authCookie],data:form(setupForm)});expect(linked.status).toBe(303);
+   if(beforeLink)beforeLink();
+   const linked=await request('POST',setup,{cookies:[authCookie],data:form(setupForm)});
+   if(beforeLink&&linked.status!==303)return linked;
+   expect(linked.status).toBe(303);
    expect(linked.headers.location).toMatch(/^https:\/\/connect\.composio\.dev\/link\//);
    const lax=cookie(linked,CONNECT_CALLBACK_COOKIE);expect(lax).toBeTruthy();expect(linked.headers['set-cookie'][0]).toContain('SameSite=Lax');
    return {receipt,setup,authCookie,lax,state:getState(u.principal.owner,toolkit)};
@@ -231,7 +247,7 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
    const r=await request('GET',continuation,{cookies:[link.lax,link.authCookie]});expect(r.status).toBe(200);
    return {continuation,form:form(r),cookies:[link.lax,link.authCookie]};
   };
-  return {app,sdk,a,b,count,connection,request,start,callback,logs:()=>logs,active,externalPending,hideRouter,expire:()=>{timeOffset+=600001;}};
+  return {app,sdk,a,b,count,connection,request,start,callback,logs:()=>logs,active,externalPending,hideRouter,setCalendarEvidence:v=>{calendarEvidence=v;},expire:()=>{timeOffset+=600001;}};
  }
  it('probe-only mode refuses native start and does not advertise or issue any OAuth link',async()=>{
   const f=await fixture({linksEnabled:false});
@@ -252,6 +268,42 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
    expect(await db.collection('composio_readonly_connection_attempts').countDocuments({owner:f.a.principal.owner})).toBe(0);
   }finally{await f.app.close();}
  },15000);
+ it('configured Calendar is hidden and cannot issue a link without current exact read metadata and managed auth',async()=>{
+  for(const calendarMode of ['mutation','latest','schema','auth']){
+   const f=await fixture({calendarMode});
+   try{
+    const c=await f.request('GET',BASE+'/capabilities',{user:f.a});
+    expect(c.status).toBe(200);expect(c.json().toolkits).toEqual(['gmail','github']);
+    const r=await f.request('POST',BASE+'/start',{user:f.a,data:{toolkit:'googlecalendar',clientRequestId:randomUUID()}});
+    expect(r.json()).toEqual({state:'unavailable'});expect(f.count.links).toBe(0);
+    expect(await db.collection('composio_readonly_connection_attempts').countDocuments({owner:f.a.principal.owner})).toBe(0);
+   }finally{await f.app.close();}
+  }
+ },30000);
+ it('fresh Calendar metadata revocation between native start and browser confirmation prevents provider link',async()=>{
+  const f=await fixture({calendarMode:'valid'});
+  try{
+   expect((await f.request('GET',BASE+'/capabilities',{user:f.a})).json().toolkits).toContain('googlecalendar');
+   expect((await f.start(f.a,'googlecalendar',undefined,()=>f.setCalendarEvidence('mutation'))).status).toBe(403);
+   expect(f.count.links).toBe(0);
+  }finally{await f.app.close();}
+ },30000);
+ it('verified Calendar links only after actual runtime metadata and reads with exact owner/account/concrete version',async()=>{
+  const f=await fixture({calendarMode:'valid'});
+  try{
+   expect((await f.request('GET',BASE+'/capabilities',{user:f.a})).json().toolkits).toEqual(['gmail','github','googlecalendar']);
+   const a=await f.start(f.a,'googlecalendar'),cb=await f.callback(a);
+   expect((await f.request('POST',cb.continuation,{cookies:cb.cookies,data:cb.form})).status).toBe(200);
+   const result=await f.request('POST','/v1/composio/execute',{user:f.a,data:{tool:'GOOGLECALENDAR_EVENTS_LIST',arguments:{calendar_id:'primary',max_results:4}}});
+   expect(result.status).toBe(200);expect(result.json()).toMatchObject({successful:true,resultType:'completed'});
+   expect(f.sdk.tools.execute).toHaveBeenCalledExactlyOnceWith('GOOGLECALENDAR_EVENTS_LIST',{userId:f.a.principal.owner,connectedAccountId:a.state.id,version:'20261221_00',
+     arguments:{calendar_id:'primary',max_results:4},allowTracing:false},expect.objectContaining({maxRetries:0}));
+   const denied=await f.request('POST','/v1/composio/execute',{user:f.a,data:{tool:'GOOGLECALENDAR_CREATE_EVENT',arguments:{}}});
+   expect(denied.status).toBe(428);
+   const swapped=await f.request('POST','/v1/composio/execute',{user:f.b,data:{tool:'GOOGLECALENDAR_EVENTS_LIST',arguments:{calendar_id:'primary'}}});
+   expect(swapped.status).toBe(409);expect(f.sdk.tools.execute).toHaveBeenCalledTimes(1);
+  }finally{await f.app.close();}
+ },30000);
  it('two actual TLS browser/native flows with purpose-bound OTP, forwarded-link denial and one-use redemption',async()=>{
   const f=await fixture();
   try{

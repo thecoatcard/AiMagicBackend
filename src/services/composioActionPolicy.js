@@ -152,7 +152,13 @@ export function mutationFenceKeys(macKey, principal, provider, policy) {
 
 // Explicit server-reviewed read catalogue. Tool tags alone never grant access.
 // The route still verifies owner, personal connection, bearer and read markers.
+// Google Calendar's official toolkit offers these three bounded semantic
+// reads. No event modification, sharing, watches, batch or proxy action.
+export const GOOGLE_CALENDAR_READ_TOOLS=Object.freeze([
+  'GOOGLECALENDAR_LIST_CALENDARS','GOOGLECALENDAR_EVENTS_LIST','GOOGLECALENDAR_EVENTS_GET',
+]);
 const reads=new Set([
+  ...GOOGLE_CALENDAR_READ_TOOLS,
   'GMAIL_FETCH_EMAILS','GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID','GMAIL_FETCH_MESSAGE_BY_THREAD_ID',
   'GMAIL_FETCH_THREAD_BY_THREAD_ID','GMAIL_GET_MESSAGE','GMAIL_GET_EMAIL','GMAIL_GET_THREAD',
   'NOTION_SEARCH','NOTION_SEARCH_NOTION_PAGE','NOTION_RETRIEVE_PAGE','NOTION_GET_PAGE','NOTION_GET_PAGE_MARKDOWN',
@@ -169,6 +175,10 @@ export function verifiedReadContract({tool,metadata}) {
   if(!tags.includes('readOnlyHint')||tags.some(x=>conflictTags.has(x)))return null;
   const schema=exactComposioSchema(tool,metadata);
   if(schema.schemaStatus!=='available'||schemaHasUnsafePattern(schema.inputSchema))return null;
+  if(GOOGLE_CALENDAR_READ_TOOLS.includes(tool)){
+    if(typeof metadata.version!=='string'||!/^\d{8}_\d{2}$/.test(metadata.version)||metadata.isDeprecated===true||metadata.isNoAuth===true)return null;
+    try{compiledValidator(schema.inputSchema);}catch{return null;}
+  }
   return schema;
 }
 export function verifiedLegacyRead({tool,metadata,args}) {

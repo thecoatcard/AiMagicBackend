@@ -1,6 +1,6 @@
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { canonicalActionJSON, canonicalMutation, mutationFenceKeys, verifiedLegacyRead } from '../../src/services/composioActionPolicy.js';
+import { canonicalActionJSON, canonicalMutation, mutationFenceKeys, verifiedLegacyRead,GOOGLE_CALENDAR_READ_TOOLS,verifiedReadContract } from '../../src/services/composioActionPolicy.js';
 import { REVIEW_HEADERS,renderExactReview,verifyActionAssertion } from '../../src/services/composioActionReviewProof.js';
 
 const macKey=randomBytes(32);
@@ -103,4 +103,21 @@ describe('legacy verified read path',()=>{
     {args:{query:'fixture',user_id:'someone'}},
     {args:{query:'fixture',unexpected:'value'}},
   ])('denies unknown, conflicting or broadened legacy action %#',over=>expect(verifiedLegacyRead({...good,...over})).toBe(false));
+});
+
+
+describe('Calendar exact source read contracts',()=>{
+ const schema={type:'object',properties:{calendar_id:{type:'string'},max_results:{type:'integer'}},additionalProperties:false};
+ const metadata=tool=>({slug:tool,toolkit:{slug:'googlecalendar'},version:'20261221_00',tags:['readOnlyHint'],inputParameters:schema});
+ it('allows only exact Calendar reads with valid concrete versions and bounded inputs',()=>{
+  for(const tool of GOOGLE_CALENDAR_READ_TOOLS){
+   const meta=metadata(tool);expect(verifiedReadContract({tool,metadata:meta})).toBeTruthy();
+   expect(verifiedLegacyRead({tool,metadata:meta,args:{calendar_id:'primary',max_results:5}})).toBe(true);
+   expect(verifiedLegacyRead({tool,metadata:meta,args:{max_results:101}})).toBe(false);
+   for(const bad of [{...meta,version:'latest'},{...meta,version:undefined},{...meta,isDeprecated:true},{...meta,isNoAuth:true},{...meta,tags:['readOnlyHint','deleteHint','updateHint']},
+      {...meta,inputParameters:{type:'object',properties:{calendar_id:{type:'string',pattern:'x'}}}}])expect(verifiedReadContract({tool,metadata:bad})).toBeNull();
+  }
+  for(const tool of ['GOOGLECALENDAR_CREATE_EVENT','GOOGLECALENDAR_EVENTS_WATCH','GOOGLECALENDAR_BATCH_EVENTS','OUTLOOK_LIST_MESSAGES'])
+   expect(verifiedReadContract({tool,metadata:metadata(tool)})).toBeNull();
+ });
 });
