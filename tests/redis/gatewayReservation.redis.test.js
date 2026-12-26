@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import Redis from 'ioredis';
+import { applyOwnerProductEntitlement } from '../../src/gateway/ownerProductEntitlement.js';
+import { ADMIT_LUA } from '../../src/gateway/fast/fastStore.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 let redis;
@@ -39,6 +41,56 @@ describe.skipIf(!testRedisUrl)('gateway reservation in Redis', () => {
   });
 
   afterAll(() => redis?.disconnect());
+
+  it('allows repeated owner product usage while charging counters and preserving concurrency, replay, downgrade and shared caps', async () => {
+    const owner = { valid: true, role: 'owner', product: 'web', accountId: 'a'.repeat(24), verifiedAccountId: 'a'.repeat(24) };
+    const input = reservationInput({ limits: { requests: 1, tokens: 10, concurrent: 1 } });
+    const unlimited = applyOwnerProductEntitlement(input, owner);
+    const first = await reserveGatewayQuota(unlimited);
+    expect(first.allowed).toBe(true);
+    await expect(reserveGatewayQuota({ ...unlimited, reservationId: 'second' })).resolves.toEqual({ allowed: false, reason: 'concurrent' });
+    await expect(finalizeGatewayReservation({ ...unlimited, leaseToken: first.leaseToken })).resolves.toBe(true);
+    await expect(reserveGatewayQuota(unlimited)).resolves.toEqual({ allowed: false, reason: 'replayed' });
+    const secondInput = { ...unlimited, reservationId: 'second' };
+    const second = await reserveGatewayQuota(secondInput);
+    expect(second.allowed).toBe(true);
+    await expect(finalizeGatewayReservation({ ...secondInput, leaseToken: second.leaseToken })).resolves.toBe(true);
+    // Role downgrade sees the same charged usage; no quota reset or fabricated usage.
+    const downgraded = { ...input, reservationId: 'third', limits: { requests: 2, tokens: 100, concurrent: 1 } };
+    await expect(reserveGatewayQuota(downgraded)).resolves.toEqual({ allowed: false, reason: 'requests' });
+
+    const shared = applyOwnerProductEntitlement(reservationInput({
+      sharedAccountQuota: { mode: 'enforce', requests: 1, tokens: 100 },
+    }), owner);
+    const allowed = await reserveGatewayQuota(shared);
+    expect(allowed.allowed).toBe(true);
+    await finalizeGatewayReservation({ ...shared, leaseToken: allowed.leaseToken });
+    await expect(reserveGatewayQuota({ ...shared, reservationId: 'second' })).resolves.toEqual({ allowed: false, reason: 'requests' });
+  });
+
+  it('keeps fast-path owner counting, concurrency and numeric safeguards in the shared Lua script', async () => {
+    const owner = { valid: true, role: 'owner', product: 'flow', accountId: 'a'.repeat(24), verifiedAccountId: 'a'.repeat(24) };
+    const input = applyOwnerProductEntitlement(reservationInput({ limits: { requests: 1, tokens: 10, concurrent: 1 } }), owner);
+    const prefix = 'test-owner-fast-' + randomUUID();
+    const quota = prefix + ':quota', concurrent = prefix + ':concurrent';
+    await redis.set(quota, '5,100', 'EX', 30);
+    async function admit() {
+      const suffix = randomUUID();
+      return redis.eval(ADMIT_LUA, 6, quota, concurrent, prefix+':reserve:'+suffix,
+        prefix+':idem:'+suffix, prefix+':record:'+suffix, prefix+':ready',
+        input.units.requests, input.units.tokens, input.units.concurrent,
+        input.limits.requests, input.limits.tokens, input.limits.concurrent,
+        input.quotaTtlSeconds, input.leaseTtlSeconds, randomUUID(), suffix, 'hash',
+        Date.now(), 30, '{}', '0');
+    }
+    expect(await admit()).toEqual([1, 'reserved']);
+    expect(await redis.get(quota)).toBe('6,110');
+    expect(await admit()).toEqual([0, 'concurrent']);
+    await redis.del(concurrent);
+    await redis.set(quota, '9007199254740991,100', 'EX', 30);
+    await expect(admit()).rejects.toThrow('Gateway quota counter overflow');
+    expect(await redis.get(quota)).toBe('9007199254740991,100');
+  });
 
   it('admits parallel reservations only within budget and keeps replay markers after release', async () => {
     const input = reservationInput({ limits: { requests: 1, tokens: 50, concurrent: 3 } });

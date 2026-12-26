@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createLiveCleanup } from '../../../src/gateway/live/liveCleanup.js';
+import { createLiveCleanup, resolveLiveCleanupPrincipal } from '../../../src/gateway/live/liveCleanup.js';
 
 vi.mock('../../../src/gateway/executeGatewayRequest.js', () => ({ executeGatewayRequest: vi.fn() }));
 vi.mock('../../../src/gateway/sharedAccountQuota.js', async importOriginal => ({
@@ -61,4 +61,32 @@ describe('createLiveCleanup', () => {
     await cleanup.run({ handle, system: 'é'.repeat(4096), transcript: 'ok' });
     expect(prepare).toHaveBeenCalledTimes(3);
   });
+});
+
+
+it('rechecks bound Live owner and current role before applying cleanup entitlement', async () => {
+  const id='a'.repeat(24);
+  const bound={...handle,usageAccountId:id,sessionId:'owner-session'};
+  const user={_id:id,status:'active',role:'owner'};
+  const installation={installation_id:handle.installationId,account_id:id,account_email:handle.accountEmail,product:handle.product};
+  const readUser=vi.fn(async()=>user),readInstallation=vi.fn(async()=>installation);
+  const resolvePrincipal=h=>resolveLiveCleanupPrincipal(h,{readUser,readInstallation});
+  const reservation={limits:{requests:120,tokens:300000,concurrent:2},units:{requests:1,tokens:50,concurrent:1},quotaTtlSeconds:3600,leaseTtlSeconds:120};
+  executeGatewayRequest.mockClear();
+  executeGatewayRequest.mockResolvedValue({status:'succeeded',value:'Clean'});
+  const cleanup=createLiveCleanup({prepare:async()=>({reservation}),resolvePrincipal});
+  const input={handle:bound,system:'Fix.',transcript:'um hello'};
+  await expect(cleanup.run(input)).resolves.toMatchObject({text:'Clean'});
+  expect(executeGatewayRequest.mock.calls.at(-1)[0].reservation.limits).toEqual({requests:0,tokens:0,concurrent:2});
+  expect(executeGatewayRequest.mock.calls.at(-1)[0].request.usageAccountId).toBe(id);
+  expect(readUser).toHaveBeenCalledWith(handle.accountEmail,{authoritative:true});
+  expect(readInstallation).toHaveBeenCalledWith(handle.installationId,{authoritative:true});
+  user.role='admin';
+  await cleanup.run(input);
+  expect(executeGatewayRequest.mock.calls.at(-1)[0].reservation.limits).toEqual(reservation.limits);
+  user.status='blocked';
+  await expect(cleanup.run(input)).resolves.toBeNull();
+  user.status='active';installation.account_id='b'.repeat(24);
+  await expect(cleanup.run(input)).resolves.toBeNull();
+  expect(executeGatewayRequest).toHaveBeenCalledTimes(2);
 });

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { getRedis } from './client.js';
 import { runScript } from './scripts.js';
 import { SHARED_HOUR_MS, sharedAccountHour, sharedAccountQuotaKey } from '../gateway/sharedAccountQuota.js';
+import { OWNER_UNLIMITED_RESERVATION } from '../gateway/ownerProductEntitlement.js';
 
 const REDIS_TIME_MS = `
   local time = redis.call('TIME')
@@ -71,6 +72,9 @@ export const RESERVE_GATEWAY_QUOTA_LUA = `
     available = available - units
   end
 
+  if requestCount > 9007199254740991 - requestUnits or tokenCount > 9007199254740991 - tokenUnits then
+    return redis.error_reply('Gateway quota counter overflow')
+  end
   if countShared then
     local requests, tokens = sharedRequests + requestUnits, sharedTokens + tokenUnits
     if requests > 9007199254740991 or tokens > 9007199254740991 then
@@ -184,9 +188,13 @@ function validateTtl(value, name) {
   if (value > 2_147_483_647) throw new TypeError(`${name} is too large`);
 }
 
-function validateReservation({ limits, units, quotaTtlSeconds, leaseTtlSeconds }) {
+export function validateGatewayReservation({ limits, units, quotaTtlSeconds, leaseTtlSeconds, [OWNER_UNLIMITED_RESERVATION]: unlimited }, { configuredApiLimits = false } = {}) {
+  const ownerUnlimited = unlimited === true && limits?.requests === 0 && limits?.tokens === 0;
   for (const field of ['requests', 'tokens', 'concurrent']) {
-    requirePositiveInteger(limits?.[field], `limits.${field}`);
+    // Developer API already supports individually disabled caps from trusted
+    // system settings. Its fast route is distinct from native owner entitlement.
+    const configuredZero = configuredApiLimits && field !== 'concurrent' && limits?.[field] === 0;
+    if (!configuredZero && (!ownerUnlimited || field === 'concurrent')) requirePositiveInteger(limits?.[field], `limits.${field}`);
     requirePositiveInteger(units?.[field], `units.${field}`);
   }
   validateTtl(quotaTtlSeconds, 'quotaTtlSeconds');
@@ -201,7 +209,7 @@ function validateReservation({ limits, units, quotaTtlSeconds, leaseTtlSeconds }
  * requested TTL. The durable admission owns replay protection beyond that.
  */
 export async function reserveGatewayQuota(input) {
-  validateReservation(input);
+  validateGatewayReservation(input);
   if (recovery) return reserveWithRecovery(input);
   const keys = keysFor(input);
   const leaseToken = randomUUID();

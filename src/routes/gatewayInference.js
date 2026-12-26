@@ -9,6 +9,7 @@ import { parseControlProposal } from '../gateway/controlAction.js';
 import { parseGenerateInput } from '../gateway/requestContract.js';
 import { abortablePreparation } from '../gateway/abortablePreparation.js';
 import { getSharedAccountQuota } from '../gateway/sharedAccountQuota.js';
+import { applyOwnerProductEntitlement } from '../gateway/ownerProductEntitlement.js';
 import {boundRecoveryPrincipal,defaultRecoveryIdentity,RECOVERY_UUID} from '../gateway/recoveryContract.js';
 import { findGatewayAdmissionReplay } from '../db/admissions.js';
 import { findFastAdmissionReplay, findLegacyFastAdmissionReplay } from '../gateway/fast/fastStore.js';
@@ -327,7 +328,10 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       executionSpan=trace.begin({component:'gateway',stage:'model',parentSpanId:admittedSpan.spanId});
       const result = await execute({
         ...execution,
-        ...(sharedAccountQuota && { reservation: { ...execution.reservation, sharedAccountQuota } }),
+        reservation: applyOwnerProductEntitlement(
+          sharedAccountQuota ? { ...execution.reservation, sharedAccountQuota } : execution.reservation,
+          usagePrincipal,
+        ),
         // A disconnected Flow generate (e.g. background title) must not
         // hold the caller's slot for the entire 610-second provider lease.
         // Durable ambiguous receipt and provider-credential fence remain intact.

@@ -4,6 +4,9 @@
 import { createHash } from 'node:crypto';
 import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../capabilityPolicy.js';
 import { getSharedAccountQuota } from '../sharedAccountQuota.js';
+import { applyOwnerProductEntitlement } from '../ownerProductEntitlement.js';
+import { getActiveInstallation } from '../../db/installations.js';
+import { getUserForLogin } from '../../db/users.js';
 import { executeFastRequest } from '../fast/executeFastRequest.js';
 import { executeGatewayRequest } from '../executeGatewayRequest.js';
 import { parseGenerateInput } from '../requestContract.js';
@@ -16,7 +19,26 @@ const MODEL = 'text_fast';
 const TRANSCRIPT_OPEN = '<transcript>';
 const TRANSCRIPT_CLOSE = '</transcript>';
 
-export function createLiveCleanup({ prepare, profiles = GATEWAY_CAPABILITY_PROFILES } = {}) {
+// An existing verified Live handle may outlive a role change or revocation.
+// Re-resolve its immutable owner before granting a new cleanup reservation.
+export async function resolveLiveCleanupPrincipal(handle, { readInstallation = getActiveInstallation, readUser = getUserForLogin } = {}) {
+  if (!handle.usageAccountId || !/^[a-f0-9]{24}$/.test(handle.usageAccountId)) return null;
+  try {
+    const [installation, user] = await Promise.all([
+      readInstallation(handle.installationId, { authoritative: true }),
+      readUser(handle.accountEmail, { authoritative: true }),
+    ]);
+    const accountId = user?._id == null ? null : String(user._id);
+    if (!installation || !user || user.status !== 'active' ||
+        accountId !== handle.usageAccountId || installation.account_id !== accountId ||
+        installation.account_email !== handle.accountEmail.toLowerCase() ||
+        installation.installation_id !== handle.installationId || installation.product !== handle.product) return null;
+    return { valid: true, role: user.role ?? 'user', product: handle.product,
+      accountId, verifiedAccountId: accountId };
+  } catch { return null; }
+}
+
+export function createLiveCleanup({ prepare, profiles = GATEWAY_CAPABILITY_PROFILES, resolvePrincipal = resolveLiveCleanupPrincipal } = {}) {
   if (typeof prepare !== 'function') return null;
   return {
     supports: handle => Object.hasOwn(CLEANUP_OPERATION, handle.operation) &&
@@ -35,18 +57,23 @@ export function createLiveCleanup({ prepare, profiles = GATEWAY_CAPABILITY_PROFI
       const policy = authorizeGatewayCapability({ ...input, product: user.product }, profiles);
       if (!policy.allowed || policy.profile.kind !== 'generate') return null;
       const fastPathEnabled = Boolean(config.fastPathFor?.(user.email));
-      const [sharedAccountQuota, prepared] = await Promise.all([
+      const [sharedAccountQuota, prepared, principal] = await Promise.all([
         getSharedAccountQuota(),
         prepare({ user, profile: policy.profile, input, signal, fastPathEnabled }),
+        handle.usageAccountId ? resolvePrincipal(handle) : null,
       ]);
-      if (!prepared || signal?.aborted) return null;
+      if (!prepared || signal?.aborted || (handle.usageAccountId && !principal)) return null;
       const execute = fastPathEnabled ? executeFastRequest : executeGatewayRequest;
       const result = await execute({
         ...prepared,
-        ...(sharedAccountQuota && { reservation: { ...prepared.reservation, sharedAccountQuota } }),
+        reservation: applyOwnerProductEntitlement(
+          sharedAccountQuota ? { ...prepared.reservation, sharedAccountQuota } : prepared.reservation,
+          principal,
+        ),
         signal,
         request: {
           accountEmail: user.email, installationId: user.installationId, product: user.product, operation,
+          ...(principal && { usageAccountId: principal.verifiedAccountId }),
           idempotencyKey: createHash('sha256').update(JSON.stringify([handle.sessionId, MODEL, parsed])).digest('hex').slice(0, 36),
           payload: { model: MODEL, input: { ...parsed }, tools: [] },
         },

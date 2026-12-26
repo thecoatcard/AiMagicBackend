@@ -111,6 +111,26 @@ async function createSession(t, { user = userA, payload = body, key = `key-${++k
   return { status: response.status, json: await response.json(), headers: response.headers };
 }
 
+it('removes native Live owner product ceilings only after fresh identity verification', async () => {
+  const accountId='a'.repeat(24);
+  const identity={valid:true,role:'owner',accountId,verifiedAccountId:accountId,
+    email:userA.email,installationId:userA.installationId,product:userA.product};
+  const claimed={...userA,role:'owner',accountId};
+  const t=await boot({override:()=>({validateUsageIdentity:async()=>identity})});
+  const invoke=()=>createSession(t,{user:claimed,headers:{authorization:'Bearer fixture-token'}});
+  const first=await invoke();
+  expect(first.status).toBe(201);
+  const ownerReservation=t.deps.reserveGatewayQuota.mock.calls.at(-1)[0];
+  expect(ownerReservation.limits).toEqual({requests:0,tokens:0,concurrent:2});
+  expect(ownerReservation.units).toEqual(reservation.units);
+  identity.role='admin';
+  expect((await invoke()).status).toBe(201);
+  expect(t.deps.reserveGatewayQuota.mock.calls.at(-1)[0].limits).toEqual(reservation.limits);
+  identity.role='owner';identity.valid=false;
+  expect((await invoke()).status).toBe(201);
+  expect(t.deps.reserveGatewayQuota.mock.calls.at(-1)[0].limits).toEqual(reservation.limits);
+});
+
 it('blocks new Live sessions before a ticket or upstream is created when generation is disabled', async () => {
   const t = await boot({ generationAdmissionProblem: async () => ({ code: 'GENERATION_DISABLED', error: 'Disabled' }) });
   const response = await createSession(t);

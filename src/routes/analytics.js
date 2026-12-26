@@ -9,6 +9,7 @@ import { getDailyUsage } from '../middleware/rateLimiter.js';
 import { PLANS } from '../config/plans.js';
 import { getPlanDailyLimit, getGatewayTokenLimits } from '../redis/systemConfig.js';
 import { GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
+import { hasUnlimitedProductEntitlement } from '../gateway/ownerProductEntitlement.js';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
@@ -625,7 +626,15 @@ export async function analyticsRoutes(fastify,{validateUsageIdentity}={}) {
     const totalToday = gatewayPrincipal?services.reduce((sum, s) => sum + (s.requests_today??0), 0):null;
     const totalWindow = gatewayPrincipal?services.reduce((sum, s) => sum + (s.requests_window??0), 0):null;
 
-    if(gatewayPrincipal){const current=await verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null);if(!current||current.accountId!==gatewayPrincipal.accountId||current.installationId!==gatewayPrincipal.installationId||current.product!==gatewayPrincipal.product)return reply.code(401).send({code:'IDENTITY_REAUTH_REQUIRED',error:'Usage identity changed'});}
+    if(gatewayPrincipal){
+      const current=await verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null);
+      if(!current||current.accountId!==gatewayPrincipal.accountId||current.installationId!==gatewayPrincipal.installationId||current.product!==gatewayPrincipal.product)return reply.code(401).send({code:'IDENTITY_REAUTH_REQUIRED',error:'Usage identity changed'});
+      for(const svc of services){
+        if(svc.hourly_limit&&hasUnlimitedProductEntitlement({...current,product:svc.service})){
+          svc.hourly_limit={min_requests:null,max_requests:null,tokens:null,unlimited:true};
+        }
+      }
+    }
     return {
       days,
       gateway_coverage:gatewayCoverage,

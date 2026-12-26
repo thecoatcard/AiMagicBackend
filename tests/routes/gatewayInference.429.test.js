@@ -38,7 +38,7 @@ vi.mock('../../src/gateway/fast/fastStore.js', () => ({
 
 const { gatewayInferenceRoutes } = await import('../../src/routes/gatewayInference.js');
 
-async function buildApp(product = 'flow') {
+async function buildApp(product = 'flow', identity = null) {
   const app = Fastify();
   app.addHook('preHandler', async (request) => {
     request.user = {
@@ -46,12 +46,18 @@ async function buildApp(product = 'flow') {
       email: 'user@example.test',
       installationId: 'inst-1',
       product,
+      ...(identity && { role: 'owner', accountId: identity.accountId }),
     };
+    if (identity) request.headers.authorization = 'Bearer fixture-token';
   });
+  const reservation = { limits: { requests: 10, tokens: 100, concurrent: 2 }, units: { requests: 1, tokens: 10, concurrent: 1 }, quotaTtlSeconds: 3600, leaseTtlSeconds: 120 };
   await app.register(gatewayInferenceRoutes, {
-    prepare: async () => ({ reservation: {}, createDispatch: () => async () => ({}), dispatch: async () => ({}) }),
+    ...(identity && { validateUsageIdentity: async () => identity }),
+    prepare: async () => ({ reservation, createDispatch: () => async () => ({}), dispatch: async () => ({}) }),
+    prepareEmbed: async () => ({ reservation, dispatch: async () => ({}) }),
+    prepareSpeak: async () => ({ reservation, dispatch: async () => ({}) }),
     prepareStream: async () => ({
-      reservation: {},
+      reservation,
       limits: { maxEvents: 100, maxEventBytes: 4096, maxStreamBytes: 65536, drainTimeoutMs: 1000, maxUpstreamBytes: 65536, maxLineBytes: 4096 },
       createDispatch: () => async () => ({}),
     }),
@@ -157,4 +163,30 @@ describe('gatewayInference 429 limit_reason / retry_after & preAdmissionConcurre
       await app.close();
     }
   });
+});
+
+
+it.each([
+  ['flow','generate','flow_solve','text_fast',{text:'hello'}],
+  ['flow','stream','flow_chat','text_fast',{text:'hello'}],
+  ['flow','speak','flow_speak','tts_default',{text:'hello'}],
+  ['web','embed','web_embed','embed_default',{texts:['hello']}],
+])('applies owner product entitlement only to the verified current role for %s/%s', async (product, kind, operation, model, input) => {
+  const accountId = 'a'.repeat(24);
+  const identity = { valid:true, role:'owner', product, accountId, verifiedAccountId:accountId,
+    email:'user@example.test', installationId:'inst-1' };
+  const app = await buildApp(product, identity);
+  try {
+    // A provider/concurrency denial is still delivered normally to the owner.
+    mockState.normalResult = { status:'denied', requestId:'req-owner', reason:'concurrent' };
+    const invoke=()=>app.inject({method:'POST',url:'/v1/ai/'+kind,headers:{'idempotency-key':'owner-quota'},payload:{operation,model,input}});
+    expect((await invoke()).statusCode).toBe(429);
+    expect(mockState.lastNormalArgs.reservation.limits).toEqual({requests:0,tokens:0,concurrent:2});
+    identity.role='admin';
+    expect((await invoke()).statusCode).toBe(429);
+    expect(mockState.lastNormalArgs.reservation.limits).toEqual({requests:10,tokens:100,concurrent:2});
+    identity.role='owner';identity.valid=false;
+    expect((await invoke()).statusCode).toBe(429);
+    expect(mockState.lastNormalArgs.reservation.limits).toEqual({requests:10,tokens:100,concurrent:2});
+  } finally { await app.close(); }
 });

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { applyOwnerProductEntitlement } from '../../../src/gateway/ownerProductEntitlement.js';
 
 const redisMock = vi.hoisted(() => ({ eval: vi.fn(), get: vi.fn(), hmget: vi.fn(), hgetall: vi.fn() }));
 const admissions = vi.hoisted(() => ({
@@ -127,6 +128,18 @@ describe('fastAdmit recovery guard', () => {
     readiness.enabled.mockReset();
     readiness.ensure.mockResolvedValue(undefined);
     readiness.enabled.mockReturnValue(true);
+  });
+
+  it('rejects unmarked native zero caps, accepts verified-owner zero caps, and preserves configured API zero', async () => {
+    const unmarked={...admitInput.reservation,limits:{requests:0,tokens:0,concurrent:2}};
+    await expect(fastAdmit({...admitInput,reservation:unmarked})).rejects.toThrow('limits.requests');
+    expect(redisMock.eval).not.toHaveBeenCalled();
+    const accountId='a'.repeat(24);
+    const owner=applyOwnerProductEntitlement(admitInput.reservation,{valid:true,role:'owner',product:'dictation',accountId,verifiedAccountId:accountId});
+    redisMock.eval.mockResolvedValueOnce([1,'reserved']);
+    await expect(fastAdmit({...admitInput,reservation:owner})).resolves.toMatchObject({status:'created'});
+    redisMock.eval.mockResolvedValueOnce([1,'reserved']);
+    await expect(fastAdmit({...admitInput,request:{...admitInput.request,product:'api'},reservation:{...unmarked,limits:{requests:0,tokens:100,concurrent:2}}})).resolves.toMatchObject({status:'created'});
   });
 
   it('passes the ready key and the recovery flag', async () => {

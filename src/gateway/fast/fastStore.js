@@ -19,7 +19,7 @@ import {
   journalFastSharedReservation,
   keysFor,
   releaseFastSharedReservation,
-  sharedQuotaScriptArgs,
+  sharedQuotaScriptArgs, validateGatewayReservation,
 } from '../../redis/gatewayReservation.js';
 
 export const PERSIST_STREAM = 'gateway:persist:v1';
@@ -104,6 +104,7 @@ export async function findFastAdmissionReplay(request, { maxProviderMs } = {}) {
  * Returns created (with the quota lease), denied, replayed or conflict.
  */
 export async function fastAdmit({ request, reservation, maxProviderMs, signal }) {
+  validateGatewayReservation(reservation, { configuredApiLimits: request.product === 'api' });
   await ensureGatewayExecutionIndexes();
   const replay = await findFastAdmissionReplay(request, { maxProviderMs });
   if (replay) return replay;

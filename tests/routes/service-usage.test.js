@@ -393,3 +393,19 @@ describe('GET /v1/usage/services', () => {
     expect(response.json().code).toBe('DB_UNAVAILABLE');
   });
 });
+
+
+it('reports unlimited owner product ceilings without replacing observed usage, and reverts on current downgrade', async () => {
+  activeUser.role = 'owner';
+  gatewayAggregate.mockReturnValue({toArray:async()=>[{_id:{product:'flow',operation:'flow_chat'},requests_today:7,requests_window:14,requests_last_hour:3,observed_tokens:4321}]});
+  let result = await app.inject('/v1/usage/services');
+  expect(result.statusCode).toBe(200);
+  let flow = result.json().services.find(s=>s.service==='flow');
+  expect(flow.hourly_limit).toEqual({min_requests:null,max_requests:null,tokens:null,unlimited:true});
+  expect(flow.requests_today).toBe(7);
+  expect(flow.observed_tokens).toBe(4321);
+  activeUser.role = 'admin';
+  result = await app.inject('/v1/usage/services');
+  flow = result.json().services.find(s=>s.service==='flow');
+  expect(flow.hourly_limit).toEqual({min_requests:120,max_requests:600,tokens:400000});
+});

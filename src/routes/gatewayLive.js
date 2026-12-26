@@ -1,4 +1,5 @@
 import {verifiedUsagePrincipal} from '../auth/usageIdentity.js';
+import { applyOwnerProductEntitlement } from '../gateway/ownerProductEntitlement.js';
 import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
 import { getLiveSessionRecord, requestLiveCancellation, findRequestedLiveCancellations } from '../db/gatewayLiveSessions.js';
 import { reportedCoatcardAppVersion } from '../gateway/reportedAppVersion.js';
@@ -205,7 +206,7 @@ export async function gatewayLiveRoutes(fastify, {
       const {usageAccountId:_untrustedUsageAccountId,...admissionUser}=user;
       const result = await withinAdmission(signal, () => durability.admit({
         user:{...admissionUser,...(usagePrincipal&&{usageAccountId:usagePrincipal.verifiedAccountId})}, operation: input.operation, model: input.model, tools: input.tools, idempotencyKey,
-        prepared: { ...prepared, limits }, signal,
+        prepared: { ...prepared, reservation: applyOwnerProductEntitlement(prepared.reservation, usagePrincipal), limits }, signal,
         ...(reportedAppVersion && { reportedAppVersion }),
       }), result => result?.status === 'admitted' && finalizeUnused(result.handle, 'admission_aborted'));
       if (result.status === 'admitted') handle = result.handle;
