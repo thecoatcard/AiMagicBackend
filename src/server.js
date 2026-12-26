@@ -58,7 +58,7 @@ import { buildLoggerOptions } from './logging/loggerOptions.js';
 import { flowScheduledTaskRoutes } from './routes/flowScheduledTasks.js';
 import { composioRoutes, composio } from './routes/composio.js';
 import { getDb } from './db/client.js';
-import { createReadOnlyProjectConnection, readReadOnlyConnectionConfig, verifyReadOnlyConnectIngress, readOnlyConnectionProofAllowed } from './services/readOnlyProjectConnection.js';
+import { createReadOnlyProjectConnection, readReadOnlyConnectionConfig, verifyReadOnlyConnectIngress, readOnlyConnectionProofAllowed, verifyRenderReadOnlyIngressProbe, isReadOnlyProjectConnection } from './services/readOnlyProjectConnection.js';
 import { createReadOnlyConnectionCurrentPrincipal } from './services/readOnlyConnectionNativeIdentity.js';
 import { createReadOnlyConnectionBrowserAuth, browserAuthRoutes } from './services/readOnlyConnectionBrowserAuth.js';
 import { readOnlyProjectConnectionBrowserRoutes } from './routes/readOnlyProjectConnectionRoutes.js';
@@ -195,6 +195,14 @@ export function buildServer({ gateway, developerApi, isReady, staging } = {}) {
   const productionBootstrap=readProductionProjectBootstrap();
   const nativeBindings=createProductionNativeVerifierBindings({bootstrap:productionBootstrap});
   const readOnlyConnectionRef={current:null};
+  if(process.env.COMPOSIO_READONLY_CONNECT_INGRESS_PROBE_ENABLED==='true'){
+    fastify.get('/v3/composio/project-verifier/ingress-probe',{logLevel:'silent'},async(request,reply)=>{
+      reply.header('Cache-Control','no-store').header('Referrer-Policy','no-referrer');
+      if(Object.keys(request.query??{}).length||request.headers.authorization||request.headers.cookie||
+        !verifyRenderReadOnlyIngressProbe(request))return reply.code(403).send({state:'unavailable'});
+      return reply.header('X-AiMagic-Read-Only-Connection',isReadOnlyProjectConnection(readOnlyConnectionRef.current)?'mounted':'ingress-only').code(204).send();
+    });
+  }
   fastify.register(async surface=>{
     if(readOnlyConnectConfig){
       try{

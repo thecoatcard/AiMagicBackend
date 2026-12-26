@@ -17,7 +17,7 @@ vi.mock('../../src/redis/client.js',async original=>({...await original(),getRed
 vi.mock('../../src/routes/composio.js',async original=>({...await original(),composio:()=>shared.sdk}));
 import { persistOtp,verifyOtp } from '../../src/auth/otp.js';
 import { composioRoutes } from '../../src/routes/composio.js';
-import { createReadOnlyProjectConnection,readReadOnlyConnectionConfig,readOnlyConnectionProofAllowed,verifyReadOnlyConnectIngress,
+import { createReadOnlyProjectConnection,readReadOnlyConnectionConfig,readOnlyConnectionProofAllowed,verifyReadOnlyConnectIngress,verifyRenderReadOnlyIngressProbe,
   READONLY_CONNECT_BASE as BASE, CONNECT_CALLBACK_COOKIE } from '../../src/services/readOnlyProjectConnection.js';
 import { createReadOnlyConnectionBrowserAuth,browserAuthRoutes } from '../../src/services/readOnlyConnectionBrowserAuth.js';
 import { readOnlyProjectConnectionBrowserRoutes } from '../../src/routes/readOnlyProjectConnectionRoutes.js';
@@ -55,6 +55,34 @@ describe('read-only connection bootstrap and ingress denial',()=>{
  });
 });
 
+describe('no-secret Render ingress probe',()=>{
+ it('uses the same strict ingress boundary and never succeeds when links are enabled',()=>{
+  const env={RENDER:'true',COMPOSIO_READONLY_CONNECT_INGRESS_PROBE_ENABLED:'true'};
+  const req={headers:{host,'x-forwarded-proto':'https'},raw:{socket:{remoteAddress:'127.0.0.1'}}};
+  expect(verifyRenderReadOnlyIngressProbe(req,env)).toBe(true);
+  expect(verifyRenderReadOnlyIngressProbe(req,{...env,RENDER:'false'})).toBe(false);
+  expect(verifyRenderReadOnlyIngressProbe(req,{...env,COMPOSIO_READONLY_CONNECT_LINKS_ENABLED:'true'})).toBe(false);
+  expect(verifyRenderReadOnlyIngressProbe({...req,raw:{socket:{remoteAddress:'203.0.113.10'}}},env)).toBe(false);
+  expect(verifyRenderReadOnlyIngressProbe({...req,headers:{...req.headers,forwarded:'proto=https'}},env)).toBe(false);
+ });
+ it('ordinary server can prove ingress-only state without SDK, DB, callback or secrets',async()=>{
+  vi.stubEnv('COMPOSIO_READONLY_CONNECT_INGRESS_PROBE_ENABLED','true');
+  vi.stubEnv('COMPOSIO_READONLY_CONNECT_ENABLED','false');
+  vi.stubEnv('COMPOSIO_READONLY_CONNECT_LINKS_ENABLED','false');vi.stubEnv('RENDER','true');
+  const {buildServer}=await import('../../src/server.js');const app=buildServer();
+  try{
+   await app.ready();
+   const path=BASE+'/ingress-probe',headers={host,'x-forwarded-proto':'https'};
+   const good=await app.inject({url:path,headers});expect(good.statusCode).toBe(204);
+   expect(good.headers['x-aimagic-read-only-connection']).toBe('ingress-only');
+   expect((await app.inject({url:path,headers,remoteAddress:'203.0.113.10'})).statusCode).toBe(403);
+   expect((await app.inject({url:path,headers:{...headers,authorization:'Bearer synthetic'}})).statusCode).toBe(403);
+   expect((await app.inject({url:path+'?marker=synthetic-not-secret',headers})).statusCode).toBe(403);
+   expect((await app.inject({url:BASE+'/callback',headers})).statusCode).toBe(503);
+  }finally{await app.close();vi.unstubAllEnvs();}
+ },15000);
+});
+
 describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual local TLS, Mongo, Redis OTP and private provider fixture',()=>{
  let mongo,db,dbName,tmp,cert;
  const otpKeys=new Set();
@@ -79,13 +107,15 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
  });
  it('mounts the ordinary buildServer callback/browser routes rather than the disabled fallback',async()=>{
    shared.sdk={use:async()=>null,authConfigs:{list:async()=>({items:[]})},connectedAccounts:{list:async()=>({items:[]}),completeAuth:async()=>null}};
-   const vars={...configEnv(),COMPOSIO_READONLY_CONNECT_LINKS_ENABLED:'false',COMPOSIO_READONLY_CONNECT_INGRESS:'render-local-proxy',RENDER:'true'};
+   const vars={...configEnv(),COMPOSIO_READONLY_CONNECT_LINKS_ENABLED:'false',COMPOSIO_READONLY_CONNECT_INGRESS_PROBE_ENABLED:'true',COMPOSIO_READONLY_CONNECT_INGRESS:'render-local-proxy',RENDER:'true'};
    for(const [key,value] of Object.entries(vars))vi.stubEnv(key,value);
    const {buildServer}=await import('../../src/server.js');
    const app=buildServer();
    try{
     await app.ready();
     const headers={host,'x-forwarded-proto':'https'};
+    const probe=await app.inject({url:BASE+'/ingress-probe',headers});
+    expect(probe.statusCode).toBe(204);expect(probe.headers['x-aimagic-read-only-connection']).toBe('mounted');
     const invalidCallback=await app.inject({url:BASE+'/callback',headers});
     expect(invalidCallback.statusCode).toBe(403);
     const browser=await app.inject({url:BASE+'/browser-auth/'+random(),headers});

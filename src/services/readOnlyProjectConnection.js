@@ -55,14 +55,24 @@ export function readReadOnlyConnectionConfig(env=process.env){
   configBrands.add(config);return config;
  }catch{return null;}
 }
-export function verifyReadOnlyConnectIngress(request,config){
- if(!configBrands.has(config)||request.headers?.host!==new URL(config.origin).host)return false;
+function strictReadOnlyIngress(request,origin,ingress){
+ if(request.headers?.host!==new URL(origin).host)return false;
  const h=request.headers??{},socket=request.raw?.socket;
  if(['forwarded','x-forwarded-host','x-original-url','x-rewrite-url'].some(k=>Object.hasOwn(h,k)))return false;
- if(config.ingress==='direct-tls')return socket?.encrypted===true&&request.protocol==='https'&&!Object.hasOwn(h,'x-forwarded-proto');
+ if(ingress==='direct-tls')return socket?.encrypted===true&&request.protocol==='https'&&!Object.hasOwn(h,'x-forwarded-proto');
  // Only an independently verified platform-local TLS proxy may terminate
  // TLS. An arbitrary remote socket plus forged forwarding header never works.
  return ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(socket?.remoteAddress)&&h['x-forwarded-proto']==='https';
+}
+export function verifyReadOnlyConnectIngress(request,config){
+ return configBrands.has(config)&&strictReadOnlyIngress(request,config.origin,config.ingress);
+}
+// Harmless deployment probe: no SDK, auth, DB or secret is needed. Reuses
+// the exact production ingress check; it must never advertise during linking.
+export function verifyRenderReadOnlyIngressProbe(request,env=process.env){
+ return env.COMPOSIO_READONLY_CONNECT_INGRESS_PROBE_ENABLED==='true'&&env.RENDER==='true'&&
+  env.COMPOSIO_READONLY_CONNECT_LINKS_ENABLED!=='true'&&
+  strictReadOnlyIngress(request,new URL(COMPOSIO_PROJECT_METADATA.targetCallbackUrl).origin,'render-local-proxy');
 }
 function safeLink(receipt){
  try{
