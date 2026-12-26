@@ -431,6 +431,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   // ---- upstream ------------------------------------------------------------
 
   async function connect() {
+    const helloAt = now();
     const observer = deps.stageShadow ?? (config.gatewayDecisionShadowEnabled ? liveStageShadow : null);
     let observed = false;
     const setup = success => {
@@ -477,6 +478,16 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         idle_timeout_ms: limits.idleTimeoutMs,
       },
     });
+    if (!closed) {
+      const readyAt = now();
+      try {
+        log('live_ready', {
+          session_id: handle.sessionId,
+          readyMs: Math.max(0, readyAt - startedAt),
+          connectMs: Math.max(0, readyAt - helloAt),
+        });
+      } catch { /* Telemetry must not interrupt delivery. */ }
+    }
     // The ready frame is already in the ordered output queue. Dispatch any
     // bounded setup-adjacent output through the normal delivery path now.
     for (const out of beforeReady.splice(0)) {

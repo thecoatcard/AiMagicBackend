@@ -73,6 +73,7 @@ export function createGeminiStreamDispatch({
     let validContext = false;
     let providerRequestSent = false;
     let providerStarted = null;
+    let outputTiming;
     let hasVisibleText = false;
     let finishReason = null;
     function observeSlowOutput() {
@@ -125,12 +126,22 @@ export function createGeminiStreamDispatch({
         log.warn(`[gateway] stream failed: provider_status:${result.status}`, {
           requestId: context.requestId, model: providerModel,
         });
-        const errorBody = await readErrorBody(body);
+        // Only these statuses need body details for classification or quota scope.
+        // The finally block destroys unread bodies, including stalled 5xx responses.
+        const errorBody = [400, 403, 429].includes(result.status) ? await readErrorBody(body) : null;
         const providerErrorClass = classifyProviderError(result.status, errorBody);
         return {
           status: 'FAILED', usage: null, retryable: RETRYABLE_PROVIDER_STATUS.has(result.status),
           providerStatus: result.status, providerErrorClass,
           ...(result.status === 429 && { providerRateScope: rateLimitScope(errorBody) }),
+        };
+      }
+
+      const headersMs = Math.round(performance.now() - providerStarted);
+      function firstOutput(kind) {
+        outputTiming = {
+          requestId: context.requestId, model: providerModel, headersMs, kind,
+          firstOutputMs: Math.round(performance.now() - providerStarted),
         };
       }
 
@@ -166,6 +177,7 @@ export function createGeminiStreamDispatch({
           try { context.observeFirstText?.(performance.now() - providerStarted); } catch { /* Advisory instrumentation only. */ }
           await sink.start(context.requestId, providerModel);
           hasVisibleText = true;
+          firstOutput('tool_call');
         }
         await sink.toolCall({
           id: typeof id === 'string' && id.length > 0 && id.length <= TOOL_LIMITS.maxIdLength ? id : `call_${randomUUID()}`,
@@ -254,6 +266,7 @@ export function createGeminiStreamDispatch({
           try { context.observeFirstText?.(performance.now() - providerStarted); } catch { /* Advisory instrumentation only. */ }
             await sink.start(context.requestId, providerModel);
             hasVisibleText = true;
+            firstOutput('delta');
             if (leadingWhitespace) {
               await sink.delta(leadingWhitespace);
               leadingWhitespace = '';
@@ -378,6 +391,9 @@ export function createGeminiStreamDispatch({
       // Stops the upstream request on every exit path, including disconnects.
       if (stopUpstream) context.signal.removeEventListener('abort', stopUpstream);
       body?.destroy();
+      if (outputTiming) {
+        try { log.info?.('[gateway] stream timing', outputTiming); } catch { /* best effort */ }
+      }
     }
   };
 }

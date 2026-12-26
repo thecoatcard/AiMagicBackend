@@ -127,6 +127,14 @@ describe('v2 installation session lifecycle', () => {
     version: '2026.11.30',
   };
 
+  it('fails closed when the concurrent session limit lookup fails', async () => {
+    const first = await createInstallationSession(input);
+    getMaxSessionsUser.mockRejectedValueOnce(new Error('limit unavailable'));
+    await expect(createInstallationSession(input)).rejects.toThrow('limit unavailable');
+    expect(state.installations.find(row => row.installation_id === first.installation.installation_id).revoked_at).toBeFalsy();
+    expect(state.refreshTokens.filter(row => !row.revoked_at)).toHaveLength(1);
+  });
+
   it('stores only a refresh-token hash and issues a short access token', async () => {
     const session = await createInstallationSession(input);
 

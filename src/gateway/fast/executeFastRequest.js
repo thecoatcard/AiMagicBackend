@@ -227,6 +227,7 @@ export async function executeFastRequest({
       const finishedAt = new Date().toISOString();
       let next = null;
       if (outcome.status === STATE.FAILED && outcome.retryable === true && retry && attemptNumber < MAX_ATTEMPTS && !signal?.aborted) {
+        const retryStart = performance.now();
         next = await planGatewayRetry(retry, {
           attemptNumber, providerStatus: outcome.providerStatus, providerErrorClass: outcome.providerErrorClass,
           providerRateScope: outcome.providerRateScope, credentialId: id,
@@ -234,6 +235,7 @@ export async function executeFastRequest({
             deps.ring.canReacquireForModel?.({ product: request.product, id, token }) === true }),
           ...(outcome.retryReason && { retryReason: outcome.retryReason }),
         }, { deadlineAtMs: attemptDeadlineAtMs, signal });
+        timing.retrySelection = (timing.retrySelection ?? 0) + Math.round(performance.now() - retryStart);
       }
       attempts.push({ ...attempt, finished_at: finishedAt, status: outcome.status, latency_ms: latencyMs, retries: attemptNumber - 1,
         ...(next && { retry_planned: true }), usage: safeUsage(outcome.usage) });
@@ -266,7 +268,8 @@ export async function executeFastRequest({
         const releaseAmbiguousLease = state === STATE.UNRESOLVED && disconnectedStream;
         const last = attempts.at(-1);
         const usage = [...attempts].reverse().find(item => item.status === STATE.SUCCEEDED)?.usage ?? last?.usage ?? null;
-        console.info('[gateway] fast timing', { requestId: admitted.requestId, totalMs: Math.round(performance.now() - begun), ...timing });
+        console.info('[gateway] fast timing', { requestId: admitted.requestId, totalMs: Math.round(performance.now() - begun),
+          providerAttemptsMs: attempts.map(attempt => attempt.latency_ms), ...timing });
         // Everything below runs after the result is returned, so the response never waits for it.
         finishInBackground(deps, {
           lease: admitted.lease,

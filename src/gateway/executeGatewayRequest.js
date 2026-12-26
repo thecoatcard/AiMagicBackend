@@ -146,7 +146,7 @@ export async function executeGatewayRequest({
   let knownOutcomeCommitted = false;
   let disconnectedOutcomeCommitted = false;
   // Per stage milliseconds, logged once per request so slow stages are visible.
-  const timing = { attempts: 0 };
+  const timing = { attempts: 0, providerAttemptsMs: [] };
   const begun = performance.now();
   let mark = begun;
   const lap = name => {
@@ -266,6 +266,7 @@ export async function executeGatewayRequest({
       // Freeze accounting time when the provider attempt completes, before
       // asynchronous retry selection can carry it into another UTC day.
       const occurredAt = new Date();
+      timing.providerAttemptsMs.push(latencyMs);
       let next = null;
       if (outcome.status === STATE.FAILED && outcome.retryable === true && retry && attemptNumber < MAX_ATTEMPTS && !signal?.aborted) {
         next = await planGatewayRetry(retry, {
@@ -274,6 +275,7 @@ export async function executeGatewayRequest({
           ...(outcome.retryReason && { retryReason: outcome.retryReason }),
         }, { deadlineAtMs: attemptDeadlineAtMs, signal });
       }
+      lap('retrySelection');
       if (next) {
         retryPlanToken = randomUUID();
         assertTransition(await stageGatewayRetryPlan({
@@ -282,13 +284,13 @@ export async function executeGatewayRequest({
       }
       await persistOutcome({ admission, attempt, attemptNumber, credentialId: candidateCredential, outcome, occurredAt, latencyMs,
         retryPlanned: Boolean(next) });
+      lap('persist');
       if (next) {
         await releaseGatewayCredential(credentialLease);
         credentialLease = null;
         candidate = next;
         continue;
       }
-      lap('persist');
       assertTransition(await transitionAdmission({ requestId, from: STATE.DISPATCHING, to: outcome.status,
         ...(admission.recovery_account_id&&outcome.status===STATE.SUCCEEDED&&outcome.recoveryProof&&{recoveryAccountId:admission.recovery_account_id,recoveryProof:outcome.recoveryProof}) }));
       lap('finish');

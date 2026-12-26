@@ -236,6 +236,12 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
     const trace=createRunTrace({emit:event=>{request.log?.info({flowTrace:event},'gateway trace');return true;}});
     const admittedSpan=trace.begin({component:'gateway',stage:'prepare'});
     const began = performance.now();
+    const timing = { beforePreparationMs: Math.round(reply.elapsedTime), fastPathEnabled };
+    async function measure(stage, read) {
+      const begin = performance.now();
+      try { return await read(); }
+      finally { timing[stage] = Math.round(performance.now() - begin); }
+    }
     let executionSpan;
     let prepareMs = null, executeMs = null, firstOutputMs = null, outcome = 'not_dispatched', quotaReason = null;
     const controller = new AbortController();
@@ -257,8 +263,9 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       if(controller.signal.aborted)return;
       if(usagePrincipal&&(!admissionRequest.recoveryAccountId||admissionRequest.recoveryAccountId===usagePrincipal.verifiedAccountId))admissionRequest.usageAccountId=usagePrincipal.verifiedAccountId;
       const preparation = await abortablePreparation(() => Promise.all([
-        getSharedAccountQuota(),
-        Promise.resolve().then(() => prepare({ user, profile, input, signal: controller.signal, fastPathEnabled })).catch(() => null),
+        measure('quotaConfigMs', getSharedAccountQuota),
+        measure('providerSetupMs', () => Promise.resolve().then(() =>
+          prepare({ user, profile, input, signal: controller.signal, fastPathEnabled }))).catch(() => null),
         fastPathEnabled ? null : findGatewayAdmissionReplay(admissionRequest),
       ]), controller.signal);
       if (controller.signal.aborted || !preparation) return;
@@ -328,6 +335,7 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
         signal: controller.signal,
         request: admissionRequest,
       });
+      timing.requestId = result.requestId;
       executeMs = Math.round(performance.now() - executionBegan);
       outcome = result.status;
       const traceOutcome=({succeeded:'succeeded',failed:'failed',cancelled:'cancelled',denied:'blocked',unresolved:'unknown'})[result.status]||'unknown';
@@ -358,7 +366,7 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       reply.raw.removeListener('close', onClose);
       // Stage and outcome only: never log prompt, account, credential, tool data.
       if (kind === 'stream' || (kind === 'generate' && user.product === 'flow')) request.log?.info({
-        product: user.product, operation: input.operation, prepareMs, executeMs, firstOutputMs,
+        ...timing, product: user.product, operation: input.operation, prepareMs, executeMs, firstOutputMs,
         totalMs: Math.round(performance.now() - began),
         outcome: clientDisconnected ? 'disconnected' : outcome, quotaReason,
       }, kind === 'stream' ? '[gateway] stream stage timing' : '[gateway] generate stage timing');

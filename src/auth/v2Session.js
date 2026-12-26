@@ -99,8 +99,11 @@ function enrollmentMatches(expectedAccountId, user) {
  * interview each have their own slot.
  */
 async function enforceInstallationLimit({ accountEmail, accountId, includeLegacy, role, product, keep }) {
-  const limit = Math.max(1, (role === 'admin' || role === 'owner') ? await getMaxSessionsAdmin() : await getMaxSessionsUser());
-  const active = await listActiveInstallations(accountEmail, product, { accountId, includeLegacy });
+  const [configuredLimit, active] = await Promise.all([
+    role === 'admin' || role === 'owner' ? getMaxSessionsAdmin() : getMaxSessionsUser(),
+    listActiveInstallations(accountEmail, product, { accountId, includeLegacy }),
+  ]);
+  const limit = Math.max(1, configuredLimit);
   // Concurrent sign-ins must agree on the winners (newest, then Mongo _id).
   // Keeping each caller's own installation can revoke both of them.
   const stale = active.slice(limit);

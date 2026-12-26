@@ -46,6 +46,43 @@ beforeEach(() => {
 });
 
 describe('createGeminiStreamDispatch()', () => {
+  it.each([[503, 'OTHER'], [401, 'KEY_INVALID'], [404, 'OTHER']])(
+    'can retry %i without reading a stalled body', async (status, providerErrorClass) => {
+      const body = new PassThrough();
+      const read = vi.spyOn(body, Symbol.asyncIterator);
+      stores.stream.mockResolvedValue({ status, bodyStream: body });
+      const sink = makeSink();
+      expect(await run(sink)).toEqual({
+        status: 'FAILED', usage: null, retryable: true, providerStatus: status, providerErrorClass,
+      });
+      expect(read).not.toHaveBeenCalled();
+      expect(body.destroyed).toBe(true);
+      expect(sink.events).toEqual([]);
+    },
+  );
+
+  it('keeps daily quota classification from a 429 body', async () => {
+    const bodyStream = upstreamWith(JSON.stringify({ error: { message: 'per day' } }));
+    stores.stream.mockResolvedValue({ status: 429, bodyStream });
+    expect(await run(makeSink())).toMatchObject({ providerRateScope: 'day', retryable: true });
+  });
+
+  it('times only the first visible output and excludes content', async () => {
+    const log = { info: vi.fn() };
+    const bodyStream = upstreamWith(line([{ thought: true, text: secret }, '']),
+      line([{ functionCall: { name: 'lookup', args: { query: 'private' } } }, 'second'], { finishReason: 'STOP' }));
+    stores.stream.mockResolvedValue({ status: 200, bodyStream });
+    const sink = { ...makeSink(), toolCall: vi.fn() };
+    const request = { functionDeclarations: [{ name: 'lookup', parameters: { type: 'object' } }] };
+    const result = createGeminiStreamDispatch({ ...settings, request, log })(sink)({
+      requestId, credentialId, signal: new AbortController().signal,
+    });
+    expect((await result).status).toBe('SUCCEEDED');
+    expect(log.info.mock.calls).toEqual([['[gateway] stream timing', {
+      requestId, model: settings.providerModel, kind: 'tool_call', headersMs: expect.any(Number), firstOutputMs: expect.any(Number),
+    }]]);
+  });
+
   it('validates server settings', () => {
     expect(() => createGeminiStreamDispatch({ ...settings, maxUpstreamBytes: 0 })).toThrow(TypeError);
     expect(() => createGeminiStreamDispatch({ ...settings, providerModel: 'bad/model' })).toThrow(TypeError);

@@ -48,6 +48,22 @@ const pcm = bytes => Buffer.alloc(bytes, 1);
 const closing = socket => socket.frames().find(frame => frame.type === 'closing');
 
 describe('live session', () => {
+  it('separates the wait for hello from provider setup in ready timing', async () => {
+    let clock = Date.now();
+    const log = vi.fn();
+    const t = await setup({ log, hello: false, depsOverride: { now: () => clock } });
+    clock += 70;
+    const connect = t.upstream.connect.getMockImplementation();
+    t.upstream.connect.mockImplementationOnce(options => {
+      clock += 30;
+      return connect(options);
+    });
+    t.hello();
+    await waitFor(() => t.socket.frames().some(frame => frame.type === 'ready'));
+    expect(log.mock.calls).toEqual([['live_ready', { session_id: t.handle.sessionId, readyMs: 100, connectMs: 30 }]]);
+    await t.session.drain();
+  });
+
   it('counts confirmed long PCM dictation cutoffs without changing the socket result', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {

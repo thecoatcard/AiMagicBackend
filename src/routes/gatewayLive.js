@@ -138,7 +138,7 @@ export async function gatewayLiveRoutes(fastify, {
     checkAuthorization ??= auth.isInstallationAuthorized;
     validateAccessToken ??= auth.validateLiveAccessToken;
     authExpiryMs ??= request => auth.accessTokenExpiryMs(request.headers.authorization);
-    log ??= (event, fields) => fastify.log.warn({ event, ...fields }, 'live gateway');
+    log ??= (event, fields) => fastify.log[event === 'live_ready' ? 'info' : 'warn']({ event, ...fields }, 'live gateway');
     relay = attachLiveRelay({
       server: fastify.server, ticketStore, durability, createUpstream, log, drainGraceMs, upgradeTimeoutMs,
       deps: { now, checkAuthorization, validateAccessToken, onConsumed: forgetTicket,
