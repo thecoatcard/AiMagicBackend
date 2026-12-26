@@ -120,8 +120,10 @@ describe('multi-account connection proof fence & isolation (B02/B10)', () => {
           const matches = records.filter(r =>
             r.projectId === query.projectId &&
             r.owner === query.owner &&
-            r.toolkit === query.toolkit &&
-            (r.unresolved === true || r.state === 'verified_active'),
+            (r.unresolved === true &&
+              (r.toolkit === query.$or[0].$or[0].toolkit ||
+               !query.$or[0].$or[1].state.$nin.includes(r.state)) ||
+             r.toolkit === query.$or[1].toolkit && r.state === 'verified_active'),
           );
           matches.sort((a, b) => (b.unresolved ? 1 : 0) - (a.unresolved ? 1 : 0) || b.createdAtMs - a.createdAtMs);
           return matches[0] ?? null;
@@ -145,8 +147,14 @@ describe('multi-account connection proof fence & isolation (B02/B10)', () => {
     expect(await readOnlyConnectionProofAllowed(db, proofA)).toBe(false);
     // Account B gmail is strictly isolated and unaffected
     expect(await readOnlyConnectionProofAllowed(db, proofB)).toBe(true);
-    // Account A github is unaffected by gmail attempt
-    expect(await readOnlyConnectionProofAllowed(db, { ...proofA, toolkit: 'github' })).toBe(true);
+    // Once a provider link can exist, a swapped callback may affect another toolkit.
+    expect(await readOnlyConnectionProofAllowed(db, { ...proofA, toolkit: 'github' })).toBe(false);
+    for(const state of ['prepared','setup_bound']){
+      const local=makeFenceDb([{projectId:COMPOSIO_PROJECT_METADATA.projectId,owner:proofA.owner,
+        toolkit:'gmail',unresolved:true,state,createdAtMs:1000}]);
+      expect(await readOnlyConnectionProofAllowed(local,proofA)).toBe(false);
+      expect(await readOnlyConnectionProofAllowed(local,{...proofA,toolkit:'github'})).toBe(true);
+    }
   });
 
   it('requires exact matching accountId and sessionId after verified_active', async () => {

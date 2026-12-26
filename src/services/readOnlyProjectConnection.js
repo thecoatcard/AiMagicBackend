@@ -93,7 +93,16 @@ export async function readOnlyConnectionProofAllowed(db,proof){
  if(!db||proof?.status!=='connected'||!validId(proof.owner)||!validId(proof.toolkit)||!validId(proof.accountId)||!validId(proof.sessionId))return false;
  try{
   const attempts=db.collection(COLLECTION), scope={projectId:COMPOSIO_PROJECT_METADATA.projectId,owner:proof.owner,toolkit:proof.toolkit};
-  const last=await attempts.findOne({...scope,$or:[{unresolved:true},{state:'verified_active'}]},{...READ,sort:{unresolved:-1,createdAtMs:-1}});
+  // Once an external link can exist, the provider callback URI can refer
+  // to a different toolkit of this same owner. Until exact redemption is
+  // independently confirmed, do not admit ANY new or existing read proof
+  // for this owner. One ordered query avoids a gap between fence checks.
+  const last=await attempts.findOne({
+    projectId:scope.projectId,owner:scope.owner,$or:[
+      {unresolved:true,$or:[{toolkit:scope.toolkit},{state:{$nin:['prepared','setup_bound']}}]},
+      {toolkit:scope.toolkit,state:'verified_active'},
+    ],
+  },{...READ,sort:{unresolved:-1,createdAtMs:-1}});
   return !last||last.unresolved!==true&&last.expectedAccountId===proof.accountId&&last.sessionId===proof.sessionId;
  }catch{return false;}
 }
@@ -193,7 +202,10 @@ export async function createReadOnlyProjectConnection({config,db,sdk,currentPrin
     if(pending.expiresAtMs>now()||!samePrincipal(pending.principal,principal))return {state:'busy'};
     let closed=false;
     if(['prepared','setup_bound'].includes(pending.state))closed=!!await change(pending,'not_run',{unresolved:false},{},false);
-    else if(validId(pending.expectedAccountId)&&await current(principal))try{
+    // After completeAuth may have been dispatched, the expected toolkit's
+    // terminal status cannot rule out activation of a different toolkit.
+    else if(['link_intent','link_receipt','link_issued','callback_staged','callback_bound'].includes(pending.state)&&
+      validId(pending.expectedAccountId)&&await current(principal))try{
      if(await scopedAccount(pending,['FAILED','EXPIRED','INACTIVE','REVOKED']))closed=!!await change(pending,'closed_verified',{unresolved:false},{},false);
     }catch{}
     if(!closed)return {state:'busy'};

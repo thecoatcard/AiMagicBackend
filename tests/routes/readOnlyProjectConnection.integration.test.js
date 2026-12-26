@@ -103,11 +103,15 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
    const p=u.principal;await db.collection('users').insertOne({_id:new ObjectId(p.accountId),email:u.email,status:'active'});
    await db.collection('composio_sessions').insertOne({_id:p.owner,sessionId:'sess_'+p.accountId});
   }
-  const count={links:0,redeems:0,email:0},recent='2026-12-26T07:00:00.123456Z';
+  let timeOffset=0;const count={links:0,redeems:0,email:0},recent='2026-12-26T07:00:00.123456Z';
   const currentPrincipal=async p=>active.get(p.accountId)??null;
   const row=(owner,toolkit,s)=>({id:s.id,toolkit:{slug:toolkit},authConfig:{id:config.pins[toolkit],isDisabled:false},
     userId:owner,status:s.status,isDisabled:false,experimental:{accountType:'PRIVATE'},updatedAt:recent});
   const getState=(owner,toolkit)=>states.get(owner+':'+toolkit);
+  const externalPending=(u,toolkit)=>{
+   const owner=u.principal.owner,s={id:'ca_'+randomBytes(8).toString('hex'),toolkit,owner,status:'INITIATED',uri:'opaque-'+random()};
+   states.set(owner+':'+toolkit,s);return s;
+  };
   const sdk={
    use:async id=>{
     const u=users.find(u=>'sess_'+u.principal.accountId===id);expect(u).toBeTruthy();const owner=u.principal.owner;
@@ -139,7 +143,7 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
    }
   };
   let browserAuth;
-  const connection=await createReadOnlyProjectConnection({config,db,sdk,currentPrincipal,authorizeBrowser:(...args)=>browserAuth?.authorizeBrowser(...args)});
+  const connection=await createReadOnlyProjectConnection({config,db,sdk,currentPrincipal,authorizeBrowser:(...args)=>browserAuth?.authorizeBrowser(...args),now:()=>Date.now()+timeOffset});
   expect(connection).toBeTruthy();
   browserAuth=await createReadOnlyConnectionBrowserAuth({db,reviewOrigin:origin,lookupSetup:connection.lookupSetup,currentPrincipal,
    verifyIngress:req=>verifyReadOnlyConnectIngress(req,config),lookupAccount:async value=>users.map(u=>({_id:u.principal.accountId,email:u.email,status:'active'})).find(u=>u.email===value)??null,
@@ -196,7 +200,7 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
    const r=await request('GET',continuation,{cookies:[link.lax,link.authCookie]});expect(r.status).toBe(200);
    return {continuation,form:form(r),cookies:[link.lax,link.authCookie]};
   };
-  return {app,sdk,a,b,count,connection,request,start,callback,logs:()=>logs,active};
+  return {app,sdk,a,b,count,connection,request,start,callback,logs:()=>logs,active,externalPending,expire:()=>{timeOffset+=600001;}};
  }
  it('probe-only mode refuses native start and does not advertise or issue any OAuth link',async()=>{
   const f=await fixture({linksEnabled:false});
@@ -228,6 +232,31 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
    expect((await f.request('GET','/v1/composio/toolkit-status?toolkit=gmail',{user:f.b})).json().connectionState).toBe('connected');
    const send=await f.request('POST','/v1/composio/execute',{user:f.a,data:{tool:'GMAIL_SEND_EMAIL',arguments:{body:'fixture'}}});
    expect(send.status).toBe(428);
+  }finally{await f.app.close();}
+ },30000);
+ it('swapped same-owner toolkit URI quarantines every owner read, not other owners, even after expected account expiry',async()=>{
+  const f=await fixture();
+  try{
+   const other=await f.start(f.b,'github'),otherCallback=await f.callback(other);
+   expect((await f.request('POST',otherCallback.continuation,{cookies:otherCallback.cookies,data:otherCallback.form})).status).toBe(200);
+   const a=await f.start(f.a,'gmail');
+   const swapped=f.externalPending(f.a,'github');
+   const cb=await f.callback({...a,state:swapped});
+   expect((await f.request('POST',cb.continuation,{cookies:cb.cookies,data:cb.form})).status).toBe(409);
+   expect(swapped.status).toBe('ACTIVE');
+   expect((await f.request('GET','/v1/composio/toolkit-status?toolkit=github',{user:f.a})).json().connectionState).toBe('unknown');
+   expect((await f.request('GET','/v1/composio/toolkit-status?toolkit=github',{user:f.b})).json().connectionState).toBe('connected');
+   const stored=await db.collection('composio_readonly_connection_attempts').findOne({_id:a.receipt.attemptId});
+   expect(stored.state).toBe('quarantined');
+   a.state.status='EXPIRED';f.expire();
+   // A terminal receipt for the expected Gmail account is not proof that
+   // the unexpected active GitHub receipt has been individually reconciled.
+   const blocked=await f.connection.start({principal:f.a.principal,toolkit:'gmail',clientRequestId:randomUUID(),
+      sessionId:stored.sessionId,sessionPolicyFingerprint:stored.sessionPolicyFingerprint,previousAccountId:a.state.id});
+   expect(blocked).toEqual({state:'busy'});
+   expect((await db.collection('composio_readonly_connection_attempts').findOne({_id:a.receipt.attemptId})).unresolved).toBe(true);
+   expect((await f.request('GET','/v1/composio/toolkit-status?toolkit=github',{user:f.a})).json().connectionState).toBe('unknown');
+   expect((await f.request('GET','/v1/composio/toolkit-status?toolkit=github',{user:f.b})).json().connectionState).toBe('connected');
   }finally{await f.app.close();}
  },30000);
  it('wrong provider receipt cannot publish or release an active private read after redemption',async()=>{
