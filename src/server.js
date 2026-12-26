@@ -56,7 +56,12 @@ import { getGatewayTokenLimits } from './redis/systemConfig.js';
 import { serializeRequestForLog } from './logging/requestSerializer.js';
 import { buildLoggerOptions } from './logging/loggerOptions.js';
 import { flowScheduledTaskRoutes } from './routes/flowScheduledTasks.js';
-import { composioRoutes } from './routes/composio.js';
+import { composioRoutes, composio } from './routes/composio.js';
+import { getDb } from './db/client.js';
+import { createReadOnlyProjectConnection, readReadOnlyConnectionConfig, verifyReadOnlyConnectIngress, readOnlyConnectionProofAllowed } from './services/readOnlyProjectConnection.js';
+import { createReadOnlyConnectionCurrentPrincipal } from './services/readOnlyConnectionNativeIdentity.js';
+import { createReadOnlyConnectionBrowserAuth, browserAuthRoutes } from './services/readOnlyConnectionBrowserAuth.js';
+import { readOnlyProjectConnectionBrowserRoutes } from './routes/readOnlyProjectConnectionRoutes.js';
 import { composioActionRoutes } from './routes/composioActionRoutes.js';
 import { projectVerifierCapabilityRoutes } from './routes/composioProjectVerifierRoutes.js';
 import { readProductionProjectBootstrap } from './services/productionProjectBootstrap.js';
@@ -89,11 +94,13 @@ function corsPath(request) {
 export function buildServer({ gateway, developerApi, isReady, staging } = {}) {
   const stageRequested=staging!==undefined;
   const stageBinding=verifyLocalStageBootstrap(staging);
+  const readOnlyConnectConfig=stageRequested?null:readReadOnlyConnectionConfig();
   mkdirSync('uploads/payments', { recursive: true });
   mkdirSync('uploads/tickets', { recursive: true });
 
   const fastify = Fastify({
     logger: buildLoggerOptions(),
+    ...(readOnlyConnectConfig&&{disableRequestLogging:true}),
     ...(stageBinding&&{https:stageBinding.tls,trustProxy:false}),
     routerOptions: safeRouterErrors,
     // 1 MiB default; routes that accept base64 attachments set their own larger bodyLimit
@@ -187,7 +194,30 @@ export function buildServer({ gateway, developerApi, isReady, staging } = {}) {
   // and production connection capability are implemented and supplied.
   const productionBootstrap=readProductionProjectBootstrap();
   const nativeBindings=createProductionNativeVerifierBindings({bootstrap:productionBootstrap});
-  fastify.register(projectVerifierCapabilityRoutes,{bootstrap:productionBootstrap,...nativeBindings});
+  const readOnlyConnectionRef={current:null};
+  fastify.register(async surface=>{
+    if(readOnlyConnectConfig){
+      try{
+        const db=await getDb(),currentPrincipal=createReadOnlyConnectionCurrentPrincipal();
+        let browserAuth;
+        const connection=await createReadOnlyProjectConnection({config:readOnlyConnectConfig,db,sdk:composio(),currentPrincipal,
+          authorizeBrowser:(...args)=>browserAuth?.authorizeBrowser(...args)});
+        if(connection){
+          browserAuth=await createReadOnlyConnectionBrowserAuth({db,reviewOrigin:readOnlyConnectConfig.origin,
+            lookupSetup:connection.lookupSetup,currentPrincipal,verifyIngress:req=>verifyReadOnlyConnectIngress(req,readOnlyConnectConfig)});
+          if(browserAuth){
+            // Browser OTP and provider callback have separate encapsulated parsers.
+            // Both require authenticated ingress and disabled request logging.
+            surface.register(browserAuthRoutes,{browserAuth,reviewOrigin:readOnlyConnectConfig.origin});
+            surface.register(readOnlyProjectConnectionBrowserRoutes,{connection});
+            readOnlyConnectionRef.current=connection;
+            return;
+          }
+        }
+      }catch{/* Production setup remains unavailable on any missing prerequisite. */}
+    }
+    surface.register(projectVerifierCapabilityRoutes,{bootstrap:productionBootstrap,...nativeBindings});
+  });
   const liveGateway = gateway ?? (config.gatewayLiveEnabled ? createGatewayLiveWiring({ getAssignedModel }) : {});
   let liveRelay;
   const acceptsLiveTraffic = () => (!isReady || isReady()) && liveRelay && !liveRelay.isDraining();
@@ -270,7 +300,8 @@ export function buildServer({ gateway, developerApi, isReady, staging } = {}) {
     instance.register(toolsRoutes);
     // apps — release catalog (all versions) for the downloadable desktop and mobile apps
     instance.register(appsRoutes);
-    instance.register(composioRoutes);
+    instance.register(composioRoutes,{getReadOnlyConnectionCapability:()=>readOnlyConnectionRef.current,
+      readOnlyFence:async proof=>readOnlyConnectionProofAllowed(await getDb(),proof)});
     instance.register(flowScheduledTaskRoutes);
     // models — listing available models is public for chat settings; admin routes protected inline
     instance.register(modelsRoutes);

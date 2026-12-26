@@ -7,6 +7,7 @@ import { validConnectionPrincipal } from './composioConnectionAttempts.js';
 import { Composio } from '@composio/core';
 import { knownRead, knownMutation, verifiedLegacyRead, verifiedReadContract } from '../services/composioActionPolicy.js';
 import { getDb } from '../db/client.js';
+import { verifyReadOnlyConnectIngress } from '../services/readOnlyProjectConnection.js';
 import { watchStreamDisconnect } from './streamCancellation.js';
 import { compactComposioSearch, exactComposioSchema, isDiscoverableTool, explicitReadDiscovery, scopedReadCatalogue } from './composioDiscovery.js';
 import { classifyComposioSchemaSignal, composioReliabilityShadow, recognizedComposioToolkit } from '../gateway/composioReliabilityShadow.js';
@@ -366,7 +367,7 @@ function serverReadMetadata(metadata,tool){
 export async function composioRoutes(fastify, { client: injectedClient,
   reliabilityShadow = config.gatewayDecisionShadowEnabled ? composioReliabilityShadow : null,
   connectShadow = config.gatewayDecisionShadowEnabled ? composioConnectShadow : null, catalogueNow=Date.now,
-  connectionAttemptCapability=null, validateConnectionIdentity=token=>validateInstallationAccessToken(token,{requireVerifiedIdentity:true}) } = {}) {
+  connectionAttemptCapability=null, readOnlyConnectionCapability=null, getReadOnlyConnectionCapability=null, readOnlyFence=null, validateConnectionIdentity=token=>validateInstallationAccessToken(token,{requireVerifiedIdentity:true}) } = {}) {
   async function authorizeConnected(request,reply){
     const auth=request.headers?.authorization,user=request.user;
     if(user?.impersonated||user?.supportSession||user?.sessionClient==='admin-mobile'){
@@ -477,9 +478,12 @@ export async function composioRoutes(fastify, { client: injectedClient,
   // authenticated browser callback confirms the exact attempt. Deny data use
   // and connected status while that attempt remains unresolved.
   async function guardedConnectionProof(proof){
-    if(proof?.status!=='connected'||!connectionAttemptCapability)return proof;
-    try{if(await connectionAttemptCapability.broker?.allowsConnectedProof?.(proof)===true)return proof;}catch{}
-    return {status:'unknown'};
+    if(proof?.status!=='connected')return proof;
+    try {
+      if(connectionAttemptCapability&&await connectionAttemptCapability.broker?.allowsConnectedProof?.(proof)!==true)return {status:'unknown'};
+      if(readOnlyFence&&await readOnlyFence(proof)!==true)return {status:'unknown'};
+      return proof;
+    }catch{return {status:'unknown'};}
   }
 
   // Bounded aggregate proof diagnostics only; never provider IDs, raw rows,
@@ -690,6 +694,74 @@ export async function composioRoutes(fastify, { client: injectedClient,
       sessionEpoch:live.installationId,product:live.product};
     return validConnectionPrincipal(principal)?principal:null;
   }
+
+  const resolvedReadOnlyCapability=readOnlyConnectionCapability??(typeof getReadOnlyConnectionCapability==='function'?getReadOnlyConnectionCapability():null);
+  if(resolvedReadOnlyCapability){
+    const BASE='/v3/composio/project-verifier';
+    const verifyFlowPrincipal=async request=>{
+      const p=await attemptPrincipal(request).catch(()=>null);
+      return p?.product==='flow'?p:null;
+    };
+    fastify.get(BASE+'/capabilities',async(request,reply)=>{
+      const p=await verifyFlowPrincipal(request);
+      if(!p)return reply.code(403).send({state:'unavailable'});
+      if(!resolvedReadOnlyCapability.config.linksEnabled||!verifyReadOnlyConnectIngress(request,resolvedReadOnlyCapability.config))return reply.code(503).send({state:'unavailable'});
+      return {
+        version:1,
+        readOnlyConnect:true,
+        toolkits:Object.keys(resolvedReadOnlyCapability.config.pins),
+        capabilities:{
+          readOnlyConnect:true,
+          reconnect:false,
+          disconnect:false,
+          cloudWrites:false,
+          gmailDraft:false,
+          gmailSend:false,
+        },
+        unsupportedReasons:{
+          reconnect:'Disconnect and reconnect require independent approval protocol setup before replacing an existing connection.',
+          disconnect:'Disconnecting a connected app requires the independently verified approval protocol (COMPOSIO_APPROVAL_PROTOCOL_REQUIRED).',
+          cloudWrites:'Connected-app writes and mutations are blocked until independent action review is enabled (COMPOSIO_APPROVAL_PROTOCOL_REQUIRED).',
+          gmailDraft:'Creating Gmail drafts requires independent action review approval (COMPOSIO_APPROVAL_PROTOCOL_REQUIRED).',
+          gmailSend:'Sending Gmail emails requires independent action review approval (COMPOSIO_APPROVAL_PROTOCOL_REQUIRED).',
+        },
+      };
+    });
+    fastify.post(BASE+'/start',async(request,reply)=>{
+      const b=request.body,p=await verifyFlowPrincipal(request);
+      if(!p)return reply.code(403).send({state:'unavailable'});
+      if(!resolvedReadOnlyCapability.config.linksEnabled||!verifyReadOnlyConnectIngress(request,resolvedReadOnlyCapability.config))return reply.code(503).send({state:'unavailable'});
+      if(!b||typeof b!=='object'||Array.isArray(b)||Object.keys(b).length!==2||
+        !Object.hasOwn(b,'toolkit')||!Object.hasOwn(b,'clientRequestId')||
+        typeof b.toolkit!=='string'||!Object.hasOwn(resolvedReadOnlyCapability.config.pins,b.toolkit)||
+        typeof b.clientRequestId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(b.clientRequestId))
+        return reply.code(400).send({state:'unavailable'});
+      return withSession(request,reply,async(session,owner)=>{
+        if(owner!==p.owner)return reply.code(403).send({state:'unavailable'});
+        const proof=await resolveVerifiedConnection({sdk:injectedClient??composio(),session,owner,toolkit:b.toolkit});
+        if(proof.status!=='disconnected'||proof.owner!==owner||proof.toolkit!==b.toolkit){
+          const alreadyConnected=proof.status==='connected';
+          return reply.code(409).send({
+            state:'unavailable',
+            code:alreadyConnected?'COMPOSIO_RECONNECT_NOT_ENABLED':'COMPOSIO_CONNECTION_UNCONFIRMED',
+            error:alreadyConnected
+              ?'This app is already connected. Disconnect/reconnect requires independent approval before replacing an existing connection.'
+              :'Could not confirm that this app is currently disconnected. Refresh and try again.',
+          });
+        }
+        const r=await resolvedReadOnlyCapability.start({principal:p,toolkit:b.toolkit,clientRequestId:b.clientRequestId,
+          sessionId:proof.sessionId,sessionPolicyFingerprint:proof.sessionPolicyFingerprint,previousAccountId:proof.accountId});
+        return r;
+      },{invalidate:true});
+    });
+    fastify.get(BASE+'/status/:attemptId',async(request,reply)=>{
+      const p=await verifyFlowPrincipal(request);
+      if(!p||Object.keys(request.query??{}).length)return reply.code(403).send({state:'unavailable'});
+      if(!verifyReadOnlyConnectIngress(request,resolvedReadOnlyCapability.config))return reply.code(503).send({state:'unavailable'});
+      return resolvedReadOnlyCapability.status({principal:p,attemptId:request.params.attemptId});
+    });
+  }
+
   const hasAttemptCapability=()=>connectionAttemptCapability?.broker&&
     typeof connectionAttemptCapability.broker.start==='function'&&typeof connectionAttemptCapability.broker.status==='function'&&
     typeof connectionAttemptCapability.broker.callbackTarget==='function'&&typeof connectionAttemptCapability.broker.completeCallback==='function'&&

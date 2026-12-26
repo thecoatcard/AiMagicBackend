@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {resolveVerifiedConnection,hasMutationConnectionProof} from '../routes/composioConnectionProof.js';
+import {readOnlyConnectionProofAllowed} from './readOnlyProjectConnection.js';
 import Ajv from 'ajv';
 import { researchScheduledIndiaNews, researchScheduledTopicNews } from './flowScheduledNews.js';
 import { SCHEDULED_JOB_EMAIL_SCOPE, validatedCloudScope } from './flowScheduledCapabilities.js';
@@ -235,7 +236,7 @@ export function createFlowScheduledExecutor({
     const selected=await exactToolkit(session,'gmail',{signal});
     const connectionId=await solePrivateGmail(sdk,owner,selected,signal);
     const proof=await resolveVerifiedConnection({sdk,session,owner,toolkit:'gmail',expectedAccountId:connectionId,signal});
-    if(!hasMutationConnectionProof(proof)||proof.accountId!==connectionId)throw connectionRequired();
+    if(!hasMutationConnectionProof(proof)||proof.accountId!==connectionId||!await readOnlyConnectionProofAllowed(db,proof))throw connectionRequired();
     checkAbort(signal);
     return {owner,sdk,session,sessionId:saved.sessionId,db,connectionId,connectionRevision:proof.connectionRevision,sessionPolicyFingerprint:proof.sessionPolicyFingerprint};
   }

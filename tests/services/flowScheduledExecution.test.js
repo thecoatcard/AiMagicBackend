@@ -28,7 +28,7 @@ function setup(over={}) {
   const sdk={use:vi.fn(async()=>session),create:vi.fn(),connectedAccounts:{list,delete:vi.fn()},tools:{getRawComposioToolBySlug:getRaw,execute}};
   const getAccount=vi.fn(async()=>({_id:accountId,email,status:'active'}));
   const findOne=vi.fn(async()=>({sessionId}));
-  const getDatabase=vi.fn(async()=>({collection:vi.fn(()=>({findOne,updateOne:vi.fn()}))}));
+  const getDatabase=vi.fn(async()=>({collection:vi.fn(name=>({findOne:name==='composio_readonly_connection_attempts'?vi.fn(async()=>null):findOne,updateOne:vi.fn()}))}));
   const executor=createFlowScheduledExecutor({enabled:()=>true,getAccount,getDatabase,getSdk:()=>sdk,now:()=>now,...over});
   const assertLease=vi.fn(async()=>true);
   const run=changes=>executor.executeFlowScheduledRun({task,run:{id:'run-fixture'},assertLease,beginDispatch:async()=>true,...changes});
