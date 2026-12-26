@@ -706,7 +706,13 @@ export async function composioRoutes(fastify, { client: injectedClient,
       const p=await verifyFlowPrincipal(request);
       if(!p)return reply.code(403).send({state:'unavailable'});
       if(!resolvedReadOnlyCapability.config.linksEnabled||!verifyReadOnlyConnectIngress(request,resolvedReadOnlyCapability.config))return reply.code(503).send({state:'unavailable'});
-      const toolkits=await resolvedReadOnlyCapability.availableToolkits();
+      // Installed v1 clients validate the original five slugs as a closed
+      // set. Keep their exact response valid; only an explicit v2 feature
+      // opt-in sees Calendar. The capability's wire schema remains version 1.
+      const query=request.query??{},keys=Object.keys(query);
+      if(keys.length&&(keys.length!==1||keys[0]!=='clientCapabilityVersion'||!['1','2'].includes(query.clientCapabilityVersion)))
+        return reply.code(400).send({state:'unavailable'});
+      const toolkits=await resolvedReadOnlyCapability.availableToolkits({includeCalendar:query.clientCapabilityVersion==='2'});
       if(!toolkits.length)return reply.code(503).send({state:'unavailable'});
       return {
         version:1,

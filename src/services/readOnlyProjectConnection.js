@@ -228,9 +228,9 @@ export async function createReadOnlyProjectConnection({config,db,sdk,currentPrin
    return ok;
   }finally{if(calendarInFlight===activeCheck)calendarInFlight=null;}
  }
- async function availableToolkits(){
+ async function availableToolkits({includeCalendar=true}={}){
   const configured=Object.keys(config.pins);
-  if(!configured.includes('googlecalendar')||await calendarReady())return configured;
+  if(!configured.includes('googlecalendar')||includeCalendar&&await calendarReady())return configured;
   return configured.filter(toolkit=>toolkit!=='googlecalendar');
  }
  async function start({principal,toolkit,clientRequestId,sessionId,sessionPolicyFingerprint,previousAccountId}={}){

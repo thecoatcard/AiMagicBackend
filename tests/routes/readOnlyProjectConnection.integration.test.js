@@ -272,7 +272,7 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
   for(const calendarMode of ['mutation','latest','schema','auth']){
    const f=await fixture({calendarMode});
    try{
-    const c=await f.request('GET',BASE+'/capabilities',{user:f.a});
+    const c=await f.request('GET',BASE+'/capabilities?clientCapabilityVersion=2',{user:f.a});
     expect(c.status).toBe(200);expect(c.json().toolkits).toEqual(['gmail','github']);
     const r=await f.request('POST',BASE+'/start',{user:f.a,data:{toolkit:'googlecalendar',clientRequestId:randomUUID()}});
     expect(r.json()).toEqual({state:'unavailable'});expect(f.count.links).toBe(0);
@@ -283,7 +283,7 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
  it('fresh Calendar metadata revocation between native start and browser confirmation prevents provider link',async()=>{
   const f=await fixture({calendarMode:'valid'});
   try{
-   expect((await f.request('GET',BASE+'/capabilities',{user:f.a})).json().toolkits).toContain('googlecalendar');
+   expect((await f.request('GET',BASE+'/capabilities?clientCapabilityVersion=2',{user:f.a})).json().toolkits).toContain('googlecalendar');
    expect((await f.start(f.a,'googlecalendar',undefined,()=>f.setCalendarEvidence('mutation'))).status).toBe(403);
    expect(f.count.links).toBe(0);
   }finally{await f.app.close();}
@@ -291,7 +291,15 @@ describe.skipIf(!mongoURI||!redisURI)('ordinary read-only connection: actual loc
  it('verified Calendar links only after actual runtime metadata and reads with exact owner/account/concrete version',async()=>{
   const f=await fixture({calendarMode:'valid'});
   try{
-   expect((await f.request('GET',BASE+'/capabilities',{user:f.a})).json().toolkits).toEqual(['gmail','github','googlecalendar']);
+   for(const suffix of ['', '?clientCapabilityVersion=1']){
+    const old=await f.request('GET',BASE+'/capabilities'+suffix,{user:f.a});
+    expect(old.status).toBe(200);expect(old.json()).toMatchObject({version:1,toolkits:['gmail','github']});
+   }
+   for(const suffix of ['?clientCapabilityVersion=3','?clientCapabilityVersion=2&clientCapabilityVersion=1','?clientCapabilityVersion=2&extra=true']){
+    expect((await f.request('GET',BASE+'/capabilities'+suffix,{user:f.a})).status).toBe(400);
+   }
+   const modern=await f.request('GET',BASE+'/capabilities?clientCapabilityVersion=2',{user:f.a});
+   expect(modern.status).toBe(200);expect(modern.json()).toMatchObject({version:1,toolkits:['gmail','github','googlecalendar']});
    const a=await f.start(f.a,'googlecalendar'),cb=await f.callback(a);
    expect((await f.request('POST',cb.continuation,{cookies:cb.cookies,data:cb.form})).status).toBe(200);
    const result=await f.request('POST','/v1/composio/execute',{user:f.a,data:{tool:'GOOGLECALENDAR_EVENTS_LIST',arguments:{calendar_id:'primary',max_results:4}}});
