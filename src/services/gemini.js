@@ -12,15 +12,15 @@ const pool = new Pool(GEMINI_BASE, {
   pipelining: 1,
   keepAliveTimeout: 30_000,
   keepAliveMaxTimeout: 60_000,
-  // Baseline backup timers for ordinary requests. Gateway streaming calls
+  // Baseline backup timers for ordinary requests. Gateway text and streaming calls
   // with an explicit server-owned profile override these per request.
   headersTimeout: Math.max(config.requestTimeoutMs, POOL_MIN_TIMEOUT_MS),
   bodyTimeout: Math.max(config.requestTimeoutMs, POOL_MIN_TIMEOUT_MS),
 });
 
 // Undici's header and inter-chunk timers are backup guards, not the policy
-// deadline. A Flow stream already has a server-owned 600s AbortSignal; a
-// shorter shared pool timer can otherwise terminate it at ~130s. Use the
+// deadline. Flow text and stream calls already have a server-owned 600s
+// AbortSignal; a shorter shared pool timer can otherwise terminate them early. Use the
 // exact approved profile plus grace, never a caller-supplied user setting.
 export function gatewayStreamTransportTimeouts(providerDeadlineMs, signal) {
   if (providerDeadlineMs === undefined) return {};
@@ -50,6 +50,7 @@ export function deadlineSignal(timeoutMs, signal) {
  * @property {number} [maxResponseBytes]
  * @property {number} [outputDimensionality]
  * @property {boolean} [keyIsMaterial]
+ * @property {number} [providerDeadlineMs]
  */
 
 /**
@@ -70,16 +71,20 @@ export async function generateContent(key, model, prompt, options = {}, timeoutM
   );
 }
 
-async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxResponseBytes, keyIsMaterial } = {}) {
+async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxResponseBytes, keyIsMaterial, providerDeadlineMs } = {}) {
   if (maxResponseBytes !== undefined && (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1)) {
     throw new TypeError('maxResponseBytes must be a positive safe integer');
   }
   const start = Date.now();
   signal?.throwIfAborted();
+  // Only the server-owned gateway profile can override pool backup timers.
+  // Legacy callers retain their existing timeout and credential preparation.
+  const transportTimeouts = gatewayStreamTransportTimeouts(providerDeadlineMs, signal);
   const providerKey = keyIsMaterial !== true && isLegacyCredentialId(key) ? await resolveLegacyProviderKey(key) : key;
   signal?.throwIfAborted();
 
   const requestSignal = deadlineSignal(timeoutMs, signal);
+
   let statusCode, resBody;
   try {
     ({ statusCode, body: resBody } = await pool.request({
@@ -91,6 +96,7 @@ async function requestGeminiJson(key, path, body, timeoutMs, { signal, maxRespon
       },
       body,
       signal: requestSignal,
+      ...transportTimeouts,
     }));
   } catch (err) {
     signal?.throwIfAborted();

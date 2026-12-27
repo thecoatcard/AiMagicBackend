@@ -61,7 +61,7 @@ function knownNoOutput(data) {
 
 /** Creates a dispatch callback from server-approved model and output limits. */
 export function createGeminiTextDispatch({
-  providerModel, text, maxOutputTokens, maxResponseBytes, request, useCachedCredential = false, log = console,
+  providerModel, text, maxOutputTokens, maxResponseBytes, maxProviderMs, request, useCachedCredential = false, log = console,
 }) {
   if (typeof providerModel !== 'string' || !MODEL_ID.test(providerModel)) {
     throw new TypeError('providerModel must be a Gemini model identifier');
@@ -72,6 +72,9 @@ export function createGeminiTextDispatch({
   }
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1 || maxResponseBytes > MAX_RESPONSE_BYTES) {
     throw new TypeError('maxResponseBytes must be between 1 byte and 2 MiB');
+  }
+  if (maxProviderMs !== undefined && (!Number.isSafeInteger(maxProviderMs) || maxProviderMs < 1 || maxProviderMs > 600_000)) {
+    throw new TypeError('maxProviderMs must be between 1 and 600000 milliseconds');
   }
 
   // Built once, so an unknown tool name fails at preparation, never mid-dispatch.
@@ -107,6 +110,7 @@ export function createGeminiTextDispatch({
       const result = await generateContent(key, providerModel, text, providerOptions, undefined, {
         signal,
         maxResponseBytes,
+        ...(maxProviderMs !== undefined && { providerDeadlineMs: maxProviderMs }),
         ...(useCachedCredential && { keyIsMaterial: true }),
       });
       signal.throwIfAborted();
