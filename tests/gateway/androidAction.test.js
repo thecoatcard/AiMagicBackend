@@ -107,6 +107,15 @@ describe('Android narrow action contract', () => {
       'never a sent message']) {
       expect(calls[1].config.systemInstruction).toContain(boundary);
     }
+    for (const example of ['Rahul ka chat kholo','Open Rahul','Search for Rahul','Open Subscriptions','Search and play a song','Scroll to top']) {
+      expect(calls[1].config.systemInstruction).toContain(example);
+      expect(calls[0].config.systemInstruction).not.toContain(example);
+    }
+    for (const boundary of ['exact unique visible chat','unaddressed background speech','current-screen binding',
+      'User-directed non-consequential workflows may start directly','visible plan review and explicit local approval are mandatory',
+      'the client independently authorizes and grounds them','A standalone name is eligible only when clearly addressed']) {
+      expect(calls[1].config.systemInstruction).toContain(boundary);
+    }
     expect(calls[1].config.toolDeclarations[0].description).toContain('messaging screen plan');
     expect(calls[1].config.toolDeclarations[0].description).toContain('No arguments, screen content or action plan');
     expect(calls[1].config.systemInstruction).toContain('without an additional spoken confirmation or approval card');
