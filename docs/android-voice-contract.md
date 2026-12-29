@@ -95,3 +95,23 @@ Wait for its actual status. In particular, a `started` status only reports the
 client requested a launch, not that the app is visible or the action completed.
 Unsupported, not-run, rate-limited or review-required requests remain unexecuted;
 an audio-only session cannot perform phone actions.
+
+### Visible action routing and camera requests
+
+In a negotiated Android workflow voice connection, clear current single requests
+for visible scroll, a named navigation tap, Back, Camera shutter, front/rear
+lens selection or selfie are signaled through the existing zero-argument
+`android_workflow` tool before speaking an acknowledgment. Ordinary requests
+do not trigger a redundant confirmation prompt; the installed client decides
+whether the required functionality, foreground state, user speech evidence
+and manually granted Android permissions are present. Missing functionality,
+ambiguous targets and disallowed sensitive controls are not executed. A legacy
+client can still report `requires_review` and that result must be honored.
+
+This is a voice-routing change, not automatic camera permission, a new backend
+action schema, screen access, arbitrary taps, or verification of a captured
+photo. A status-only native launch or gesture receipt must never be described
+as proof of selected camera facing or a saved selfie. Camera use must remain
+visible and explicitly user-directed; there is no image upload or hidden
+capture. The existing audio-only profile, other products, rate budgets,
+authentication and control-text proposal schema are unchanged.

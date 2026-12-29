@@ -23,6 +23,12 @@ describe('Android narrow action contract', () => {
   it('defaults settings screen', () => expect(parse({action:'open_settings'})).toEqual({action:'open_settings',screen:'main'}));
   it.each([
     {action:'shell',command:'whoami'},
+    // The backend text classifier does not gain accessibility/camera execution.
+    {action:'scroll_screen',direction:'down'},
+    {action:'tap_control',label:'search'},
+    {action:'camera_shutter'},
+    {action:'camera_switch',facing:'front'},
+    {action:'selfie'},
     {action:'open_app',app:'com.android.settings'},
     {action:'open_app',app:'intent://anything'},
     {action:'dial',query:'*123#'},
@@ -81,6 +87,16 @@ describe('Android narrow action contract', () => {
     expect(calls[0].config.systemInstruction).toContain('requested action was not executed');
     expect(calls[1].config.systemInstruction).toContain('before speaking any action acknowledgment');
     expect(calls[1].config.systemInstruction).toContain('Wait for the actual tool status');
+    for(const example of ['Scroll down','Tap Search','Go back','Switch to front camera','Switch to back camera','Click photo','Take a selfie']) {
+      expect(calls[1].config.systemInstruction).toContain(example);
+      expect(calls[0].config.systemInstruction).not.toContain(example);
+    }
+    expect(calls[1].config.systemInstruction).toContain('without an additional spoken confirmation or approval card');
+    expect(calls[1].config.systemInstruction).toContain('Do not simply say you cannot click, scroll or control Camera before calling');
+    expect(calls[1].config.systemInstruction).toContain('Never request arbitrary coordinates');
+    expect(calls[1].config.systemInstruction).toContain('Never claim a selfie was saved');
+    expect(calls[1].config.toolDeclarations[0].description).toContain('visible scroll');
+    expect(calls[1].config.toolDeclarations[0].description).toContain('lens switch or selfie request');
     expect(calls[1].config.systemInstruction).toContain('started status means only that the client requested a launch');
     expect(calls[1].config.systemInstruction).toContain('ask the user to check the phone');
     expect(calls[1].config.systemInstruction).toContain('requires_review status means the action was not executed');
