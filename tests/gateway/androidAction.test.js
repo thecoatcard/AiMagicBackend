@@ -77,6 +77,14 @@ describe('Android narrow action contract', () => {
     wiring.createUpstream({handle:{...handle,tools:[]}});
     wiring.createUpstream({handle:{...handle,tools:['android_workflow']}});
     expect(calls[0].config.toolDeclarations).toEqual([]);
+    expect(calls[0].config.systemInstruction).toContain('no device action tool');
+    expect(calls[0].config.systemInstruction).toContain('requested action was not executed');
+    expect(calls[1].config.systemInstruction).toContain('before speaking any action acknowledgment');
+    expect(calls[1].config.systemInstruction).toContain('Wait for the actual tool status');
+    expect(calls[1].config.systemInstruction).toContain('started status means only that the client requested a launch');
+    expect(calls[1].config.systemInstruction).toContain('ask the user to check the phone');
+    expect(calls[1].config.systemInstruction).toContain('requires_review status means the action was not executed');
+    expect(calls[1].config.systemInstruction).toContain('not_run, unsupported or rate-limit result means the action was not executed');
     expect(calls[1].config.toolDeclarations).toEqual([expect.objectContaining({name:'android_workflow'})]);
     expect(calls[1].config.toolDeclarations[0]).not.toHaveProperty('parameters');
     const card={type:'tool_result',call_id:'call-1',name:'android_workflow',response:{status:'requires_review'}};

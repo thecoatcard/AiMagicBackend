@@ -1105,3 +1105,53 @@ describe('Android Live transport diagnostics and latency', () => {
     expect(log.mock.calls.some(c=>c[0]==='live_android_terminal')).toBe(false);
   });
 });
+
+describe('Android Live ingress token-bucket jitter tolerance',()=>{
+  const android={product:'flow_android',operation:'android_voice',tools:[]};
+  const limits={maxFramesPerSecond:50,maxBytesPerSecond:128*1024,maxAudioFrameBytes:32*1024};
+  const terminal=log=>log.mock.calls.find(c=>c[0]==='live_android_terminal')[1];
+  it('accepts a 40 fps microphone whose twelve delayed 25ms frames arrive in the following window',async()=>{
+    const start=Date.now(); let clock=start;
+    const log=vi.fn();
+    const t=await setup({...android,limits,log,depsOverride:{now:()=>clock}});
+    for(let i=1;i<=28;i++){clock=start+i*25;t.socket.receiveBinary(pcm(800));}
+    clock=start+1000;
+    for(let i=0;i<12;i++)t.socket.receiveBinary(pcm(800));
+    for(let i=1;i<=39;i++){clock=start+1000+i*25;t.socket.receiveBinary(pcm(800));}
+    await waitFor(()=>t.upstream.sent.filter(f=>f.type==='audio').length===79);
+    t.socket.receiveJson({type:'close'});
+    expect(await t.session.done).toMatchObject({status:'SUCCEEDED',reason:'client_close'});
+    expect(terminal(log)).toMatchObject({inputFrames:79,inputBytes:79*800,maxArrivalWindowFrames:52});
+    expect(terminal(log).maxArrivalWindowBytes).toBeGreaterThanOrEqual(51*800);
+    expect(terminal(log).maxInboundBytes).toBeLessThanOrEqual(2*1024*1024);
+  });
+  it('rejects sustained 100fps even after a bounded burst credit, with a categorized diagnostic',async()=>{
+    const start=Date.now();let clock=start;
+    const log=vi.fn();
+    const t=await setup({...android,limits,log,depsOverride:{now:()=>clock}});
+    for(let i=1;i<=130;i++){clock=start+i*10;t.socket.receiveBinary(pcm(800));}
+    expect(await t.session.done).toMatchObject({status:'CANCELLED',reason:'frame_rate_limited',closeCode:LIVE_CLOSE.RATE_LIMITED});
+    expect(terminal(log).reason).toBe('frame_rate_limited');
+    expect(terminal(log).maxArrivalWindowFrames).toBeLessThanOrEqual(101);
+  });
+  it('rejects excessive byte bursts independently of the frame count and retains the exact frame ceiling',async()=>{
+    const log=vi.fn(), clock=Date.now();
+    const t=await setup({...android,limits,log,depsOverride:{now:()=>clock}});
+    for(let i=0;i<9;i++)t.socket.receiveBinary(pcm(16*1024));
+    expect(await t.session.done).toMatchObject({status:'CANCELLED',reason:'byte_rate_limited',closeCode:LIVE_CLOSE.RATE_LIMITED});
+    expect(terminal(log).maxArrivalWindowFrames).toBeLessThan(50);
+    expect(terminal(log).maxArrivalWindowBytes).toBeGreaterThan(128*1024);
+    const large=await setup({...android,limits});
+    large.socket.receiveBinary(pcm(32*1024+2));
+    expect(await large.session.done).toMatchObject({status:'CANCELLED',reason:'frame_too_large',closeCode:LIVE_CLOSE.TOO_BIG});
+  });
+  it('retains the fixed-window desktop behavior for identical delayed traffic',async()=>{
+    const start=Date.now();let clock=start;
+    const t=await setup({product:'flow',operation:'flow_voice',tools:[],limits,depsOverride:{now:()=>clock}});
+    for(let i=1;i<=28;i++){clock=start+i*25;t.socket.receiveBinary(pcm(800));}
+    clock=start+1000;
+    for(let i=0;i<12;i++)t.socket.receiveBinary(pcm(800));
+    for(let i=1;i<=39;i++){clock=start+1000+i*25;t.socket.receiveBinary(pcm(800));}
+    expect(await t.session.done).toMatchObject({status:'CANCELLED',reason:'rate_limited',closeCode:LIVE_CLOSE.RATE_LIMITED});
+  });
+});

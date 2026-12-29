@@ -73,3 +73,22 @@ provider connection. They are backend-side measurements, not the phone's actual
 microphone-to-speaker latency. A first-input-to-output measurement includes user
 speech and waiting; the provider activity-end-to-next-audio metric is emitted
 only when an actual start/end pair is received without earlier response audio.
+
+### Arrival jitter and truthful action status
+
+Android retains 50 frames/second and 128 KiB/second sustained ingress limits
+for audio plus control messages. A one-second burst credit replenishes at those
+same rates; the per-frame, queued memory, session and total microphone input
+limits still apply. This tolerates brief native AudioRecord, scheduler and
+transport batching without retrying stale audio. The fixed observation window
+peak frame/byte counts remain visible in terminal diagnostics. A frame or byte
+budget rejection closes 4429 with a fixed diagnostic reason
+`frame_rate_limited` or `byte_rate_limited`; queued-capacity failures retain
+their distinct reasons. The client should still pace capture traffic without
+catch-up bursts.
+
+A negotiated Android workflow must be signaled before a spoken action promise.
+Wait for its actual status. In particular, a `started` status only reports the
+client requested a launch, not that the app is visible or the action completed.
+Unsupported, not-run, rate-limited or review-required requests remain unexecuted;
+an audio-only session cannot perform phone actions.

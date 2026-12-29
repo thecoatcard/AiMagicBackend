@@ -96,6 +96,13 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let windowStart = now();
   let windowFrames = 0;
   let windowBytes = 0;
+  // Android PCM arrives in device/network batches, not at perfectly spaced
+  // sampling intervals. A one-second burst budget retains the existing
+  // sustained frame/byte limits while avoiding arbitrary window boundaries.
+  let rateFramesAvailable = limits.maxFramesPerSecond;
+  let rateBytesAvailable = limits.maxBytesPerSecond;
+  let rateRefilledAt = startedAt;
+  let rateDenialReason = 'rate_limited';
   let pendingInbound = 0;
   let pendingInboundBytes = 0;
   let inbound = Promise.resolve();
@@ -114,6 +121,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   const voiceMetrics = androidVoice ? {
     inputFrames: 0, outputFrames: 0,
     maxInboundFrames: 0, maxInboundBytes: 0,
+    maxArrivalWindowFrames: 0, maxArrivalWindowBytes: 0,
     maxOutboundFrames: 0, maxOutboundBytes: 0, maxBufferedBytes: 0,
     discardedOutputFrames: 0, discardedOutputBytes: 0, droppedProviderFrames: 0,
     maxUpstreamSendMs: 0, activityEndToAudioCount: 0,
@@ -414,7 +422,32 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     if (t - windowStart >= 1000) { windowStart = t; windowFrames = 0; windowBytes = 0; }
     windowFrames += 1;
     windowBytes += size;
-    return windowFrames <= limits.maxFramesPerSecond && windowBytes <= limits.maxBytesPerSecond;
+    if (!androidVoice) return windowFrames <= limits.maxFramesPerSecond && windowBytes <= limits.maxBytesPerSecond;
+
+    // Observe the former fixed arrival window even though the decision uses
+    // a token bucket. An actual rejection gets a safe, specific reason and
+    // aggregate arrival counts in the Android terminal diagnostic.
+    voiceMetrics.maxArrivalWindowFrames = Math.max(voiceMetrics.maxArrivalWindowFrames, windowFrames);
+    voiceMetrics.maxArrivalWindowBytes = Math.max(voiceMetrics.maxArrivalWindowBytes, windowBytes);
+    if (t > rateRefilledAt) {
+      const elapsedSeconds = (t - rateRefilledAt) / 1000;
+      rateFramesAvailable = Math.min(limits.maxFramesPerSecond,
+        rateFramesAvailable + elapsedSeconds * limits.maxFramesPerSecond);
+      rateBytesAvailable = Math.min(limits.maxBytesPerSecond,
+        rateBytesAvailable + elapsedSeconds * limits.maxBytesPerSecond);
+      rateRefilledAt = t;
+    }
+    if (rateFramesAvailable < 1) {
+      rateDenialReason = 'frame_rate_limited';
+      return false;
+    }
+    if (rateBytesAvailable < size) {
+      rateDenialReason = 'byte_rate_limited';
+      return false;
+    }
+    rateFramesAvailable -= 1;
+    rateBytesAvailable -= size;
+    return true;
   }
 
   socket.on('message', (data, isBinary) => {
@@ -424,7 +457,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     if (buffer.length > (isBinary ? limits.maxAudioFrameBytes : limits.maxMessageBytes)) {
       return violation(LIVE_CLOSE.TOO_BIG, 'FRAME_TOO_LARGE', 'frame_too_large');
     }
-    if (!withinRate(buffer.length)) return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', 'rate_limited');
+    if (!withinRate(buffer.length)) return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', rateDenialReason);
     if (pendingInbound >= limits.maxQueueFrames) return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', 'inbound_backlog');
     if (androidVoice && pendingInboundBytes + buffer.length > limits.maxQueueBytes) {
       return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', 'inbound_byte_backlog');

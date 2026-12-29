@@ -868,3 +868,40 @@ it('starts Android read-only preflight operations concurrently, waits for all be
     expect(admission).not.toHaveProperty('session_id');
   } finally {gate.resolve();}
 });
+
+it('relays delayed but legitimate 25ms Android PCM through actual HTTP/WebSocket across the old rate window',async()=>{
+  const start=Date.now();let clock=start;
+  const accountId='a'.repeat(24),user={...userA,product:'flow_android',accountId,role:'user'};
+  const identity={valid:true,role:'user',accountId,verifiedAccountId:accountId,email:user.email,installationId:user.installationId,product:user.product};
+  const log=[];
+  const t=await boot({override:()=>({
+    now:()=>clock,profiles:LIVE_CAPABILITY_PROFILES,
+    validateUsageIdentity:async()=>identity,readSharedAccountQuota:async()=>null,
+    prepareLive:async({profile})=>({credentialId,limits:profile.live.limits,reservation:{
+      limits:profile.limits,units:{requests:1,tokens:profile.estimatedTokens,concurrent:1},
+      quotaTtlSeconds:profile.quotaTtlSeconds,leaseTtlSeconds:profile.leaseTtlSeconds,
+    }}),
+    log:(event,fields)=>log.push({event,fields}),
+  })});
+  const {client,created,upstream}=await openSession(t,{
+    user,headers:{authorization:'Bearer fixture'},payload:{operation:'android_voice',model:'live_voice',tools:[]},
+  });
+  expect(created.limits).toMatchObject({max_frames_per_second:50,max_bytes_per_second:128*1024,max_audio_frame_bytes:32*1024});
+  for(let i=1;i<=28;i++){
+    clock=start+i*25;client.ws.send(pcm(800));
+    await waitFor(()=>upstream.sent.filter(f=>f.type==='audio').length===i);
+  }
+  clock=start+1000;
+  for(let i=0;i<12;i++)client.ws.send(pcm(800));
+  await waitFor(()=>upstream.sent.filter(f=>f.type==='audio').length===40);
+  for(let i=1;i<=39;i++){
+    clock=start+1000+i*25;client.ws.send(pcm(800));
+    await waitFor(()=>upstream.sent.filter(f=>f.type==='audio').length===40+i);
+  }
+  client.send({type:'close'});
+  expect(await client.closed).toBe(1000);
+  await waitFor(()=>log.some(row=>row.event==='live_android_terminal'));
+  expect(log.find(row=>row.event==='live_android_terminal').fields).toMatchObject({
+    status:'SUCCEEDED',reason:'client_close',inputFrames:79,inputBytes:63200,maxArrivalWindowFrames:52,
+  });
+});
