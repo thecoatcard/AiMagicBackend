@@ -107,7 +107,7 @@ describe('Android narrow action contract', () => {
       'never a sent message']) {
       expect(calls[1].config.systemInstruction).toContain(boundary);
     }
-    for (const example of ['Rahul ka chat kholo','Open Rahul','Search for Rahul','Open Subscriptions','Search and play a song','Scroll to top']) {
+    for (const example of ['Rahul ka chat kholo','Open Rahul','Search for Rahul','Open Subscriptions','Search and play a song','Scroll to top','Minimize the video','Exit full screen','Search for Java streams tutorial']) {
       expect(calls[1].config.systemInstruction).toContain(example);
       expect(calls[0].config.systemInstruction).not.toContain(example);
     }
