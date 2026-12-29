@@ -1,4 +1,5 @@
 import { ANDROID_PRODUCT_LIMITS } from './androidAction.js';
+import { ANDROID_SCREEN_HELP_MAX_BYTES, validAndroidScreenHelpInput } from './androidScreenHelp.js';
 import { ACCOUNT_LIMITS } from '../developer/limits.js';
 import { decodedBase64Bytes, TOOL_LIMITS, TOOL_PROFILES } from './requestContract.js';
 
@@ -83,6 +84,12 @@ const CLASSES = {
     kind: 'generate', model: 'text_fast', limits: ANDROID_PRODUCT_LIMITS,
     maxInputBytes: 4096, maxOutputTokens: 512, maxProviderMs: 15_000, maxResponseBytes: 8192,
     context: { maxHistoryTurns: 0, maxHistoryBytes: 0, maxSystemBytes: 0, maxAttachments: 0, maxAttachmentBytes: 0, maxTotalAttachmentBytes: 0 },
+  },
+  androidScreenHelp: {
+    kind: 'generate', model: 'text_fast', limits: ANDROID_PRODUCT_LIMITS,
+    maxInputBytes: 64, maxOutputTokens: 512, maxProviderMs: 15_000, maxResponseBytes: 8192,
+    context: { maxHistoryTurns: 0, maxHistoryBytes: 0, maxSystemBytes: 0,
+      maxAttachments: 1, maxAttachmentBytes: ANDROID_SCREEN_HELP_MAX_BYTES, maxTotalAttachmentBytes: ANDROID_SCREEN_HELP_MAX_BYTES },
   },
   embed: {
     kind: 'embed', model: 'embed_default',
@@ -197,7 +204,10 @@ export const GATEWAY_CAPABILITY_PROFILES = deepFreeze({
     dictation_command: operation('short'),
     dictation_speak: operation('speak'),
   },
-  flow_android: { android_control: { ...operation('androidControl'), textOnly: true, jsonOnly: true, outputSchema: 'android_action' } },
+  flow_android: {
+    android_control: { ...operation('androidControl'), textOnly: true, jsonOnly: true, outputSchema: 'android_action' },
+    android_screen_help: { ...operation('androidScreenHelp'), imagesOnly: true, androidScreenHelpOnly: true },
+  },
   api: {
     api_chat: operation('apiStream'),
     api_generate: operation('apiLong'),
@@ -373,6 +383,10 @@ export function authorizeGatewayCapability(input, profiles = GATEWAY_CAPABILITY_
     if (!exclusiveTools || (requestedTools.size > 1 && [...requestedTools].some(name => exclusiveTools.has(name)))) {
       return { allowed: false, reason: 'tool_not_allowed' };
     }
+  }
+  if (ownValue(profile, 'androidScreenHelpOnly') === true &&
+      !validAndroidScreenHelpInput(ownValue(input, 'input'))) {
+    return { allowed:false, reason:'visual_input_required' };
   }
   if (ownValue(profile, 'textOnly') === true) {
     const payload = ownValue(input, 'input');

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { SCREEN_JPEG } from '../helpers/androidScreenFixture.js';
 import {
   assertValidGatewayProfiles,
   authorizeGatewayCapability,
@@ -10,6 +11,7 @@ const entries = Object.entries(profiles).flatMap(([product, operations]) =>
   Object.entries(operations).map(([operation, profile]) => ({ product, operation, profile })));
 
 function inputFor(profile) {
+  if (profile.androidScreenHelpOnly) return { text: 'describe_screen', images: [{ mimeType: 'image/jpeg', data: SCREEN_JPEG }] };
   return profile.kind === 'embed' ? { texts: ['hello'] } : { text: 'hello' };
 }
 

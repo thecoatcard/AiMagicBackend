@@ -115,6 +115,8 @@ export const config = {
   // Turns on the new /v1/ai/live/sessions and /v1/ai/live/connect WSS relay. Off by default.
   gatewayLiveEnabled: gatewayLiveEnabled(),
   flowAndroidEnabled: developerApiFlag("FLOW_ANDROID_ENABLED"),
+  // Separate default-off deployment gate for a single consented redacted screen image.
+  flowAndroidScreenHelpEnabled: developerApiFlag("FLOW_ANDROID_SCREEN_HELP_ENABLED"),
   flowScheduledTasksEnabled: process.env.FLOW_SCHEDULED_TASKS_ENABLED === 'true',
   // Default-disabled production gates for Test17 project-wide OAuth verifier
   // and independent external review setup. Enabling requires genuine audited

@@ -1,5 +1,6 @@
 import { AUDIO_IN_BYTES_PER_MS, AUDIO_OUT_BYTES_PER_MS } from './liveConstants.js';
 import { systemInstructionFits } from '../requestContract.js';
+import { isAndroidResultReason } from './androidResultReasons.js';
 
 const NAME = /^[a-z][a-z0-9_-]{0,63}$/;
 const ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -63,7 +64,7 @@ function image(value, maxChars) {
  * rebuilt frame (only known fields), or { ok: false, code } where code is
  * INVALID_FRAME or FRAME_TOO_LARGE. Ordering rules live in the session.
  */
-export function parseClientControlFrame(text, { maxMessageBytes, maxCleanupSystemBytes }) {
+export function parseClientControlFrame(text, { maxMessageBytes, maxCleanupSystemBytes, allowAndroidToolResultReason = false }) {
   if (Buffer.byteLength(text) > maxMessageBytes) return { ok: false, code: 'FRAME_TOO_LARGE' };
   let frame;
   try { frame = JSON.parse(text); } catch { return { ok: false, code: 'INVALID_FRAME' }; }
@@ -106,7 +107,14 @@ export function parseClientControlFrame(text, { maxMessageBytes, maxCleanupSyste
       if (NATIVE_FLOW_TOOLS.has(frame.name) && Buffer.byteLength(JSON.stringify(frame.response),'utf8') > NATIVE_RESULT_BYTES) return { ok:false, code:'FRAME_TOO_LARGE' };
       // Do not return document bytes or private connected-app data to Live;
       // the typed workflow renders those receipts in the authenticated desktop.
-      if (['flow_workflow','android_workflow'].includes(frame.name) && (!exactKeys(frame.response,['status']) || !FLOW_WORKFLOW_STATUSES.has(frame.response.status))) return bad;
+      if (['flow_workflow','android_workflow'].includes(frame.name)) {
+        const allowReason = frame.name === 'android_workflow' && allowAndroidToolResultReason === true;
+        if (!exactKeys(frame.response, allowReason ? ['status','reason'] : ['status']) ||
+            !FLOW_WORKFLOW_STATUSES.has(frame.response.status) ||
+            (Object.hasOwn(frame.response,'reason') && (!allowReason || !isAndroidResultReason(frame.response.reason)))) return bad;
+        return { ok:true, frame:{type:'tool_result', call_id:frame.call_id, name:frame.name,
+          response:{status:frame.response.status,...(Object.hasOwn(frame.response,'reason') && {reason:frame.response.reason})}} };
+      }
       return { ok: true, frame: { type: 'tool_result', call_id: frame.call_id, name: frame.name, response: frame.response } };
     case 'reauth':
       if (!exactKeys(frame, ['type', 'access_token']) || typeof frame.access_token !== 'string' ||
@@ -122,7 +130,7 @@ export function parseClientControlFrame(text, { maxMessageBytes, maxCleanupSyste
  * fields named here can reach a client, so raw provider payloads, URLs and
  * error text never pass through.
  */
-export function toClientFrame(frame, { maxMessageBytes, toolNames, allowVoiceActivity=false }) {
+export function toClientFrame(frame, { maxMessageBytes, toolNames, allowVoiceActivity=false, allowAndroidWorkflowArgs=false }) {
   if (!isPlain(frame)) return null;
   switch (frame.type) {
     case 'audio':
@@ -138,10 +146,15 @@ export function toClientFrame(frame, { maxMessageBytes, toolNames, allowVoiceAct
       return typeof frame.text === 'string' && frame.text.length <= MAX_TEXT_CHARS
         ? { json: { type: 'text', text: frame.text } } : null;
     case 'tool_call': {
-      if (!ID.test(frame.call_id ?? '') || !NAME.test(frame.name ?? '') || !isPlain(frame.args)) return null;
+      if (!ID.test(frame.call_id ?? '') || !NAME.test(frame.name ?? '')) return null;
+      const androidZeroArg = allowAndroidWorkflowArgs === true && frame.name === 'android_workflow' && toolNames.has(frame.name);
+      if (!androidZeroArg && !isPlain(frame.args)) return null;
       if (!toolNames.has(frame.name)) return { denied: 'TOOL_NOT_ALLOWED', callId: frame.call_id, name: frame.name };
-      if (!nativeArgsValid(frame.name,frame.args)) return { denied:'TOOL_INVALID_ARGS', callId:frame.call_id, name:frame.name };
-      const json = { type: 'tool_call', call_id: frame.call_id, name: frame.name, args: frame.args };
+      // Gemini occasionally omits args (or uses null) for parameterless
+      // functions. Normalize only the negotiated Android no-argument tool.
+      const args = androidZeroArg && frame.args == null ? {} : frame.args;
+      if (!isPlain(args) || !nativeArgsValid(frame.name,args)) return { denied:'TOOL_INVALID_ARGS', callId:frame.call_id, name:frame.name };
+      const json = { type: 'tool_call', call_id: frame.call_id, name: frame.name, args };
       return Buffer.byteLength(JSON.stringify(json)) <= maxMessageBytes ? { json } : null;
     }
     case 'tool_cancel':

@@ -1,3 +1,5 @@
+import { config } from '../config.js';
+import { ANDROID_SCREEN_HELP_OPERATION, androidScreenHelpEnabled } from '../gateway/androidScreenHelp.js';
 import { GATEWAY_CAPABILITY_PROFILES, GATEWAY_POLICY_VERSION } from '../gateway/capabilityPolicy.js';
 import { LIVE_CAPABILITY_PROFILES, mergeLiveProfiles } from '../gateway/liveProfiles.js';
 
@@ -39,7 +41,9 @@ function publicLimits(profile) {
 
 function summarizeOperations(productProfiles, { httpEnabled, liveEnabled }) {
   if (!productProfiles) return [];
-  return Object.entries(productProfiles).map(([operation, profile]) => ({
+  return Object.entries(productProfiles)
+    .filter(([operation]) => operation !== ANDROID_SCREEN_HELP_OPERATION || (httpEnabled && androidScreenHelpEnabled(config)))
+    .map(([operation, profile]) => ({
     operation,
     kind: profile.kind,
     models: [...profile.models],

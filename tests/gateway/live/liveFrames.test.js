@@ -154,3 +154,31 @@ describe('exclusive Flow workflow protocol', () => {
     }
   });
 });
+
+
+describe('negotiated Android no-argument diagnostic contract',()=>{
+  const call={type:'tool_call',call_id:'android-fixture',name:'android_workflow'};
+  const ctx={maxMessageBytes:4096,toolNames:new Set(['android_workflow']),allowAndroidWorkflowArgs:true};
+  it('normalizes missing and null arguments for only the negotiated Android function',()=>{
+    for(const args of [undefined,null,{}]) expect(toClientFrame({...call,args},ctx)).toEqual({json:{...call,args:{}}});
+    expect(toClientFrame(call,ctx)).toEqual({json:{...call,args:{}}});
+    for(const args of [[],0,'',false,{recipient:'fixture'}, {approved:true}, {args:null}])
+      expect(toClientFrame({...call,args},ctx)).toEqual({denied:'TOOL_INVALID_ARGS',callId:call.call_id,name:call.name});
+    expect(toClientFrame(call,{...ctx,allowAndroidWorkflowArgs:false})).toBeNull();
+    expect(toClientFrame(call,{...ctx,toolNames:new Set(['flow_workflow'])})).toBeNull();
+    expect(toClientFrame({...call,name:'flow_workflow',args:null},{...ctx,toolNames:new Set(['flow_workflow'])})).toBeNull();
+  });
+  it('preserves status-only compatibility and admits only negotiated fixed reason enums',()=>{
+    const result={type:'tool_result',call_id:call.call_id,name:call.name};
+    const options={...limits,allowAndroidToolResultReason:true};
+    const withReason={...result,response:{status:'not_run',reason:'target_not_visible'}};
+    expect(parseClientControlFrame(JSON.stringify(withReason),options)).toEqual({ok:true,frame:withReason});
+    expect(parse(withReason).ok).toBe(false);
+    expect(parse({...result,response:{status:'completed'}}).ok).toBe(true);
+    for(const response of [{status:'not_run',reason:'arbitrary screen title'}, {status:'failed',reason:null},
+      {status:'not_run',reason:'target_not_visible',explanation:'private'}, {reason:'busy'},
+      {status:'unknown',reason:'busy'},{status:'not_run',reason:'constructor'}])
+      expect(parseClientControlFrame(JSON.stringify({...result,response}),options).ok).toBe(false);
+    expect(parseClientControlFrame(JSON.stringify({...withReason,name:'flow_workflow'}),options).ok).toBe(false);
+  });
+});

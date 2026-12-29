@@ -71,7 +71,7 @@ function audioOffsetMs(value){
   return Number.isSafeInteger(ms)&&ms>=0&&ms<=900_000?ms:null;
 }
 /** Provider message to normalized frames. Unknown shapes produce nothing. */
-export function mapProviderMessage(message) {
+export function mapProviderMessage(message, { androidWorkflowNegotiated = false } = {}) {
   const frames = [];
   if (!isPlain(message)) return frames;
   const content = message.serverContent;
@@ -111,7 +111,11 @@ export function mapProviderMessage(message) {
   if (Array.isArray(message.toolCall?.functionCalls)) {
     for (const call of message.toolCall.functionCalls) {
       if (!isPlain(call) || typeof call.id !== 'string' || typeof call.name !== 'string') continue;
-      frames.push({ type: 'tool_call', call_id: call.id, name: call.name, args: isPlain(call.args) ? call.args : {} });
+      // Preserve malformed Android arguments so the negotiated relay rejects
+      // them; do not turn arbitrary nonempty values into an empty signal.
+      const android = androidWorkflowNegotiated === true && call.name === 'android_workflow';
+      frames.push({ type:'tool_call', call_id:call.id, name:call.name,
+        args: android ? (call.args == null ? {} : call.args) : (isPlain(call.args) ? call.args : {}) });
     }
   }
   if (Array.isArray(message.toolCallCancellation?.ids)) {
@@ -195,7 +199,7 @@ export function createGeminiLiveUpstream({
       emit({ type: 'provider_going_away' });
     }
     let frames;
-    try { frames = mapProviderMessage(message); } catch { return fail(); }
+    try { frames = mapProviderMessage(message, { androidWorkflowNegotiated:config.toolDeclarations?.some(tool=>tool.name==='android_workflow') === true }); } catch { return fail(); }
     for (const frame of frames) {
       if (frame.type === 'usage') {
         // Counters never go down, so a late smaller value cannot shrink the total.

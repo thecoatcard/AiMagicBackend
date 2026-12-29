@@ -1031,6 +1031,27 @@ describe('negotiated workflow-only Flow voice relay', () => {
 describe('Android Live transport diagnostics and latency', () => {
   const android = { product: 'flow_android', operation: 'android_voice', tools: ['android_workflow'] };
 
+  it('negotiates Android diagnostics and forwards only fixed explanations without a duplicate dispatch',async()=>{
+    const t=await setup(android);
+    try {
+      expect(t.socket.frames().find(f=>f.type==='ready').limits.android_tool_result_reason_v1).toBe(true);
+      const call={type:'tool_call',call_id:'android-reason',name:'android_workflow',args:null};
+      t.upstream.emit(call);
+      await waitFor(()=>t.socket.frames().some(f=>f.call_id===call.call_id));
+      expect(t.socket.frames().find(f=>f.call_id===call.call_id)).toEqual({...call,args:{}});
+      const result={type:'tool_result',call_id:call.call_id,name:call.name,response:{status:'not_run',reason:'target_not_visible'}};
+      t.socket.receiveJson(result);t.socket.receiveJson(result);
+      await waitFor(()=>t.upstream.sent.some(f=>f.call_id===call.call_id));
+      expect(t.upstream.sent.filter(f=>f.call_id===call.call_id)).toEqual([{...result,response:{...result.response,
+        explanation:'The requested target is not visible on the current screen.'}}]);
+    }finally{await t.session.cancel();}
+    const audio=await setup({...android,tools:[]});
+    try { expect(audio.socket.frames().find(f=>f.type==='ready').limits).not.toHaveProperty('android_tool_result_reason_v1'); }
+    finally{await audio.session.cancel();}
+    const desktop=await setup({product:'flow',operation:'flow_voice',tools:['flow_workflow']});
+    try {expect(desktop.socket.frames().find(f=>f.type==='ready').limits).not.toHaveProperty('android_tool_result_reason_v1');}
+    finally{await desktop.session.cancel();}
+  });
   it('drops only unsent interrupted PCM, including the audio awaiting socket drain, and preserves ordered control output', async () => {
     let clock = Date.now();
     const log = vi.fn();

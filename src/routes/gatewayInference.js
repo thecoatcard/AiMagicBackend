@@ -6,6 +6,7 @@ import { executeGatewayRequest } from '../gateway/executeGatewayRequest.js';
 import { executeFastRequest } from '../gateway/fast/executeFastRequest.js';
 import { createSseStream } from '../gateway/sseStream.js';
 import { ANDROID_ACTION_CLASSIFIER_INSTRUCTION, parseAndroidAction } from '../gateway/androidAction.js';
+import { ANDROID_SCREEN_HELP_OPERATION, ANDROID_SCREEN_HELP_CONSENT, ANDROID_SCREEN_HELP_PROMPT, ANDROID_SCREEN_HELP_INSTRUCTION, androidScreenHelpEnabled } from '../gateway/androidScreenHelp.js';
 import { parseControlProposal } from '../gateway/controlAction.js';
 import { parseGenerateInput } from '../gateway/requestContract.js';
 import { abortablePreparation } from '../gateway/abortablePreparation.js';
@@ -72,6 +73,10 @@ function outputFields(kind, payload, value, profile) {
     // Control proposals are checked for shape and size. The text stays the validated JSON.
     const proposal = typeof value === 'string' ? parseControlProposal(value) : null;
     return proposal ? { text: JSON.stringify(proposal) } : null;
+  }
+  if (kind === 'generate' && profile?.androidScreenHelpOnly === true) {
+    return typeof value === 'string' && value.trim().length > 0 && Buffer.byteLength(value,'utf8') <= profile.maxResponseBytes &&
+      !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value) ? {text:value} : null;
   }
   if (kind === 'generate') return typeof value === 'string' ? { text: value } : null;
   if (kind === 'speak') {
@@ -181,6 +186,17 @@ function admitRequest(request, reply, kind, profiles, prepare) {
     sendProblem(reply, 400, 'INVALID_REQUEST', 'A valid request body and Idempotency-Key header are required');
     return null;
   }
+  const visualHelp = input.operation === ANDROID_SCREEN_HELP_OPERATION;
+  if (visualHelp) {
+    reply.header('Cache-Control','no-store');
+    if (user.product !== 'flow_android' || !androidScreenHelpEnabled(config) ||
+        request.headers['x-flow-android-visual-consent'] !== ANDROID_SCREEN_HELP_CONSENT ||
+        !RECOVERY_UUID.test(idempotencyKey) ||
+        !Array.isArray(request.body?.tools) || request.body.tools.length !== 0) {
+      sendProblem(reply,403,'CAPABILITY_DENIED','Consented Android screen help is unavailable');
+      return null;
+    }
+  }
   const policy = authorizeGatewayCapability({ ...input, product: user.product }, profiles);
   if (!policy.allowed || !profileAllowsKind(policy.profile, kind)) {
     sendProblem(reply, 403, 'CAPABILITY_DENIED', 'The requested capability is unavailable');
@@ -188,6 +204,12 @@ function admitRequest(request, reply, kind, profiles, prepare) {
   }
   if (policy.profile.outputSchema === "android_action") {
     input.input = { text: input.input.text, systemInstruction: ANDROID_ACTION_CLASSIFIER_INSTRUCTION, temperature: 0 };
+  }
+  if (visualHelp) {
+    // Fixed, server-owned question and instruction. The client cannot supply
+    // history, tools, arbitrary questions, or its own system instruction.
+    input.input = { text: ANDROID_SCREEN_HELP_PROMPT, systemInstruction: ANDROID_SCREEN_HELP_INSTRUCTION,
+      temperature: 0, images: input.input.images };
   }
   const admissionRequest = {
     accountEmail: user.email,
@@ -299,6 +321,12 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       }
       if (normalReplay) return serializeResult(reply, normalReplay, kind, admissionRequest.payload, profile);
       let execution = prepared;
+      if (input.operation === ANDROID_SCREEN_HELP_OPERATION) {
+        // A preview approval authorizes one image dispatch, not automatic
+        // resubmission on another provider credential or model.
+        const { retry: _retry, ...singleDispatch } = prepared;
+        execution = singleDispatch;
+      }
       if (kind === 'stream') {
         // The prepared context owns the byte, event and drain bounds.
         const { createDispatch, limits, retry, ...rest } = prepared;

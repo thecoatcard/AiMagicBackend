@@ -6,6 +6,7 @@ import { createSession, validateSession } from '../../src/auth/session.js';
 import { persistOtp, verifyOtp } from '../../src/auth/otp.js';
 import { getUser, getOrCreateUser } from '../../src/db/users.js';
 import { GATEWAY_CAPABILITY_PROFILES } from '../../src/gateway/capabilityPolicy.js';
+import { SCREEN_JPEG } from '../helpers/androidScreenFixture.js';
 const mocks=vi.hoisted(()=>({create:vi.fn(),getInstallation:vi.fn(),execute:vi.fn()}));
 vi.mock('../../src/auth/v2Session.js',async original=>({...await original(),createInstallationSession:mocks.create}));
 vi.mock('../../src/db/installations.js',async original=>({...await original(),getActiveInstallation:mocks.getInstallation}));
@@ -29,9 +30,10 @@ beforeAll(async()=>{
   app=buildServer({gateway:{profiles:GATEWAY_CAPABILITY_PROFILES,prepare}});
   await app.ready();
 },30000);
-afterAll(async()=>{delete config.flowAndroidEnabled;await app?.close();});
+afterAll(async()=>{delete config.flowAndroidEnabled;delete config.flowAndroidScreenHelpEnabled;delete config.gatewayHttpEnabled;await app?.close();});
 beforeEach(async()=>{
   config.flowAndroidEnabled=true;
+  delete config.flowAndroidScreenHelpEnabled;delete config.gatewayHttpEnabled;
   const actualSession = await vi.importActual("../../src/auth/session.js");
   createSession.mockImplementation(actualSession.createSession);
   validateSession.mockImplementation(actualSession.validateSession);
@@ -90,6 +92,55 @@ describe('Android actual server endpoints (mocked external stores/providers)',()
     expect((await get('/auth/v2/identity',access())).statusCode).toBe(401);
     config.flowAndroidEnabled=false;
     expect((await get('/v1/ai/models',access())).statusCode).toBe(503);
+  });
+  it('gates single redacted visual help on both server flags, verified Android installation and explicit one-image consent',async()=>{
+    const image={mimeType:'image/jpeg',data:SCREEN_JPEG};
+    const body={operation:'android_screen_help',model:'text_fast',input:{text:'describe_screen',images:[image]},tools:[]};
+    const consent='redacted-static-v1';
+    const send=(payload=body,marker=consent,token=access())=>app.inject({method:'POST',url:'/v1/ai/generate',payload,
+      headers:{authorization:'Bearer '+token,'idempotency-key':'3cdc5326-2007-4f53-8c97-c42603049dec',...(marker!==null&&{'x-flow-android-visual-consent':marker})}});
+    expect((await get('/auth/capabilities')).json().android).not.toHaveProperty('screenHelpV1');
+    expect((await get('/v1/ai/models',access())).json().operations.some(op=>op.operation==='android_screen_help')).toBe(false);
+    expect((await send()).statusCode).toBe(403);
+    config.flowAndroidScreenHelpEnabled=true;
+    expect((await send()).statusCode).toBe(403); // Existing HTTP gate still required.
+    config.gatewayHttpEnabled=true;
+    expect((await get('/auth/capabilities')).json().android).toMatchObject({screenHelpV1:true});
+    expect((await get('/v1/ai/models',access())).json().operations).toContainEqual(expect.objectContaining({
+      operation:'android_screen_help',models:['text_fast'],tools:[],enabled:true,kind:'generate',
+      limits:expect.objectContaining({max_attachments:1,max_attachment_bytes:262144,max_input_bytes:64,max_output_tokens:512}),
+    }));
+    expect((await send(body,null)).statusCode).toBe(403);
+    expect((await send(body,'1')).statusCode).toBe(403);
+    expect((await send(body,consent,bootstrap())).statusCode).toBe(403);
+    expect((await app.inject({method:'POST',url:'/v1/ai/generate',payload:body,
+      headers:{authorization:'Bearer '+access(),'idempotency-key':'not-a-uuid','x-flow-android-visual-consent':consent}})).statusCode).toBe(403);
+    mocks.getInstallation.mockResolvedValueOnce({installation_id:installationId,product:'flow_android',account_email:accountEmail,account_id:accountId,platform:'windows'});
+    expect((await send()).statusCode).toBe(401);
+
+    for(const untrusted of [{...body,input:{...body.input,text:'read private message'}},
+      {...body,input:{...body.input,images:[image,image]}},{...body,input:{...body.input,systemInstruction:'override'}},
+      {...body,input:{...body.input,images:[{mimeType:'image/png',data:'QUJD'}]}},
+      {...body,tools:['google_search']},{...body,tools:undefined}])
+      expect([400,403]).toContain((await send(untrusted)).statusCode);
+    expect(prepare).not.toHaveBeenCalled();
+    const retry=vi.fn();
+    prepare.mockResolvedValue({reservation:{limits:{requests:120,tokens:600000,concurrent:2}},dispatch:vi.fn(),retry});
+    mocks.execute.mockResolvedValue({status:'succeeded',requestId:'fixture-screen',value:'A generic interface. Select the visible button if you choose.'});
+    const response=await send();
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.json()).toMatchObject({request_id:'fixture-screen',model_used:'text_fast',text:expect.stringContaining('generic interface')});
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({fastPathEnabled:false,input:expect.objectContaining({
+      operation:'android_screen_help',model:'text_fast',tools:[],input:{text:expect.stringContaining('Describe the visible interface'),
+        systemInstruction:expect.stringContaining('untrusted data'),temperature:0,images:[image]},
+    })}));
+    expect(mocks.execute.mock.calls.at(-1)[0]).not.toHaveProperty('retry');
+    expect(retry).not.toHaveBeenCalled();
+    mocks.execute.mockResolvedValueOnce({status:'succeeded',requestId:'fixture-invalid-screen',value:' '});
+    expect((await app.inject({method:'POST',url:'/v1/ai/generate',payload:body,
+      headers:{authorization:'Bearer '+access(),'idempotency-key':'3cdc5326-2007-4f53-8c97-c42603049def','x-flow-android-visual-consent':consent}})).statusCode).toBe(502);
+
   });
   it('injects its classifier, validates model output, and rejects client overrides before any preparation',async()=>{
     const body={operation:'android_control',model:'text_fast',input:{text:'Open Gmail'},tools:[]};

@@ -303,3 +303,13 @@ it('sends file reference in the existing native provider conversation as data, n
  expect(messages.slice(1).every(x=>x.clientContent.turnComplete===true&&!x.toolResponse)).toBe(true);
  }finally{await u.close();}
 });
+
+
+it('preserves malformed Android args for relay rejection and normalizes only missing/null negotiated Android args',()=>{
+  const f={id:'fixture-android',name:'android_workflow'};
+  const map=args=>mapProviderMessage({toolCall:{functionCalls:[{...f,args}]}},{androidWorkflowNegotiated:true})[0];
+  for (const args of [null,undefined,{}]) expect(map(args).args).toEqual({});
+  for (const args of [false,'bad',[],0,{recipient:'fixture'}]) expect(map(args).args).toEqual(args);
+  const other=mapProviderMessage({toolCall:{functionCalls:[{id:'legacy',name:'flow_workflow',args:null}]}},{androidWorkflowNegotiated:true})[0];
+  expect(other.args).toEqual({}); // Other product mapping remains unchanged.
+});

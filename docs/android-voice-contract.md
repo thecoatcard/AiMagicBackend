@@ -24,8 +24,8 @@ Create /v1/ai/live/sessions with Idempotency-Key, operation=android_voice, model
 tools=["android_workflow"] or []. Connect the one-time ticket over the existing Live websocket protocol.
 The relay accepts mono PCM16 at the existing 16 kHz microphone and 24 kHz playback rates.
 Video, arbitrary text, attachments, and cleanup prompts are denied for Android. The sole negotiated
-workflow has no model arguments and returns only status (started/completed/failed/cancelled/denied/not_run/
-requires_review/busy/unavailable). The client must bind it to a finalized, current user utterance,
+workflow has no model arguments and returns a status (started/completed/failed/cancelled/denied/not_run/
+requires_review/busy/unavailable), with an optional negotiated categorical reason. The client must bind it to a finalized, current user utterance,
 capture interval and review state; never treat model-generated words as authorization.
 Use POST /v1/ai/generate with unique Idempotency-Key, operation=android_control, model=text_fast,
 input={text:<current finalized user utterance>}, tools=[]. The server injects the fixed classifier
@@ -131,7 +131,7 @@ not be overwritten. Older clients may decline these requests.
 The Live model neither builds plans nor supplies names, message text, screen
 content, coordinates or approval in the tool call. No screenshot, chat
 history, observed screen content, credential or draft content is returned
-through the tool; the status-only response remains unchanged. The spoken
+through the tool; the status and optional fixed reason carry no screen content. The spoken
 request itself uses the existing voice transport. There is no autonomous UI
 planning or general screen sharing, no actual send, call, payment, deletion,
 permission grant, or arbitrary UI execution. A user's reply request is
@@ -145,3 +145,92 @@ and the model must not claim sending or invent detailed screen evidence.
 The user's phone is the source of the exact review and execution receipt.
 Android control-text proposal schema, tool arguments, audio-only behavior,
 other products, transport, limits and authorization remain unchanged.
+
+
+### Android result diagnostics (Test10)
+
+On a negotiated Android voice session with the existing zero-argument
+`android_workflow` tool, a new ready limit boolean
+`limits.android_tool_result_reason_v1=true` permits an optional `reason`
+field beside the existing `response.status`. Clients must omit the field
+unless this explicit extension is advertised. Older status-only frames
+remain valid; no change applies to other product/tool contracts.
+
+The only reason values are `accessibility_disabled`, `permission_denied`,
+`plan_review_required`, `visual_consent_required`, `target_not_visible`,
+`ambiguous_target`, `unsupported_action`, `app_not_available`,
+`screen_changed`, `step_unverified`, `existing_draft`, `stale_request`,
+`cancelled`, `busy`, `unavailable`, `capacity_limited` and
+`invalid_request`. Unknown keys or reason values are rejected. Never include
+free-form text, a screen title, chat data, message text, a raw error or a
+credential. The relay can add a fixed server-owned explanation for the
+provider; it is diagnostic only, never new authority or proof of completion.
+The provider's occasional missing/null arguments normalize to an empty
+object only for the negotiated Android zero-argument workflow; nonempty
+objects, arrays or other malformed arguments are rejected.
+
+### Optional static visual help (Test10, separate default-off gate)
+
+This is a separate authenticated read-only Android gateway operation, not
+Live screen sharing, video, an accessibility action generator or autonomous
+device control. It requires **all three** server deployment flags:
+`FLOW_ANDROID_ENABLED=true`, `GATEWAY_HTTP_ENABLED=true`, and the new
+`FLOW_ANDROID_SCREEN_HELP_ENABLED=true` (default false). Only when enabled
+does the public compatibility endpoint `GET /auth/capabilities` include
+`android.screenHelpV1:true`, and the authenticated Android
+`GET /v1/ai/models` list the enabled `android_screen_help` operation with
+`kind:generate`, `models:["text_fast"]`, `tools:[]` and its limits.
+The installed client checks both flags before offering upload; it must
+not upload to older servers. This code does not enable the production flag.
+
+The app must let the user explicitly capture one visible frame, redact/crop
+it locally, present the *exact final encoded image preview* for review, and
+obtain one explicit upload approval. Never capture/upload in the background,
+retain raw frames, bypass secure windows, or auto-retry an unclear outcome.
+The client consent header below is a marker, not a proof of pixel redaction
+or a permission grant. Users should be warned that the image is sent to the
+existing AI provider and may still contain sensitive screen details.
+
+Send only after fresh verified Android v2 installation authentication,
+with an ordinary bearer token, a fresh UUID `Idempotency-Key`, and
+`X-Flow-Android-Visual-Consent: redacted-static-v1`:
+
+```http
+POST /v1/ai/generate
+Content-Type: application/json
+Authorization: Bearer <verified Android v2 token>
+Idempotency-Key: <fresh UUID>
+X-Flow-Android-Visual-Consent: redacted-static-v1
+```
+
+```json
+{"operation":"android_screen_help","model":"text_fast","input":{"text":"describe_screen","images":[{"mimeType":"image/jpeg","data":"<base64 JPEG>"}]},"tools":[]}
+```
+
+Exactly one standard, padded base64, freshly encoded baseline one-scan JPEG
+is accepted (maximum 256 KiB decoded, width/height each at most 1024 pixels).
+No EXIF, comments, ICC or other appended/app metadata, embedded thumbnail,
+progressive/multiple scan, multiple image, trailing data, files, history,
+arbitrary question, system instruction, tools or other request fields. The
+server checks this bounded container, not the correctness of pixel redaction.
+The request text is the literal operation selector `describe_screen`, replaced
+with a fixed server-owned question and read-only instruction. The selected
+existing text model receives the single static image; there is no model
+change, new credential, provider tool, automatic provider retry, or action
+execution. Images, prompts and model text are not persisted by this gateway
+operation; only existing idempotency digest/receipt and usage/timing metadata
+are retained. Provider-side processing is governed by the service terms;
+this is not a promise of provider zero-retention.
+
+Successful response uses the existing read-only generation contract:
+`{"request_id":"…","model_used":"text_fast","text":"…","usage":{…}}`
+(optional usage and truncated indicator). The output is untrusted advisory
+text, never an action plan or input for accessibility execution. The client
+displays it only. An idempotent replay returns its existing request ID and
+state without re-upload/answer replay; an uncertain outcome must not be
+silently retried. Use the original key only for explicitly scoped status
+handling. The existing Android product hourly limits (120 requests, 600,000
+tokens, two concurrent), 15-second provider deadline, 512-token output cap
+and 8 KiB response cap remain in effect; one image is counted by the existing
+gateway token estimate. The feature remains default disabled until reviewed
+and explicitly activated; tests use only synthetic non-user image data.

@@ -4,6 +4,7 @@ import { liveStageShadow } from '../liveStageShadow.js';
 import { dictationLimitSample, dictationLimitShadow } from '../dictationLimitShadow.js';
 import { assertUpstreamLive } from './liveUpstream.js';
 import { ATTACHMENT_FEATURE, buildUsage, parseClientControlFrame, providerUsageFrom, toClientFrame } from './liveFrames.js';
+import { ANDROID_RESULT_REASON_EXPLANATIONS } from './androidResultReasons.js';
 
 const OPEN = 1;
 const MAX_PENDING_CALLS = 64;
@@ -71,7 +72,8 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   assertUpstreamLive(upstream);
   const { limits } = handle;
   const cleanupEnabled = deps.cleanup?.supports(handle) === true;
-  const controlLimits = { ...limits, maxCleanupSystemBytes: deps.cleanup?.maxSystemBytes?.(handle) };
+  const androidWorkflowNegotiated = handle.product === 'flow_android' && handle.operation === 'android_voice' && handle.tools?.includes('android_workflow');
+  const controlLimits = { ...limits, maxCleanupSystemBytes: deps.cleanup?.maxSystemBytes?.(handle), allowAndroidToolResultReason: androidWorkflowNegotiated === true };
   const now = deps.now ?? Date.now;
   const toolNames = new Set(handle.tools);
   const startedAt = now();
@@ -551,6 +553,13 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         if (finishedCalls.size >= MAX_FINISHED_CALLS) return violation(LIVE_CLOSE.INVALID_FRAME, 'TOOL_BUSY', 'tool_capacity_exceeded');
         pendingCalls.delete(frame.call_id);
         finishedCalls.set(frame.call_id, name);
+        if (androidWorkflowNegotiated && name === 'android_workflow' && frame.response.reason) {
+          const {status,reason} = frame.response;
+          // Never forward a client-authored explanation, just a fixed
+          // categorical diagnostic. Completion remains only a local receipt.
+          return sendUpstream({...frame,response:{status,reason,
+            explanation:ANDROID_RESULT_REASON_EXPLANATIONS[reason]}});
+        }
         return sendUpstream(frame);
       }
       case 'audio_end':
@@ -631,6 +640,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         max_bytes_per_second: limits.maxBytesPerSecond,
         heartbeat_ms: limits.heartbeatMs,
         idle_timeout_ms: limits.idleTimeoutMs,
+        ...(androidWorkflowNegotiated && {android_tool_result_reason_v1:true}),
       },
     });
     if (!closed) {
@@ -670,7 +680,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     const counters = providerUsageFrom(frame);
     if (counters) { providerUsage = { ...providerUsage, ...counters }; return; }
     if(frame?.type==='voice_activity'&&!interactiveVoice)return;
-    const out = toClientFrame(frame, { maxMessageBytes: limits.maxMessageBytes, toolNames, allowVoiceActivity:interactiveVoice });
+    const out = toClientFrame(frame, { maxMessageBytes: limits.maxMessageBytes, toolNames, allowVoiceActivity:interactiveVoice, allowAndroidWorkflowArgs:androidWorkflowNegotiated === true });
     if (!out) {
       if (voiceMetrics) { voiceMetrics.droppedProviderFrames++; return; }
       return log('live_upstream_frame_dropped', { session_id: handle.sessionId, type: typeof frame?.type === 'string' ? frame.type : 'unknown' });
