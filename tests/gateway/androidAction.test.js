@@ -29,6 +29,11 @@ describe('Android narrow action contract', () => {
     {action:'camera_shutter'},
     {action:'camera_switch',facing:'front'},
     {action:'selfie'},
+    // Messaging plans are local reviewed operations, not backend text proposals.
+    {action:'open_chat',recipient:'Rahul'},
+    {action:'type_reply',text:'hello'},
+    {action:'screen_plan',steps:[{action:'open_chat',recipient:'Rahul'}]},
+    {action:'send_message',recipient:'Rahul',text:'hello'},
     {action:'open_app',app:'com.android.settings'},
     {action:'open_app',app:'intent://anything'},
     {action:'dial',query:'*123#'},
@@ -91,6 +96,19 @@ describe('Android narrow action contract', () => {
       expect(calls[1].config.systemInstruction).toContain(example);
       expect(calls[0].config.systemInstruction).not.toContain(example);
     }
+    for (const example of ['Open chat Rahul','Type reply hello','Open WhatsApp and open chat Rahul then type reply I will call later','Reply to Rahul on WhatsApp saying thanks']) {
+      expect(calls[1].config.systemInstruction).toContain(example);
+      expect(calls[0].config.systemInstruction).not.toContain(example);
+    }
+    for (const boundary of ['visible plan review','explicit local approval','verification of each step',
+      'Spoken assent is never approval','Screen observations remain on the phone',
+      'General autonomous UI planning','Never submit, tap send',
+      'A partial messaging plan can return started and is not completion',
+      'never a sent message']) {
+      expect(calls[1].config.systemInstruction).toContain(boundary);
+    }
+    expect(calls[1].config.toolDeclarations[0].description).toContain('user-reviewed local messaging screen plan');
+    expect(calls[1].config.toolDeclarations[0].description).toContain('No arguments, screen content or action plan');
     expect(calls[1].config.systemInstruction).toContain('without an additional spoken confirmation or approval card');
     expect(calls[1].config.systemInstruction).toContain('Do not simply say you cannot click, scroll or control Camera before calling');
     expect(calls[1].config.systemInstruction).toContain('Never request arbitrary coordinates');
@@ -108,5 +126,12 @@ describe('Android narrow action contract', () => {
     expect(parseClientControlFrame(JSON.stringify(card),options).ok).toBe(true);
     expect(parseClientControlFrame(JSON.stringify({...card,response:{status:'completed',text:'private data'}}),options).ok).toBe(false);
     expect(parseClientControlFrame(JSON.stringify({...card,response:{status:'invented'}}),options).ok).toBe(false);
+    for (const status of ['started','completed','requires_review','cancelled','denied']) {
+      expect(parseClientControlFrame(JSON.stringify({...card,response:{status}}),options).ok).toBe(true);
+    }
+    for (const extra of [{screen:'private'}, {draft:'hello'}, {recipient:'Rahul'},
+      {plan:['open_chat','type_reply']}, {sent:true}, {approved:true}]) {
+      expect(parseClientControlFrame(JSON.stringify({...card,response:{status:'completed',...extra}}),options).ok).toBe(false);
+    }
   });
 });

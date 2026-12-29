@@ -115,3 +115,33 @@ as proof of selected camera facing or a saved selfie. Camera use must remain
 visible and explicitly user-directed; there is no image upload or hidden
 capture. The existing audio-only profile, other products, rate budgets,
 authentication and control-text proposal schema are unchanged.
+
+
+### Reviewed local messaging screen plans
+
+An explicitly requested open-chat or unsent-draft workflow can be signaled
+with the same zero-argument Android workflow tool. This includes a narrow,
+deterministic current-utterance sequence: open a supported messaging app,
+open a named chat, type a literal unsent reply. The client alone decides
+which installed apps, visible controls and targets it can verify. It requires
+local opt-in, a review showing the exact plan, an explicit in-app approval,
+and current-screen checks before and after each step. Existing drafts must
+not be overwritten. Older clients may decline these requests.
+
+The Live model neither builds plans nor supplies names, message text, screen
+content, coordinates or approval in the tool call. No screenshot, chat
+history, observed screen content, credential or draft content is returned
+through the tool; the status-only response remains unchanged. The spoken
+request itself uses the existing voice transport. There is no autonomous UI
+planning or general screen sharing, no actual send, call, payment, deletion,
+permission grant, or arbitrary UI execution. A user's reply request is
+interpreted as an unsent draft only. Spoken assent is not client approval.
+
+A requires-review status means the action was not executed; a partially
+verified plan can report started, which is not completion. Completed means
+only the client reports success preparing the reviewed local draft or
+opening the requested chat. It is never evidence that a message was sent,
+and the model must not claim sending or invent detailed screen evidence.
+The user's phone is the source of the exact review and execution receipt.
+Android control-text proposal schema, tool arguments, audio-only behavior,
+other products, transport, limits and authorization remain unchanged.
