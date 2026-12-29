@@ -832,3 +832,39 @@ it('isolates Android Live, accounts for shared quota, and relays only audio and 
   expect(upstream.sent.find(f=>f.call_id==='invalid-args').response.error).toMatch(/Invalid/);
   expect(upstream.sent.find(f=>f.call_id==='desktop').response.error).toMatch(/not negotiated/);
 });
+
+it('starts Android read-only preflight operations concurrently, waits for all before durable admission, and logs only timing metadata', async()=>{
+  const accountId='a'.repeat(24), user={...userA,product:'flow_android',accountId,role:'user'};
+  const payload={operation:'android_voice',model:'live_voice',tools:[]};
+  const identity={valid:true,role:'user',accountId,verifiedAccountId:accountId,email:user.email,installationId:user.installationId,product:user.product};
+  const gate=Promise.withResolvers(), entered=[], logs=[];
+  const wait=async(name,value)=>{entered.push(name);await gate.promise;return value;};
+  const quota={mode:'enforce',requests:600,tokens:2000000};
+  const t=await boot({override:({prepareLive})=>({
+    profiles:LIVE_CAPABILITY_PROFILES,
+    validateUsageIdentity:async()=>wait('identity',identity),
+    readSharedAccountQuota:async()=>wait('quota',quota),
+    prepareLive:async input=>{await wait('prepare');return prepareLive(input);},
+    log:(event,fields)=>logs.push({event,fields}),
+  })});
+  const pending=createSession(t,{user,payload,headers:{authorization:'Bearer fixture-private-token'}});
+  try {
+    await waitFor(()=>entered.length===3);
+    expect([...entered].sort()).toEqual(['identity','prepare','quota']);
+    expect(t.deps.reserveGatewayQuota).not.toHaveBeenCalled();
+    gate.resolve();
+    const response=await pending;
+    expect(response.status).toBe(201);
+    await waitFor(()=>logs.some(row=>row.event==='live_android_admission'));
+    const admission=logs.find(row=>row.event==='live_android_admission').fields;
+    expect(admission).toMatchObject({
+      product:'flow_android',operation:'android_voice',statusCode:201,
+      flagsMs:expect.any(Number),expiryMs:expect.any(Number),preflightMs:expect.any(Number),
+      prepareMs:expect.any(Number),verifiedIdentityMs:expect.any(Number),sharedQuotaMs:expect.any(Number),
+      durableAdmissionMs:expect.any(Number),ticketIssueMs:expect.any(Number),
+      totalMs:expect.any(Number),httpElapsedMs:expect.any(Number),
+    });
+    expect(JSON.stringify(admission)).not.toContain('fixture-private-token');
+    expect(admission).not.toHaveProperty('session_id');
+  } finally {gate.resolve();}
+});

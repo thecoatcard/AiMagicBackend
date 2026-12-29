@@ -141,7 +141,7 @@ export async function gatewayLiveRoutes(fastify, {
     checkAuthorization ??= auth.isInstallationAuthorized;
     validateAccessToken ??= auth.validateLiveAccessToken;
     authExpiryMs ??= request => auth.accessTokenExpiryMs(request.headers.authorization);
-    log ??= (event, fields) => fastify.log[event === 'live_ready' ? 'info' : 'warn']({ event, ...fields }, 'live gateway');
+    log ??= (event, fields) => fastify.log[['live_ready','live_android_admission','live_android_terminal'].includes(event) ? 'info' : 'warn']({ event, ...fields }, 'live gateway');
     relay = attachLiveRelay({
       server: fastify.server, ticketStore, durability, createUpstream, log, drainGraceMs, upgradeTimeoutMs,
       deps: { now, checkAuthorization, validateAccessToken, onConsumed: forgetTicket,
@@ -178,6 +178,14 @@ export async function gatewayLiveRoutes(fastify, {
       return problem(reply, 403, 'CAPABILITY_DENIED', 'The requested capability is unavailable');
     }
 
+    const android = user.product === 'flow_android';
+    const admissionStarted = performance.now();
+    const stageTimes = {};
+    const measure = android ? async (name, task) => {
+      const started = performance.now();
+      try { return await task(); }
+      finally { stageTimes[name] = Math.round(performance.now() - started); }
+    } : (_name, task) => task();
     let handle;
     let stored;
     const controller = new AbortController();
@@ -191,29 +199,44 @@ export async function gatewayLiveRoutes(fastify, {
     };
     reply.raw.once('close', disconnected);
     try {
-      const generationProblem = await withinAdmission(signal, () => generationAdmissionProblem?.());
+      const generationProblem = await measure('flagsMs', () => withinAdmission(signal, () => generationAdmissionProblem?.()));
       if (generationProblem) return problem(reply, 503, generationProblem.code, generationProblem.error);
-      const expiresAt = await withinAdmission(signal, () => authExpiryMs(request));
+      const expiresAt = await measure('expiryMs', () => withinAdmission(signal, () => authExpiryMs(request)));
       if (!Number.isFinite(expiresAt) || expiresAt <= now()) return problem(reply, 401, 'UNAUTHORIZED', 'Installation session required');
       if (reply.raw.destroyed) return;
-      const prepared = await withinAdmission(signal, () =>
-        prepareLive({ user, profile: policy.profile, input: { operation: input.operation, model: input.model }, signal }));
+      const prepare = () => prepareLive({ user, profile: policy.profile, input: { operation: input.operation, model: input.model }, signal });
+      const verify = () => verifiedUsagePrincipal(request, validateUsageIdentity).catch(() => null);
+      let prepared, usagePrincipal, androidSharedQuota, limits;
+      if (android) {
+        // These are independent, read-only preflight operations. No quota
+        // reservation, credential lease, provider request or ticket can happen
+        // until all complete and the same verified principal passes.
+        [prepared, usagePrincipal, androidSharedQuota] = await measure('preflightMs', () =>
+          withinAdmission(signal, () => Promise.all([
+            measure('prepareMs', prepare),
+            measure('verifiedIdentityMs', verify),
+            measure('sharedQuotaMs', readSharedAccountQuota),
+          ])));
+        signal.throwIfAborted();
+        if (!usagePrincipal) return problem(reply,403,'FORBIDDEN','Verified Android installation required');
+      } else {
+        // Preserve the existing desktop admission order.
+        prepared = await withinAdmission(signal, prepare);
+        signal.throwIfAborted();
+        if (!prepared) return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
+        limits = normalizeLiveLimits(prepared.limits);
+        usagePrincipal = await withinAdmission(signal,verify);
+      }
       signal.throwIfAborted();
       if (!prepared) return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
-      const limits = normalizeLiveLimits(prepared.limits);
-
+      limits ??= normalizeLiveLimits(prepared.limits);
       const reportedAppVersion = reportedCoatcardAppVersion(user.product, request.headers['x-coatcard-app-version']);
-      const usagePrincipal=await withinAdmission(signal,()=>verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null));
-      signal.throwIfAborted();
-      if (user.product === 'flow_android' && !usagePrincipal) return problem(reply,403,'FORBIDDEN','Verified Android installation required');
-      const androidSharedQuota = user.product === 'flow_android' ? await withinAdmission(signal,readSharedAccountQuota) : null;
-      signal.throwIfAborted();
       const {usageAccountId:_untrustedUsageAccountId,...admissionUser}=user;
-      const result = await withinAdmission(signal, () => durability.admit({
+      const result = await measure('durableAdmissionMs', () => withinAdmission(signal, () => durability.admit({
         user:{...admissionUser,...(usagePrincipal&&{usageAccountId:usagePrincipal.verifiedAccountId})}, operation: input.operation, model: input.model, tools: input.tools, idempotencyKey,
         prepared: { ...prepared, reservation: applyOwnerProductEntitlement(androidSharedQuota ? { ...prepared.reservation, sharedAccountQuota: androidSharedQuota } : prepared.reservation, usagePrincipal), limits }, signal,
         ...(reportedAppVersion && { reportedAppVersion }),
-      }), result => result?.status === 'admitted' && finalizeUnused(result.handle, 'admission_aborted'));
+      }), result => result?.status === 'admitted' && finalizeUnused(result.handle, 'admission_aborted')));
       if (result.status === 'admitted') handle = result.handle;
       signal.throwIfAborted();
       switch (result.status) {
@@ -239,10 +262,10 @@ export async function gatewayLiveRoutes(fastify, {
       }
 
       const ticketExpiresAt = now() + limits.ticketTtlMs;
-      stored = await withinAdmission(signal, () => ticketStore.issue(
+      stored = await measure('ticketIssueMs', () => withinAdmission(signal, () => ticketStore.issue(
         { handle, authExpiresAt: expiresAt, ticketExpiresAt },
         limits.ticketTtlMs + TICKET_STORE_GRACE_MS,
-      ), late => ticketStore.discard(late.ticketId));
+      ), late => ticketStore.discard(late.ticketId)));
       // Keep only the hash. DELETE, upgrade and the expiry sweep compete
       // for the same atomic take, so exactly one path owns finalization.
       const { ticketId } = stored;
@@ -286,6 +309,17 @@ export async function gatewayLiveRoutes(fastify, {
         void Promise.resolve().then(() => finalizeUnused(handle, reason)).catch(() => {});
       }
       if (!reply.raw.destroyed) return problem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable', handle?.sessionId);
+    } finally {
+      if (android) {
+        try {
+          log('live_android_admission', {
+            product: 'flow_android', operation: 'android_voice',
+            statusCode: reply.statusCode, disconnected: reply.raw.destroyed === true,
+            totalMs: Math.round(performance.now() - admissionStarted),
+            httpElapsedMs: Math.round(reply.elapsedTime), ...stageTimes,
+          });
+        } catch { /* Diagnostics cannot change admission. */ }
+      }
     }
   });
 

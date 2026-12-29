@@ -1027,3 +1027,81 @@ describe('negotiated workflow-only Flow voice relay', () => {
     }finally{await t.session.cancel();}
   });
 });
+
+describe('Android Live transport diagnostics and latency', () => {
+  const android = { product: 'flow_android', operation: 'android_voice', tools: ['android_workflow'] };
+
+  it('drops only unsent interrupted PCM, including the audio awaiting socket drain, and preserves ordered control output', async () => {
+    let clock = Date.now();
+    const log = vi.fn();
+    const t = await setup({ ...android, log, depsOverride: { now: () => clock },
+      limits: { highWaterBytes: 100, slowConsumerMs: 5000 } });
+    clock += 20;
+    t.socket.receiveBinary(pcm(1600));
+    await waitFor(() => t.upstream.sent.some(f => f.type === 'audio'));
+    t.socket.bufferedAmount = 10_000;
+    t.upstream.emit({ type:'audio', data:Buffer.alloc(480,1) });
+    t.upstream.emit({ type:'transcript', role:'output', text:'private fixture transcript', final:true });
+    t.upstream.emit({ type:'audio', data:Buffer.alloc(480,2) });
+    t.upstream.emit({ type:'audio', data:Buffer.alloc(480,3) });
+    t.upstream.emit({ type:'interrupted' });
+    t.socket.bufferedAmount = 0;
+    await waitFor(() => t.socket.frames().some(f => f.type === 'interrupted'));
+    expect(t.socket.sent.filter(f => f.binary)).toHaveLength(0);
+    expect(t.socket.frames().slice(-2).map(f => f.type)).toEqual(['transcript','interrupted']);
+    // A new explicit provider speech interval has a measurable end-to-audio
+    // timing. Old or unmarked intervals never become inferred speech timings.
+    t.upstream.emit({ type:'voice_activity', phase:'start', offset_ms:10 });
+    clock += 100;
+    t.upstream.emit({ type:'voice_activity', phase:'end', offset_ms:110 });
+    clock += 35;
+    t.upstream.emit({ type:'audio', data:Buffer.alloc(480,9) });
+    await waitFor(() => t.socket.sent.some(f => f.binary));
+    expect(t.socket.sent.filter(f => f.binary).map(f => f.data)).toEqual([Buffer.alloc(480,9)]);
+    t.socket.receiveJson({ type:'close' });
+    expect(await t.session.done).toMatchObject({status:'SUCCEEDED'});
+    const terminal = log.mock.calls.filter(c => c[0] === 'live_android_terminal');
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0][1]).toMatchObject({
+      product:'flow_android',operation:'android_voice',status:'SUCCEEDED',reason:'client_close',
+      inputFrames:1,outputFrames:4,inputBytes:1600,providerOutputBytes:1920,
+      discardedOutputFrames:3,discardedOutputBytes:1440,maxBufferedBytes:10000,
+      activityEndToAudioCount:1,activityEndToAudioTotalMs:35,activityEndToAudioMaxMs:35,
+    });
+    expect(JSON.stringify(terminal[0][1])).not.toContain('private fixture transcript');
+    expect(terminal[0][1]).not.toHaveProperty('session_id');
+    // Provider generated audio still counts for accounting even if not delivered.
+    expect(t.state.events[0].usage).toMatchObject({audioOutputBytes:1920});
+  });
+
+  it('bounds Android queued inbound bytes while the provider is stalled without silently dropping or replaying speech', async () => {
+    const stall = Promise.withResolvers();
+    const log = vi.fn();
+    const t = await setup({ ...android, log, limits:{maxQueueBytes:3200,slowConsumerMs:5000},
+      upstreamOptions:{onSend:()=>stall.promise} });
+    try {
+      t.socket.receiveBinary(pcm(1600));
+      await waitFor(() => t.upstream.sent.length === 1);
+      t.socket.receiveBinary(pcm(1600));
+      t.socket.receiveBinary(pcm(1600));
+      expect(await t.session.done).toMatchObject({status:'CANCELLED',reason:'inbound_byte_backlog',closeCode:LIVE_CLOSE.RATE_LIMITED});
+      expect(t.upstream.sent).toHaveLength(1);
+      expect(log.mock.calls.find(c=>c[0]==='live_android_terminal')[1]).toMatchObject({
+        reason:'inbound_byte_backlog',maxInboundFrames:2,maxInboundBytes:3200,
+      });
+    } finally {stall.resolve();}
+  });
+
+  it('does not discard PCM or add Android logs to existing desktop sessions', async () => {
+    const log = vi.fn();
+    const t=await setup({product:'flow',operation:'flow_voice',tools:[],log,limits:{highWaterBytes:100,slowConsumerMs:5000}});
+    t.socket.bufferedAmount=1000;
+    t.upstream.emit({type:'audio',data:pcm(480)});
+    t.upstream.emit({type:'interrupted'});
+    t.socket.bufferedAmount=0;
+    await waitFor(()=>t.socket.frames().some(f=>f.type==='interrupted'));
+    expect(t.socket.sent.filter(f=>f.binary)).toHaveLength(1);
+    await t.session.cancel();
+    expect(log.mock.calls.some(c=>c[0]==='live_android_terminal')).toBe(false);
+  });
+});

@@ -97,6 +97,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let windowFrames = 0;
   let windowBytes = 0;
   let pendingInbound = 0;
+  let pendingInboundBytes = 0;
   let inbound = Promise.resolve();
   const pendingCalls = new Map();
   const finishedCalls = new Map();
@@ -108,6 +109,22 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let audioStreamOpen=false;
   const androidVoice = handle.product === "flow_android" && handle.operation === "android_voice";
   const interactiveVoice = androidVoice || handle.operation === "flow_voice";
+  // Android-only transport telemetry. Counters and relative durations, never
+  // audio, transcript, tool payload, provider error text or account identifiers.
+  const voiceMetrics = androidVoice ? {
+    inputFrames: 0, outputFrames: 0,
+    maxInboundFrames: 0, maxInboundBytes: 0,
+    maxOutboundFrames: 0, maxOutboundBytes: 0, maxBufferedBytes: 0,
+    discardedOutputFrames: 0, discardedOutputBytes: 0, droppedProviderFrames: 0,
+    maxUpstreamSendMs: 0, activityEndToAudioCount: 0,
+    activityEndToAudioTotalMs: 0, activityEndToAudioMaxMs: 0,
+  } : null;
+  let readyAtMs = null;
+  let firstInputAt = null;
+  let firstProviderAudioAt = null;
+  let currentActivity = false;
+  let activityOutputSeen = false;
+  let activityEndedAt = null;
   let attachmentsForwarded=0;
   const attachmentIds=new Set();
   let cleanupSpec = null;
@@ -121,6 +138,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   const beforeReady = [];
   let beforeReadyBytes = 0;
   let queuedBytes = 0;
+  let activeOutbound = null;
   let pumping = false;
   let flushing = false;
   let notifyFlushed;
@@ -148,9 +166,11 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     });
   }
 
-  async function waitBelowHighWater() {
+  async function waitBelowHighWater(item) {
     const deadline = Date.now() + limits.slowConsumerMs;
     while (socket.bufferedAmount > limits.highWaterBytes) {
+      if (item.discarded) return true;
+      if (voiceMetrics) voiceMetrics.maxBufferedBytes = Math.max(voiceMetrics.maxBufferedBytes, socket.bufferedAmount);
       if ((closed && !flushing) || !writable() || Date.now() >= deadline) return false;
       await sleep(POLL_MS);
     }
@@ -164,14 +184,22 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     try {
       while (queue.length > 0 && (!closed || flushing)) {
         const item = queue.shift();
+        activeOutbound = item;
         queuedBytes -= item.size;
-        if (!await waitBelowHighWater() || (closed && !flushing) || !await rawSend(item.data, item.binary)) {
+        const available = await waitBelowHighWater(item);
+        // An interruption can invalidate PCM that has not been handed to the
+        // socket, including the item waiting for its high-water mark to clear.
+        if (item.discarded) { activeOutbound = null; continue; }
+        item.sending = true;
+        if (!available || (closed && !flushing) || !await rawSend(item.data, item.binary)) {
           if (!closed) finish({ code: LIVE_CLOSE.SLOW_CONSUMER, errorCode: 'SLOW_CONSUMER', status: 'CANCELLED', reason: 'slow_consumer', graceful: false });
           return;
         }
+        activeOutbound = null;
       }
       sent = queue.length === 0;
     } finally {
+      activeOutbound = null;
       pumping = false;
       notifyFlushed?.(sent);
     }
@@ -186,11 +214,62 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     }
     queue.push({ data, binary, size });
     queuedBytes += size;
+    if (voiceMetrics) {
+      voiceMetrics.maxOutboundFrames = Math.max(voiceMetrics.maxOutboundFrames, queue.length + (activeOutbound ? 1 : 0));
+      voiceMetrics.maxOutboundBytes = Math.max(voiceMetrics.maxOutboundBytes, queuedBytes + (activeOutbound?.size ?? 0));
+      voiceMetrics.maxBufferedBytes = Math.max(voiceMetrics.maxBufferedBytes, socket.bufferedAmount || 0);
+    }
     void pump();
     return true;
   }
 
   const sendJson = frame => enqueue(JSON.stringify(frame));
+
+  function discardInterruptedAudio() {
+    if (!voiceMetrics) return;
+    if (activeOutbound?.binary && !activeOutbound.sending && !activeOutbound.discarded) {
+      activeOutbound.discarded = true;
+      voiceMetrics.discardedOutputFrames++;
+      voiceMetrics.discardedOutputBytes += activeOutbound.size;
+    }
+    // Preserve all ordered control/transcript/tool frames; only old, unsent
+    // audio from the explicitly interrupted turn is removed.
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (!queue[i].binary) continue;
+      const [item] = queue.splice(i, 1);
+      queuedBytes -= item.size;
+      voiceMetrics.discardedOutputFrames++;
+      voiceMetrics.discardedOutputBytes += item.size;
+    }
+  }
+
+  function observeAndroidOutput(out) {
+    if (!voiceMetrics) return;
+    const time = now();
+    if (out.binary) {
+      voiceMetrics.outputFrames++;
+      firstProviderAudioAt ??= time;
+      if (currentActivity) activityOutputSeen = true;
+      if (activityEndedAt !== null) {
+        const elapsed = Math.max(0, time - activityEndedAt);
+        voiceMetrics.activityEndToAudioCount++;
+        voiceMetrics.activityEndToAudioTotalMs += elapsed;
+        voiceMetrics.activityEndToAudioMaxMs = Math.max(voiceMetrics.activityEndToAudioMaxMs, elapsed);
+        activityEndedAt = null;
+      }
+    } else if (out.json?.type === 'voice_activity') {
+      if (out.json.phase === 'start') {
+        currentActivity = true; activityOutputSeen = false; activityEndedAt = null;
+      } else {
+        if (currentActivity && !activityOutputSeen) activityEndedAt = time;
+        currentActivity = false;
+      }
+    } else if (out.json?.type === 'interrupted' || out.json?.type === 'turn_complete') {
+      // Never reuse an end timestamp across an interrupted/completed turn.
+      activityEndedAt = null;
+      if (out.json.type === 'interrupted') discardInterruptedAudio();
+    }
+  }
 
   async function flushQueue(timeoutMs) {
     if (!pumping) return queue.length === 0;
@@ -213,7 +292,22 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       const timedOut = error?.code === 'LIVE_FINALIZE_TIMEOUT';
       log('live_finish_failed', { session_id: handle.sessionId, code: timedOut ? 'LIVE_FINALIZE_TIMEOUT' : 'LIVE_FINALIZE_FAILED' });
       return { status: 'UNRESOLVED', reason: timedOut ? 'finalize_timeout' : 'finalize_failed' };
-    }).then(result => { resolveDone(result); return result; });
+    }).then(result => {
+      if (voiceMetrics) {
+        try {
+          log('live_android_terminal', {
+            product: 'flow_android', operation: 'android_voice', status: result.status,
+            reason: result.reason, ...(Number.isInteger(result.closeCode) && { closeCode: result.closeCode }),
+            durationMs: Math.max(0, now() - startedAt), ...voiceMetrics,
+            inputBytes: inBytes, providerOutputBytes: outBytes,
+            ...(firstProviderAudioAt !== null && readyAtMs !== null && { firstProviderAudioAfterReadyMs: Math.max(0, firstProviderAudioAt - readyAtMs) }),
+            ...(firstProviderAudioAt !== null && firstInputAt !== null && firstProviderAudioAt >= firstInputAt &&
+              { firstProviderAudioAfterFirstInputMs: firstProviderAudioAt - firstInputAt }),
+          });
+        } catch { /* Metrics must not affect finalization or close. */ }
+      }
+      resolveDone(result); return result;
+    });
     return finishResult;
   }
 
@@ -332,10 +426,18 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     }
     if (!withinRate(buffer.length)) return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', 'rate_limited');
     if (pendingInbound >= limits.maxQueueFrames) return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', 'inbound_backlog');
+    if (androidVoice && pendingInboundBytes + buffer.length > limits.maxQueueBytes) {
+      return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', 'inbound_byte_backlog');
+    }
     pendingInbound += 1;
+    if (voiceMetrics) {
+      pendingInboundBytes += buffer.length;
+      voiceMetrics.maxInboundFrames = Math.max(voiceMetrics.maxInboundFrames, pendingInbound);
+      voiceMetrics.maxInboundBytes = Math.max(voiceMetrics.maxInboundBytes, pendingInboundBytes);
+    }
     inbound = inbound.then(() => (isBinary ? onAudio(buffer) : onControl(buffer.toString('utf8'))))
       .catch(() => finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'upstream_send_failed', graceful: false }))
-      .finally(() => { pendingInbound -= 1; });
+      .finally(() => { pendingInbound -= 1; if (voiceMetrics) pendingInboundBytes -= buffer.length; });
   });
   socket.on('pong', () => { alive = true; });
   socket.on('error', () => {});
@@ -353,12 +455,18 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       return finish({ code: LIVE_CLOSE.SESSION_LIMIT, errorCode: 'SESSION_LIMIT', status: 'CANCELLED', reason: 'input_budget', graceful: true });
     }
     inBytes += buffer.length;
+    if (voiceMetrics) { voiceMetrics.inputFrames++; firstInputAt ??= now(); }
     await sendUpstream({ type: 'audio', data: buffer });
     if(!closed&&interactiveVoice)audioStreamOpen=true;
   }
 
   async function sendUpstream(frame, { countsActivity = true } = {}) {
-    const sent = await within(upstream.sendFrame(frame).then(() => true), limits.slowConsumerMs, false);
+    const began = voiceMetrics ? now() : 0;
+    let sent;
+    try { sent = await within(upstream.sendFrame(frame).then(() => true), limits.slowConsumerMs, false); }
+    finally {
+      if (voiceMetrics) voiceMetrics.maxUpstreamSendMs = Math.max(voiceMetrics.maxUpstreamSendMs, Math.max(0, now() - began));
+    }
     if (!sent && !closed) finish({ code: LIVE_CLOSE.UPSTREAM_FAILED, errorCode: 'UPSTREAM_FAILED', status: 'FAILED', reason: 'upstream_send_timeout', graceful: false });
     if (sent && countsActivity && !closed && phase === 'open' && frame.type !== 'audio_end') lastActivity = now();
   }
@@ -466,6 +574,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     setup(true);
     phase = 'open';
     lastActivity = now();
+    if (voiceMetrics) readyAtMs = lastActivity;
     startTimers();
     sendJson({
       type: 'ready',
@@ -487,6 +596,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       try {
         log('live_ready', {
           session_id: handle.sessionId,
+          ...(androidVoice && { product: 'flow_android', operation: 'android_voice' }),
           readyMs: Math.max(0, readyAt - startedAt),
           connectMs: Math.max(0, readyAt - helloAt),
         });
@@ -519,7 +629,10 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     if (counters) { providerUsage = { ...providerUsage, ...counters }; return; }
     if(frame?.type==='voice_activity'&&!interactiveVoice)return;
     const out = toClientFrame(frame, { maxMessageBytes: limits.maxMessageBytes, toolNames, allowVoiceActivity:interactiveVoice });
-    if (!out) return log('live_upstream_frame_dropped', { session_id: handle.sessionId, type: typeof frame?.type === 'string' ? frame.type : 'unknown' });
+    if (!out) {
+      if (voiceMetrics) { voiceMetrics.droppedProviderFrames++; return; }
+      return log('live_upstream_frame_dropped', { session_id: handle.sessionId, type: typeof frame?.type === 'string' ? frame.type : 'unknown' });
+    }
     if (phase === 'connecting') {
       const size = out.binary?.length ?? Buffer.byteLength(JSON.stringify(out.json ?? out));
       if (beforeReady.length >= limits.maxQueueFrames || beforeReadyBytes + size > limits.maxQueueBytes) {
@@ -550,6 +663,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
 
   function deliverUpstreamFrame(out) {
     if (out.denied) return refuseProviderTool(out.callId, out.name, out.denied, out.denied==='TOOL_INVALID_ARGS'?'Invalid or oversized native tool arguments. Check the function schema.':'This tool was not negotiated for the Live session.');
+    observeAndroidOutput(out);
     if (out.binary) {
       outBytes += out.binary.length;
       if (enqueue(out.binary, true) && phase === 'open' && out.binary.length % 2 === 0) lastActivity = now();

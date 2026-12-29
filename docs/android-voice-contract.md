@@ -48,3 +48,28 @@ Android-only credential scopes do not enlarge the shared pool for existing produ
 Before rollout, verify real audio, OTP, two-account isolation, logout and disabled-feature
 behavior in an isolated environment. Local mocked tests are not evidence of live Google provider
 availability, production authentication, or actual Android hardware behavior.
+
+## Transport diagnostics
+
+Android Live sends provider PCM as soon as the socket can accept it. The Android
+playback clock, not server delays, controls play-out speed. Never discard ordinary
+speech/audio to hide overload: on an explicit provider interruption, only previous
+unsent output PCM is removed, and on inbound capacity exhaustion the connection
+closes with a rate-limit reason rather than silently dropping microphone frames.
+
+The server emits two category-only events per Android request/session:
+
+- `live_android_admission`: HTTP status, flags, expiry, concurrent read-only
+  preparation/identity/shared-quota durations, durable admission, ticket issue,
+  handler duration and elapsed HTTP time. No ticket, tokens, account or prompt.
+- `live_android_terminal`: fixed close status/reason, ingress/egress frames and
+  byte counters, peak inbound/outbound queue sizes and socket buffered bytes,
+  discarded interrupted output bytes, provider send duration maximum, and
+  optional first provider audio from ready/first input and provider activity-end
+  to next audio measurements. No transcript, audio or tool content.
+
+The existing `live_ready` durations separate waiting for the client hello and
+provider connection. They are backend-side measurements, not the phone's actual
+microphone-to-speaker latency. A first-input-to-output measurement includes user
+speech and waiting; the provider activity-end-to-next-audio metric is emitted
+only when an actual start/end pair is received without earlier response audio.
