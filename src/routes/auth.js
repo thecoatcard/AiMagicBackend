@@ -1,4 +1,5 @@
 import { androidNavigationPlanEnabled } from '../gateway/androidNavigationPlan.js';
+import { androidNextStepEnabled } from '../gateway/androidNextStep.js';
 import { androidScreenHelpEnabled } from '../gateway/androidScreenHelp.js';
 import { createOtpValue, persistOtp, verifyOtp } from '../auth/otp.js';
 import { ADMIN_MOBILE_CLIENT, COATCARD_DESKTOP_CLIENT, FLOW_ANDROID_CLIENT, consumeAndroidBootstrap, createSession, invalidateSession, SESSION_CLIENTS } from '../auth/session.js';
@@ -119,7 +120,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
   fastify.get('/auth/capabilities', async (_request, reply) => {
     reply.header('Cache-Control', 'no-store');
     // Advertise implemented wire contracts, never account eligibility or the running deploy SHA.
-    return { otp: { coatcardScoped: true, ...(config.flowAndroidEnabled && { flowAndroidScoped: true }) }, desktop: { contractVersion: 1, nativeLiveEnrollment: true }, ...(config.flowAndroidEnabled && { android: { contractVersion: 1, nativeLiveEnrollment: true, ...(androidScreenHelpEnabled(config) && {screenHelpV1:true}), ...(androidNavigationPlanEnabled(config) && {navigationPlanV1:true}) } }) };
+    return { otp: { coatcardScoped: true, ...(config.flowAndroidEnabled && { flowAndroidScoped: true }) }, desktop: { contractVersion: 1, nativeLiveEnrollment: true }, ...(config.flowAndroidEnabled && { android: { contractVersion: 1, nativeLiveEnrollment: true, ...(androidScreenHelpEnabled(config) && {screenHelpV1:true}), ...(androidNavigationPlanEnabled(config) && {navigationPlanV1:true}), ...(androidNextStepEnabled(config) && {nextStepV1:true}) } }) };
   });
 
   fastify.get('/auth/v2/coatcard/live/availability', { preHandler: [authenticate] }, async (request, reply) => {

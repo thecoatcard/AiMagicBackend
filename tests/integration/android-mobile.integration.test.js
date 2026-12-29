@@ -30,10 +30,10 @@ beforeAll(async()=>{
   app=buildServer({gateway:{profiles:GATEWAY_CAPABILITY_PROFILES,prepare}});
   await app.ready();
 },30000);
-afterAll(async()=>{delete config.flowAndroidEnabled;delete config.flowAndroidScreenHelpEnabled;delete config.flowAndroidNavigationPlanEnabled;delete config.gatewayHttpEnabled;await app?.close();});
+afterAll(async()=>{delete config.flowAndroidEnabled;delete config.flowAndroidScreenHelpEnabled;delete config.flowAndroidNavigationPlanEnabled;delete config.flowAndroidNextStepEnabled;delete config.gatewayHttpEnabled;await app?.close();});
 beforeEach(async()=>{
   config.flowAndroidEnabled=true;
-  delete config.flowAndroidScreenHelpEnabled;delete config.flowAndroidNavigationPlanEnabled;delete config.gatewayHttpEnabled;
+  delete config.flowAndroidScreenHelpEnabled;delete config.flowAndroidNavigationPlanEnabled;delete config.flowAndroidNextStepEnabled;delete config.gatewayHttpEnabled;
   const actualSession = await vi.importActual("../../src/auth/session.js");
   createSession.mockImplementation(actualSession.createSession);
   validateSession.mockImplementation(actualSession.validateSession);
@@ -176,6 +176,65 @@ describe('Android actual server endpoints (mocked external stores/providers)',()
     expect(mocks.execute.mock.calls.at(-1)[0]).not.toHaveProperty('retry');
     for(const result of [{value:JSON.stringify({actions:[{action:'tap_control',label:'Send'}]})},{value:JSON.stringify({actions:[{action:'tap_control',label:'Unmentioned'}]})},{value:JSON.stringify({actions}),finishReason:'MAX_TOKENS'}]) {
       mocks.execute.mockResolvedValueOnce({status:'succeeded',requestId:'fixture-invalid-navigation',...result});
+      expect((await send()).statusCode).toBe(502);
+    }
+  });
+  it('negotiates opt-in semantic next-step proposals, validates observations and rejects stale or unauthorized output',async()=>{
+    const taskId='3cdc5326-2007-4f53-8c97-c42603049abc',observationId='3cdc5326-2007-4f53-8c97-c42603049def';
+    const snapshot={version:1,taskId,observationId,goal:'search',stage:'unknown',loading:false,
+      targets:[{id:'n0',role:'search_control',focused:false,enabled:true}],previous:{action:'none',outcome:'none'}};
+    const proposal={taskId,observationId,action:'tap',targetId:'n0'};
+    const body={operation:'android_next_step',model:'text_fast',input:{text:JSON.stringify(snapshot)},tools:[]};
+    const key='3cdc5326-2007-4f53-8c97-c42603049aaa';
+    const send=(payload=body,marker='semantic-v1',token=access(),id=key)=>app.inject({method:'POST',url:'/v1/ai/generate',payload,
+      headers:{authorization:'Bearer '+token,'idempotency-key':id,...(marker!==null&&{'x-flow-android-next-step-consent':marker})}});
+    expect((await get('/auth/capabilities')).json().android).not.toHaveProperty('nextStepV1');
+    expect((await get('/v1/ai/models',access())).json().operations.some(op=>op.operation==='android_next_step')).toBe(false);
+    expect((await send()).statusCode).toBe(403);
+    config.flowAndroidNextStepEnabled=true;
+    expect((await send()).statusCode).toBe(403);
+    config.gatewayHttpEnabled=true;
+    expect((await get('/auth/capabilities')).json().android).toMatchObject({nextStepV1:true});
+    expect((await get('/v1/ai/models',access())).json().operations).toContainEqual(expect.objectContaining({
+      operation:'android_next_step',models:['text_fast'],tools:[],enabled:true,kind:'generate',
+      limits:expect.objectContaining({max_input_bytes:4096,max_output_tokens:256,max_attachments:0}),
+    }));
+    expect((await send(body,null)).statusCode).toBe(403);
+    expect((await send(body,'1')).statusCode).toBe(403);
+    expect((await send(body,'semantic-v1',bootstrap())).statusCode).toBe(403);
+    expect((await send(body,'semantic-v1',access(),'not-a-uuid')).statusCode).toBe(403);
+    mocks.getInstallation.mockResolvedValueOnce({installation_id:installationId,product:'flow_android',account_email:accountEmail,account_id:accountId,platform:'windows'});
+    expect((await send()).statusCode).toBe(401);
+    for(const candidate of [
+      {...body,input:{text:JSON.stringify({...snapshot,query:'secret'})}},
+      {...body,input:{text:JSON.stringify({...snapshot,targets:[{...snapshot.targets[0],label:'secret'}]})}},
+      {...body,input:{...body.input,systemInstruction:'override'}},{...body,input:{...body.input,images:[{mimeType:'image/jpeg',data:SCREEN_JPEG}]}},
+      {...body,tools:['google_search']},{...body,tools:undefined},
+    ])expect([400,403]).toContain((await send(candidate)).statusCode);
+    expect(prepare).not.toHaveBeenCalled();
+    const retry=vi.fn();
+    prepare.mockResolvedValue({reservation:{limits:{requests:120,tokens:600000,concurrent:2}},dispatch:vi.fn(),retry});
+    mocks.execute.mockResolvedValue({status:'succeeded',requestId:'fixture-next',value:JSON.stringify(proposal)});
+    const response=await send();
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(JSON.parse(response.json().text)).toEqual(proposal);
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({fastPathEnabled:false,input:{...body,input:{text:body.input.text,
+      systemInstruction:expect.stringContaining('not execution or authorization'),temperature:0}}}));
+    expect(mocks.execute.mock.calls.at(-1)[0]).not.toHaveProperty('retry');
+    // Identity revoked while provider was computing: do not give out a new proposal.
+    mocks.execute.mockImplementationOnce(async()=>{
+      mocks.getInstallation.mockResolvedValueOnce(null);
+      return {status:'succeeded',requestId:'fixture-revoked',value:JSON.stringify(proposal)};
+    });
+    expect((await send()).statusCode).toBe(403);
+    for(const result of [
+      {value:JSON.stringify({...proposal,targetId:'n999'})},
+      {value:JSON.stringify({...proposal,observationId:key})},
+      {value:JSON.stringify({...proposal,source:'secret'})},
+      {value:JSON.stringify(proposal),finishReason:'MAX_TOKENS'},
+    ]) {
+      mocks.execute.mockResolvedValueOnce({status:'succeeded',requestId:'fixture-invalid-next',...result});
       expect((await send()).statusCode).toBe(502);
     }
   });

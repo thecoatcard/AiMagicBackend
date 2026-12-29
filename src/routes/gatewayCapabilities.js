@@ -1,5 +1,6 @@
 import { config } from '../config.js';
 import { ANDROID_NAVIGATION_PLAN_OPERATION, androidNavigationPlanEnabled } from '../gateway/androidNavigationPlan.js';
+import { ANDROID_NEXT_STEP_OPERATION, androidNextStepEnabled } from '../gateway/androidNextStep.js';
 import { ANDROID_SCREEN_HELP_OPERATION, androidScreenHelpEnabled } from '../gateway/androidScreenHelp.js';
 import { GATEWAY_CAPABILITY_PROFILES, GATEWAY_POLICY_VERSION } from '../gateway/capabilityPolicy.js';
 import { LIVE_CAPABILITY_PROFILES, mergeLiveProfiles } from '../gateway/liveProfiles.js';
@@ -45,6 +46,7 @@ function summarizeOperations(productProfiles, { httpEnabled, liveEnabled }) {
   return Object.entries(productProfiles)
     .filter(([operation]) => operation !== ANDROID_SCREEN_HELP_OPERATION || (httpEnabled && androidScreenHelpEnabled(config)))
     .filter(([operation]) => operation !== ANDROID_NAVIGATION_PLAN_OPERATION || (httpEnabled && androidNavigationPlanEnabled(config)))
+    .filter(([operation]) => operation !== ANDROID_NEXT_STEP_OPERATION || (httpEnabled && androidNextStepEnabled(config)))
     .map(([operation, profile]) => ({
     operation,
     kind: profile.kind,

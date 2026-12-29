@@ -1,4 +1,5 @@
 import { ANDROID_NAVIGATION_PLAN_OPERATION, ANDROID_NAVIGATION_PLAN_INSTRUCTION, androidNavigationPlanEnabled, parseAndroidNavigationPlan } from '../gateway/androidNavigationPlan.js';
+import { ANDROID_NEXT_STEP_OPERATION, ANDROID_NEXT_STEP_CONSENT, ANDROID_NEXT_STEP_INSTRUCTION, androidNextStepEnabled, parseAndroidNextStepSnapshot, parseAndroidNextStep } from '../gateway/androidNextStep.js';
 import {createRunTrace} from '../logging/flowTrace.js';
 import {verifiedUsagePrincipal} from '../auth/usageIdentity.js';
 import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
@@ -66,6 +67,10 @@ function profileAllowsKind(profile, kind) {
 function outputFields(kind, payload, value, profile) {
   // A stream success is delivered as events, never as a JSON body.
   if (kind === 'stream') return null;
+  if (kind === 'generate' && profile?.outputSchema === 'android_next_step') {
+    const proposal = parseAndroidNextStep(value,payload.input.text);
+    return proposal ? {text:JSON.stringify(proposal)} : null;
+  }
   if (kind === 'generate' && profile?.outputSchema === 'android_navigation_plan') {
     const plan = parseAndroidNavigationPlan(value, payload.input.text);
     return plan ? {text:JSON.stringify(plan)} : null;
@@ -106,7 +111,7 @@ function serializeResult(reply, result, kind, payload, profile) {
   const requestId = result.requestId;
   switch (result.status) {
     case 'succeeded': {
-      const output = ["android_action","android_navigation_plan"].includes(profile?.outputSchema) && result.finishReason === "MAX_TOKENS" ? null : outputFields(kind, payload, result.value, profile);
+      const output = ["android_action","android_navigation_plan","android_next_step"].includes(profile?.outputSchema) && result.finishReason === "MAX_TOKENS" ? null : outputFields(kind, payload, result.value, profile);
       if (output) return { request_id: requestId, model_used: payload.model, ...output, ...(result.usage && { usage: result.usage }),
         ...(result.finishReason === 'MAX_TOKENS' && { truncated: true }) };
       console.warn(`[gateway] ${kind} failed: invalid_provider_response`, { requestId });
@@ -200,6 +205,17 @@ function admitRequest(request, reply, kind, profiles, prepare) {
       return null;
     }
   }
+  const nextStep = input.operation === ANDROID_NEXT_STEP_OPERATION;
+  if (nextStep) {
+    reply.header('Cache-Control','no-store');
+    if (kind !== 'generate' || user.product !== 'flow_android' || !androidNextStepEnabled(config) ||
+        request.headers['x-flow-android-next-step-consent'] !== ANDROID_NEXT_STEP_CONSENT ||
+        !parseAndroidNextStepSnapshot(input.input.text) ||
+        !RECOVERY_UUID.test(idempotencyKey) || !Array.isArray(request.body?.tools) || request.body.tools.length !== 0) {
+      sendProblem(reply,403,'CAPABILITY_DENIED','Consented semantic Android proposals are unavailable');
+      return null;
+    }
+  }
   const visualHelp = input.operation === ANDROID_SCREEN_HELP_OPERATION;
   if (visualHelp) {
     reply.header('Cache-Control','no-store');
@@ -221,6 +237,11 @@ function admitRequest(request, reply, kind, profiles, prepare) {
   }
   if (navigationPlan) {
     input.input = { text:input.input.text, systemInstruction:ANDROID_NAVIGATION_PLAN_INSTRUCTION, temperature:0 };
+  }
+  if (nextStep) {
+    // Canonical reconstruction, not original JSON: only opaque IDs and enums.
+    input.input = { text:JSON.stringify(parseAndroidNextStepSnapshot(input.input.text)),
+      systemInstruction:ANDROID_NEXT_STEP_INSTRUCTION, temperature:0 };
   }
   if (visualHelp) {
     // Fixed, server-owned question and instruction. The client cannot supply
@@ -338,7 +359,7 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       }
       if (normalReplay) return serializeResult(reply, normalReplay, kind, admissionRequest.payload, profile);
       let execution = prepared;
-      if ([ANDROID_SCREEN_HELP_OPERATION, ANDROID_NAVIGATION_PLAN_OPERATION].includes(input.operation)) {
+      if ([ANDROID_SCREEN_HELP_OPERATION, ANDROID_NAVIGATION_PLAN_OPERATION, ANDROID_NEXT_STEP_OPERATION].includes(input.operation)) {
         // One consented image or navigation proposal request authorizes one
         // dispatch, not automatic resubmission on another credential.
         const { retry: _retry, ...singleDispatch } = prepared;
@@ -411,6 +432,11 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
         return await sse.finish('error', streamErrorEvent(result));
       }
       if (!reply.raw.destroyed) {
+        if (input.operation === ANDROID_NEXT_STEP_OPERATION && result.status === 'succeeded') {
+          const live = await verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null);
+          if (!live || live.verifiedAccountId !== usagePrincipal?.verifiedAccountId || controller.signal.aborted)
+            return sendProblem(reply,403,'FORBIDDEN','Verified Android installation required');
+        }
         return serializeResult(reply, result, kind, admissionRequest.payload, profile);
       }
     } catch {

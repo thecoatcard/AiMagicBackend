@@ -12,6 +12,11 @@ const entries = Object.entries(profiles).flatMap(([product, operations]) =>
 
 function inputFor(profile) {
   if (profile.androidScreenHelpOnly) return { text: 'describe_screen', images: [{ mimeType: 'image/jpeg', data: SCREEN_JPEG }] };
+  if (profile.outputSchema === 'android_next_step') return { text:JSON.stringify({
+    version:1,taskId:'3cdc5326-2007-4f53-8c97-c42603049abc',observationId:'3cdc5326-2007-4f53-8c97-c42603049def',
+    goal:'search',stage:'unknown',loading:false,targets:[],previous:{action:'none',outcome:'none'},
+  }) };
+
   return profile.kind === 'embed' ? { texts: ['hello'] } : { text: 'hello' };
 }
 

@@ -119,6 +119,8 @@ export const config = {
   flowAndroidScreenHelpEnabled: developerApiFlag("FLOW_ANDROID_SCREEN_HELP_ENABLED"),
   // Separate default-off gate for reviewed, text-only navigation proposals.
   flowAndroidNavigationPlanEnabled: developerApiFlag("FLOW_ANDROID_NAVIGATION_PLAN_ENABLED"),
+  // Opt-in semantic next-step proposals: no raw screen or literal query.
+  flowAndroidNextStepEnabled: developerApiFlag("FLOW_ANDROID_NEXT_STEP_ENABLED"),
   flowScheduledTasksEnabled: process.env.FLOW_SCHEDULED_TASKS_ENABLED === 'true',
   // Default-disabled production gates for Test17 project-wide OAuth verifier
   // and independent external review setup. Enabling requires genuine audited

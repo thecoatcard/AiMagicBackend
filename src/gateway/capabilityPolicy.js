@@ -1,4 +1,5 @@
 import { ANDROID_NAVIGATION_PLAN_MAX_INPUT_BYTES, validAndroidNavigationInput } from './androidNavigationPlan.js';
+import { ANDROID_NEXT_STEP_MAX_INPUT_BYTES, validAndroidNextStepInput } from './androidNextStep.js';
 import { ANDROID_PRODUCT_LIMITS } from './androidAction.js';
 import { ANDROID_SCREEN_HELP_MAX_BYTES, validAndroidScreenHelpInput } from './androidScreenHelp.js';
 import { ACCOUNT_LIMITS } from '../developer/limits.js';
@@ -89,6 +90,11 @@ const CLASSES = {
   androidNavigationPlan: {
     kind: 'generate', model: 'text_fast', limits: ANDROID_PRODUCT_LIMITS,
     maxInputBytes: ANDROID_NAVIGATION_PLAN_MAX_INPUT_BYTES, maxOutputTokens: 512, maxProviderMs: 15000, maxResponseBytes: 8192,
+    context: { maxHistoryTurns: 0, maxHistoryBytes: 0, maxSystemBytes: 0, maxAttachments: 0, maxAttachmentBytes: 0, maxTotalAttachmentBytes: 0 },
+  },
+  androidNextStep: {
+    kind: 'generate', model: 'text_fast', limits: ANDROID_PRODUCT_LIMITS,
+    maxInputBytes: ANDROID_NEXT_STEP_MAX_INPUT_BYTES, maxOutputTokens: 256, maxProviderMs: 15000, maxResponseBytes: 2048,
     context: { maxHistoryTurns: 0, maxHistoryBytes: 0, maxSystemBytes: 0, maxAttachments: 0, maxAttachmentBytes: 0, maxTotalAttachmentBytes: 0 },
   },
   androidScreenHelp: {
@@ -213,6 +219,7 @@ export const GATEWAY_CAPABILITY_PROFILES = deepFreeze({
   flow_android: {
     android_control: { ...operation('androidControl'), textOnly: true, jsonOnly: true, outputSchema: 'android_action' },
     android_navigation_plan: { ...operation('androidNavigationPlan'), textOnly: true, jsonOnly: true, outputSchema: 'android_navigation_plan' },
+    android_next_step: { ...operation('androidNextStep'), textOnly: true, jsonOnly: true, outputSchema: 'android_next_step' },
     android_screen_help: { ...operation('androidScreenHelp'), imagesOnly: true, androidScreenHelpOnly: true },
   },
   api: {
@@ -393,6 +400,9 @@ export function authorizeGatewayCapability(input, profiles = GATEWAY_CAPABILITY_
   }
   if (ownValue(profile, 'outputSchema') === 'android_navigation_plan' && !validAndroidNavigationInput(ownValue(input, 'input'))) {
     return { allowed:false, reason:'navigation_input_required' };
+  }
+  if (ownValue(profile, 'outputSchema') === 'android_next_step' && !validAndroidNextStepInput(ownValue(input, 'input'))) {
+    return { allowed:false, reason:'semantic_observation_required' };
   }
   if (ownValue(profile, 'androidScreenHelpOnly') === true &&
       !validAndroidScreenHelpInput(ownValue(input, 'input'))) {
