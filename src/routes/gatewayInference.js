@@ -1,3 +1,4 @@
+import { ANDROID_NAVIGATION_PLAN_OPERATION, ANDROID_NAVIGATION_PLAN_INSTRUCTION, androidNavigationPlanEnabled, parseAndroidNavigationPlan } from '../gateway/androidNavigationPlan.js';
 import {createRunTrace} from '../logging/flowTrace.js';
 import {verifiedUsagePrincipal} from '../auth/usageIdentity.js';
 import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
@@ -65,6 +66,10 @@ function profileAllowsKind(profile, kind) {
 function outputFields(kind, payload, value, profile) {
   // A stream success is delivered as events, never as a JSON body.
   if (kind === 'stream') return null;
+  if (kind === 'generate' && profile?.outputSchema === 'android_navigation_plan') {
+    const plan = parseAndroidNavigationPlan(value, payload.input.text);
+    return plan ? {text:JSON.stringify(plan)} : null;
+  }
   if (kind === 'generate' && profile?.outputSchema === 'android_action') {
     const proposal = parseAndroidAction(value);
     return proposal ? { text: JSON.stringify(proposal) } : null;
@@ -101,7 +106,7 @@ function serializeResult(reply, result, kind, payload, profile) {
   const requestId = result.requestId;
   switch (result.status) {
     case 'succeeded': {
-      const output = profile?.outputSchema === "android_action" && result.finishReason === "MAX_TOKENS" ? null : outputFields(kind, payload, result.value, profile);
+      const output = ["android_action","android_navigation_plan"].includes(profile?.outputSchema) && result.finishReason === "MAX_TOKENS" ? null : outputFields(kind, payload, result.value, profile);
       if (output) return { request_id: requestId, model_used: payload.model, ...output, ...(result.usage && { usage: result.usage }),
         ...(result.finishReason === 'MAX_TOKENS' && { truncated: true }) };
       console.warn(`[gateway] ${kind} failed: invalid_provider_response`, { requestId });
@@ -186,6 +191,15 @@ function admitRequest(request, reply, kind, profiles, prepare) {
     sendProblem(reply, 400, 'INVALID_REQUEST', 'A valid request body and Idempotency-Key header are required');
     return null;
   }
+  const navigationPlan = input.operation === ANDROID_NAVIGATION_PLAN_OPERATION;
+  if (navigationPlan) {
+    reply.header('Cache-Control','no-store');
+    if (user.product !== 'flow_android' || !androidNavigationPlanEnabled(config) || !RECOVERY_UUID.test(idempotencyKey) ||
+        !Array.isArray(request.body?.tools) || request.body.tools.length !== 0) {
+      sendProblem(reply,403,'CAPABILITY_DENIED','Reviewed Android navigation proposals are unavailable');
+      return null;
+    }
+  }
   const visualHelp = input.operation === ANDROID_SCREEN_HELP_OPERATION;
   if (visualHelp) {
     reply.header('Cache-Control','no-store');
@@ -204,6 +218,9 @@ function admitRequest(request, reply, kind, profiles, prepare) {
   }
   if (policy.profile.outputSchema === "android_action") {
     input.input = { text: input.input.text, systemInstruction: ANDROID_ACTION_CLASSIFIER_INSTRUCTION, temperature: 0 };
+  }
+  if (navigationPlan) {
+    input.input = { text:input.input.text, systemInstruction:ANDROID_NAVIGATION_PLAN_INSTRUCTION, temperature:0 };
   }
   if (visualHelp) {
     // Fixed, server-owned question and instruction. The client cannot supply
@@ -321,9 +338,9 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       }
       if (normalReplay) return serializeResult(reply, normalReplay, kind, admissionRequest.payload, profile);
       let execution = prepared;
-      if (input.operation === ANDROID_SCREEN_HELP_OPERATION) {
-        // A preview approval authorizes one image dispatch, not automatic
-        // resubmission on another provider credential or model.
+      if ([ANDROID_SCREEN_HELP_OPERATION, ANDROID_NAVIGATION_PLAN_OPERATION].includes(input.operation)) {
+        // One consented image or navigation proposal request authorizes one
+        // dispatch, not automatic resubmission on another credential.
         const { retry: _retry, ...singleDispatch } = prepared;
         execution = singleDispatch;
       }

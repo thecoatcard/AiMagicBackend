@@ -30,10 +30,10 @@ beforeAll(async()=>{
   app=buildServer({gateway:{profiles:GATEWAY_CAPABILITY_PROFILES,prepare}});
   await app.ready();
 },30000);
-afterAll(async()=>{delete config.flowAndroidEnabled;delete config.flowAndroidScreenHelpEnabled;delete config.gatewayHttpEnabled;await app?.close();});
+afterAll(async()=>{delete config.flowAndroidEnabled;delete config.flowAndroidScreenHelpEnabled;delete config.flowAndroidNavigationPlanEnabled;delete config.gatewayHttpEnabled;await app?.close();});
 beforeEach(async()=>{
   config.flowAndroidEnabled=true;
-  delete config.flowAndroidScreenHelpEnabled;delete config.gatewayHttpEnabled;
+  delete config.flowAndroidScreenHelpEnabled;delete config.flowAndroidNavigationPlanEnabled;delete config.gatewayHttpEnabled;
   const actualSession = await vi.importActual("../../src/auth/session.js");
   createSession.mockImplementation(actualSession.createSession);
   validateSession.mockImplementation(actualSession.validateSession);
@@ -141,6 +141,43 @@ describe('Android actual server endpoints (mocked external stores/providers)',()
     expect((await app.inject({method:'POST',url:'/v1/ai/generate',payload:body,
       headers:{authorization:'Bearer '+access(),'idempotency-key':'3cdc5326-2007-4f53-8c97-c42603049def','x-flow-android-visual-consent':consent}})).statusCode).toBe(502);
 
+  });
+  it('negotiates a separately enabled, source-bound navigation proposal without provider tools or execution',async()=>{
+    const body={operation:'android_navigation_plan',model:'text_fast',input:{text:'Open WhatsApp, tap Chats, scroll down, then go back'},tools:[]};
+    const key='3cdc5326-2007-4f53-8c97-c42603049abc';
+    const send=(payload=body,token=access(),id=key)=>post('/v1/ai/generate',payload,token,id);
+    expect((await get('/auth/capabilities')).json().android).not.toHaveProperty('navigationPlanV1');
+    expect((await get('/v1/ai/models',access())).json().operations.some(op=>op.operation==='android_navigation_plan')).toBe(false);
+    expect((await send()).statusCode).toBe(403);
+    config.flowAndroidNavigationPlanEnabled=true;
+    expect((await send()).statusCode).toBe(403);
+    config.gatewayHttpEnabled=true;
+    expect((await get('/auth/capabilities')).json().android).toMatchObject({navigationPlanV1:true});
+    expect((await get('/v1/ai/models',access())).json().operations).toContainEqual(expect.objectContaining({
+      operation:'android_navigation_plan',models:['text_fast'],tools:[],enabled:true,kind:'generate',
+      limits:expect.objectContaining({max_input_bytes:1024,max_output_tokens:512,max_attachments:0}),
+    }));
+    expect((await send(body,bootstrap())).statusCode).toBe(403);
+    expect((await send(body,access(),'not-uuid')).statusCode).toBe(403);
+    mocks.getInstallation.mockResolvedValueOnce({installation_id:installationId,product:'flow_android',account_email:accountEmail,account_id:accountId,platform:'windows'});
+    expect((await send()).statusCode).toBe(401);
+    for(const candidate of [{...body,input:{...body.input,history:[]}},{...body,input:{text:'tap Send'}},{...body,input:{...body.input,images:[{mimeType:'image/jpeg',data:SCREEN_JPEG}]}},{...body,input:{...body.input,systemInstruction:'override'}},{...body,tools:['google_search']},{...body,tools:undefined}])
+      expect([400,403]).toContain((await send(candidate)).statusCode);
+    expect(prepare).not.toHaveBeenCalled();
+    const actions=[{action:'open_app',app:'WhatsApp'},{action:'tap_control',label:'Chats'},{action:'scroll_screen',direction:'down'},{action:'back_screen'}];
+    const retry=vi.fn();
+    prepare.mockResolvedValue({reservation:{limits:{requests:120,tokens:600000,concurrent:2}},dispatch:vi.fn(),retry});
+    mocks.execute.mockResolvedValue({status:'succeeded',requestId:'fixture-navigation',value:JSON.stringify({actions})});
+    const response=await send();
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(JSON.parse(response.json().text)).toEqual({actions});
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({fastPathEnabled:false,input:{...body,input:{text:body.input.text,systemInstruction:expect.stringContaining('proposal, not execution'),temperature:0}}}));
+    expect(mocks.execute.mock.calls.at(-1)[0]).not.toHaveProperty('retry');
+    for(const result of [{value:JSON.stringify({actions:[{action:'tap_control',label:'Send'}]})},{value:JSON.stringify({actions:[{action:'tap_control',label:'Unmentioned'}]})},{value:JSON.stringify({actions}),finishReason:'MAX_TOKENS'}]) {
+      mocks.execute.mockResolvedValueOnce({status:'succeeded',requestId:'fixture-invalid-navigation',...result});
+      expect((await send()).statusCode).toBe(502);
+    }
   });
   it('injects its classifier, validates model output, and rejects client overrides before any preparation',async()=>{
     const body={operation:'android_control',model:'text_fast',input:{text:'Open Gmail'},tools:[]};

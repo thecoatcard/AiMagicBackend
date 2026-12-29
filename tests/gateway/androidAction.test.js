@@ -90,7 +90,7 @@ describe('Android narrow action contract', () => {
     expect(calls[0].config.toolDeclarations).toEqual([]);
     expect(calls[0].config.systemInstruction).toContain('no device action tool');
     expect(calls[0].config.systemInstruction).toContain('requested action was not executed');
-    expect(calls[1].config.systemInstruction).toContain('before speaking any action acknowledgment');
+    expect(calls[1].config.systemInstruction).toContain('silently before any speech');
     expect(calls[1].config.systemInstruction).toContain('Wait for the actual tool status');
     for(const example of ['Scroll down','Tap Search','Go back','Switch to front camera','Switch to back camera','Click photo','Take a selfie']) {
       expect(calls[1].config.systemInstruction).toContain(example);
@@ -107,7 +107,7 @@ describe('Android narrow action contract', () => {
       'never a sent message']) {
       expect(calls[1].config.systemInstruction).toContain(boundary);
     }
-    expect(calls[1].config.toolDeclarations[0].description).toContain('user-reviewed local messaging screen plan');
+    expect(calls[1].config.toolDeclarations[0].description).toContain('messaging screen plan');
     expect(calls[1].config.toolDeclarations[0].description).toContain('No arguments, screen content or action plan');
     expect(calls[1].config.systemInstruction).toContain('without an additional spoken confirmation or approval card');
     expect(calls[1].config.systemInstruction).toContain('Do not simply say you cannot click, scroll or control Camera before calling');
@@ -116,11 +116,18 @@ describe('Android narrow action contract', () => {
     expect(calls[1].config.toolDeclarations[0].description).toContain('visible scroll');
     expect(calls[1].config.toolDeclarations[0].description).toContain('lens switch or selfie request');
     expect(calls[1].config.systemInstruction).toContain('started status means only that the client requested a launch');
-    expect(calls[1].config.systemInstruction).toContain('ask the user to check the phone');
+    expect(calls[1].config.systemInstruction).toContain('A completed status is silent');
     expect(calls[1].config.systemInstruction).toContain('requires_review status means the action was not executed');
     expect(calls[1].config.systemInstruction).toContain('not_run, unsupported or rate-limit result means the action was not executed');
     expect(calls[1].config.toolDeclarations).toEqual([expect.objectContaining({name:'android_workflow'})]);
     expect(calls[1].config.toolDeclarations[0]).not.toHaveProperty('parameters');
+    for (const boundary of ['Do not narrate, acknowledge or announce device actions', 'Ordinary non-device conversation remains natural',
+      'Speak only a succinct actionable failure reason', 'Stay silent while review or execution is active',
+      'background or incidental speech', 'Never run parallel device actions', 'Only a clear current user stop or cancel request',
+      'bounded explicitly requested sequence of up to four safe navigation steps', 'The client owns active-task and cancellation state']) {
+      expect(calls[1].config.systemInstruction).toContain(boundary);
+      expect(calls[0].config.systemInstruction).not.toContain(boundary);
+    }
     const card={type:'tool_result',call_id:'call-1',name:'android_workflow',response:{status:'requires_review'}};
     const options={maxMessageBytes:4096};
     expect(parseClientControlFrame(JSON.stringify(card),options).ok).toBe(true);

@@ -234,3 +234,47 @@ tokens, two concurrent), 15-second provider deadline, 512-token output cap
 and 8 KiB response cap remain in effect; one image is counted by the existing
 gateway token estimate. The feature remains default disabled until reviewed
 and explicitly activated; tests use only synthetic non-user image data.
+
+### Optional reviewed navigation proposals (Test11)
+
+A separate default-off `FLOW_ANDROID_NAVIGATION_PLAN_ENABLED=true` gate also
+requires the existing Android and HTTP gateway gates. Only then does
+`GET /auth/capabilities` include `android.navigationPlanV1:true` and the verified
+Android installation's `/v1/ai/models` list `android_navigation_plan`. This
+operation does not change `android_control` or the Live workflow contract.
+
+Use the existing authenticated `POST /v1/ai/generate` with a fresh UUID
+`Idempotency-Key`, `{"operation":"android_navigation_plan","model":"text_fast","input":{"text":"Open WhatsApp, tap Chats, scroll down, then go back"},"tools":[]}`.
+Only the current explicitly requested user utterance (maximum 1024 UTF-8 bytes)
+is allowed. Never attach screen data, chat contents, history, secrets or
+credentials. The fixed server classifier returns the normal gateway text field
+containing exactly `{"actions":[...]}` with zero (unsupported) to four ordered
+steps, as JSON. Allowed exact step shapes are `open_app` with `app`,
+`open_settings` with `screen`, `tap_control` with `label`, `scroll_screen` with
+`direction` (`up`, `down`, `left`, `right`), and `back_screen` with no arguments.
+Tap and app labels must be literal named targets in the utterance. The server
+rejects sensitive requests and malformed/unknown outputs, does not execute or
+authorize anything, uses existing quotas and one bounded provider dispatch.
+
+The client must not substitute this response for the user's authorization. It
+must independently check requested action/target grounding, resolve a safe
+local navigation control without screen uploads, explicitly review the exact
+plan with the user, and reverify the local view after each step. Ambiguous or
+unavailable targets, changed views, consequential actions, typing, sending,
+credentials, payment, deletion, permission grants and settings mutation must
+stop, never fall back to coordinates. Server lexical rejection is only defense
+in depth, not proof that an arbitrary named screen control is safe. The client
+must fail closed for actual unsafe targets and never allow a navigation step to
+implicitly perform a consequential action. No provider or global flag changes
+are part of the local candidate.
+
+### Execution-first voice turns (Test11)
+
+Device requests signal the zero-argument workflow silently, with at most one
+call for current explicit speech. No launch/progress/success narration. Only
+final not-run, denied, unavailable, started/unverified or failure outcomes may
+receive a succinct actionable failure explanation. Local review and busy
+state remain authoritative; background/incidental speech must not restart,
+parallelize or cancel an active task. Only a clear user stop/cancel may be
+handled by the client. Normal non-device conversational responses remain
+available. This instruction changes only the negotiated Android workflow.
