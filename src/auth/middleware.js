@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ADMIN_MOBILE_CLIENT, validateSession } from './session.js';
+import { ADMIN_MOBILE_CLIENT, FLOW_ANDROID_CLIENT, validateSession } from './session.js';
 import { mobileStaffRole } from './roles.js';
 import { getPublicUser, getUser } from '../db/users.js';
 import { config } from '../config.js';
@@ -62,8 +62,23 @@ export async function authenticate(request, reply) {
     return reply.status(403).send({ error: 'Staff mobile sessions cannot use the AI gateway', code: 'FORBIDDEN' });
   }
 
+  const androidBootstrap = rawPayload.client === FLOW_ANDROID_CLIENT;
+  const androidAccess = rawPayload.typ === 'gateway_access_v2' && rawPayload.product === FLOW_ANDROID_CLIENT;
+  if (androidBootstrap || androidAccess) {
+    const allowed = androidBootstrap
+      ? request.method === 'POST' && ['/auth/v2/installations/session', '/auth/logout'].includes(path)
+      : (request.method === 'GET' && ['/v1/ai/models', '/v1/ai/status', '/v1/ai/usage', '/v1/ai/usage/events', '/v1/ai/requests/:requestId', '/auth/me'].includes(path)) ||
+        (request.method === 'POST' && ['/v1/ai/generate', '/v1/ai/live/sessions', '/auth/logout'].includes(path)) ||
+        (request.method === 'DELETE' && path === '/v1/ai/live/sessions/:sessionId');
+    if (tokenFromQuery || rawPayload.impersonated || rawPayload.supportSession || !allowed) {
+      return reply.status(403).send({ error: 'Android session is not permitted on this route', code: 'FORBIDDEN' });
+    }
+    if (!config.flowAndroidEnabled && path !== '/auth/logout') {
+      return reply.status(503).send({ error: 'Android is unavailable', code: 'UNAVAILABLE' });
+    }
+  }
   if (rawPayload.typ === 'gateway_access_v2') {
-    const result = await validateInstallationAccessToken(token, isEnrollment ? { requireVerifiedIdentity: true } : undefined);
+    const result = await validateInstallationAccessToken(token, isEnrollment || androidAccess ? { requireVerifiedIdentity: true } : undefined);
     if (!result.valid) {
       if (result.reason === 'auth_store_unavailable') {
         return reply.status(503).send({ error: 'Authentication service is unavailable', code: 'UNAVAILABLE' });

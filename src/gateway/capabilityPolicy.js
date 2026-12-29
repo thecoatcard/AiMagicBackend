@@ -1,3 +1,4 @@
+import { ANDROID_PRODUCT_LIMITS } from './androidAction.js';
 import { ACCOUNT_LIMITS } from '../developer/limits.js';
 import { decodedBase64Bytes, TOOL_LIMITS, TOOL_PROFILES } from './requestContract.js';
 
@@ -77,6 +78,11 @@ const CLASSES = {
     limits: { requests: 600, tokens: 300_000, concurrent: 4 },
     maxInputBytes: 16 * KIB, maxOutputTokens: 2048, maxProviderMs: 30_000, maxResponseBytes: 256 * KIB,
     context: CONTEXT.short,
+  },
+  androidControl: {
+    kind: 'generate', model: 'text_fast', limits: ANDROID_PRODUCT_LIMITS,
+    maxInputBytes: 4096, maxOutputTokens: 512, maxProviderMs: 15_000, maxResponseBytes: 8192,
+    context: { maxHistoryTurns: 0, maxHistoryBytes: 0, maxSystemBytes: 0, maxAttachments: 0, maxAttachmentBytes: 0, maxTotalAttachmentBytes: 0 },
   },
   embed: {
     kind: 'embed', model: 'embed_default',
@@ -191,6 +197,7 @@ export const GATEWAY_CAPABILITY_PROFILES = deepFreeze({
     dictation_command: operation('short'),
     dictation_speak: operation('speak'),
   },
+  flow_android: { android_control: { ...operation('androidControl'), textOnly: true, jsonOnly: true, outputSchema: 'android_action' } },
   api: {
     api_chat: operation('apiStream'),
     api_generate: operation('apiLong'),
@@ -365,6 +372,12 @@ export function authorizeGatewayCapability(input, profiles = GATEWAY_CAPABILITY_
     const exclusiveTools = nameSet(ownValue(profile, 'exclusiveTools') ?? []);
     if (!exclusiveTools || (requestedTools.size > 1 && [...requestedTools].some(name => exclusiveTools.has(name)))) {
       return { allowed: false, reason: 'tool_not_allowed' };
+    }
+  }
+  if (ownValue(profile, 'textOnly') === true) {
+    const payload = ownValue(input, 'input');
+    if (!isPlainObject(payload) || Reflect.ownKeys(payload).length !== 1 || !isName(ownValue(payload, 'text'))) {
+      return { allowed: false, reason: 'text_only_required' };
     }
   }
   if (inputBytes(ownValue(input, 'input')) > (ownValue(profile, 'maxInputBytes') ?? Infinity)) {

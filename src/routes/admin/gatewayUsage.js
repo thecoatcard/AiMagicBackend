@@ -6,7 +6,7 @@ import { reportedCoatcardAppVersion } from '../../gateway/reportedAppVersion.js'
 import { config } from '../../config.js';
 import { coverageShadowSnapshot, evaluateOpsShadow } from '../../gateway/opsShadowPlaybook.js';
 
-const PRODUCTS = new Set(['web', 'flow', 'interview', 'dictation', 'coatcard', 'api']);
+const PRODUCTS = new Set(['web', 'flow', 'interview', 'dictation', 'coatcard', 'api', 'flow_android']);
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const MAX_WINDOW_MS = 31 * 24 * 60 * 60 * 1000;
 const READ_OPTIONS = { maxTimeMS: 3000 };

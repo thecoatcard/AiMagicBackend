@@ -3,7 +3,7 @@ import { config } from '../config.js';
 import { credentialProductForPool } from './sharedPoolProducts.js';
 import { providerModelFamily } from './textModelSelection.js';
 import { GATEWAY_CAPABILITY_PROFILES } from './capabilityPolicy.js';
-import { FLOW_WORKFLOW_VOICE_INSTRUCTION, LIVE_CAPABILITY_PROFILES, mergeLiveProfiles } from './liveProfiles.js';
+import { ANDROID_WORKFLOW_VOICE_INSTRUCTION, FLOW_WORKFLOW_VOICE_INSTRUCTION, LIVE_CAPABILITY_PROFILES, mergeLiveProfiles } from './liveProfiles.js';
 import { createGeminiLiveUpstream } from './live/geminiLiveUpstream.js';
 
 /**
@@ -64,6 +64,10 @@ export function createGatewayLiveWiring({
         // handle as well, and never expose the new instruction to a legacy client.
         if (toolNames.size !== 1) throw new Error('Invalid exclusive Live workflow');
         liveConfig.systemInstruction = FLOW_WORKFLOW_VOICE_INSTRUCTION;
+      }
+      if (handle.product === "flow_android" && handle.operation === "android_voice" && toolNames.has("android_workflow")) {
+        if (toolNames.size !== 1) throw new Error("Invalid Android Live workflow");
+        liveConfig.systemInstruction = ANDROID_WORKFLOW_VOICE_INSTRUCTION;
       }
       if (Array.isArray(liveConfig.toolDeclarations)) {
         liveConfig.toolDeclarations = liveConfig.toolDeclarations.filter(tool => toolNames.has(tool.name));

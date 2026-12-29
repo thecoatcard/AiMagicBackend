@@ -59,6 +59,7 @@ async function boundInstallation(token, { web, installationId }) {
   const installation = await getActiveInstallation(record.installation_id);
   if (!installation || installation.account_email !== record.account_email ||
       (installation.account_id ?? null) !== (record.account_id ?? null)) return { status: 'invalid' };
+  if (installation.product === 'flow_android' && installation.platform !== 'android') return { status: 'invalid' };
   if ((installation.product === 'web') !== web) return { status: 'mismatch' };
   return { status: 'bound', installation };
 }
@@ -117,6 +118,7 @@ async function enforceInstallationLimit({ accountEmail, accountId, includeLegacy
 export async function createInstallationSession({ accountEmail, role, plan = 'free', product, platform, version, publicKey = null, expectedAccountId }) {
   // New bindings require a server-signed account ID. Older unbound tokens
   // cannot prove historical account continuity, even without a retirement row.
+  if (product === 'flow_android' && (!config.flowAndroidEnabled || platform !== 'android')) throw new Error('ACCOUNT_UNAVAILABLE');
   if (!isCanonicalAccountId(expectedAccountId)) throw new Error('IDENTITY_REAUTH_REQUIRED');
   const user = await getUser(accountEmail, { authOnly: true });
   if (!isActiveUser(user) || !enrollmentMatches(expectedAccountId,user)) throw new Error('ACCOUNT_UNAVAILABLE');
@@ -181,6 +183,7 @@ export async function rotateInstallationSession(refreshToken, binding) {
       }
       return result;
     }
+    if (result.installation.product === 'flow_android' && !config.flowAndroidEnabled) return { status: 'invalid' };
   }
   const rotated = await rotateRefreshToken(refreshToken, { ttlSeconds: REFRESH_TTL_SECONDS });
   if (rotated.status !== 'rotated') return rotated;
@@ -191,6 +194,7 @@ export async function rotateInstallationSession(refreshToken, binding) {
   ]);
   if (!installation || !isActiveUser(user) || installation.account_email !== user.email.toLowerCase() ||
       (installation.account_id ?? null) !== (rotated.previous.account_id ?? null) ||
+      (installation.product === 'flow_android' && (!config.flowAndroidEnabled || installation.platform !== 'android')) ||
       !credentialMatchesAccount(installation.account_id, user)) {
     await revokeRefreshFamily(rotated.previous.family_id, 'installation_or_account_inactive');
     return { status: 'revoked' };
@@ -218,6 +222,10 @@ export async function validateInstallationAccessToken(token, { requireVerifiedId
   } catch (error) {
     return { valid: false, reason: error.name === 'TokenExpiredError' ? 'token_expired' : 'invalid_token' };
   }
+  if (payload.product === 'flow_android') {
+    if (!config.flowAndroidEnabled) return { valid: false, reason: 'product_unavailable' };
+    requireVerifiedIdentity = true;
+  }
   if (payload.typ !== 'gateway_access_v2' || !payload.installation_id ||
       typeof payload.email !== 'string' || !payload.email || !payload.product ||
       (requireVerifiedIdentity && (payload.impersonated || payload.supportSession))) {
@@ -243,6 +251,7 @@ export async function validateInstallationAccessToken(token, { requireVerifiedId
     }
     const installation = await getActiveInstallation(payload.installation_id, requireVerifiedIdentity ? { authoritative: true } : undefined);
     if (!installation || installation.account_email !== accountEmail || installation.product !== payload.product ||
+        (payload.product === 'flow_android' && installation.platform !== 'android') ||
         (payload.account_id != null && payload.account_id !== installation.account_id)) {
       return { receipt: null, missing: !installation };
     }

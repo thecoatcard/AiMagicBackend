@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto';
 import { getDb } from './client.js';
 
 const COLLECTION = 'installations';
-const PRODUCTS = new Set(['web', 'flow', 'dictation', 'interview', 'coatcard']);
+const PRODUCTS = new Set(['web', 'flow', 'dictation', 'interview', 'coatcard', 'flow_android']);
 const PLATFORMS = new Set(['web', 'windows', 'macos', 'linux', 'android']);
 
 function requireValue(value, name, maxLength = 200) {
@@ -14,6 +14,7 @@ function requireValue(value, name, maxLength = 200) {
 
 function validateProductAndPlatform(product, platform) {
   if (!PRODUCTS.has(product)) throw new TypeError('Unsupported product');
+  if (product === 'flow_android' && platform !== 'android') throw new TypeError('Android product requires Android platform');
   if (!PLATFORMS.has(platform)) throw new TypeError('Unsupported platform');
   if (product === 'web' && platform !== 'web') throw new TypeError('Web sessions require web platform');
   if (product !== 'web' && platform === 'web') throw new TypeError('Native products cannot use web platform');

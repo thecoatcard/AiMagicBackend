@@ -6,7 +6,18 @@ export async function isInstallationAuthorized({ accountEmail, installationId, p
     import('../../db/installations.js'),
     import('../../db/users.js'),
   ]);
-  const [installation, user] = await Promise.all([getActiveInstallation(installationId), getUserForLogin(accountEmail)]);
+  const android = product === 'flow_android';
+  const [installation, user] = await Promise.all([
+    android ? getActiveInstallation(installationId, { authoritative: true }) : getActiveInstallation(installationId),
+    android ? getUserForLogin(accountEmail, { authoritative: true }) : getUserForLogin(accountEmail),
+  ]);
+  if (android) {
+    const [{ config }, { credentialMatchesAccount, isCanonicalAccountId }] = await Promise.all([
+      import('../../config.js'), import('../../auth/credentialIdentity.js'),
+    ]);
+    if (!config.flowAndroidEnabled || installation?.platform !== 'android' ||
+        !isCanonicalAccountId(installation.account_id) || !credentialMatchesAccount(installation.account_id, user)) return false;
+  }
   return Boolean(installation && installation.account_email === accountEmail &&
     installation.product === product && user && user.status === 'active');
 }

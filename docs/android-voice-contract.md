@@ -1,0 +1,50 @@
+# Android voice contract (opt-in, v1)
+
+This change is local-only until separately reviewed and deployed. The default is disabled. Set
+`FLOW_ANDROID_ENABLED=true` in a non-production test deployment to advertise the capability.
+Existing `GATEWAY_HTTP_ENABLED` and `GATEWAY_LIVE_ENABLED` still control runtime availability.
+No provider secrets, account tokens, or service credentials belong in the Android application.
+
+## Authentication
+
+1. GET /auth/capabilities. Require android.contractVersion=1, android.nativeLiveEnrollment=true,
+   and otp.flowAndroidScoped=true before requesting email OTP.
+2. POST /auth/login, then POST /auth/verify with client=flow_android. Use only fresh scoped OTP.
+3. POST /auth/v2/installations/session with the bootstrap bearer and
+   {product:flow_android,platform:android,version:<app version>}. The account-bound bootstrap
+   is limited to five minutes, consumed atomically before enrollment, and cannot access other products.
+4. Use v2 bearer for identity, model/status discovery, Android generation and live sessions only.
+   Refresh and logout through the existing installation endpoints with the installation ID and refresh token.
+   A separate product installation has its own session slot. Android v2 access requires a fresh authoritative
+   installation and account binding.
+
+## Live and control
+
+Create /v1/ai/live/sessions with Idempotency-Key, operation=android_voice, model=live_voice,
+tools=["android_workflow"] or []. Connect the one-time ticket over the existing Live websocket protocol.
+The relay accepts mono PCM16 at the existing 16 kHz microphone and 24 kHz playback rates.
+Video, arbitrary text, attachments, and cleanup prompts are denied for Android. The sole negotiated
+workflow has no model arguments and returns only status (started/completed/failed/cancelled/denied/not_run/
+requires_review/busy/unavailable). The client must bind it to a finalized, current user utterance,
+capture interval and review state; never treat model-generated words as authorization.
+Use POST /v1/ai/generate with unique Idempotency-Key, operation=android_control, model=text_fast,
+input={text:<current finalized user utterance>}, tools=[]. The server injects the fixed classifier
+instruction and accepts only validated JSON action proposals (open_app, open_settings, navigate,
+dial, set_timer, web_search, share_text, unsupported). The phone validates target and intent,
+owns execution, and requires separate user review for externally consequential actions.
+No API executes phone actions or supports arbitrary packages, URIs, shell or accessibility.
+
+## Limits and operational checks
+
+Both operations share bounded Android product quota (120 requests / 600,000 tokens per hour,
+two concurrent operations) and existing account/provider limits. Android does not inherit owner
+product-limit exemption. Live lasts at most ten minutes, idle timeout 60s; control has 4 KiB input,
+512 output tokens and 15-second provider deadline. Existing shared credential pool mode is respected.
+When pools are separate (off or shadow), explicitly provision an authorized platform credential
+scoped to flow_android; existing provider credential scopes are not silently changed. The existing
+`node scripts/add-gateway-product.js flow_android --credential <approved-id>` operator tool requires
+an explicit credential ID for Android. In enforce mode Android uses the existing shared pool;
+Android-only credential scopes do not enlarge the shared pool for existing products.
+Before rollout, verify real audio, OTP, two-account isolation, logout and disabled-feature
+behavior in an isolated environment. Local mocked tests are not evidence of live Google provider
+availability, production authentication, or actual Android hardware behavior.

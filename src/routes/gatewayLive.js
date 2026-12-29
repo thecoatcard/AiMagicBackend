@@ -1,3 +1,4 @@
+import { getSharedAccountQuota } from '../gateway/sharedAccountQuota.js';
 import {verifiedUsagePrincipal} from '../auth/usageIdentity.js';
 import { applyOwnerProductEntitlement } from '../gateway/ownerProductEntitlement.js';
 import { authorizeGatewayCapability, GATEWAY_CAPABILITY_PROFILES } from '../gateway/capabilityPolicy.js';
@@ -74,6 +75,7 @@ export async function gatewayLiveRoutes(fastify, {
   profiles = GATEWAY_CAPABILITY_PROFILES, prepareLive, createUpstream,
   ticketStore, durability, getLiveSession = getLiveSessionRecord,
   checkAuthorization, validateAccessToken, validateUsageIdentity, authExpiryMs, now = Date.now, log,
+  readSharedAccountQuota = getSharedAccountQuota,
   drainGraceMs = 0, onRelay, cleanup, generationAdmissionProblem, admissionTimeoutMs = ADMISSION_TIMEOUT_MS,
   upgradeTimeoutMs, cancellationPollMs = CANCELLATION_POLL_MS,
   requestCancellation = requestLiveCancellation, readCancellations = findRequestedLiveCancellations,
@@ -203,10 +205,13 @@ export async function gatewayLiveRoutes(fastify, {
       const reportedAppVersion = reportedCoatcardAppVersion(user.product, request.headers['x-coatcard-app-version']);
       const usagePrincipal=await withinAdmission(signal,()=>verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null));
       signal.throwIfAborted();
+      if (user.product === 'flow_android' && !usagePrincipal) return problem(reply,403,'FORBIDDEN','Verified Android installation required');
+      const androidSharedQuota = user.product === 'flow_android' ? await withinAdmission(signal,readSharedAccountQuota) : null;
+      signal.throwIfAborted();
       const {usageAccountId:_untrustedUsageAccountId,...admissionUser}=user;
       const result = await withinAdmission(signal, () => durability.admit({
         user:{...admissionUser,...(usagePrincipal&&{usageAccountId:usagePrincipal.verifiedAccountId})}, operation: input.operation, model: input.model, tools: input.tools, idempotencyKey,
-        prepared: { ...prepared, reservation: applyOwnerProductEntitlement(prepared.reservation, usagePrincipal), limits }, signal,
+        prepared: { ...prepared, reservation: applyOwnerProductEntitlement(androidSharedQuota ? { ...prepared.reservation, sharedAccountQuota: androidSharedQuota } : prepared.reservation, usagePrincipal), limits }, signal,
         ...(reportedAppVersion && { reportedAppVersion }),
       }), result => result?.status === 'admitted' && finalizeUnused(result.handle, 'admission_aborted'));
       if (result.status === 'admitted') handle = result.handle;

@@ -171,7 +171,7 @@ export function createGatewayWiring({
       getTokenLimitOverrides(),
     ]);
     if (!credentialId || signal?.aborted) return null;
-    const tokenLimit = overrides?.[user.product] ?? profile.limits.tokens;
+    const tokenLimit = user.product === "flow_android" ? profile.limits.tokens : (overrides?.[user.product] ?? profile.limits.tokens);
     return {
       credentialId,
       reservation: {

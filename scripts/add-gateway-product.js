@@ -12,6 +12,7 @@ async function addGatewayProduct() {
   const [product] = positionals;
   const ids = values.credential ?? [];
   if (positionals.length !== 1 || !Object.hasOwn(GATEWAY_CAPABILITY_PROFILES, product) ||
+      (product === "flow_android" && ids.length === 0) ||
       ids.some(id => id.length !== 36 || !CREDENTIAL_ID.test(id))) {
     throw new TypeError('Invalid product or credential IDs');
   }

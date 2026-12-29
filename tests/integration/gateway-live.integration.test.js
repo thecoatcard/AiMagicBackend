@@ -782,3 +782,53 @@ it('binds native live receipt identity only from freshly verified matching owner
  const foreign=await createSession(t,{user,headers:{authorization:'Bearer foreign'}});expect(foreign.status).toBe(201);expect(captured.at(-1)).not.toHaveProperty('usageAccountId');
  const before=captured.length;const bad=await createSession(t,{user,payload:{...body,usageAccountId:other},headers:{authorization:'Bearer verified'}});expect(bad.status).toBe(400);expect(captured).toHaveLength(before);
 });
+
+it('isolates Android Live, accounts for shared quota, and relays only audio and status-only workflow over actual HTTP/WebSocket',async()=>{
+  const accountId='a'.repeat(24), user={...userA,product:'flow_android',accountId,role:'owner'};
+  const payload={operation:'android_voice',model:'live_voice',tools:['android_workflow']};
+  const identity={valid:true,role:'owner',accountId,verifiedAccountId:accountId,email:user.email,installationId:user.installationId,product:user.product};
+  const quota={mode:'enforce',requests:600,tokens:2000000};
+  const t=await boot({override:()=>({
+    profiles:LIVE_CAPABILITY_PROFILES,
+    validateUsageIdentity:async token=>token==='verified'?identity:{valid:false},
+    readSharedAccountQuota:async()=>quota,
+    prepareLive:async ({profile})=>({credentialId,limits:profile.live.limits,reservation:{
+      limits:profile.limits,units:{requests:1,tokens:profile.estimatedTokens,concurrent:1},
+      quotaTtlSeconds:profile.quotaTtlSeconds,leaseTtlSeconds:profile.leaseTtlSeconds,
+    }}),
+  })});
+  const create={user,payload,headers:{authorization:'Bearer verified'}};
+  expect((await createSession(t,{...create,headers:{authorization:'Bearer mismatched'}})).status).toBe(403);
+  expect((await createSession(t,{...create,payload:{...payload,tools:['flow_workflow']}})).status).toBe(403);
+  expect((await createSession(t,{...create,user:{...user,product:'flow'}})).status).toBe(403);
+  expect(t.deps.reserveGatewayQuota).not.toHaveBeenCalled();
+  const {client,upstream}=await openSession(t,create);
+  expect(t.deps.reserveGatewayQuota.mock.calls.at(-1)[0]).toMatchObject({
+    product:'flow_android',limits:{requests:120,tokens:600000,concurrent:2},sharedAccountQuota:quota,
+  });
+  expect(client.frames.find(f=>f.type==='ready').features).not.toContain('attachments');
+  client.ws.send(Buffer.alloc(320,1));
+  await waitFor(()=>upstream.sent.some(f=>f.type==='audio'));
+  client.send({type:'audio_end'});client.send({type:'audio_end'});
+  await waitFor(()=>upstream.sent.some(f=>f.type==='audio_end'));
+  upstream.emit({type:'voice_activity',phase:'end',offset_ms:250});
+  upstream.emit({type:'transcript',role:'input',text:'Open Gmail',final:true,finished:true,start_ms:10,end_ms:250});
+  const call={type:'tool_call',call_id:'android-fixture',name:'android_workflow',args:{}};
+  upstream.emit({...call,call_id:'invalid-args',args:{request:'unverified'}});
+  upstream.emit({...call,call_id:'desktop',name:'flow_workflow'});
+  upstream.emit(call);upstream.emit(call);
+  await waitFor(()=>client.frames.some(f=>f.call_id===call.call_id));
+  expect(client.frames.filter(f=>f.type==='tool_call')).toEqual([call]);
+  expect(client.frames.find(f=>f.type==='transcript')).toMatchObject({text:'Open Gmail',role:'input',finished:true,start_ms:10,end_ms:250});
+  expect(client.frames.find(f=>f.type==='voice_activity')).toMatchObject({phase:'end',offset_ms:250});
+  const result={type:'tool_result',call_id:call.call_id,name:call.name,response:{status:'requires_review'}};
+  client.send(result);client.send(result);
+  await waitFor(()=>upstream.sent.some(f=>f.call_id===call.call_id));
+  client.send({type:'text',text:'bypass speech'});
+  expect(await client.closed).toBe(4400);
+  expect(upstream.sent.some(f=>f.type==='text')).toBe(false);
+  expect(upstream.sent.filter(f=>f.type==='audio_end')).toHaveLength(1);
+  expect(upstream.sent.filter(f=>f.call_id===call.call_id)).toEqual([result]);
+  expect(upstream.sent.find(f=>f.call_id==='invalid-args').response.error).toMatch(/Invalid/);
+  expect(upstream.sent.find(f=>f.call_id==='desktop').response.error).toMatch(/not negotiated/);
+});

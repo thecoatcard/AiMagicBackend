@@ -8,7 +8,9 @@ export const SHARED_PROVIDER_PRODUCTS = Object.freeze([
 ]);
 
 export function credentialProductForPool(product, mode) {
-  return mode === 'enforce' && SHARED_PROVIDER_PRODUCTS.includes(product)
+  // Android can consume the existing shared pool, but Android-only credential
+  // scopes must not enlarge the set of provider keys available to old clients.
+  return mode === 'enforce' && (product === 'flow_android' || SHARED_PROVIDER_PRODUCTS.includes(product))
     ? SHARED_PROVIDER_PRODUCT
     : product;
 }

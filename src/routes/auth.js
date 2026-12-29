@@ -1,5 +1,5 @@
 import { createOtpValue, persistOtp, verifyOtp } from '../auth/otp.js';
-import { ADMIN_MOBILE_CLIENT, COATCARD_DESKTOP_CLIENT, createSession, invalidateSession, SESSION_CLIENTS } from '../auth/session.js';
+import { ADMIN_MOBILE_CLIENT, COATCARD_DESKTOP_CLIENT, FLOW_ANDROID_CLIENT, consumeAndroidBootstrap, createSession, invalidateSession, SESSION_CLIENTS } from '../auth/session.js';
 import { mobileStaffRole } from '../auth/roles.js';
 import { sendEmail } from '../services/email.js';
 // Removed: import { otpTemplate } from '../services/emailTemplates.js';
@@ -117,7 +117,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
   fastify.get('/auth/capabilities', async (_request, reply) => {
     reply.header('Cache-Control', 'no-store');
     // Advertise implemented wire contracts, never account eligibility or the running deploy SHA.
-    return { otp: { coatcardScoped: true }, desktop: { contractVersion: 1, nativeLiveEnrollment: true } };
+    return { otp: { coatcardScoped: true, ...(config.flowAndroidEnabled && { flowAndroidScoped: true }) }, desktop: { contractVersion: 1, nativeLiveEnrollment: true }, ...(config.flowAndroidEnabled && { android: { contractVersion: 1, nativeLiveEnrollment: true } }) };
   });
 
   fastify.get('/auth/v2/coatcard/live/availability', { preHandler: [authenticate] }, async (request, reply) => {
@@ -205,7 +205,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
         additionalProperties: false,
         required: ['product', 'platform', 'version'],
         properties: {
-          product: { type: 'string', enum: ['flow', 'interview', 'dictation', 'coatcard'] },
+          product: { type: 'string', enum: ['flow', 'interview', 'dictation', 'coatcard', FLOW_ANDROID_CLIENT] },
           purpose: { type: 'string', enum: ['coatcard_live'] },
           platform: { type: 'string', enum: ['windows', 'macos', 'linux', 'android'] },
           version: { type: 'string', minLength: 1, maxLength: 100 },
@@ -216,6 +216,21 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
   }, async (request, reply) => {
     if (request.user?.impersonated || request.user?.supportSession) {
       return reply.status(403).send({ error: 'Support sessions cannot register installations', code: 'FORBIDDEN' });
+    }
+    const android = request.body.product === FLOW_ANDROID_CLIENT;
+    if (android || request.user.sessionClient === FLOW_ANDROID_CLIENT) {
+      if (!config.flowAndroidEnabled) return reply.code(503).send({ error: 'Android is unavailable', code: 'UNAVAILABLE' });
+      if (!android || request.user.sessionClient !== FLOW_ANDROID_CLIENT || request.user.sessionVersion === 'v2' ||
+          request.body.platform !== 'android' || request.body.purpose || !isCanonicalAccountId(request.user.bootstrapAccountId)) {
+        return reply.code(403).send({ error: 'Fresh Android sign-in required', code: 'FORBIDDEN' });
+      }
+      try {
+        if (!await consumeAndroidBootstrap(request.user.email, request.user.sessionId)) {
+          return reply.code(401).send({ error: 'Sign in again with a fresh verification code.', code: 'IDENTITY_REAUTH_REQUIRED' });
+        }
+      } catch {
+        return reply.code(503).send({ error: 'Sign-in temporarily unavailable', code: 'UNAVAILABLE' });
+      }
     }
     const enrollForLive = request.body.purpose === 'coatcard_live';
     const observeEnrollment = successful => {
@@ -381,10 +396,13 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
       // 5 requests per IP per minute, 3 OTPs per email per 10 minutes
       authThrottlePreHandler(request, reply, 'login', 5, 60, 3, 600),
   }, async (request, reply) => {
-    const { email, client } = request.body;
+    const { client } = request.body;
+    const email = client === FLOW_ANDROID_CLIENT ? request.body.email.toLowerCase() : request.body.email;
     const mobile = client === ADMIN_MOBILE_CLIENT;
     const coatcard = client === COATCARD_DESKTOP_CLIENT;
-    const otpScope = mobile || coatcard ? client : undefined;
+    const android = client === FLOW_ANDROID_CLIENT;
+    if (android && !config.flowAndroidEnabled) return reply.code(503).send({ error: "Android is unavailable", code: "UNAVAILABLE" });
+    const otpScope = mobile || coatcard || android ? client : undefined;
 
     // Check if registration/login is enabled
     const registrationOn = await isRegistrationEnabled();
@@ -475,8 +493,10 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
     const { otp, referralCode, client } = request.body;
     const mobile = client === ADMIN_MOBILE_CLIENT;
     const coatcard = client === COATCARD_DESKTOP_CLIENT;
-    const otpScope = mobile || coatcard ? client : undefined;
-    const email = mobile ? request.body.email.toLowerCase() : request.body.email;
+    const android = client === FLOW_ANDROID_CLIENT;
+    if (android && !config.flowAndroidEnabled) return reply.code(503).send({ error: "Android is unavailable", code: "UNAVAILABLE" });
+    const otpScope = mobile || coatcard || android ? client : undefined;
+    const email = mobile || android ? request.body.email.toLowerCase() : request.body.email;
     let result;
     try {
       result = otpScope ? await verifyOtp(email, otp, otpScope) : await verifyOtp(email, otp);
@@ -510,6 +530,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
 
     // Upsert user document — creates with role:'user' if first login
     const issuanceAccountId = !authResult.isPrevious && (authResult.issuanceAccountId === null || isCanonicalAccountId(authResult.issuanceAccountId)) ? authResult.issuanceAccountId : undefined;
+    if (android && issuanceAccountId === undefined) return reply.code(401).send({ error: "Sign in again with a fresh verification code.", code: "IDENTITY_REAUTH_REQUIRED" });
     const userDoc = await getOrCreateUser(email, referralCode, { includeAccountId:true, ...(issuanceAccountId !== undefined ? {issuanceAccountId} : {}) });
     if (!userDoc || (isCanonicalAccountId(issuanceAccountId) && credentialAccountId(userDoc) !== issuanceAccountId)) {
       if (issuanceAccountId !== undefined) return reply.code(401).send({error:'Sign in again with a fresh verification code.',code:'IDENTITY_REAUTH_REQUIRED'});
@@ -544,7 +565,7 @@ export async function authRoutes(fastify, { checkCoatcardLive = async () => fals
 
     return {
       token,
-      ...(coatcard ? { session_client: COATCARD_DESKTOP_CLIENT } : {}),
+      ...(coatcard || android ? { session_client: client } : {}),
       message: wasSuperseded
         ? 'Logged in. Your oldest session on another device has been invalidated.'
         : 'Logged in successfully.',

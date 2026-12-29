@@ -106,6 +106,8 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let providerGoAwaySent = false;
   let attachmentMode=false;
   let audioStreamOpen=false;
+  const androidVoice = handle.product === "flow_android" && handle.operation === "android_voice";
+  const interactiveVoice = androidVoice || handle.operation === "flow_voice";
   let attachmentsForwarded=0;
   const attachmentIds=new Set();
   let cleanupSpec = null;
@@ -352,7 +354,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     }
     inBytes += buffer.length;
     await sendUpstream({ type: 'audio', data: buffer });
-    if(!closed&&handle.operation==='flow_voice')audioStreamOpen=true;
+    if(!closed&&interactiveVoice)audioStreamOpen=true;
   }
 
   async function sendUpstream(frame, { countsActivity = true } = {}) {
@@ -402,11 +404,12 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
         return sendUpstream(frame);
       }
       case 'audio_end':
+        if (androidVoice && frame.cleanup) return violation(LIVE_CLOSE.INVALID_FRAME,'INVALID_FRAME','cleanup_not_allowed');
         if (frame.cleanup && cleanupEnabled && cleanupState === 'idle') { cleanupSpec = frame.cleanup; armCleanupQuiet(); }
         // Older Flow desktop versions could emit another audioStreamEnd after
         // mute when attaching a file. Do not forward a terminator for an absent
         // stream. Dictation and other product operations retain their contract.
-        if(handle.operation==='flow_voice'){if(!audioStreamOpen)return;audioStreamOpen=false;}
+        if(interactiveVoice){if(!audioStreamOpen)return;audioStreamOpen=false;}
         return sendUpstream({ type: 'audio_end' });
       case 'attachment': {
         if(handle.operation!=='flow_voice')return violation(LIVE_CLOSE.INVALID_FRAME,'INVALID_FRAME','attachment_not_allowed');
@@ -422,6 +425,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       }
       case 'video':
       case 'text':
+        if (androidVoice) return violation(LIVE_CLOSE.INVALID_FRAME,'INVALID_FRAME','audio_only');
         return sendUpstream(frame);
       default:
         return violation(LIVE_CLOSE.INVALID_FRAME, 'INVALID_FRAME', 'invalid_frame');
@@ -513,8 +517,8 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     }
     const counters = providerUsageFrom(frame);
     if (counters) { providerUsage = { ...providerUsage, ...counters }; return; }
-    if(frame?.type==='voice_activity'&&handle.operation!=='flow_voice')return;
-    const out = toClientFrame(frame, { maxMessageBytes: limits.maxMessageBytes, toolNames, allowVoiceActivity:handle.operation==='flow_voice' });
+    if(frame?.type==='voice_activity'&&!interactiveVoice)return;
+    const out = toClientFrame(frame, { maxMessageBytes: limits.maxMessageBytes, toolNames, allowVoiceActivity:interactiveVoice });
     if (!out) return log('live_upstream_frame_dropped', { session_id: handle.sessionId, type: typeof frame?.type === 'string' ? frame.type : 'unknown' });
     if (phase === 'connecting') {
       const size = out.binary?.length ?? Buffer.byteLength(JSON.stringify(out.json ?? out));

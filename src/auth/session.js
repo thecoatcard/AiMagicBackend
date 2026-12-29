@@ -11,7 +11,8 @@ const SESSION_PREFIX = 'sessions:v2:'; // Using v2 prefix to avoid collisions wi
 // logs the user out of another. No client means the original shared slot.
 export const ADMIN_MOBILE_CLIENT = 'admin-mobile';
 export const COATCARD_DESKTOP_CLIENT = 'coatcard';
-export const SESSION_CLIENTS = ['web', 'flow', 'dictation', 'interview', 'extension', 'cli', COATCARD_DESKTOP_CLIENT, ADMIN_MOBILE_CLIENT];
+export const FLOW_ANDROID_CLIENT = 'flow_android';
+export const SESSION_CLIENTS = ['web', 'flow', 'dictation', 'interview', 'extension', 'cli', COATCARD_DESKTOP_CLIENT, ADMIN_MOBILE_CLIENT, FLOW_ANDROID_CLIENT];
 
 function normalizeClient(client) {
   return SESSION_CLIENTS.includes(client) ? client : null;
@@ -50,7 +51,8 @@ const CREATE_SESSION_LUA = `
  * @returns {{ token: string, wasSuperseded: boolean }}
  */
 export async function createSession(email, role = 'user', plan = 'free', client = null, { accountId } = {}) {
-  const ttlSeconds = parseDurationToSeconds(config.jwtExpiresIn);
+  const configuredTtlSeconds = parseDurationToSeconds(config.jwtExpiresIn);
+  const ttlSeconds = client === FLOW_ANDROID_CLIENT ? Math.min(300, configuredTtlSeconds) : configuredTtlSeconds;
   const redis = getRedis();
   const sessionId = randomBytes(32).toString('hex');
   const app = normalizeClient(client);
@@ -118,6 +120,11 @@ export async function validateSession(token) {
  *                               if null, ALL devices for this user are logged out.
  * @param {string|null} [client] - app slot the sessionId belongs to.
  */
+// An Android OTP bootstrap is usable exactly once, even under concurrent enrollment.
+export async function consumeAndroidBootstrap(email, sessionId) {
+  return await getRedis().zrem(sessionKey(email, FLOW_ANDROID_CLIENT), sessionId) === 1;
+}
+
 export async function invalidateSession(email, sessionId = null, client = null) {
   const redis = getRedis();
   if (sessionId) {

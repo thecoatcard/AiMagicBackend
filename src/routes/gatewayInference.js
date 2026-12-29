@@ -5,6 +5,7 @@ import { config } from '../config.js';
 import { executeGatewayRequest } from '../gateway/executeGatewayRequest.js';
 import { executeFastRequest } from '../gateway/fast/executeFastRequest.js';
 import { createSseStream } from '../gateway/sseStream.js';
+import { ANDROID_ACTION_CLASSIFIER_INSTRUCTION, parseAndroidAction } from '../gateway/androidAction.js';
 import { parseControlProposal } from '../gateway/controlAction.js';
 import { parseGenerateInput } from '../gateway/requestContract.js';
 import { abortablePreparation } from '../gateway/abortablePreparation.js';
@@ -63,6 +64,10 @@ function profileAllowsKind(profile, kind) {
 function outputFields(kind, payload, value, profile) {
   // A stream success is delivered as events, never as a JSON body.
   if (kind === 'stream') return null;
+  if (kind === 'generate' && profile?.outputSchema === 'android_action') {
+    const proposal = parseAndroidAction(value);
+    return proposal ? { text: JSON.stringify(proposal) } : null;
+  }
   if (kind === 'generate' && profile?.outputSchema === 'control_action') {
     // Control proposals are checked for shape and size. The text stays the validated JSON.
     const proposal = typeof value === 'string' ? parseControlProposal(value) : null;
@@ -91,7 +96,7 @@ function serializeResult(reply, result, kind, payload, profile) {
   const requestId = result.requestId;
   switch (result.status) {
     case 'succeeded': {
-      const output = outputFields(kind, payload, result.value, profile);
+      const output = profile?.outputSchema === "android_action" && result.finishReason === "MAX_TOKENS" ? null : outputFields(kind, payload, result.value, profile);
       if (output) return { request_id: requestId, model_used: payload.model, ...output, ...(result.usage && { usage: result.usage }),
         ...(result.finishReason === 'MAX_TOKENS' && { truncated: true }) };
       console.warn(`[gateway] ${kind} failed: invalid_provider_response`, { requestId });
@@ -181,6 +186,9 @@ function admitRequest(request, reply, kind, profiles, prepare) {
     sendProblem(reply, 403, 'CAPABILITY_DENIED', 'The requested capability is unavailable');
     return null;
   }
+  if (policy.profile.outputSchema === "android_action") {
+    input.input = { text: input.input.text, systemInstruction: ANDROID_ACTION_CLASSIFIER_INSTRUCTION, temperature: 0 };
+  }
   const admissionRequest = {
     accountEmail: user.email,
     installationId: user.installationId,
@@ -193,7 +201,7 @@ function admitRequest(request, reply, kind, profiles, prepare) {
         ? { model: input.model, input: { text: input.input.text } }
         : { model: input.model, input: { ...input.input }, tools: [...input.tools] },
   };
-  const fastPathEnabled = user.product === 'api' || Boolean(config.fastPathFor?.(user.email));
+  const fastPathEnabled = user.product === 'api' || (user.product !== 'flow_android' && Boolean(config.fastPathFor?.(user.email)));
   return { user, input, profile: policy.profile, admissionRequest, fastPathEnabled };
 }
 
@@ -262,6 +270,7 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       // client metadata can nominate this optional server-owned field.
       const usagePrincipal=await abortablePreparation(()=>verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null),controller.signal);
       if(controller.signal.aborted)return;
+      if(user.product === 'flow_android' && !usagePrincipal) return sendProblem(reply,403,'FORBIDDEN','Verified Android installation required');
       if(usagePrincipal&&(!admissionRequest.recoveryAccountId||admissionRequest.recoveryAccountId===usagePrincipal.verifiedAccountId))admissionRequest.usageAccountId=usagePrincipal.verifiedAccountId;
       const preparation = await abortablePreparation(() => Promise.all([
         measure('quotaConfigMs', getSharedAccountQuota),
@@ -285,10 +294,10 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
           ? await findFastAdmissionReplay(admissionRequest, { sharedAccountQuota, maxProviderMs: profile.maxProviderMs })
           : normalReplay;
         if (controller.signal.aborted) return;
-        return existing ? serializeResult(reply, existing, kind, admissionRequest.payload)
+        return existing ? serializeResult(reply, existing, kind, admissionRequest.payload, profile)
           : sendProblem(reply, 503, 'GATEWAY_UNAVAILABLE', 'Gateway temporarily unavailable');
       }
-      if (normalReplay) return serializeResult(reply, normalReplay, kind, admissionRequest.payload);
+      if (normalReplay) return serializeResult(reply, normalReplay, kind, admissionRequest.payload, profile);
       let execution = prepared;
       if (kind === 'stream') {
         // The prepared context owns the byte, event and drain bounds.

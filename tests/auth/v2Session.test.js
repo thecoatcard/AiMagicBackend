@@ -415,3 +415,34 @@ describe('verified immutable account identity contract',()=>{
     expect(await rotateInstallationSession(login.refreshToken,{web:false,installationId:id})).toEqual({status:'revoked'});
   });
 });
+
+it('Android v2 rotation and revocation are isolated from desktop and disabled deployments', async()=>{
+  const email='user@example.test', accountId='fixture-account';
+  const desktop=await createInstallationSession({accountEmail:email,expectedAccountId:accountId,product:'flow',platform:'windows',version:'fixture'});
+  const input={accountEmail:email,expectedAccountId:accountId,product:'flow_android',platform:'android',version:'fixture'};
+  config.flowAndroidEnabled=false;
+  try {
+    await expect(createInstallationSession(input)).rejects.toThrow('ACCOUNT_UNAVAILABLE');
+    config.flowAndroidEnabled=true;
+    await expect(createInstallationSession({...input,platform:'windows'})).rejects.toThrow('ACCOUNT_UNAVAILABLE');
+    const android=await createInstallationSession(input);
+    expect(await validateInstallationAccessToken(android.accessToken)).toMatchObject({valid:true,product:'flow_android',accountId,verifiedAccountId:accountId});
+    expect(await validateInstallationAccessToken(desktop.accessToken)).toMatchObject({valid:true,product:'flow'});
+    expect(await rotateInstallationSession(android.refreshToken,{web:false,installationId:desktop.installation.installation_id})).toMatchObject({status:'mismatch'});
+    expect(await rotateInstallationSession(android.refreshToken,{web:true})).toMatchObject({status:'mismatch'});
+    const next=await rotateInstallationSession(android.refreshToken,{web:false,installationId:android.installation.installation_id});
+    expect(next.status).toBe('rotated');
+    config.flowAndroidEnabled=false;
+    expect(await validateInstallationAccessToken(next.accessToken)).toMatchObject({valid:false,reason:'product_unavailable'});
+    expect(await rotateInstallationSession(next.refreshToken,{web:false,installationId:android.installation.installation_id})).toMatchObject({status:'invalid'});
+    expect(await validateInstallationAccessToken(desktop.accessToken)).toMatchObject({valid:true,product:'flow'});
+    config.flowAndroidEnabled=true;
+    expect(await validateInstallationAccessToken(next.accessToken)).toMatchObject({valid:true,product:'flow_android'});
+    await logoutInstallationSession(next.refreshToken,{web:false,installationId:android.installation.installation_id});
+    expect(await validateInstallationAccessToken(next.accessToken)).toMatchObject({valid:false});
+    expect(await validateInstallationAccessToken(desktop.accessToken)).toMatchObject({valid:true,product:'flow'});
+    const replacement=await createInstallationSession(input);
+    state.users.set(email,{...state.users.get(email),_id:'different-account',has_retirement:true});
+    expect(await validateInstallationAccessToken(replacement.accessToken)).toMatchObject({valid:false});
+  } finally {delete config.flowAndroidEnabled;}
+});
