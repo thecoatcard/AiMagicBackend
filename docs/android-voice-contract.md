@@ -77,9 +77,12 @@ only when an actual start/end pair is received without earlier response audio.
 ### Arrival jitter and truthful action status
 
 Android retains 50 frames/second and 128 KiB/second sustained ingress limits
-for audio plus control messages. A one-second burst credit replenishes at those
-same rates; the per-frame, queued memory, session and total microphone input
-limits still apply. This tolerates brief native AudioRecord, scheduler and
+for audio plus control messages. Android audio can use up to three seconds of
+frame credit (150 frames at 50 fps) but the refill rate remains 50 fps. The
+byte burst budget stays 128 KiB, control messages keep their original
+one-second frame burst budget, and per-frame, queued memory, session and total
+microphone input limits still apply. This specifically covers the observed 57
+and 75-frame arrival bursts from a paced real phone. This tolerates brief native AudioRecord, scheduler and
 transport batching without retrying stale audio. The fixed observation window
 peak frame/byte counts remain visible in terminal diagnostics. A frame or byte
 budget rejection closes 4429 with a fixed diagnostic reason

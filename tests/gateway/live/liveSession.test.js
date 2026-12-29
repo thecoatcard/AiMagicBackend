@@ -1125,11 +1125,43 @@ describe('Android Live ingress token-bucket jitter tolerance',()=>{
     expect(terminal(log).maxArrivalWindowBytes).toBeGreaterThanOrEqual(51*800);
     expect(terminal(log).maxInboundBytes).toBeLessThanOrEqual(2*1024*1024);
   });
+  it('accepts measured 75-frame Android TCP batching and a 120-frame bounded catch-up burst',async()=>{
+    const start=Date.now();let clock=start;
+    const log=vi.fn();
+    const t=await setup({...android,limits,log,depsOverride:{now:()=>clock}});
+    // Real Test04 uses 1024-byte / 32 ms PCM; the OS/network may batch delivery.
+    for(let i=1;i<=16;i++){clock=start+i*32;t.socket.receiveBinary(pcm(1024));}
+    await waitFor(()=>t.upstream.sent.filter(f=>f.type==='audio').length===16);
+    clock=start+3000;
+    for(let i=0;i<75;i++)t.socket.receiveBinary(pcm(1024));
+    await waitFor(()=>t.upstream.sent.filter(f=>f.type==='audio').length===91);
+    // A later three-second stall recovers without raising the byte budget.
+    clock=start+7000;
+    for(let i=0;i<120;i++)t.socket.receiveBinary(pcm(1024));
+    await waitFor(()=>t.upstream.sent.filter(f=>f.type==='audio').length===211);
+    t.socket.receiveJson({type:'close'});
+    expect(await t.session.done).toMatchObject({status:'SUCCEEDED',reason:'client_close'});
+    expect(terminal(log)).toMatchObject({inputFrames:211,inputBytes:211*1024,maxArrivalWindowFrames:121});
+    expect(terminal(log).maxArrivalWindowBytes).toBeLessThanOrEqual(128*1024);
+  });
+  it('does not give Android control messages extra burst credit',async()=>{
+    const start=Date.now(),log=vi.fn();
+    const t=await setup({...android,limits,log,depsOverride:{now:()=>start}});
+    for(let i=0;i<50;i++)t.socket.receiveJson({type:'ping'});
+    expect(await t.session.done).toMatchObject({status:'CANCELLED',reason:'frame_rate_limited',closeCode:LIVE_CLOSE.RATE_LIMITED});
+    expect(terminal(log).maxArrivalWindowFrames).toBe(51);
+  });
   it('rejects sustained 100fps even after a bounded burst credit, with a categorized diagnostic',async()=>{
     const start=Date.now();let clock=start;
     const log=vi.fn();
     const t=await setup({...android,limits,log,depsOverride:{now:()=>clock}});
-    for(let i=1;i<=130;i++){clock=start+i*10;t.socket.receiveBinary(pcm(800));}
+    // A 100 fps sender consumes the larger burst reservoir and is still
+    // rejected at the unchanged 50 fps refill rate. Drain each batch so the
+    // separate inbound queue limit cannot mask the rate-limit assertion.
+    for(let i=1;i<=350;i++){
+      clock=start+i*10;t.socket.receiveBinary(pcm(800));
+      if(i%25===0 && i<=275)await waitFor(()=>t.upstream.sent.filter(f=>f.type==='audio').length===i);
+    }
     expect(await t.session.done).toMatchObject({status:'CANCELLED',reason:'frame_rate_limited',closeCode:LIVE_CLOSE.RATE_LIMITED});
     expect(terminal(log).reason).toBe('frame_rate_limited');
     expect(terminal(log).maxArrivalWindowFrames).toBeLessThanOrEqual(101);

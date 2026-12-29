@@ -19,6 +19,9 @@ const CHECKPOINT_TIMED_OUT = Symbol('live checkpoint timed out');
 const CLOSE_GRACE_MS = 2000;
 const CONNECT_TIMEOUT_MS = 10_000;
 const POLL_MS = 5;
+// A bounded three-second Android PCM frame reservoir tolerates delayed TCP
+// delivery without raising the advertised or sustained ingress rates.
+const ANDROID_PCM_BURST_SECONDS = 3;
 // Transcript cleanup inside the session. The cleanup starts when the final transcript is complete, using
 // the same signals the client uses (turn complete, or a quiet period), and never blocks the relay.
 const CLEANUP_QUIET_MS = 400;
@@ -97,9 +100,12 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
   let windowFrames = 0;
   let windowBytes = 0;
   // Android PCM arrives in device/network batches, not at perfectly spaced
-  // sampling intervals. A one-second burst budget retains the existing
-  // sustained frame/byte limits while avoiding arbitrary window boundaries.
-  let rateFramesAvailable = limits.maxFramesPerSecond;
+  // sampling intervals. Real paced clients have delivered 57 and 75 frames in
+  // one observation window after network buffering. Allow bounded audio burst
+  // credit but retain the original refill rate, byte budget and control burst.
+  const rateFrameBurstCapacity = limits.maxFramesPerSecond * ANDROID_PCM_BURST_SECONDS;
+  let rateFramesAvailable = rateFrameBurstCapacity;
+  let rateControlFramesAvailable = limits.maxFramesPerSecond;
   let rateBytesAvailable = limits.maxBytesPerSecond;
   let rateRefilledAt = startedAt;
   let rateDenialReason = 'rate_limited';
@@ -417,7 +423,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     finish({ code, errorCode, status: 'CANCELLED', reason, graceful: false });
   }
 
-  function withinRate(size) {
+  function withinRate(size, isBinary) {
     const t = now();
     if (t - windowStart >= 1000) { windowStart = t; windowFrames = 0; windowBytes = 0; }
     windowFrames += 1;
@@ -431,13 +437,15 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     voiceMetrics.maxArrivalWindowBytes = Math.max(voiceMetrics.maxArrivalWindowBytes, windowBytes);
     if (t > rateRefilledAt) {
       const elapsedSeconds = (t - rateRefilledAt) / 1000;
-      rateFramesAvailable = Math.min(limits.maxFramesPerSecond,
+      rateFramesAvailable = Math.min(rateFrameBurstCapacity,
         rateFramesAvailable + elapsedSeconds * limits.maxFramesPerSecond);
+      rateControlFramesAvailable = Math.min(limits.maxFramesPerSecond,
+        rateControlFramesAvailable + elapsedSeconds * limits.maxFramesPerSecond);
       rateBytesAvailable = Math.min(limits.maxBytesPerSecond,
         rateBytesAvailable + elapsedSeconds * limits.maxBytesPerSecond);
       rateRefilledAt = t;
     }
-    if (rateFramesAvailable < 1) {
+    if (rateFramesAvailable < 1 || (!isBinary && rateControlFramesAvailable < 1)) {
       rateDenialReason = 'frame_rate_limited';
       return false;
     }
@@ -446,6 +454,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
       return false;
     }
     rateFramesAvailable -= 1;
+    if (!isBinary) rateControlFramesAvailable -= 1;
     rateBytesAvailable -= size;
     return true;
   }
@@ -457,7 +466,7 @@ export function runLiveSession({ socket, handle, authExpiresAt, upstream, durabi
     if (buffer.length > (isBinary ? limits.maxAudioFrameBytes : limits.maxMessageBytes)) {
       return violation(LIVE_CLOSE.TOO_BIG, 'FRAME_TOO_LARGE', 'frame_too_large');
     }
-    if (!withinRate(buffer.length)) return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', rateDenialReason);
+    if (!withinRate(buffer.length, isBinary)) return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', rateDenialReason);
     if (pendingInbound >= limits.maxQueueFrames) return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', 'inbound_backlog');
     if (androidVoice && pendingInboundBytes + buffer.length > limits.maxQueueBytes) {
       return violation(LIVE_CLOSE.RATE_LIMITED, 'RATE_LIMITED', 'inbound_byte_backlog');
