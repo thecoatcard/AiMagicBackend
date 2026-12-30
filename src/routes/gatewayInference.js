@@ -365,6 +365,19 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
         const { retry: _retry, ...singleDispatch } = prepared;
         execution = singleDispatch;
       }
+      if (input.operation === ANDROID_NEXT_STEP_OPERATION) {
+        // Recheck the deployment kill switch and immutable installation at the
+        // actual provider dispatch boundary, not merely at request admission.
+        const dispatch = execution.dispatch;
+        execution = { ...execution, dispatch: async context => {
+          context.beginProviderPreparation?.();
+          if (context.signal?.aborted || !androidNextStepEnabled(config)) return {status:'CANCELLED',usage:null};
+          const live = await verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null);
+          if (!live || live.verifiedAccountId !== usagePrincipal?.verifiedAccountId ||
+              context.signal?.aborted || !androidNextStepEnabled(config)) return {status:'CANCELLED',usage:null};
+          return dispatch(context);
+        } };
+      }
       if (kind === 'stream') {
         // The prepared context owns the byte, event and drain bounds.
         const { createDispatch, limits, retry, ...rest } = prepared;
@@ -433,9 +446,13 @@ function registerOperation(fastify, kind, profiles, prepare, generationAdmission
       }
       if (!reply.raw.destroyed) {
         if (input.operation === ANDROID_NEXT_STEP_OPERATION && result.status === 'succeeded') {
+          if (!androidNextStepEnabled(config))
+            return sendProblem(reply,403,'CAPABILITY_DENIED','Consented semantic Android proposals are unavailable');
           const live = await verifiedUsagePrincipal(request,validateUsageIdentity).catch(()=>null);
           if (!live || live.verifiedAccountId !== usagePrincipal?.verifiedAccountId || controller.signal.aborted)
             return sendProblem(reply,403,'FORBIDDEN','Verified Android installation required');
+          if (!androidNextStepEnabled(config))
+            return sendProblem(reply,403,'CAPABILITY_DENIED','Consented semantic Android proposals are unavailable');
         }
         return serializeResult(reply, result, kind, admissionRequest.payload, profile);
       }

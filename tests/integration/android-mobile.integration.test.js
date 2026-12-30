@@ -7,10 +7,11 @@ import { persistOtp, verifyOtp } from '../../src/auth/otp.js';
 import { getUser, getOrCreateUser } from '../../src/db/users.js';
 import { GATEWAY_CAPABILITY_PROFILES } from '../../src/gateway/capabilityPolicy.js';
 import { SCREEN_JPEG } from '../helpers/androidScreenFixture.js';
-const mocks=vi.hoisted(()=>({create:vi.fn(),getInstallation:vi.fn(),execute:vi.fn()}));
+import {canonicalPayloadHash} from '../../src/db/admissions.js';
+const mocks=vi.hoisted(()=>({create:vi.fn(),getInstallation:vi.fn(),execute:vi.fn(),replay:vi.fn()}));
 vi.mock('../../src/auth/v2Session.js',async original=>({...await original(),createInstallationSession:mocks.create}));
 vi.mock('../../src/db/installations.js',async original=>({...await original(),getActiveInstallation:mocks.getInstallation}));
-vi.mock('../../src/db/admissions.js',async original=>({...await original(),findGatewayAdmissionReplay:vi.fn(async()=>null)}));
+vi.mock('../../src/db/admissions.js',async original=>({...await original(),findGatewayAdmissionReplay:mocks.replay}));
 vi.mock('../../src/gateway/fast/fastStore.js',async original=>({...await original(),findLegacyFastAdmissionReplay:vi.fn(async()=>null)}));
 vi.mock('../../src/gateway/executeGatewayRequest.js',()=>({executeGatewayRequest:mocks.execute}));
 const accountId='65c0a10123456789abcdef01', accountEmail='user@test.com';
@@ -46,6 +47,7 @@ beforeEach(async()=>{
   verifyOtp.mockReset().mockResolvedValue({valid:true,issuanceAccountId:accountId});
   persistOtp.mockClear();
   prepare.mockReset().mockResolvedValue({reservation:{limits:{requests:120,tokens:600000,concurrent:2}},dispatch:vi.fn()});
+  mocks.replay.mockReset().mockResolvedValue(null);
   mocks.execute.mockReset().mockResolvedValue({status:'succeeded',requestId:'fixture-request',value:'{"action":"open_app","app":"Gmail"}'});
 });
 describe('Android actual server endpoints (mocked external stores/providers)',()=>{
@@ -237,6 +239,87 @@ describe('Android actual server endpoints (mocked external stores/providers)',()
       mocks.execute.mockResolvedValueOnce({status:'succeeded',requestId:'fixture-invalid-next',...result});
       expect((await send()).statusCode).toBe(502);
     }
+  });
+  it('binds next-step idempotency to the canonical semantic observation and installation; replay is not a proposal',async()=>{
+    config.flowAndroidNextStepEnabled=true;
+    config.gatewayHttpEnabled=true;
+    const taskId='3cdc5326-2007-4f53-8c97-c42603049abc',observationId='3cdc5326-2007-4f53-8c97-c42603049def';
+    const snapshot={version:1,taskId,observationId,goal:'search',stage:'unknown',loading:false,
+      targets:[{id:'n0',role:'search_control',focused:false,enabled:true}],previous:{action:'none',outcome:'none'}};
+    const key='3cdc5326-2007-4f53-8c97-c42603049aaa',requestId='fixture-admitted-next';
+    const send=(observation=snapshot,marker='semantic-v1',id=key)=>app.inject({method:'POST',url:'/v1/ai/generate',
+      payload:{operation:'android_next_step',model:'text_fast',tools:[],input:{text:JSON.stringify(observation)}},
+      headers:{authorization:'Bearer '+access(),'idempotency-key':id,...(marker!==null&&{'x-flow-android-next-step-consent':marker})}});
+    // Mock durable stores, but use the real canonical payload hash and route's
+    // actual account/installation/operation/idempotency scope.
+    const receipts = new Map();
+    const scope=req=>{
+      expect(req).toMatchObject({accountEmail,installationId,product:'flow_android',operation:'android_next_step',usageAccountId:accountId});
+      return [req.accountEmail,req.installationId,req.product,req.operation,req.idempotencyKey].join('|');
+    };
+    mocks.replay.mockImplementation(async req=>{
+      const saved=receipts.get(scope(req));
+      if (!saved) return null;
+      return saved.hash===canonicalPayloadHash(req.payload)
+        ? {status:'replayed',requestId:saved.requestId,state:'SUCCEEDED'}
+        : {status:'conflict',requestId:saved.requestId};
+    });
+    mocks.execute.mockImplementation(async ({request})=>{
+      const observed=JSON.parse(request.payload.input.text);
+      receipts.set(scope(request),{hash:canonicalPayloadHash(request.payload),requestId});
+      return {status:'succeeded',requestId,value:JSON.stringify({taskId:observed.taskId,observationId:observed.observationId,action:'inspect_goal'})};
+    });
+    expect((await send()).statusCode).toBe(200);
+    // Property order is irrelevant; route canonicalizes before the admission hash.
+    const reordered=Object.fromEntries(Object.entries(snapshot).reverse());
+    const replay=await send(reordered);
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json()).toEqual({request_id:requestId,state:'SUCCEEDED'});
+    expect(replay.json()).not.toHaveProperty('text');
+    const changed={...snapshot,observationId:'3cdc5326-2007-4f53-8c97-c42603049eee'};
+    for(const candidate of [changed,{...snapshot,loading:true}]){
+      const conflict=await send(candidate);
+      expect(conflict.statusCode).toBe(409);
+      expect(conflict.json()).toMatchObject({code:'IDEMPOTENCY_CONFLICT',request_id:requestId});
+    }
+    expect(mocks.execute).toHaveBeenCalledTimes(1);
+    const reads=mocks.replay.mock.calls.length;
+    expect((await send(snapshot,null)).statusCode).toBe(403);
+    expect(mocks.replay).toHaveBeenCalledTimes(reads);
+    expect((await send(changed,'semantic-v1','3cdc5326-2007-4f53-8c97-c42603049bbb')).statusCode).toBe(200);
+    expect(mocks.execute).toHaveBeenCalledTimes(2);
+  });
+  it('suppresses provider dispatch after feature or installation revocation and rejects a mutation while loading',async()=>{
+    config.flowAndroidNextStepEnabled=true;config.gatewayHttpEnabled=true;
+    const taskId='3cdc5326-2007-4f53-8c97-c42603049abc',observationId='3cdc5326-2007-4f53-8c97-c42603049def';
+    const snapshot={version:1,taskId,observationId,goal:'search',stage:'unknown',loading:false,
+      targets:[{id:'n0',role:'search_control',focused:false,enabled:true}],previous:{action:'none',outcome:'none'}};
+    const proposal={taskId,observationId,action:'tap',targetId:'n0'};
+    const send=(observation=snapshot)=>app.inject({method:'POST',url:'/v1/ai/generate',
+      payload:{operation:'android_next_step',model:'text_fast',tools:[],input:{text:JSON.stringify(observation)}},
+      headers:{authorization:'Bearer '+access(),'idempotency-key':'3cdc5326-2007-4f53-8c97-c42603049aaa','x-flow-android-next-step-consent':'semantic-v1'}});
+    const providerDispatch=vi.fn();
+    prepare.mockResolvedValue({reservation:{limits:{requests:120,tokens:600000,concurrent:2}},dispatch:providerDispatch});
+    for(const revoke of [()=>{config.flowAndroidNextStepEnabled=false},()=>{mocks.getInstallation.mockResolvedValueOnce(null)}]){
+      config.flowAndroidNextStepEnabled=true;
+      mocks.execute.mockImplementationOnce(async ({dispatch})=>{
+        revoke();
+        const result=await dispatch({signal:new AbortController().signal,beginProviderPreparation:vi.fn()});
+        expect(result).toEqual({status:'CANCELLED',usage:null});
+        return {status:'cancelled',requestId:'fixture-cancelled'};
+      });
+      expect((await send()).statusCode).toBe(409);
+    }
+    expect(providerDispatch).not.toHaveBeenCalled();
+    config.flowAndroidNextStepEnabled=true;
+    mocks.execute.mockImplementationOnce(async ()=>{
+      config.flowAndroidNextStepEnabled=false;
+      return {status:'succeeded',requestId:'fixture-revoked',value:JSON.stringify(proposal)};
+    });
+    expect((await send()).statusCode).toBe(403);
+    config.flowAndroidNextStepEnabled=true;
+    mocks.execute.mockResolvedValueOnce({status:'succeeded',requestId:'fixture-loading',value:JSON.stringify(proposal)});
+    expect((await send({...snapshot,loading:true})).statusCode).toBe(502);
   });
   it('injects its classifier, validates model output, and rejects client overrides before any preparation',async()=>{
     const body={operation:'android_control',model:'text_fast',input:{text:'Open Gmail'},tools:[]};
