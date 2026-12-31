@@ -133,10 +133,15 @@ describe('Android narrow action contract', () => {
     for (const boundary of ['Do not narrate, acknowledge or announce device actions', 'Ordinary non-device conversation remains natural',
       'Speak only a succinct actionable failure reason', 'Stay silent while review or execution is active',
       'background or incidental speech', 'Never run parallel device actions', 'Only a clear current user stop or cancel request',
-      'bounded explicitly requested sequence of up to four safe navigation steps', 'The client owns active-task and cancellation state']) {
+      'bounded explicitly requested sequence of up to four safe navigation steps', 'The client owns active-task and cancellation state',
+      'Long-horizon goals, screen reading, and checkpoints', 'do not narrate routine intermediate progress',
+      'strictly stripping passwords, OTPs, card numbers, and credentials', 'structured clarification checkpoint',
+      'confirmation checkpoint before a consequential final step', 'spoken agreement is never execution approval']) {
       expect(calls[1].config.systemInstruction).toContain(boundary);
       expect(calls[0].config.systemInstruction).not.toContain(boundary);
     }
+    expect(calls[1].config.toolDeclarations[0].description).toContain('screen reading or summarization');
+    expect(calls[1].config.toolDeclarations[0].description).toContain('long-horizon multi-step goals');
     const card={type:'tool_result',call_id:'call-1',name:'android_workflow',response:{status:'requires_review'}};
     const options={maxMessageBytes:4096};
     expect(parseClientControlFrame(JSON.stringify(card),options).ok).toBe(true);

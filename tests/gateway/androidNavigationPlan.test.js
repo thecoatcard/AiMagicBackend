@@ -23,6 +23,18 @@ describe('isolated Android reviewed navigation proposal policy',()=>{
     expect(parse([{action:'tap_control',label:'Chats'}],'Tap CHATS')).toEqual({actions:[{action:'tap_control',label:'Chats'}]});
     expect(parse([{action:'tap_control',label:'चैट'}],'चैट खोलो')).toEqual({actions:[{action:'tap_control',label:'चैट'}]});
     expect(parse([{action:'open_settings',screen:'wifi'}],'Open WiFi settings')).toEqual({actions:[{action:'open_settings',screen:'wifi'}]});
+    expect(parse([{action:'scroll_screen',direction:'down'}],'scroll')).toEqual({actions:[{action:'scroll_screen',direction:'down'}]});
+    expect(parse([{action:'tap_ordinal',index:'1'}],'click on the first article')).toEqual({actions:[{action:'tap_ordinal',index:'1'}]});
+    expect(parse([{action:'tap_control',label:'Indian Express'}],'click on the Indian Express article')).toEqual({actions:[{action:'tap_control',label:'Indian Express'}]});
+    expect(parse([{action:'open_app',app:'Chrome'},{action:'search_screen',query:'today news'}],'open Chrome and search for today news')).toEqual({actions:[{action:'open_app',app:'Chrome'},{action:'search_screen',query:'today news'}]});
+    expect(parse([{action:'home_screen'}],'take me home')).toEqual({actions:[{action:'home_screen'}]});
+    expect(parse([{action:'media_playback',state:'pause'}],'pause this video')).toEqual({actions:[{action:'media_playback',state:'pause'}]});
+    expect(parse([{action:'media_minimize'}],'shrink the player')).toEqual({actions:[{action:'media_minimize'}]});
+    expect(parse([{action:'read_screen'}],'read what is on the screen')).toEqual({actions:[{action:'read_screen'}]});
+    expect(parse([{action:'read_screen',extra:true}],'read what is on the screen')).toBeNull();
+    expect(parse([{action:'tap_ordinal',index:'0'}],'click on the first article')).toBeNull();
+    expect(parse([{action:'tap_ordinal',index:'11'}],'click on the first article')).toBeNull();
+    expect(parse([{action:'media_playback',state:'delete'}],'pause it')).toBeNull();
     expect(validAndroidNavigationInput({text:'Tap Chats'})).toBe(true);
   });
   it('rejects invented targets, arbitrary coordinates, extra fields, malformed and excessive plans, and all consequential steps',()=>{
